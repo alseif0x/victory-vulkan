@@ -313,6 +313,7 @@ impl Shader {
                 if let Ok(t) = &done {
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    crate::vulkan_bridge::on_shader_translated(&self.hash, self.stage, &t.host.dxil);
                 }
                 if let Ok(t) = &done
                     && t.host.root_uavs.contains(&victory_shader::emit::SLOT_PAIR_MISSES)

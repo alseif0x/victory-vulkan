@@ -1555,6 +1555,7 @@ pub(crate) fn made_aside<T: Send + Sync>(
 }
 
 fn create() -> anyhow::Result<Host> {
+    crate::vulkan_bridge::init();
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
         // The debug layer only in builds with diagnostics.
@@ -16195,6 +16196,7 @@ impl Host {
         frame: u64,
         video: bool,
     ) -> Option<bool> {
+        crate::vulkan_bridge::on_frame_presented(frame);
         self.present_planes_at(texture, state, overlay, placement, spaces, frame, video)
     }
 

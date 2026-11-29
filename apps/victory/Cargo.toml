@@ -45,6 +45,7 @@ diagnostics = [
 ab = ["victory-hle/ab"]
 # mimalloc and `VICTORY_HEAP=mi` (victory-gpu's `mimalloc`); not in the shipped build.
 mimalloc = ["victory-hle/mimalloc"]
+vulkan = ["victory-hle/vulkan"]
 
 [lints]
 workspace = true

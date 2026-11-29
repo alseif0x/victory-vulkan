@@ -76,6 +76,7 @@ diagnostics = ["victory-gpu/diagnostics", "victory-loader/diagnostics"]
 ab = ["victory-gpu/ab"]
 # mimalloc and `VICTORY_HEAP=mi` (victory-gpu's `mimalloc`).
 mimalloc = ["victory-gpu/mimalloc"]
+vulkan = ["victory-gpu/vulkan"]
 
 [lints]
 workspace = true

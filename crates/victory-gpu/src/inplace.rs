@@ -152,6 +152,7 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
             let at = if window { 0 } else { 2 };
             STATS[at].fetch_add(1, Ordering::Relaxed);
             STATS[at + 1].fetch_add(len, Ordering::Relaxed);
+            crate::vulkan_bridge::on_host_memory_placed(start, len);
             Some(placed)
         }
         Err(None) => {
@@ -196,6 +197,7 @@ pub(crate) fn holds_any() -> bool {
 pub fn title_memory_freeing(at: usize, len: usize) {
     // Renderer port 1's regions there: no longer what the title shows.
     crate::port::forget(at, len);
+    crate::vulkan_bridge::on_host_memory_freeing(at, len);
     if STATS[0].load(Ordering::Relaxed) + STATS[2].load(Ordering::Relaxed) == 0 {
         return;
     }

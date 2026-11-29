@@ -70,6 +70,8 @@ pub mod heap_hooks;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
+mod vulkan_bridge;
+#[cfg(windows)]
 pub use host::{settings_pad_capture, settings_pad_key};
 /// Controller access to the in-process settings menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
