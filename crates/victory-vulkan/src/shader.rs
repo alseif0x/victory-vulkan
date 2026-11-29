@@ -1,7 +1,10 @@
 //! DXIL -> SPIR-V 1.6 shader compiler FFI (`HansKristian-Work/dxil-spirv`)
 //! and Vulkan `VkShaderModule` / `VkComputePipeline` helpers.
 
-use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
+#[cfg(feature = "dxil-spirv")]
+use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
+use std::ffi::CString;
+#[cfg(feature = "dxil-spirv")]
 use std::ptr;
 
 use anyhow::{Context, Result, bail};
@@ -29,8 +32,8 @@ pub enum ShaderStage {
     Mesh = 14,
 }
 
-impl From<c_int> for ShaderStage {
-    fn from(v: c_int) -> Self {
+impl From<i32> for ShaderStage {
+    fn from(v: i32) -> Self {
         match v {
             1 => Self::Vertex,
             2 => Self::Hull,
@@ -50,6 +53,34 @@ impl From<c_int> for ShaderStage {
         }
     }
 }
+
+/// Compilation options controlling how DXIL bindings map onto Vulkan descriptor heaps.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CompileOptions {
+    /// When `true`, maps classic D3D12 descriptor-table bindings (`tN`, `uN`, `bN`)
+    /// onto the unified bindless `DescriptorBufferHeap` at `(set = 0, binding = 0)`
+    /// indexed by root constant `0` + `register_index` (in addition to SM 6.6
+    /// `ResourceDescriptorHeap` / `SamplerDescriptorHeap`).
+    pub bindless_tables: bool,
+    /// Number of 32-bit root constant words exposed via Vulkan push constants.
+    pub root_constant_words: u32,
+}
+
+/// Output of translating a DXIL container/bitcode blob into SPIR-V 1.6 words.
+#[derive(Debug, Clone)]
+pub struct CompiledSpirv {
+    pub stage: ShaderStage,
+    pub entry_point: String,
+    pub words: Vec<u32>,
+    pub workgroup_size: Option<[u32; 3]>,
+}
+
+/// Wrapper around the `dxil-spirv` C API.
+pub struct DxilConverter;
+
+#[cfg(feature = "dxil-spirv")]
+mod dxil_ffi {
+    use super::*;
 
 #[repr(C)]
 struct DxilSpvCompiledSpirv {
@@ -146,18 +177,6 @@ fn zeroed_vk_binding() -> DxilSpvVulkanBinding {
 
 fn is_global_heap(b: &DxilSpvD3dBinding) -> bool {
     b.register_space == u32::MAX && b.register_index == u32::MAX
-}
-
-/// Compilation options controlling how DXIL bindings map onto Vulkan descriptor heaps.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct CompileOptions {
-    /// When `true`, maps classic D3D12 descriptor-table bindings (`tN`, `uN`, `bN`)
-    /// onto the unified bindless `DescriptorBufferHeap` at `(set = 0, binding = 0)`
-    /// indexed by root constant `0` + `register_index` (in addition to SM 6.6
-    /// `ResourceDescriptorHeap` / `SamplerDescriptorHeap`).
-    pub bindless_tables: bool,
-    /// Number of 32-bit root constant words exposed via Vulkan push constants.
-    pub root_constant_words: u32,
 }
 
 unsafe extern "C" fn remap_srv_bindless(
@@ -361,18 +380,6 @@ unsafe extern "C" {
     ) -> c_int;
 }
 
-/// Output of translating a DXIL container/bitcode blob into SPIR-V 1.6 words.
-#[derive(Debug, Clone)]
-pub struct CompiledSpirv {
-    pub stage: ShaderStage,
-    pub entry_point: String,
-    pub words: Vec<u32>,
-    pub workgroup_size: Option<[u32; 3]>,
-}
-
-/// Wrapper around the `dxil-spirv` C API.
-pub struct DxilConverter;
-
 impl DxilConverter {
     /// Returns the linked `dxil-spirv` C API `(major, minor, patch)` version.
     pub fn api_version() -> (u32, u32, u32) {
@@ -546,6 +553,25 @@ impl DxilConverter {
             words,
             workgroup_size,
         })
+    }
+}
+} // mod dxil_ffi
+
+#[cfg(not(feature = "dxil-spirv"))]
+impl DxilConverter {
+    pub fn api_version() -> (u32, u32, u32) {
+        (0, 0, 0)
+    }
+
+    pub fn compile_dxil_to_spirv(_dxil_bytes: &[u8]) -> Result<CompiledSpirv> {
+        bail!("victory-vulkan was compiled without the `dxil-spirv` feature")
+    }
+
+    pub fn compile_dxil_to_spirv_with_options(
+        _dxil_bytes: &[u8],
+        _options: &CompileOptions,
+    ) -> Result<CompiledSpirv> {
+        bail!("victory-vulkan was compiled without the `dxil-spirv` feature")
     }
 }
 

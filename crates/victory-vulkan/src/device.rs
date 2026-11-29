@@ -32,6 +32,7 @@ pub struct DeviceCapabilities {
     pub has_swapchain: bool,
     pub has_xlib_surface: bool,
     pub has_wayland_surface: bool,
+    pub has_win32_surface: bool,
 }
 
 /// Core Vulkan device state shared across memory pools, command rings, and pipelines.
@@ -77,6 +78,7 @@ impl VulkanDevice {
         let has_surface = has_inst_ext(ash::khr::surface::NAME);
         let has_xlib_surface = has_surface && has_inst_ext(ash::khr::xlib_surface::NAME);
         let has_wayland_surface = has_surface && has_inst_ext(ash::khr::wayland_surface::NAME);
+        let has_win32_surface = has_surface && has_inst_ext(ash::khr::win32_surface::NAME);
 
         let mut enabled_inst_exts: Vec<*const i8> = Vec::new();
         if has_surface {
@@ -87,6 +89,9 @@ impl VulkanDevice {
         }
         if has_wayland_surface {
             enabled_inst_exts.push(ash::khr::wayland_surface::NAME.as_ptr());
+        }
+        if has_win32_surface {
+            enabled_inst_exts.push(ash::khr::win32_surface::NAME.as_ptr());
         }
 
         let inst_info = vk::InstanceCreateInfo::default()
@@ -317,6 +322,7 @@ impl VulkanDevice {
             has_swapchain,
             has_xlib_surface,
             has_wayland_surface,
+            has_win32_surface,
         };
 
         Ok(Arc::new(Self {

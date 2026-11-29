@@ -81,6 +81,33 @@ impl VulkanSwapchain {
         Self::from_surface(dev, surface, width, height)
     }
 
+    /// Creates a `VK_KHR_swapchain` targeting an existing Win32 `HINSTANCE` + `HWND`
+    /// (works on native Windows and under Wine/Proton `winevulkan`).
+    ///
+    /// # Safety
+    /// `hinstance` and `hwnd` must be valid Win32 handles outliving the swapchain.
+    pub unsafe fn from_win32(
+        dev: Arc<VulkanDevice>,
+        hinstance: vk::HINSTANCE,
+        hwnd: vk::HWND,
+        width: u32,
+        height: u32,
+    ) -> Result<Self> {
+        if !dev.caps.has_win32_surface || !dev.caps.has_swapchain {
+            bail!("Device/instance lacks VK_KHR_win32_surface or VK_KHR_swapchain");
+        }
+        let win32 = ash::khr::win32_surface::Instance::new(&dev.entry, &dev.instance);
+        let create_info = vk::Win32SurfaceCreateInfoKHR::default()
+            .hinstance(hinstance)
+            .hwnd(hwnd);
+        let surface = unsafe {
+            win32
+                .create_win32_surface(&create_info, None)
+                .context("vkCreateWin32SurfaceKHR failed")?
+        };
+        Self::from_surface(dev, surface, width, height)
+    }
+
     fn from_surface(
         dev: Arc<VulkanDevice>,
         surface: vk::SurfaceKHR,

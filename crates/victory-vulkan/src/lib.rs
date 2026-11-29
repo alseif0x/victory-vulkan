@@ -14,6 +14,7 @@ pub mod swapchain;
 pub mod sync;
 pub mod texture;
 
+pub use ash::vk;
 pub use backend::{BackendKind, GpuBackend, VulkanBackend};
 pub use cmd::{CommandRing, MeshDrawParams};
 pub use descriptors::DescriptorBufferHeap;
