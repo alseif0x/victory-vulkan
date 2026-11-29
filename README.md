@@ -31,7 +31,13 @@ Experimental pure-Rust native Linux Vulkan 1.3/1.4 backend for VIctory — zero 
 ### Milestone M3 — Live DXIL Execution + `VK_EXT_mesh_shader` + X11 `VK_KHR_swapchain` (`tests/hardware_m3.rs`)
 - **Real DXIL Compute execution on `DescriptorBufferHeap`**: Compiled a DXBC-wrapped DXIL compute shader via `dxil-spirv` (`676` SPIR-V words), dispatched it against two zero-copy host RAM buffers selected by root constant slots `[7 & 19]` in **1.03 ms**, and verified both control-flow paths directly in CPU RAM (`0 memcpy`, `0 VkDescriptorPool`).
 - **`VK_EXT_mesh_shader` + real SM 6.6 `ResourceDescriptorHeap` DXIL Pixel Shader**: Rendered `128×128 RGBA8` via `vkCmdDrawMeshTasksEXT` + `VK_KHR_dynamic_rendering` (`0 VkRenderPass`) reading two zero-copy host RAM CBVs through `DescriptorBufferHeap[0/1]`, and verified **16,384 / 16,384 pixels** exact (`RGBA(191, 191, 191, 191)`) in **1.39 ms**.
-- **Live X11 `VK_KHR_swapchain` Presentation**: Created an X11 surface + `B8G8R8A8_UNORM` 4-image swapchain and presented **3 frames** rendered with `VK_EXT_mesh_shader` + SM 6.6 DXIL Pixel Shader + `VK_KHR_dynamic_rendering` via `vkQueuePresentKHR` (`55.54 ms` total including window setup).
+- **Live X11 `VK_KHR_swapchain` Presentation**: Created an X11 surface + `B8G8R8A8_UNORM` 4-image swapchain and presented **3 frames** rendered with `VK_EXT_mesh_shader` + SM 6.6 DXIL Pixel Shader + `VK_KHR_dynamic_rendering` via `vkQueuePresentKHR` (`24.70–55.54 ms`).
+
+### Cross-Platform `winevulkan` Probe (`examples/winevulkan_probe.rs`)
+- Cross-compiled to `x86_64-pc-windows-msvc` (with Win64 `dxil-spirv-c-shared.dll` depending only on `KERNEL32.dll` + `msvcrt.dll`) and executed inside Proton `winevulkan`:
+  - All 12 required extensions active (`ext_mem_host`, `bda`, `desc_buf`, `desc_idx`, `mutable`, `dyn_render`, `timeline`, `mesh`, `ray_query`, `push_desc`, `swapchain`, `win32_surf`).
+  - **Zero-Copy Host Import + GPU Read/Write**: Imported 16 MiB Windows/Wine process RAM in **2.67 ms**, executed BDA compute directly over host RAM, and verified **2,097,152 / 2,097,152 dwords** in **4.68–6.20 ms** (`0 memcpy`, `0 vkd3d-proton`).
+  - **`DescriptorBufferHeap`** (`16 B` mutable descriptors) + in-process **`dxil-spirv 2.79.0`** verified cleanly.
 
 ## Build & Run Hardware Tests
 
