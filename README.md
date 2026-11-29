@@ -1,0 +1,55 @@
+# victory-vulkan
+
+Experimental pure-Rust native Linux Vulkan 1.3/1.4 backend for VIctory — zero Windows/D3D12 dependencies, zero `vkd3d-proton`, zero cross-process IPC on Linux x86-64.
+
+> **No proprietary assets or game files are included in this repository.**
+
+## Architecture
+
+- **`crates/victory-vulkan/src/device.rs`**: Vulkan 1.3/1.4 instance & logical device enabling `VK_EXT_external_memory_host`, `VK_KHR_buffer_device_address`, `VK_EXT_descriptor_buffer`, `VK_EXT_descriptor_indexing`, `VK_EXT_mutable_descriptor_type`, `VK_KHR_dynamic_rendering`, `VK_KHR_timeline_semaphore`, `VK_EXT_mesh_shader`, `VK_KHR_ray_query`, and `VK_KHR_push_descriptor`.
+- **`crates/victory-vulkan/src/memory.rs`**: `HostMemoryPool` importing 4 KiB-aligned host RAM regions via `VK_EXT_external_memory_host` and translating arbitrary guest virtual addresses (including 16-byte CBV offsets) to 64-bit Vulkan `VkDeviceAddress` (BDA) pointers.
+- **`crates/victory-vulkan/src/descriptors.rs`**: `DescriptorBufferHeap` backed by `VK_EXT_descriptor_buffer` + `VK_EXT_mutable_descriptor_type` (direct O(1) CPU descriptor writes into persistently mapped GPU memory; zero `VkDescriptorPool` / `vkUpdateDescriptorSets`).
+- **`crates/victory-vulkan/src/texture.rs`**: `VulkanTexture` (`DEVICE_LOCAL` `VkImage` + direct zero-copy host RAM → VRAM uploads without CPU staging + `VK_KHR_dynamic_rendering` passes with zero `VkRenderPass`/`VkFramebuffer`).
+- **`crates/victory-vulkan/src/sync.rs`** & **`src/cmd.rs`**: `TimelineFence` (`VK_KHR_timeline_semaphore`) and `CommandRing` (`synchronization2` + `HOST_COHERENT` barriers).
+- **`crates/victory-vulkan/src/shader.rs`**: FFI bindings to [`HansKristian-Work/dxil-spirv`](https://github.com/HansKristian-Work/dxil-spirv) (SM 6.6 bindless + classic descriptor-table remappers, physical storage buffer, scalar layout) plus BDA compute, descriptor-buffer compute, and `VK_EXT_mesh_shader` + `VK_KHR_dynamic_rendering` graphics pipelines.
+- **`crates/victory-vulkan/src/swapchain.rs`**: Native X11 (`VK_KHR_xlib_surface`) and Wayland (`VK_KHR_wayland_surface`) `VK_KHR_swapchain` presentation using `VK_KHR_dynamic_rendering` (zero `VkRenderPass`).
+- **`crates/victory-vulkan/src/backend.rs`**: `BackendKind` (`VICTORY_BACKEND=d3d12|vulkan`) and `GpuBackend` trait seam designed to decouple `victory-hle` / `victory-gpu` from host D3D12.
+
+## Verified Hardware Results (RTX 3070 Ti, Vulkan 1.4.351, Linux x86-64)
+
+### Milestone M1 — Zero-Copy BDA + `dxil-spirv` FFI (`tests/hardware_m1.rs`)
+- **Device capabilities**: `hostAlign=4096 B`, `descBufAlign=64 B`, all 10 required extensions verified.
+- **Zero-copy BDA compute**: Imported 32 MiB host RAM in **4.21–4.46 ms** (`memType=3`, `HOST_COHERENT`, `0 memcpy`), verified **4,194,304 / 4,194,304 dwords** directly in CPU RAM via 64-bit BDA push constants (`0` descriptor sets) at **5.71 ms/frame (5.87 GB/s R+W)**.
+- **DXIL → SPIR-V + `spirv-val`**: Linked `dxil-spirv` C API **v2.79.0**; compiled a real SM 6.6 Mesh Shader (`51,084 B` SPIR-V) in **4.01 ms**, validated cleanly with `spirv-val --target-env vulkan1.3`, and created a live `VkShaderModule`.
+
+### Milestone M2 — Descriptor Buffer + Dynamic Rendering + 100-Shader Audit (`tests/hardware_m2.rs`)
+- **`VK_EXT_descriptor_buffer` + Zero-Copy**: RTX 3070 Ti descriptor sizes measured at `SSBO=16 B, UBO=8 B, SampledImg=4 B, StorageImg=4 B, Sampler=4 B, MaxMutable=16 B` (1M descriptors = 16 MiB!). Dispatched bindless compute across slots `[11 -> 42]` pointing straight into host RAM, verifying **1,048,576 / 1,048,576 dwords** in **2.83 ms** (`0 VkDescriptorPool`, `0 vkUpdateDescriptorSets`, `0 memcpy`).
+- **Zero-Copy `VkImage` + `VK_KHR_dynamic_rendering`**: Uploaded `256×256 RGBA8` directly from host RAM → `DEVICE_LOCAL` VRAM (`0` CPU staging), cleared via `vkCmdBeginRendering` (`0 VkRenderPass`), and read back **65,536 / 65,536 pixels** directly into host RAM.
+- **100-Shader Real DXIL → SPIR-V → `VkShaderModule` Audit**:
+  - **`100 / 100` (`100.0%`)** translated by `dxil-spirv` and **`100 / 100` (`100.0%`)** accepted by `vkCreateShaderModule` on RTX 3070 Ti (`avg 16.15 ms/shader`): **24 Compute**, **25 Mesh**, **33 Pixel**, **18 Vertex**.
+
+### Milestone M3 — Live DXIL Execution + `VK_EXT_mesh_shader` + X11 `VK_KHR_swapchain` (`tests/hardware_m3.rs`)
+- **Real DXIL Compute execution on `DescriptorBufferHeap`**: Compiled a DXBC-wrapped DXIL compute shader via `dxil-spirv` (`676` SPIR-V words), dispatched it against two zero-copy host RAM buffers selected by root constant slots `[7 & 19]` in **1.03 ms**, and verified both control-flow paths directly in CPU RAM (`0 memcpy`, `0 VkDescriptorPool`).
+- **`VK_EXT_mesh_shader` + real SM 6.6 `ResourceDescriptorHeap` DXIL Pixel Shader**: Rendered `128×128 RGBA8` via `vkCmdDrawMeshTasksEXT` + `VK_KHR_dynamic_rendering` (`0 VkRenderPass`) reading two zero-copy host RAM CBVs through `DescriptorBufferHeap[0/1]`, and verified **16,384 / 16,384 pixels** exact (`RGBA(191, 191, 191, 191)`) in **1.39 ms**.
+- **Live X11 `VK_KHR_swapchain` Presentation**: Created an X11 surface + `B8G8R8A8_UNORM` 4-image swapchain and presented **3 frames** rendered with `VK_EXT_mesh_shader` + SM 6.6 DXIL Pixel Shader + `VK_KHR_dynamic_rendering` via `vkQueuePresentKHR` (`55.54 ms` total including window setup).
+
+## Build & Run Hardware Tests
+
+```bash
+# 1. Clone and build dxil-spirv C API
+git clone --depth=1 --recurse-submodules --shallow-submodules \
+  https://github.com/HansKristian-Work/dxil-spirv.git third_party/dxil-spirv
+cmake -S third_party/dxil-spirv -B third_party/dxil-spirv/build -G Ninja -DCMAKE_BUILD_TYPE=Release
+ninja -C third_party/dxil-spirv/build -j"$(nproc)"
+
+# 2. Run all native Linux Vulkan hardware tests (M1 + M2 + M3)
+cargo test --release -- --nocapture --test-threads=1
+
+# 3. Optional: run the 100-shader DXIL -> SPIR-V -> VkShaderModule audit against a local cache
+VICTORY_TEST_DXIL_DIR=/path/to/local/dxil-cache VICTORY_TEST_DXIL_LIMIT=100 \
+  cargo test --release -- --nocapture --test-threads=1
+```
+
+## License
+
+GPL-3.0-or-later ([LICENSE](LICENSE)). `dxil-spirv` is MIT-licensed.

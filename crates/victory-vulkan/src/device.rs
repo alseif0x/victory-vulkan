@@ -1,0 +1,394 @@
+//! Vulkan 1.3/1.4 instance and logical device setup for native zero-copy + BDA execution.
+
+use std::ffi::{CStr, CString};
+use std::sync::Arc;
+
+use anyhow::{Context, Result, bail};
+use ash::vk;
+
+/// Verified hardware capabilities exposed by the selected Vulkan GPU.
+#[derive(Debug, Clone)]
+pub struct DeviceCapabilities {
+    pub device_name: String,
+    pub api_version: u32,
+    pub min_imported_host_pointer_alignment: u64,
+    pub descriptor_buffer_offset_alignment: u64,
+    pub max_resource_descriptor_size: usize,
+    pub storage_buffer_descriptor_size: usize,
+    pub uniform_buffer_descriptor_size: usize,
+    pub sampled_image_descriptor_size: usize,
+    pub storage_image_descriptor_size: usize,
+    pub sampler_descriptor_size: usize,
+    pub has_external_memory_host: bool,
+    pub has_buffer_device_address: bool,
+    pub has_descriptor_buffer: bool,
+    pub has_descriptor_indexing: bool,
+    pub has_mutable_descriptor_type: bool,
+    pub has_dynamic_rendering: bool,
+    pub has_timeline_semaphore: bool,
+    pub has_mesh_shader: bool,
+    pub has_ray_query: bool,
+    pub has_push_descriptor: bool,
+    pub has_swapchain: bool,
+    pub has_xlib_surface: bool,
+    pub has_wayland_surface: bool,
+}
+
+/// Core Vulkan device state shared across memory pools, command rings, and pipelines.
+pub struct VulkanDevice {
+    pub entry: ash::Entry,
+    pub instance: ash::Instance,
+    pub physical_device: vk::PhysicalDevice,
+    pub device: ash::Device,
+    pub ext_memory_host: ash::ext::external_memory_host::Device,
+    pub ext_descriptor_buffer: Option<ash::ext::descriptor_buffer::Device>,
+    pub ext_mesh_shader: Option<ash::ext::mesh_shader::Device>,
+    pub compute_queue_family: u32,
+    pub compute_queue: vk::Queue,
+    pub graphics_queue_family: u32,
+    pub graphics_queue: vk::Queue,
+    pub memory_properties: vk::PhysicalDeviceMemoryProperties,
+    pub caps: DeviceCapabilities,
+}
+
+impl VulkanDevice {
+    /// Creates a Vulkan 1.3/1.4 device on the first discrete (or available) GPU,
+    /// enabling `VK_EXT_external_memory_host`, `VK_KHR_buffer_device_address`,
+    /// `VK_KHR_timeline_semaphore`, `VK_KHR_dynamic_rendering`, and optional
+    /// next-gen extensions (`descriptor_buffer`, `mesh_shader`, `ray_query`, etc.).
+    pub fn new() -> Result<Arc<Self>> {
+        // SAFETY: loads the system Vulkan loader (libvulkan.so.1 / vulkan-1.dll).
+        let entry = unsafe { ash::Entry::load().context("Failed to load Vulkan loader")? };
+
+        let app_name = CString::new("victory-vulkan")?;
+        let app_info = vk::ApplicationInfo::default()
+            .application_name(&app_name)
+            .engine_name(&app_name)
+            .api_version(vk::API_VERSION_1_3);
+
+        // Enable WSI surface instance extensions when available (X11 / Wayland).
+        let inst_ext_props = unsafe { entry.enumerate_instance_extension_properties(None)? };
+        let has_inst_ext = |name: &CStr| -> bool {
+            inst_ext_props.iter().any(|e| {
+                let ename = unsafe { CStr::from_ptr(e.extension_name.as_ptr()) };
+                ename == name
+            })
+        };
+        let has_surface = has_inst_ext(ash::khr::surface::NAME);
+        let has_xlib_surface = has_surface && has_inst_ext(ash::khr::xlib_surface::NAME);
+        let has_wayland_surface = has_surface && has_inst_ext(ash::khr::wayland_surface::NAME);
+
+        let mut enabled_inst_exts: Vec<*const i8> = Vec::new();
+        if has_surface {
+            enabled_inst_exts.push(ash::khr::surface::NAME.as_ptr());
+        }
+        if has_xlib_surface {
+            enabled_inst_exts.push(ash::khr::xlib_surface::NAME.as_ptr());
+        }
+        if has_wayland_surface {
+            enabled_inst_exts.push(ash::khr::wayland_surface::NAME.as_ptr());
+        }
+
+        let inst_info = vk::InstanceCreateInfo::default()
+            .application_info(&app_info)
+            .enabled_extension_names(&enabled_inst_exts);
+        // SAFETY: valid create info.
+        let instance = unsafe {
+            entry
+                .create_instance(&inst_info, None)
+                .context("vkCreateInstance failed")?
+        };
+
+        // SAFETY: valid instance.
+        let pdevs = unsafe { instance.enumerate_physical_devices()? };
+        if pdevs.is_empty() {
+            bail!("No Vulkan physical devices found");
+        }
+
+        // Prefer a discrete GPU (e.g., NVIDIA RTX / AMD RDNA).
+        let physical_device = pdevs
+            .iter()
+            .copied()
+            .find(|&pd| {
+                let p = unsafe { instance.get_physical_device_properties(pd) };
+                p.device_type == vk::PhysicalDeviceType::DISCRETE_GPU
+            })
+            .unwrap_or(pdevs[0]);
+
+        let props = unsafe { instance.get_physical_device_properties(physical_device) };
+        let device_name = unsafe {
+            CStr::from_ptr(props.device_name.as_ptr())
+                .to_string_lossy()
+                .into_owned()
+        };
+
+        // Inspect supported device extensions.
+        let ext_props = unsafe { instance.enumerate_device_extension_properties(physical_device)? };
+        let has_ext = |name: &CStr| -> bool {
+            ext_props.iter().any(|e| {
+                let ename = unsafe { CStr::from_ptr(e.extension_name.as_ptr()) };
+                ename == name
+            })
+        };
+
+        let has_external_memory_host = has_ext(ash::ext::external_memory_host::NAME);
+        let has_descriptor_buffer = has_ext(ash::ext::descriptor_buffer::NAME);
+        let has_mutable_descriptor_type = has_ext(ash::ext::mutable_descriptor_type::NAME);
+        let has_mesh_shader = has_ext(ash::ext::mesh_shader::NAME);
+        let has_ray_query = has_ext(ash::khr::ray_query::NAME);
+        let has_push_descriptor = has_ext(ash::khr::push_descriptor::NAME);
+        let has_swapchain = has_surface && has_ext(ash::khr::swapchain::NAME);
+
+        if !has_external_memory_host {
+            bail!("GPU '{device_name}' lacks required VK_EXT_external_memory_host");
+        }
+
+        // Query host-pointer alignment and descriptor buffer properties.
+        let mut host_mem_props = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
+        let mut desc_buf_props = vk::PhysicalDeviceDescriptorBufferPropertiesEXT::default();
+        let mut props2 = vk::PhysicalDeviceProperties2::default()
+            .push_next(&mut host_mem_props);
+        if has_descriptor_buffer {
+            props2 = props2.push_next(&mut desc_buf_props);
+        }
+        unsafe { instance.get_physical_device_properties2(physical_device, &mut props2) };
+
+        // Query Vulkan 1.1 + 1.2 + 1.3 + Mesh Shader features.
+        let mut feat11 = vk::PhysicalDeviceVulkan11Features::default();
+        let mut feat12 = vk::PhysicalDeviceVulkan12Features::default();
+        let mut feat13 = vk::PhysicalDeviceVulkan13Features::default();
+        let mut feat_mesh = vk::PhysicalDeviceMeshShaderFeaturesEXT::default();
+        let has_shader_int64 = {
+            let mut feat2 = vk::PhysicalDeviceFeatures2::default()
+                .push_next(&mut feat11)
+                .push_next(&mut feat12)
+                .push_next(&mut feat13);
+            if has_mesh_shader {
+                feat2 = feat2.push_next(&mut feat_mesh);
+            }
+            unsafe { instance.get_physical_device_features2(physical_device, &mut feat2) };
+            feat2.features.shader_int64 == vk::TRUE
+        };
+        let enable_mesh_shader = has_mesh_shader && feat_mesh.mesh_shader == vk::TRUE;
+
+        if feat12.buffer_device_address == vk::FALSE {
+            bail!("GPU '{device_name}' lacks required bufferDeviceAddress");
+        }
+        if feat12.timeline_semaphore == vk::FALSE {
+            bail!("GPU '{device_name}' lacks required timelineSemaphore");
+        }
+        if feat13.dynamic_rendering == vk::FALSE {
+            bail!("GPU '{device_name}' lacks required dynamicRendering");
+        }
+
+        // Queue families: graphics+compute queue.
+        let qfams = unsafe { instance.get_physical_device_queue_family_properties(physical_device) };
+        let graphics_queue_family = qfams
+            .iter()
+            .position(|q| q.queue_flags.contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE))
+            .context("No graphics+compute queue family found")? as u32;
+        let compute_queue_family = graphics_queue_family;
+
+        let priorities = [1.0f32];
+        let queue_infos = [vk::DeviceQueueCreateInfo::default()
+            .queue_family_index(graphics_queue_family)
+            .queue_priorities(&priorities)];
+
+        let mut enabled_exts: Vec<*const i8> = vec![ash::ext::external_memory_host::NAME.as_ptr()];
+        if has_push_descriptor {
+            enabled_exts.push(ash::khr::push_descriptor::NAME.as_ptr());
+        }
+        if has_descriptor_buffer {
+            enabled_exts.push(ash::ext::descriptor_buffer::NAME.as_ptr());
+        }
+        if has_mutable_descriptor_type {
+            enabled_exts.push(ash::ext::mutable_descriptor_type::NAME.as_ptr());
+        }
+        if has_swapchain {
+            enabled_exts.push(ash::khr::swapchain::NAME.as_ptr());
+        }
+        if enable_mesh_shader {
+            enabled_exts.push(ash::ext::mesh_shader::NAME.as_ptr());
+        }
+
+        let mut enable11 = vk::PhysicalDeviceVulkan11Features::default()
+            .storage_buffer16_bit_access(feat11.storage_buffer16_bit_access == vk::TRUE)
+            .uniform_and_storage_buffer16_bit_access(
+                feat11.uniform_and_storage_buffer16_bit_access == vk::TRUE,
+            );
+        let mut enable12 = vk::PhysicalDeviceVulkan12Features::default()
+            .buffer_device_address(true)
+            .timeline_semaphore(true)
+            .scalar_block_layout(feat12.scalar_block_layout == vk::TRUE)
+            .shader_float16(feat12.shader_float16 == vk::TRUE)
+            .descriptor_indexing(feat12.descriptor_indexing == vk::TRUE)
+            .runtime_descriptor_array(feat12.runtime_descriptor_array == vk::TRUE)
+            .descriptor_binding_partially_bound(feat12.descriptor_binding_partially_bound == vk::TRUE)
+            .descriptor_binding_variable_descriptor_count(
+                feat12.descriptor_binding_variable_descriptor_count == vk::TRUE,
+            )
+            .shader_sampled_image_array_non_uniform_indexing(
+                feat12.shader_sampled_image_array_non_uniform_indexing == vk::TRUE,
+            )
+            .shader_storage_buffer_array_non_uniform_indexing(
+                feat12.shader_storage_buffer_array_non_uniform_indexing == vk::TRUE,
+            )
+            .shader_storage_image_array_non_uniform_indexing(
+                feat12.shader_storage_image_array_non_uniform_indexing == vk::TRUE,
+            );
+        let mut enable13 = vk::PhysicalDeviceVulkan13Features::default()
+            .dynamic_rendering(true)
+            .synchronization2(feat13.synchronization2 == vk::TRUE);
+        let mut enable_desc_buf = vk::PhysicalDeviceDescriptorBufferFeaturesEXT::default()
+            .descriptor_buffer(true);
+        let mut enable_mutable = vk::PhysicalDeviceMutableDescriptorTypeFeaturesEXT::default()
+            .mutable_descriptor_type(true);
+        let mut enable_mesh = vk::PhysicalDeviceMeshShaderFeaturesEXT::default()
+            .mesh_shader(true)
+            .task_shader(feat_mesh.task_shader == vk::TRUE);
+        let base_features = vk::PhysicalDeviceFeatures::default()
+            .shader_int64(has_shader_int64);
+
+        let mut dev_info = vk::DeviceCreateInfo::default()
+            .queue_create_infos(&queue_infos)
+            .enabled_extension_names(&enabled_exts)
+            .enabled_features(&base_features)
+            .push_next(&mut enable11)
+            .push_next(&mut enable12)
+            .push_next(&mut enable13);
+        if has_descriptor_buffer {
+            dev_info = dev_info.push_next(&mut enable_desc_buf);
+        }
+        if has_mutable_descriptor_type {
+            dev_info = dev_info.push_next(&mut enable_mutable);
+        }
+        if enable_mesh_shader {
+            dev_info = dev_info.push_next(&mut enable_mesh);
+        }
+
+        let device = unsafe {
+            instance
+                .create_device(physical_device, &dev_info, None)
+                .context("vkCreateDevice failed")?
+        };
+        let ext_memory_host = ash::ext::external_memory_host::Device::new(&instance, &device);
+        let ext_descriptor_buffer = has_descriptor_buffer
+            .then(|| ash::ext::descriptor_buffer::Device::new(&instance, &device));
+        let ext_mesh_shader = enable_mesh_shader
+            .then(|| ash::ext::mesh_shader::Device::new(&instance, &device));
+        let graphics_queue = unsafe { device.get_device_queue(graphics_queue_family, 0) };
+        let compute_queue = graphics_queue;
+        let memory_properties =
+            unsafe { instance.get_physical_device_memory_properties(physical_device) };
+
+        let max_resource_descriptor_size = [
+            desc_buf_props.storage_buffer_descriptor_size,
+            desc_buf_props.uniform_buffer_descriptor_size,
+            desc_buf_props.sampled_image_descriptor_size,
+            desc_buf_props.storage_image_descriptor_size,
+            desc_buf_props.uniform_texel_buffer_descriptor_size,
+            desc_buf_props.storage_texel_buffer_descriptor_size,
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or(0);
+
+        let caps = DeviceCapabilities {
+            device_name,
+            api_version: props.api_version,
+            min_imported_host_pointer_alignment: host_mem_props.min_imported_host_pointer_alignment,
+            descriptor_buffer_offset_alignment: desc_buf_props.descriptor_buffer_offset_alignment,
+            max_resource_descriptor_size,
+            storage_buffer_descriptor_size: desc_buf_props.storage_buffer_descriptor_size,
+            uniform_buffer_descriptor_size: desc_buf_props.uniform_buffer_descriptor_size,
+            sampled_image_descriptor_size: desc_buf_props.sampled_image_descriptor_size,
+            storage_image_descriptor_size: desc_buf_props.storage_image_descriptor_size,
+            sampler_descriptor_size: desc_buf_props.sampler_descriptor_size,
+            has_external_memory_host,
+            has_buffer_device_address: true,
+            has_descriptor_buffer,
+            has_descriptor_indexing: feat12.descriptor_indexing == vk::TRUE,
+            has_mutable_descriptor_type,
+            has_dynamic_rendering: true,
+            has_timeline_semaphore: true,
+            has_mesh_shader: enable_mesh_shader,
+            has_ray_query,
+            has_push_descriptor,
+            has_swapchain,
+            has_xlib_surface,
+            has_wayland_surface,
+        };
+
+        Ok(Arc::new(Self {
+            entry,
+            instance,
+            physical_device,
+            device,
+            ext_memory_host,
+            ext_descriptor_buffer,
+            ext_mesh_shader,
+            compute_queue_family,
+            compute_queue,
+            graphics_queue_family,
+            graphics_queue,
+            memory_properties,
+            caps,
+        }))
+    }
+
+    /// Selects a `HOST_COHERENT` memory type matching `type_bits` (falling back to any matching type).
+    pub fn find_host_memory_type(&self, type_bits: u32) -> Option<u32> {
+        let count = self.memory_properties.memory_type_count;
+        for i in 0..count {
+            if (type_bits & (1u32 << i)) != 0
+                && self.memory_properties.memory_types[i as usize]
+                    .property_flags
+                    .contains(vk::MemoryPropertyFlags::HOST_COHERENT)
+            {
+                return Some(i);
+            }
+        }
+        (0..count).find(|&i| (type_bits & (1u32 << i)) != 0)
+    }
+
+    /// Selects a `DEVICE_LOCAL` VRAM memory type matching `type_bits`.
+    pub fn find_device_local_memory_type(&self, type_bits: u32) -> Option<u32> {
+        let count = self.memory_properties.memory_type_count;
+        for i in 0..count {
+            if (type_bits & (1u32 << i)) != 0
+                && self.memory_properties.memory_types[i as usize]
+                    .property_flags
+                    .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            {
+                return Some(i);
+            }
+        }
+        (0..count).find(|&i| (type_bits & (1u32 << i)) != 0)
+    }
+
+    /// Selects a `HOST_VISIBLE | HOST_COHERENT` memory type matching `type_bits`.
+    pub fn find_host_visible_coherent_memory_type(&self, type_bits: u32) -> Option<u32> {
+        let want = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let count = self.memory_properties.memory_type_count;
+        for i in 0..count {
+            if (type_bits & (1u32 << i)) != 0
+                && self.memory_properties.memory_types[i as usize]
+                    .property_flags
+                    .contains(want)
+            {
+                return Some(i);
+            }
+        }
+        self.find_host_memory_type(type_bits)
+    }
+}
+
+impl Drop for VulkanDevice {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.device.device_wait_idle();
+            self.device.destroy_device(None);
+            self.instance.destroy_instance(None);
+        }
+    }
+}

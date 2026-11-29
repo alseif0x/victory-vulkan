@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/victory-vulkan",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+
+[workspace.dependencies]
+ash = "0.38"
+anyhow = "1"
+libc = "0.2"

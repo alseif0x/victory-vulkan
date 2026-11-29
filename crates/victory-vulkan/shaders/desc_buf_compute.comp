@@ -1,0 +1,26 @@
+#version 460
+#extension GL_EXT_nonuniform_qualifier : require
+
+// Bindless VK_EXT_descriptor_buffer compute kernel:
+// Reads descriptor slot `src_slot` and writes transformed values directly to
+// descriptor slot `dst_slot` — both pointing into VK_EXT_external_memory_host RAM.
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0, std430) buffer StorageHeap {
+    uint data[];
+} heap[];
+
+layout(push_constant) uniform PushConstants {
+    uint src_slot;
+    uint dst_slot;
+    uint count;
+    uint add_val;
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.count) return;
+    uint v = heap[nonuniformEXT(pc.src_slot)].data[i];
+    heap[nonuniformEXT(pc.dst_slot)].data[i] = v + pc.add_val;
+}

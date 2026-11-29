@@ -1,0 +1,25 @@
+//! Native Linux Vulkan 1.3/1.4 backend for VIctory.
+//!
+//! Designed with zero Windows/D3D12 dependencies so it runs in-process on
+//! native x86-64 Linux (`libvulkan.so.1`) and can also be loaded via
+//! `vulkan-1.dll` / `winevulkan.so` during staged migration away from Wine.
+
+pub mod backend;
+pub mod cmd;
+pub mod descriptors;
+pub mod device;
+pub mod memory;
+pub mod shader;
+pub mod swapchain;
+pub mod sync;
+pub mod texture;
+
+pub use backend::{BackendKind, GpuBackend, VulkanBackend};
+pub use cmd::{CommandRing, MeshDrawParams};
+pub use descriptors::DescriptorBufferHeap;
+pub use device::{DeviceCapabilities, VulkanDevice};
+pub use memory::{HostImportRegion, HostMemoryPool};
+pub use shader::{CompileOptions, CompiledSpirv, DxilConverter, MeshPipelineDesc, ShaderStage};
+pub use swapchain::VulkanSwapchain;
+pub use sync::TimelineFence;
+pub use texture::VulkanTexture;
