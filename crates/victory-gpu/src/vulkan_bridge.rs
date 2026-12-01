@@ -15,6 +15,7 @@ mod imp {
     use std::ffi::c_void;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+    use std::sync::mpsc::{SyncSender, sync_channel};
     use std::sync::{Arc, Mutex, OnceLock};
     use std::time::Instant;
 
@@ -45,11 +46,30 @@ mod imp {
         })
     }
 
+    enum PsoJob {
+        Compute {
+            key: String,
+            dxil: Vec<u8>,
+            spec: VictoryAbiSpec,
+            samplers: Vec<StaticSamplerDesc>,
+        },
+        Graphics {
+            key: String,
+            is_mesh: bool,
+            first_dxil: Vec<u8>,
+            first_spec: VictoryAbiSpec,
+            ps: Option<(Vec<u8>, VictoryAbiSpec)>,
+            samplers: Vec<StaticSamplerDesc>,
+            state: GraphicsPipelineState,
+        },
+    }
+
     struct BridgeState {
         backend: VulkanBackend,
         desc_heap: Option<DescriptorBufferHeap>,
         samp_heap: Option<DescriptorBufferHeap>,
         pipeline_cache: Option<PipelineCache>,
+        pso_tx: Option<SyncSender<PsoJob>>,
         cache_dir: Option<PathBuf>,
         max_host_bytes: u64,
         seen_shaders: Mutex<HashSet<String>>,
@@ -161,11 +181,20 @@ mod imp {
                             max_host_mb = max_mb,
                             "[victory-vulkan] initialized native Vulkan bridge"
                         );
+                        let (pso_tx, pso_rx) = sync_channel::<PsoJob>(2048);
+                        let _ = std::thread::Builder::new()
+                            .name("victory-vk-pso".into())
+                            .spawn(move || {
+                                for job in pso_rx {
+                                    run_pso_job(job);
+                                }
+                            });
                         Some(BridgeState {
                             backend,
                             desc_heap,
                             samp_heap,
                             pipeline_cache,
+                            pso_tx: Some(pso_tx),
                             cache_dir,
                             max_host_bytes: max_mb << 20,
                             seen_shaders: Mutex::new(HashSet::new()),
@@ -583,13 +612,150 @@ mod imp {
         }
     }
 
-    /// Compiles a real `victory-shader` Compute pipeline all the way into an NVIDIA
-    /// driver machine-code `VkComputePipeline` using the exact `VictoryAbiSpec`.
-    pub(crate) fn on_compute_pipeline(key: &str, cs: &HostShader) {
+    fn run_pso_job(job: PsoJob) {
         let Some(st) = get() else {
             return;
         };
         let (Some(res_heap), Some(samp_heap)) = (&st.desc_heap, &st.samp_heap) else {
+            return;
+        };
+        let t0 = Instant::now();
+        match job {
+            PsoJob::Compute {
+                key,
+                dxil,
+                spec,
+                samplers,
+            } => {
+                let compiled = match DxilConverter::compile_victory_shader(&dxil, &spec) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let errs = st.pso_compute_err.fetch_add(1, Ordering::Relaxed);
+                        if errs < 10 {
+                            tracing::warn!(key, error = %format!("{e:#}"), "[victory-vulkan] compute VictoryABI dxil-spirv failed");
+                        }
+                        return;
+                    }
+                };
+                match VulkanPipeline::new_compute(
+                    st.backend.device.clone(),
+                    st.pipeline_cache.as_ref(),
+                    res_heap.set_layout,
+                    samp_heap.set_layout,
+                    &ComputePipelineCreate {
+                        spirv: &compiled.words,
+                        entry_point: &compiled.entry_point,
+                        push_constant_bytes: spec.push_constant_bytes(),
+                        static_samplers: &samplers,
+                    },
+                ) {
+                    Ok(_pso) => {
+                        st.pso_build_us
+                            .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+                        st.pso_compute_ok.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(e) => {
+                        let errs = st.pso_compute_err.fetch_add(1, Ordering::Relaxed);
+                        if errs < 10 {
+                            tracing::warn!(key, error = %format!("{e:#}"), "[victory-vulkan] vkCreateComputePipelines failed");
+                        }
+                    }
+                }
+            }
+            PsoJob::Graphics {
+                key,
+                is_mesh,
+                first_dxil,
+                first_spec,
+                ps,
+                samplers,
+                state,
+            } => {
+                let prefix = if is_mesh { "ms" } else { "vs" };
+                let err_counter = if is_mesh {
+                    &st.pso_mesh_err
+                } else {
+                    &st.pso_graphics_err
+                };
+                let ok_counter = if is_mesh {
+                    &st.pso_mesh_ok
+                } else {
+                    &st.pso_graphics_ok
+                };
+                let first_spv = match DxilConverter::compile_victory_shader(&first_dxil, &first_spec) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let errs = err_counter.fetch_add(1, Ordering::Relaxed);
+                        if errs < 10 {
+                            tracing::warn!(prefix, key, error = %format!("{e:#}"), "[victory-vulkan] geometry VictoryABI dxil-spirv failed");
+                        }
+                        return;
+                    }
+                };
+                let ps_spv = if let Some((ps_dxil, ps_spec)) = ps {
+                    match DxilConverter::compile_victory_shader(&ps_dxil, &ps_spec) {
+                        Ok(c) => Some(c),
+                        Err(e) => {
+                            let errs = err_counter.fetch_add(1, Ordering::Relaxed);
+                            if errs < 10 {
+                                tracing::warn!(prefix, key, error = %format!("{e:#}"), "[victory-vulkan] pixel VictoryABI dxil-spirv failed");
+                            }
+                            return;
+                        }
+                    }
+                } else {
+                    None
+                };
+                let geometry = if is_mesh {
+                    GeometryStage::Mesh {
+                        spirv: &first_spv.words,
+                        entry_point: &first_spv.entry_point,
+                    }
+                } else {
+                    GeometryStage::Vertex {
+                        spirv: &first_spv.words,
+                        entry_point: &first_spv.entry_point,
+                    }
+                };
+                let pixel = ps_spv
+                    .as_ref()
+                    .map(|p| (p.words.as_slice(), p.entry_point.as_str()));
+                match VulkanPipeline::new_graphics(
+                    st.backend.device.clone(),
+                    st.pipeline_cache.as_ref(),
+                    res_heap.set_layout,
+                    samp_heap.set_layout,
+                    &GraphicsPipelineCreate {
+                        geometry,
+                        pixel,
+                        push_constant_bytes: first_spec.push_constant_bytes(),
+                        static_samplers: &samplers,
+                        state: &state,
+                    },
+                ) {
+                    Ok(_pso) => {
+                        st.pso_build_us
+                            .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+                        ok_counter.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(e) => {
+                        let errs = err_counter.fetch_add(1, Ordering::Relaxed);
+                        if errs < 10 {
+                            tracing::warn!(prefix, key, error = %format!("{e:#}"), "[victory-vulkan] vkCreateGraphicsPipelines failed");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Queues a real `victory-shader` Compute pipeline for asynchronous NVIDIA
+    /// driver machine-code `VkComputePipeline` compilation (zero stall on D3D12 workers).
+    pub(crate) fn on_compute_pipeline(key: &str, cs: &HostShader) {
+        let Some(st) = get() else {
+            return;
+        };
+        let Some(tx) = &st.pso_tx else {
             return;
         };
         {
@@ -599,7 +765,6 @@ mod imp {
             }
         }
 
-        let t0 = Instant::now();
         let rds = collect_root_descriptors(&[cs]);
         let spec = VictoryAbiSpec {
             user_data_word_offset: 0,
@@ -609,42 +774,14 @@ mod imp {
             auto_assign_root_descriptors: false,
             static_sampler_binding_base: 0,
         };
-        let compiled = match DxilConverter::compile_victory_shader(&cs.dxil, &spec) {
-            Ok(c) => c,
-            Err(e) => {
-                let errs = st.pso_compute_err.fetch_add(1, Ordering::Relaxed);
-                if errs < 10 {
-                    tracing::warn!(key, error = %format!("{e:#}"), "[victory-vulkan] compute VictoryABI dxil-spirv failed");
-                }
-                return;
-            }
-        };
         let samplers: Vec<StaticSamplerDesc> =
             cs.static_samplers.iter().map(convert_static_sampler).collect();
-        match VulkanPipeline::new_compute(
-            st.backend.device.clone(),
-            st.pipeline_cache.as_ref(),
-            res_heap.set_layout,
-            samp_heap.set_layout,
-            &ComputePipelineCreate {
-                spirv: &compiled.words,
-                entry_point: &compiled.entry_point,
-                push_constant_bytes: spec.push_constant_bytes(),
-                static_samplers: &samplers,
-            },
-        ) {
-            Ok(_pso) => {
-                st.pso_build_us
-                    .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
-                st.pso_compute_ok.fetch_add(1, Ordering::Relaxed);
-            }
-            Err(e) => {
-                let errs = st.pso_compute_err.fetch_add(1, Ordering::Relaxed);
-                if errs < 10 {
-                    tracing::warn!(key, error = %format!("{e:#}"), "[victory-vulkan] vkCreateComputePipelines failed");
-                }
-            }
-        }
+        let _ = tx.try_send(PsoJob::Compute {
+            key: key.to_owned(),
+            dxil: cs.dxil.clone(),
+            spec,
+            samplers,
+        });
     }
 
     /// Compiles a real `victory-shader` Mesh (`VK_EXT_mesh_shader`) + optional Pixel
@@ -682,7 +819,7 @@ mod imp {
         let Some(st) = get() else {
             return;
         };
-        let (Some(res_heap), Some(samp_heap)) = (&st.desc_heap, &st.samp_heap) else {
+        let Some(tx) = &st.pso_tx else {
             return;
         };
         let prefix = if is_mesh { "ms" } else { "vs" };
@@ -693,18 +830,6 @@ mod imp {
             }
         }
 
-        let err_counter = if is_mesh {
-            &st.pso_mesh_err
-        } else {
-            &st.pso_graphics_err
-        };
-        let ok_counter = if is_mesh {
-            &st.pso_mesh_ok
-        } else {
-            &st.pso_graphics_ok
-        };
-
-        let t0 = Instant::now();
         let mut stage_refs = vec![first];
         if let Some((ps_host, _)) = ps {
             stage_refs.push(ps_host);
@@ -722,23 +847,12 @@ mod imp {
             auto_assign_root_descriptors: false,
             static_sampler_binding_base: 0,
         };
-        let first_spv = match DxilConverter::compile_victory_shader(first_dxil, &first_spec) {
-            Ok(c) => c,
-            Err(e) => {
-                let errs = err_counter.fetch_add(1, Ordering::Relaxed);
-                if errs < 10 {
-                    tracing::warn!(prefix, key, error = %format!("{e:#}"), "[victory-vulkan] geometry VictoryABI dxil-spirv failed");
-                }
-                return;
-            }
-        };
-
         let mut samplers: Vec<StaticSamplerDesc> = first
             .static_samplers
             .iter()
             .map(convert_static_sampler)
             .collect();
-        let ps_spv = if let Some((ps_host, ps_dxil)) = ps
+        let ps_job = if let Some((ps_host, ps_dxil)) = ps
             && !ps_dxil.is_empty()
         {
             let ps_spec = VictoryAbiSpec {
@@ -750,61 +864,21 @@ mod imp {
                 static_sampler_binding_base: samplers.len() as u32,
             };
             samplers.extend(ps_host.static_samplers.iter().map(convert_static_sampler));
-            match DxilConverter::compile_victory_shader(ps_dxil, &ps_spec) {
-                Ok(c) => Some(c),
-                Err(e) => {
-                    let errs = err_counter.fetch_add(1, Ordering::Relaxed);
-                    if errs < 10 {
-                        tracing::warn!(prefix, key, error = %format!("{e:#}"), "[victory-vulkan] pixel VictoryABI dxil-spirv failed");
-                    }
-                    return;
-                }
-            }
+            Some((ps_dxil.to_vec(), ps_spec))
         } else {
             None
         };
 
-        let gfx_state = convert_graphics_state(g, !is_mesh);
-        let geometry = if is_mesh {
-            GeometryStage::Mesh {
-                spirv: &first_spv.words,
-                entry_point: &first_spv.entry_point,
-            }
-        } else {
-            GeometryStage::Vertex {
-                spirv: &first_spv.words,
-                entry_point: &first_spv.entry_point,
-            }
-        };
-        let pixel = ps_spv
-            .as_ref()
-            .map(|p| (p.words.as_slice(), p.entry_point.as_str()));
-
-        match VulkanPipeline::new_graphics(
-            st.backend.device.clone(),
-            st.pipeline_cache.as_ref(),
-            res_heap.set_layout,
-            samp_heap.set_layout,
-            &GraphicsPipelineCreate {
-                geometry,
-                pixel,
-                push_constant_bytes: first_spec.push_constant_bytes(),
-                static_samplers: &samplers,
-                state: &gfx_state,
-            },
-        ) {
-            Ok(_pso) => {
-                st.pso_build_us
-                    .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
-                ok_counter.fetch_add(1, Ordering::Relaxed);
-            }
-            Err(e) => {
-                let errs = err_counter.fetch_add(1, Ordering::Relaxed);
-                if errs < 10 {
-                    tracing::warn!(prefix, key, error = %format!("{e:#}"), "[victory-vulkan] vkCreateGraphicsPipelines failed");
-                }
-            }
-        }
+        let state = convert_graphics_state(g, !is_mesh);
+        let _ = tx.try_send(PsoJob::Graphics {
+            key: key.to_owned(),
+            is_mesh,
+            first_dxil: first_dxil.to_vec(),
+            first_spec,
+            ps: ps_job,
+            samplers,
+            state,
+        });
     }
 
     /// Mirrors a live zero-copy guest memory window `[start, start + len)` into
