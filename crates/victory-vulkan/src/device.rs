@@ -30,6 +30,7 @@ pub struct DeviceCapabilities {
     pub has_dynamic_rendering: bool,
     pub has_timeline_semaphore: bool,
     pub has_mesh_shader: bool,
+    pub has_fragment_shader_barycentric: bool,
     pub has_ray_query: bool,
     pub has_push_descriptor: bool,
     pub has_swapchain: bool,
@@ -143,6 +144,7 @@ impl VulkanDevice {
         let has_descriptor_buffer = has_ext(ash::ext::descriptor_buffer::NAME);
         let has_mutable_descriptor_type = has_ext(ash::ext::mutable_descriptor_type::NAME);
         let has_mesh_shader = has_ext(ash::ext::mesh_shader::NAME);
+        let has_fragment_shader_barycentric = has_ext(ash::khr::fragment_shader_barycentric::NAME);
         let has_ray_query = has_ext(ash::khr::ray_query::NAME);
         let has_push_descriptor = has_ext(ash::khr::push_descriptor::NAME);
         let has_swapchain = has_surface && has_ext(ash::khr::swapchain::NAME);
@@ -166,6 +168,7 @@ impl VulkanDevice {
         let mut feat12 = vk::PhysicalDeviceVulkan12Features::default();
         let mut feat13 = vk::PhysicalDeviceVulkan13Features::default();
         let mut feat_mesh = vk::PhysicalDeviceMeshShaderFeaturesEXT::default();
+        let mut feat_bary = vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR::default();
         let supported_base = {
             let mut feat2 = vk::PhysicalDeviceFeatures2::default()
                 .push_next(&mut feat11)
@@ -174,10 +177,15 @@ impl VulkanDevice {
             if has_mesh_shader {
                 feat2 = feat2.push_next(&mut feat_mesh);
             }
+            if has_fragment_shader_barycentric {
+                feat2 = feat2.push_next(&mut feat_bary);
+            }
             unsafe { instance.get_physical_device_features2(physical_device, &mut feat2) };
             feat2.features
         };
         let enable_mesh_shader = has_mesh_shader && feat_mesh.mesh_shader == vk::TRUE;
+        let enable_barycentric =
+            has_fragment_shader_barycentric && feat_bary.fragment_shader_barycentric == vk::TRUE;
 
         if feat12.buffer_device_address == vk::FALSE {
             bail!("GPU '{device_name}' lacks required bufferDeviceAddress");
@@ -217,6 +225,9 @@ impl VulkanDevice {
         }
         if enable_mesh_shader {
             enabled_exts.push(ash::ext::mesh_shader::NAME.as_ptr());
+        }
+        if enable_barycentric {
+            enabled_exts.push(ash::khr::fragment_shader_barycentric::NAME.as_ptr());
         }
 
         let mut enable11 = vk::PhysicalDeviceVulkan11Features::default()
@@ -269,6 +280,7 @@ impl VulkanDevice {
             .dynamic_rendering(true)
             .synchronization2(feat13.synchronization2 == vk::TRUE)
             .shader_demote_to_helper_invocation(feat13.shader_demote_to_helper_invocation == vk::TRUE)
+            .shader_integer_dot_product(feat13.shader_integer_dot_product == vk::TRUE)
             .maintenance4(feat13.maintenance4 == vk::TRUE)
             .subgroup_size_control(feat13.subgroup_size_control == vk::TRUE)
             .compute_full_subgroups(feat13.compute_full_subgroups == vk::TRUE);
@@ -279,6 +291,8 @@ impl VulkanDevice {
         let mut enable_mesh = vk::PhysicalDeviceMeshShaderFeaturesEXT::default()
             .mesh_shader(true)
             .task_shader(feat_mesh.task_shader == vk::TRUE);
+        let mut enable_bary = vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR::default()
+            .fragment_shader_barycentric(true);
         let base_features = vk::PhysicalDeviceFeatures::default()
             .independent_blend(supported_base.independent_blend == vk::TRUE)
             .dual_src_blend(supported_base.dual_src_blend == vk::TRUE)
@@ -323,6 +337,9 @@ impl VulkanDevice {
         }
         if enable_mesh_shader {
             dev_info = dev_info.push_next(&mut enable_mesh);
+        }
+        if enable_barycentric {
+            dev_info = dev_info.push_next(&mut enable_bary);
         }
 
         let device = unsafe {
@@ -376,6 +393,7 @@ impl VulkanDevice {
             has_dynamic_rendering: true,
             has_timeline_semaphore: true,
             has_mesh_shader: enable_mesh_shader,
+            has_fragment_shader_barycentric: enable_barycentric,
             has_ray_query,
             has_push_descriptor,
             has_swapchain,

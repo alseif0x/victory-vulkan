@@ -226,9 +226,13 @@ struct DxilSpvCbvVulkanBinding {
 const DXIL_SPV_SUCCESS: c_int = 0;
 const DXIL_SPV_TRUE: u8 = 1;
 const DXIL_SPV_FALSE: u8 = 0;
+const DXIL_SPV_OPTION_SHADER_DEMOTE_TO_HELPER: c_int = 1;
 const DXIL_SPV_OPTION_BINDLESS_CBV_SSBO_EMULATION: c_int = 6;
 const DXIL_SPV_OPTION_PHYSICAL_STORAGE_BUFFER: c_int = 7;
+const DXIL_SPV_OPTION_TYPED_UAV_READ_WITHOUT_FORMAT: c_int = 10;
+const DXIL_SPV_OPTION_SHADER_I8_DOT: c_int = 17;
 const DXIL_SPV_OPTION_SCALAR_BLOCK_LAYOUT: c_int = 20;
+const DXIL_SPV_OPTION_BARYCENTRIC_KHR: c_int = 21;
 const DXIL_SPV_OPTION_DEAD_CODE_ELIMINATE: c_int = 29;
 const DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_IDENTITY: c_int = 0;
 const DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_SSBO: c_int = 1;
@@ -548,6 +552,12 @@ impl DxilConverter {
         let opts = [
             DxilSpvOptionBool {
                 base: DxilSpvOptionBase {
+                    ty: DXIL_SPV_OPTION_SHADER_DEMOTE_TO_HELPER,
+                },
+                enable: DXIL_SPV_TRUE,
+            },
+            DxilSpvOptionBool {
+                base: DxilSpvOptionBase {
                     ty: DXIL_SPV_OPTION_BINDLESS_CBV_SSBO_EMULATION,
                 },
                 enable: DXIL_SPV_TRUE,
@@ -560,7 +570,25 @@ impl DxilConverter {
             },
             DxilSpvOptionBool {
                 base: DxilSpvOptionBase {
+                    ty: DXIL_SPV_OPTION_TYPED_UAV_READ_WITHOUT_FORMAT,
+                },
+                enable: DXIL_SPV_TRUE,
+            },
+            DxilSpvOptionBool {
+                base: DxilSpvOptionBase {
+                    ty: DXIL_SPV_OPTION_SHADER_I8_DOT,
+                },
+                enable: DXIL_SPV_TRUE,
+            },
+            DxilSpvOptionBool {
+                base: DxilSpvOptionBase {
                     ty: DXIL_SPV_OPTION_SCALAR_BLOCK_LAYOUT,
+                },
+                enable: DXIL_SPV_TRUE,
+            },
+            DxilSpvOptionBool {
+                base: DxilSpvOptionBase {
+                    ty: DXIL_SPV_OPTION_BARYCENTRIC_KHR,
                 },
                 enable: DXIL_SPV_TRUE,
             },
@@ -898,6 +926,12 @@ impl DxilConverter {
         let opts = [
             DxilSpvOptionBool {
                 base: DxilSpvOptionBase {
+                    ty: DXIL_SPV_OPTION_SHADER_DEMOTE_TO_HELPER,
+                },
+                enable: DXIL_SPV_TRUE,
+            },
+            DxilSpvOptionBool {
+                base: DxilSpvOptionBase {
                     ty: DXIL_SPV_OPTION_BINDLESS_CBV_SSBO_EMULATION,
                 },
                 enable: DXIL_SPV_TRUE,
@@ -910,7 +944,25 @@ impl DxilConverter {
             },
             DxilSpvOptionBool {
                 base: DxilSpvOptionBase {
+                    ty: DXIL_SPV_OPTION_TYPED_UAV_READ_WITHOUT_FORMAT,
+                },
+                enable: DXIL_SPV_TRUE,
+            },
+            DxilSpvOptionBool {
+                base: DxilSpvOptionBase {
+                    ty: DXIL_SPV_OPTION_SHADER_I8_DOT,
+                },
+                enable: DXIL_SPV_TRUE,
+            },
+            DxilSpvOptionBool {
+                base: DxilSpvOptionBase {
                     ty: DXIL_SPV_OPTION_SCALAR_BLOCK_LAYOUT,
+                },
+                enable: DXIL_SPV_TRUE,
+            },
+            DxilSpvOptionBool {
+                base: DxilSpvOptionBase {
+                    ty: DXIL_SPV_OPTION_BARYCENTRIC_KHR,
                 },
                 enable: DXIL_SPV_TRUE,
             },
