@@ -3307,6 +3307,7 @@ impl HostHeap {
                     buffer.GetGPUVirtualAddress()
                 };
                 crate::host::name(&buffer, || "view strides and guest addresses by heap slot".to_owned());
+                crate::vulkan_bridge::on_strides_heap_created(count);
                 Some((buffer, gpu, data as usize))
             })
             .flatten();
@@ -5026,6 +5027,7 @@ impl HostHeap {
             // single aligned dword: either value is one the slot had, and
             // dynamic slots are exclusively owned until submission finishes).
             unsafe { (*data as *mut u32).add(index as usize).write_volatile(word) };
+            crate::vulkan_bridge::on_stride_written(index, word);
         }
     }
 
@@ -5047,6 +5049,7 @@ impl HostHeap {
             let table = (*data as *mut u8).add(VIEW_ADDRESSES_OFFSET as usize).cast::<u64>();
             table.add(index as usize + 1).write_volatile(address);
         }
+        crate::vulkan_bridge::on_view_address_written(index, address);
     }
 
     /// A raw CPU copy can change the guest address before a draw needs the

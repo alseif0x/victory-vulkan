@@ -7532,7 +7532,15 @@ impl State {
 }
 
 impl State {
-    fn vk_collect_root_vas(&self, p: &HostPipeline, compute: bool) -> Vec<u64> {
+    fn vk_collect_root_vas(
+        &self,
+        p: &HostPipeline,
+        compute: bool,
+    ) -> Vec<crate::vulkan_bridge::VkRootSource> {
+        use crate::vulkan_bridge::VkRootSource;
+        use victory_shader::emit::{
+            SLOT_MEMORY, SLOT_RT_TABLE, SLOT_STRIDES, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES,
+        };
         let mut keys: Vec<(u32, u8)> = p
             .stages
             .iter()
@@ -7548,9 +7556,30 @@ impl State {
         keys.dedup();
         let roots = self.roots_ref(compute);
         keys.into_iter()
-            .map(|(slot, _)| match roots.get(slot as usize) {
-                Some(&Root::View(va)) => va,
-                _ => 0,
+            .map(|(slot, class)| {
+                if class == 1 {
+                    if slot == u32::from(SLOT_STRIDES) || slot == u32::from(SLOT_TABLE_STRIDES) {
+                        return VkRootSource::StridesTable;
+                    }
+                    if slot == u32::from(SLOT_VIEW_ADDRESSES) {
+                        return VkRootSource::ViewAddressesTable;
+                    }
+                    if slot == u32::from(SLOT_MEMORY) {
+                        return VkRootSource::MemoryDirectory;
+                    }
+                    if slot == u32::from(SLOT_RT_TABLE) {
+                        return VkRootSource::ScratchNull;
+                    }
+                }
+                if class == 2 && slot >= 250 {
+                    // Synthetic host diagnostic/fault UAVs (SLOT_FAULTS, SLOT_SAMPLED,
+                    // SLOT_MEET, SLOT_PAIR_MISSES, SLOT_RT_COUNTS).
+                    return VkRootSource::ScratchNull;
+                }
+                match roots.get(slot as usize) {
+                    Some(&Root::View(va)) if va >= 0x10000 => VkRootSource::GuestVa(va),
+                    _ => VkRootSource::ScratchNull,
+                }
             })
             .collect()
     }
@@ -7559,7 +7588,7 @@ impl State {
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             return;
         };
-        let root_guest_vas = self.vk_collect_root_vas(p, false);
+        let root_sources = self.vk_collect_root_vas(p, false);
         let viewport = self
             .viewports
             .first()
@@ -7588,7 +7617,7 @@ impl State {
                 scissor,
                 blend: self.blend,
                 stencil: self.stencil,
-                root_guest_vas,
+                root_sources,
                 user_data: self.vk_user_data.clone(),
                 vertex_vas,
                 index_va,

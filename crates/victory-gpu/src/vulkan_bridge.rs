@@ -14,7 +14,7 @@ mod imp {
     use std::collections::{HashMap, HashSet};
     use std::ffi::c_void;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::mpsc::{SyncSender, sync_channel};
     use std::sync::{Arc, Mutex, OnceLock, RwLock};
     use std::time::Instant;
@@ -136,6 +136,15 @@ mod imp {
         },
     }
 
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) enum VkRootSource {
+        GuestVa(u64),
+        StridesTable,
+        ViewAddressesTable,
+        MemoryDirectory,
+        ScratchNull,
+    }
+
     pub(crate) struct VkDrawRecord {
         pub(crate) pso_key: String,
         pub(crate) is_mesh: bool,
@@ -145,7 +154,7 @@ mod imp {
         pub(crate) scissor: Option<[i32; 4]>,
         pub(crate) blend: Option<[f32; 4]>,
         pub(crate) stencil: Option<u32>,
-        pub(crate) root_guest_vas: Vec<u64>,
+        pub(crate) root_sources: Vec<VkRootSource>,
         pub(crate) user_data: Vec<u32>,
         pub(crate) vertex_vas: Vec<(u32, u64, u32)>,
         pub(crate) index_va: Option<(u64, u32, bool)>,
@@ -175,7 +184,7 @@ mod imp {
         },
         Dispatch {
             pso_key: String,
-            root_guest_vas: Vec<u64>,
+            root_sources: Vec<VkRootSource>,
             user_data: Vec<u32>,
             groups: [u32; 3],
         },
@@ -191,6 +200,20 @@ mod imp {
     // SAFETY: protected by `BridgeState::cmd_ring` mutex.
     unsafe impl Send for StagingBuffer {}
 
+    /// Persistently-mapped `HOST_VISIBLE | HOST_COHERENT | SHADER_DEVICE_ADDRESS` buffer
+    /// used to back `victory-shader` synthetic root SRVs (`SLOT_STRIDES`, `SLOT_VIEW_ADDRESSES`,
+    /// `SLOT_MEMORY`, and diagnostic/null scratch tables) with direct 64-bit GPU BDA visibility.
+    struct MappedBdaBuffer {
+        _buffer: vk::Buffer,
+        _memory: vk::DeviceMemory,
+        mapped: *mut u8,
+        bda: vk::DeviceAddress,
+        capacity: usize,
+    }
+    // SAFETY: persistently mapped coherent host memory; writes use aligned volatile stores.
+    unsafe impl Send for MappedBdaBuffer {}
+    unsafe impl Sync for MappedBdaBuffer {}
+
     struct RingState {
         ring: CommandRing,
         tex_layouts: HashMap<usize, vk::ImageLayout>,
@@ -204,7 +227,11 @@ mod imp {
         pipeline_cache: Option<PipelineCache>,
         cmd_ring: Mutex<Option<RingState>>,
         swapchain: Mutex<Option<VulkanSwapchain>>,
+        aux_strides: Option<MappedBdaBuffer>,
+        aux_memory_dir: Option<MappedBdaBuffer>,
+        aux_scratch: Option<MappedBdaBuffer>,
         pso_fast_tx: Option<SyncSender<PsoJob>>,
+        pso_gfx_tx: Option<SyncSender<PsoJob>>,
         pso_slow_tx: Option<SyncSender<PsoJob>>,
         cache_dir: Option<PathBuf>,
         max_host_bytes: u64,
@@ -224,7 +251,6 @@ mod imp {
         tex_meta: RwLock<HashMap<usize, RawTexMeta>>,
         /// Lazily materialized real `VulkanTexture`s keyed by guest resource pointer.
         textures: RwLock<HashMap<usize, MirroredTex>>,
-        next_desc_slot: AtomicU32,
         hwnd_surface_ok: AtomicBool,
         last_rendered_rt: std::sync::atomic::AtomicUsize,
         // Live telemetry counters
@@ -250,7 +276,6 @@ mod imp {
         tex_created_ok: AtomicU64,
         tex_created_err: AtomicU64,
         tex_bytes_live: AtomicU64,
-        desc_writes_ok: AtomicU64,
         cbv_writes_ok: AtomicU64,
         sampler_writes_ok: AtomicU64,
         tex_srv_writes_ok: AtomicU64,
@@ -296,13 +321,20 @@ mod imp {
                             } else {
                                 vk::DescriptorType::STORAGE_BUFFER
                             };
-                            match DescriptorBufferHeap::new(backend.device.clone(), ty, 65_536) {
-                                Ok(h) => Some(h),
-                                Err(e) => {
-                                    tracing::warn!(error = %format!("{e:#}"), "[victory-vulkan] Resource DescriptorBufferHeap init failed");
-                                    None
+                            let mut made = None;
+                            for slots in [1_048_576u32, 524_288, 262_144, 65_536] {
+                                match DescriptorBufferHeap::new(backend.device.clone(), ty, slots) {
+                                    Ok(h) => {
+                                        made = Some(h);
+                                        break;
+                                    }
+                                    Err(e) if slots == 65_536 => {
+                                        tracing::warn!(error = %format!("{e:#}"), "[victory-vulkan] Resource DescriptorBufferHeap init failed");
+                                    }
+                                    Err(_) => {}
                                 }
                             }
+                            made
                         } else {
                             None
                         };
@@ -355,6 +387,16 @@ mod imp {
                                 staging,
                             },
                         );
+                        // Synthetic victory-shader tables (zeroed HOST_VISIBLE | BDA):
+                        // - aux_strides: 8 MiB SLOT_STRIDES + 8 MiB SLOT_VIEW_ADDRESSES (16 MiB)
+                        // - aux_memory_dir: 16 MiB SLOT_MEMORY directory (MEMORY_PAGES * 8)
+                        // - aux_scratch: 1 MiB isolated scratch / null-view sentinel
+                        let aux_strides = create_mapped_bda_buffer(&backend.device, 16 << 20);
+                        let aux_memory_dir = create_mapped_bda_buffer(
+                            &backend.device,
+                            (victory_shader::emit::MEMORY_PAGES as usize) * 8,
+                        );
+                        let aux_scratch = create_mapped_bda_buffer(&backend.device, 1 << 20);
                         tracing::info!(
                             mode = ?m,
                             gpu = %c.device_name,
@@ -367,6 +409,7 @@ mod imp {
                             max_push_constants = c.max_push_constants_size,
                             host_align = c.min_imported_host_pointer_alignment,
                             desc_buf = c.has_descriptor_buffer,
+                            desc_slots = desc_heap.as_ref().map_or(0, |h| h.slot_count),
                             desc_stride = c.max_resource_descriptor_size,
                             mesh_shader = c.has_mesh_shader,
                             dyn_render = c.has_dynamic_rendering,
@@ -378,14 +421,34 @@ mod imp {
                             "[victory-vulkan] initialized native Vulkan bridge"
                         );
                         let (pso_fast_tx, pso_fast_rx) = sync_channel::<PsoJob>(2048);
+                        let (pso_gfx_tx, pso_gfx_rx) = sync_channel::<PsoJob>(4096);
                         let (pso_slow_tx, pso_slow_rx) = sync_channel::<PsoJob>(512);
-                        let _ = std::thread::Builder::new()
-                            .name("victory-vk-pso-fast".into())
-                            .spawn(move || {
-                                for job in pso_fast_rx {
-                                    run_pso_job(job);
-                                }
-                            });
+                        let pso_fast_rx = Arc::new(Mutex::new(pso_fast_rx));
+                        for idx in 0..2 {
+                            let rx = pso_fast_rx.clone();
+                            let _ = std::thread::Builder::new()
+                                .name(format!("victory-vk-pso-cs-{idx}"))
+                                .spawn(move || {
+                                    loop {
+                                        let job = rx.lock().ok().and_then(|r| r.recv().ok());
+                                        let Some(job) = job else { break };
+                                        run_pso_job(job);
+                                    }
+                                });
+                        }
+                        let pso_gfx_rx = Arc::new(Mutex::new(pso_gfx_rx));
+                        for idx in 0..3 {
+                            let rx = pso_gfx_rx.clone();
+                            let _ = std::thread::Builder::new()
+                                .name(format!("victory-vk-pso-gfx-{idx}"))
+                                .spawn(move || {
+                                    loop {
+                                        let job = rx.lock().ok().and_then(|r| r.recv().ok());
+                                        let Some(job) = job else { break };
+                                        run_pso_job(job);
+                                    }
+                                });
+                        }
                         let _ = std::thread::Builder::new()
                             .name("victory-vk-pso-slow".into())
                             .spawn(move || {
@@ -400,7 +463,11 @@ mod imp {
                             pipeline_cache,
                             cmd_ring: Mutex::new(cmd_ring),
                             swapchain: Mutex::new(None),
+                            aux_strides,
+                            aux_memory_dir,
+                            aux_scratch,
                             pso_fast_tx: Some(pso_fast_tx),
+                            pso_gfx_tx: Some(pso_gfx_tx),
                             pso_slow_tx: Some(pso_slow_tx),
                             cache_dir,
                             max_host_bytes: max_mb << 20,
@@ -414,7 +481,6 @@ mod imp {
                             sampler_cache: Mutex::new(HashMap::new()),
                             tex_meta: RwLock::new(HashMap::new()),
                             textures: RwLock::new(HashMap::new()),
-                            next_desc_slot: AtomicU32::new(0),
                             hwnd_surface_ok: AtomicBool::new(false),
                             last_rendered_rt: std::sync::atomic::AtomicUsize::new(0),
                             shaders_ok: AtomicU64::new(0),
@@ -439,7 +505,6 @@ mod imp {
                             tex_created_ok: AtomicU64::new(0),
                             tex_created_err: AtomicU64::new(0),
                             tex_bytes_live: AtomicU64::new(0),
-                            desc_writes_ok: AtomicU64::new(0),
                             cbv_writes_ok: AtomicU64::new(0),
                             sampler_writes_ok: AtomicU64::new(0),
                             tex_srv_writes_ok: AtomicU64::new(0),
@@ -521,6 +586,111 @@ mod imp {
         })
     }
 
+    fn create_mapped_bda_buffer(
+        dev: &victory_vulkan::VulkanDevice,
+        capacity: usize,
+    ) -> Option<MappedBdaBuffer> {
+        let buf_info = vk::BufferCreateInfo::default()
+            .size(capacity as u64)
+            .usage(
+                vk::BufferUsageFlags::STORAGE_BUFFER
+                    | vk::BufferUsageFlags::UNIFORM_BUFFER
+                    | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+            )
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        let buffer = unsafe { dev.device.create_buffer(&buf_info, None) }.ok()?;
+        let req = unsafe { dev.device.get_buffer_memory_requirements(buffer) };
+        let mem_type = dev.find_host_visible_coherent_memory_type(req.memory_type_bits)?;
+        let mut flags_info =
+            vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let alloc_info = vk::MemoryAllocateInfo::default()
+            .allocation_size(req.size)
+            .memory_type_index(mem_type)
+            .push_next(&mut flags_info);
+        let memory = match unsafe { dev.device.allocate_memory(&alloc_info, None) } {
+            Ok(m) => m,
+            Err(_) => {
+                unsafe { dev.device.destroy_buffer(buffer, None) };
+                return None;
+            }
+        };
+        if unsafe { dev.device.bind_buffer_memory(buffer, memory, 0) }.is_err() {
+            unsafe {
+                dev.device.destroy_buffer(buffer, None);
+                dev.device.free_memory(memory, None);
+            }
+            return None;
+        }
+        let mapped = match unsafe {
+            dev.device
+                .map_memory(memory, 0, capacity as u64, vk::MemoryMapFlags::empty())
+        } {
+            Ok(p) => p.cast::<u8>(),
+            Err(_) => {
+                unsafe {
+                    dev.device.destroy_buffer(buffer, None);
+                    dev.device.free_memory(memory, None);
+                }
+                return None;
+            }
+        };
+        // SAFETY: persistently mapped buffer of size `capacity`.
+        unsafe { std::ptr::write_bytes(mapped, 0, capacity) };
+        let bda_info = vk::BufferDeviceAddressInfo::default().buffer(buffer);
+        let bda = unsafe { dev.device.get_buffer_device_address(&bda_info) };
+        Some(MappedBdaBuffer {
+            _buffer: buffer,
+            _memory: memory,
+            mapped,
+            bda,
+            capacity,
+        })
+    }
+
+    pub(crate) fn on_strides_heap_created(count: u32) {
+        let Some(st) = get() else {
+            return;
+        };
+        let Some(buf) = &st.aux_strides else {
+            return;
+        };
+        let off = crate::descriptor::host::VIEW_ADDRESSES_OFFSET as usize;
+        if off + 8 <= buf.capacity {
+            // SAFETY: aligned u64 header inside persistently mapped coherent buffer.
+            unsafe { buf.mapped.add(off).cast::<u64>().write_volatile(u64::from(count)) };
+        }
+    }
+
+    #[inline]
+    pub(crate) fn on_stride_written(index: u32, word: u32) {
+        let Some(st) = get() else {
+            return;
+        };
+        let Some(buf) = &st.aux_strides else {
+            return;
+        };
+        let off = (index as usize) * 4;
+        if index < victory_shader::emit::SLOT_STRIDES_COUNT && off + 4 <= buf.capacity {
+            // SAFETY: aligned u32 inside persistently mapped coherent buffer.
+            unsafe { buf.mapped.add(off).cast::<u32>().write_volatile(word) };
+        }
+    }
+
+    #[inline]
+    pub(crate) fn on_view_address_written(index: u32, address: u64) {
+        let Some(st) = get() else {
+            return;
+        };
+        let Some(buf) = &st.aux_strides else {
+            return;
+        };
+        let off = crate::descriptor::host::VIEW_ADDRESSES_OFFSET as usize + (index as usize + 1) * 8;
+        if off + 8 <= buf.capacity {
+            // SAFETY: aligned u64 inside persistently mapped coherent buffer.
+            unsafe { buf.mapped.add(off).cast::<u64>().write_volatile(address) };
+        }
+    }
+
     /// On-demand `VirtualQuery`-validated zero-copy `VK_EXT_external_memory_host` import
     /// for committed private guest RAM (`MEM_COMMIT | MEM_PRIVATE | PAGE_READWRITE`).
     fn ensure_host_range_imported(st: &BridgeState, va: usize, len: usize) {
@@ -531,7 +701,7 @@ mod imp {
             return;
         }
         use windows_sys::Win32::System::Memory::{
-            MEM_COMMIT, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ,
+            MEM_COMMIT, MEM_IMAGE, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ,
             PAGE_EXECUTE_READWRITE, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
             VirtualQuery,
         };
@@ -547,10 +717,22 @@ mod imp {
             PAGE_READONLY | PAGE_READWRITE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE;
         if queried == 0
             || info.State != MEM_COMMIT
-            || info.Type != MEM_PRIVATE
+            || (info.Type != MEM_PRIVATE && info.Type != MEM_IMAGE)
             || (info.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0
             || (info.Protect & READABLE) == 0
         {
+            static REJECTED: AtomicU64 = AtomicU64::new(0);
+            if REJECTED.fetch_add(1, Ordering::Relaxed) < 8 {
+                tracing::info!(
+                    va = format_args!("{va:#x}"),
+                    len,
+                    queried,
+                    state = format_args!("{:#x}", info.State),
+                    ty = format_args!("{:#x}", info.Type),
+                    protect = format_args!("{:#x}", info.Protect),
+                    "[victory-vulkan] VirtualQuery rejected on-demand host import"
+                );
+            }
             return;
         }
         let reg_base = info.BaseAddress as usize;
@@ -625,6 +807,19 @@ mod imp {
         }
         ensure_host_range_imported(st, va, len);
         st.backend.translate_gpu_address(va, len)
+    }
+
+    fn resolve_root_source(st: &BridgeState, src: VkRootSource) -> Option<vk::DeviceAddress> {
+        match src {
+            VkRootSource::GuestVa(va) => translate_bda_or_import(st, va as usize, 16),
+            VkRootSource::StridesTable => st.aux_strides.as_ref().map(|b| b.bda),
+            VkRootSource::ViewAddressesTable => st
+                .aux_strides
+                .as_ref()
+                .map(|b| b.bda + crate::descriptor::host::VIEW_ADDRESSES_OFFSET),
+            VkRootSource::MemoryDirectory => st.aux_memory_dir.as_ref().map(|b| b.bda),
+            VkRootSource::ScratchNull => st.aux_scratch.as_ref().map(|b| b.bda),
+        }
     }
 
     fn translate_buffer_or_import(
@@ -1233,7 +1428,7 @@ mod imp {
                                     has_root_uav: spec
                                         .root_descriptors
                                         .iter()
-                                        .any(|rd| matches!(rd.class, ResourceClass::Uav)),
+                                        .any(|rd| matches!(rd.class, ResourceClass::Uav) && rd.slot < 250),
                                 },
                             );
                         }
@@ -1352,7 +1547,7 @@ mod imp {
                                     has_root_uav: first_spec
                                         .root_descriptors
                                         .iter()
-                                        .any(|rd| matches!(rd.class, ResourceClass::Uav)),
+                                        .any(|rd| matches!(rd.class, ResourceClass::Uav) && rd.slot < 250),
                                 },
                             );
                         }
@@ -1443,7 +1638,7 @@ mod imp {
         let Some(st) = get() else {
             return;
         };
-        let Some(tx) = &st.pso_fast_tx else {
+        let Some(tx) = &st.pso_gfx_tx else {
             return;
         };
         let prefix = if is_mesh { "ms" } else { "vs" };
@@ -1540,14 +1735,6 @@ mod imp {
                 st.mem_regions_ok.fetch_add(1, Ordering::Relaxed);
                 st.mem_bytes_live.fetch_add(bytes as u64, Ordering::Relaxed);
                 st.mem_bytes_total.fetch_add(bytes as u64, Ordering::Relaxed);
-
-                if let Some(heap) = &st.desc_heap {
-                    let bda = region.device_address + (start - at as u64);
-                    let slot = st.next_desc_slot.fetch_add(1, Ordering::Relaxed) % heap.slot_count;
-                    if heap.write_storage_buffer(slot, bda, len.max(16)).is_ok() {
-                        st.desc_writes_ok.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
                 map.insert(at, (bytes, region));
             }
             Err(e) => {
@@ -2079,17 +2266,21 @@ mod imp {
         match view {
             View::Constant(address, size) => {
                 let Some(heap) = &st.desc_heap else { return };
+                if slot >= heap.slot_count {
+                    return;
+                }
                 let len = (*size).max(16) as usize;
                 if let Some(bda) = translate_bda_or_import(st, *address as usize, len)
-                    && heap
-                        .write_uniform_buffer(slot % heap.slot_count, bda, len as u64)
-                        .is_ok()
+                    && heap.write_uniform_buffer(slot, bda, len as u64).is_ok()
                 {
                     st.cbv_writes_ok.fetch_add(1, Ordering::Relaxed);
                 }
             }
             View::Sampler(words) => {
                 let Some(heap) = &st.samp_heap else { return };
+                if slot >= heap.slot_count {
+                    return;
+                }
                 // SAFETY: 13 words in D3D12_SAMPLER_DESC layout.
                 let desc = unsafe {
                     std::ptr::from_ref(words)
@@ -2097,28 +2288,32 @@ mod imp {
                         .read_unaligned()
                 };
                 if let Some(vk_s) = get_or_create_sampler(st, &desc)
-                    && heap.write_sampler(slot % heap.slot_count, vk_s).is_ok()
+                    && heap.write_sampler(slot, vk_s).is_ok()
                 {
                     st.sampler_writes_ok.fetch_add(1, Ordering::Relaxed);
                 }
             }
             View::ConsoleSampler(words) => {
                 let Some(heap) = &st.samp_heap else { return };
+                if slot >= heap.slot_count {
+                    return;
+                }
                 let desc = crate::sampler::console(words, false);
                 if let Some(vk_s) = get_or_create_sampler(st, &desc)
-                    && heap.write_sampler(slot % heap.slot_count, vk_s).is_ok()
+                    && heap.write_sampler(slot, vk_s).is_ok()
                 {
                     st.sampler_writes_ok.fetch_add(1, Ordering::Relaxed);
                 }
             }
             View::Shader(res_id, _) => {
                 let Some(heap) = &st.desc_heap else { return };
+                if slot >= heap.slot_count {
+                    return;
+                }
                 if let Some((ptr, len)) = crate::resource::buffer_bytes(*res_id as _) {
                     let bytes = (len as usize).max(16);
                     if let Some(bda) = translate_bda_or_import(st, ptr as usize, bytes)
-                        && heap
-                            .write_storage_buffer(slot % heap.slot_count, bda, bytes as u64)
-                            .is_ok()
+                        && heap.write_storage_buffer(slot, bda, bytes as u64).is_ok()
                     {
                         st.buf_srv_writes_ok.fetch_add(1, Ordering::Relaxed);
                     }
@@ -2126,7 +2321,7 @@ mod imp {
                     && th.can_sample
                     && heap
                         .write_sampled_image(
-                            slot % heap.slot_count,
+                            slot,
                             th.tex.view,
                             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                         )
@@ -2137,23 +2332,20 @@ mod imp {
             }
             View::Unordered(res_id, _, _) => {
                 let Some(heap) = &st.desc_heap else { return };
+                if slot >= heap.slot_count {
+                    return;
+                }
                 if let Some((ptr, len)) = crate::resource::buffer_bytes(*res_id as _) {
                     let bytes = (len as usize).max(16);
                     if let Some(bda) = translate_bda_or_import(st, ptr as usize, bytes)
-                        && heap
-                            .write_storage_buffer(slot % heap.slot_count, bda, bytes as u64)
-                            .is_ok()
+                        && heap.write_storage_buffer(slot, bda, bytes as u64).is_ok()
                     {
                         st.buf_uav_writes_ok.fetch_add(1, Ordering::Relaxed);
                     }
                 } else if let Some(th) = materialize_texture(st, *res_id, false)
                     && th.can_storage
                     && heap
-                        .write_storage_image(
-                            slot % heap.slot_count,
-                            th.tex.view,
-                            vk::ImageLayout::GENERAL,
-                        )
+                        .write_storage_image(slot, th.tex.view, vk::ImageLayout::GENERAL)
                         .is_ok()
                 {
                     st.tex_uav_writes_ok.fetch_add(1, Ordering::Relaxed);
@@ -2226,7 +2418,7 @@ mod imp {
     pub(crate) fn record_dispatch(
         list_id: usize,
         pso_key: &str,
-        root_guest_vas: Vec<u64>,
+        root_sources: Vec<VkRootSource>,
         user_data: Vec<u32>,
         groups: [u32; 3],
     ) {
@@ -2237,7 +2429,7 @@ mod imp {
             list_id,
             VkCmd::Dispatch {
                 pso_key: pso_key.to_owned(),
-                root_guest_vas,
+                root_sources,
                 user_data,
                 groups,
             },
@@ -2538,7 +2730,7 @@ mod imp {
                 }
                 VkCmd::Dispatch {
                     pso_key,
-                    root_guest_vas,
+                    root_sources,
                     user_data,
                     groups,
                 } => {
@@ -2553,10 +2745,10 @@ mod imp {
                         continue;
                     };
                     let mut bdas = Vec::with_capacity(req_rds);
-                    let mut all_bdas_ok = root_guest_vas.len() >= req_rds;
+                    let mut all_bdas_ok = root_sources.len() >= req_rds;
                     if all_bdas_ok {
-                        for &va in root_guest_vas.iter().take(req_rds) {
-                            if let Some(bda) = translate_bda_or_import(st, va as usize, 16) {
+                        for &src in root_sources.iter().take(req_rds) {
+                            if let Some(bda) = resolve_root_source(st, src) {
                                 bdas.push(bda);
                             } else {
                                 all_bdas_ok = false;
@@ -2668,10 +2860,10 @@ mod imp {
 
                     // Translate all required root BDAs (auto-importing committed host pages on demand).
                     let mut bdas = Vec::with_capacity(req_rds);
-                    let mut bdas_ok = d.root_guest_vas.len() >= req_rds;
+                    let mut bdas_ok = d.root_sources.len() >= req_rds;
                     if bdas_ok {
-                        for &va in d.root_guest_vas.iter().take(req_rds) {
-                            if let Some(bda) = translate_bda_or_import(st, va as usize, 16) {
+                        for &src in d.root_sources.iter().take(req_rds) {
+                            if let Some(bda) = resolve_root_source(st, src) {
                                 bdas.push(bda);
                             } else {
                                 bdas_ok = false;
@@ -3264,6 +3456,15 @@ mod imp {
         },
     }
 
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) enum VkRootSource {
+        GuestVa(u64),
+        StridesTable,
+        ViewAddressesTable,
+        MemoryDirectory,
+        ScratchNull,
+    }
+
     pub(crate) struct VkDrawRecord {
         pub(crate) pso_key: String,
         pub(crate) is_mesh: bool,
@@ -3273,7 +3474,7 @@ mod imp {
         pub(crate) scissor: Option<[i32; 4]>,
         pub(crate) blend: Option<[f32; 4]>,
         pub(crate) stencil: Option<u32>,
-        pub(crate) root_guest_vas: Vec<u64>,
+        pub(crate) root_sources: Vec<VkRootSource>,
         pub(crate) user_data: Vec<u32>,
         pub(crate) vertex_vas: Vec<(u32, u64, u32)>,
         pub(crate) index_va: Option<(u64, u32, bool)>,
@@ -3332,6 +3533,9 @@ mod imp {
     }
     pub(crate) fn on_window_ready(_hwnd: *mut c_void, _width: u32, _height: u32) {}
     pub(crate) fn on_descriptor_view(_slot: u32, _view: &View) {}
+    pub(crate) fn on_strides_heap_created(_count: u32) {}
+    pub(crate) fn on_stride_written(_index: u32, _word: u32) {}
+    pub(crate) fn on_view_address_written(_index: u32, _address: u64) {}
     pub(crate) fn on_host_memory_placed(_start: u64, _len: u64) {}
     pub(crate) fn on_host_memory_freeing(_at: usize, _len: usize) {}
     pub(crate) fn record_clear_color(_list_id: usize, _res_id: usize, _color: [f32; 4]) {}
@@ -3349,7 +3553,7 @@ mod imp {
     pub(crate) fn record_dispatch(
         _list_id: usize,
         _pso_key: &str,
-        _root_guest_vas: Vec<u64>,
+        _root_sources: Vec<VkRootSource>,
         _user_data: Vec<u32>,
         _groups: [u32; 3],
     ) {
@@ -3370,10 +3574,11 @@ mod imp {
 }
 
 pub(crate) use imp::{
-    VkDrawKind, VkDrawRecord, init, is_active, is_native_vulkan, on_compute_pipeline,
-    on_descriptor_view, on_frame_presented, on_graphics_pipeline, on_host_memory_freeing,
-    on_host_memory_placed, on_list_reset, on_lists_submitted, on_mesh_pipeline,
-    on_shader_translated, on_texture_created, on_texture_released, on_texture_uploaded,
+    VkDrawKind, VkDrawRecord, VkRootSource, init, is_active, is_native_vulkan,
+    on_compute_pipeline, on_descriptor_view, on_frame_presented, on_graphics_pipeline,
+    on_host_memory_freeing, on_host_memory_placed, on_list_reset, on_lists_submitted,
+    on_mesh_pipeline, on_shader_translated, on_stride_written, on_strides_heap_created,
+    on_texture_created, on_texture_released, on_texture_uploaded, on_view_address_written,
     on_window_ready, present_native_frame, record_clear_color, record_clear_depth,
     record_copy_buffer, record_copy_resource, record_dispatch, record_draw,
 };
