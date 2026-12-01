@@ -168,20 +168,46 @@ impl VramAllocator {
         }
 
         // No existing block had room: allocate a new block (dedicated if larger than block_size / 2).
-        let dedicated = req_size > self.block_size / 2;
-        let alloc_size = if dedicated {
-            req_size.next_multiple_of(align)
+        // Under tight VRAM pressure, step down to 16 MiB or exact-fit dedicated block before failing.
+        let mut dedicated = req_size > self.block_size / 2;
+        let exact_size = req_size.next_multiple_of(align);
+        let candidates: Vec<(u64, bool)> = if dedicated {
+            vec![(exact_size, true)]
         } else {
-            self.block_size
+            let mut list = vec![(self.block_size, false)];
+            let quarter = (self.block_size / 4).max(16 << 20);
+            if quarter < self.block_size && quarter >= exact_size {
+                list.push((quarter, false));
+            }
+            if exact_size < quarter {
+                list.push((exact_size, true));
+            }
+            list
         };
-        let alloc_info = vk::MemoryAllocateInfo::default()
-            .allocation_size(alloc_size)
-            .memory_type_index(mem_type_index);
-        let memory = unsafe {
-            device
-                .allocate_memory(&alloc_info, None)
-                .context("vkAllocateMemory(VramAllocator block) failed")?
+        let mut allocated = None;
+        let mut last_err = None;
+        for (try_size, is_ded) in candidates {
+            let alloc_info = vk::MemoryAllocateInfo::default()
+                .allocation_size(try_size)
+                .memory_type_index(mem_type_index);
+            match unsafe { device.allocate_memory(&alloc_info, None) } {
+                Ok(mem) => {
+                    allocated = Some((mem, try_size, is_ded));
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                }
+            }
+        }
+        let (memory, alloc_size, is_ded) = match allocated {
+            Some(v) => v,
+            None => {
+                return Err(last_err.unwrap_or(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY))
+                    .context("vkAllocateMemory(VramAllocator block) failed");
+            }
         };
+        dedicated = is_ded;
         let block_id = inner.next_block_id;
         inner.next_block_id += 1;
 

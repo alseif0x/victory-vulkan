@@ -140,9 +140,21 @@ impl VulkanTexture {
             .allocate(&dev.device, mem_type, req.size, req.alignment)
         {
             Ok(a) => a,
-            Err(e) => {
-                unsafe { dev.device.destroy_image(image, None) };
-                return Err(e);
+            Err(primary_err) => {
+                // Under heavy VRAM oversubscription, gracefully spill to HOST_VISIBLE system RAM
+                // (still sub-allocated through `VramAllocator`) instead of failing texture creation.
+                if let Some(fallback_type) = dev
+                    .find_host_visible_coherent_memory_type(req.memory_type_bits)
+                    .filter(|&ft| ft != mem_type)
+                    && let Ok(a) =
+                        dev.vram
+                            .allocate(&dev.device, fallback_type, req.size, req.alignment)
+                {
+                    a
+                } else {
+                    unsafe { dev.device.destroy_image(image, None) };
+                    return Err(primary_err);
+                }
             }
         };
 
