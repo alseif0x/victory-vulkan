@@ -1718,6 +1718,20 @@ fn record_upload(
         // SAFETY: an open list; both locations name live resources.
         unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
+    if staging.first == 0
+        && !staging.data.is_null()
+        && let (Some(fp), Some(&rows)) = (staging.footprints.first(), staging.rows.first())
+    {
+        crate::vulkan_bridge::on_texture_uploaded(
+            resource as usize,
+            staging.data,
+            fp.Offset,
+            fp.Footprint.Width,
+            fp.Footprint.Height,
+            fp.Footprint.RowPitch,
+            rows,
+        );
+    }
     if guarded {
         // SAFETY: an open list; no predicate from here on (the title's lists
         // set none: the engine does not pass SetPredication on).

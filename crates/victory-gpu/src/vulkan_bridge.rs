@@ -80,14 +80,31 @@ mod imp {
         flags: u32,
     }
 
+    struct AltViews {
+        dev: Arc<victory_vulkan::VulkanDevice>,
+        views: Mutex<HashMap<vk::Format, vk::ImageView>>,
+    }
+
+    impl Drop for AltViews {
+        fn drop(&mut self) {
+            if let Ok(mut map) = self.views.lock() {
+                for (_, view) in map.drain() {
+                    unsafe { self.dev.device.destroy_image_view(view, None) };
+                }
+            }
+        }
+    }
+
     struct MirroredTex {
         tex: Arc<VulkanTexture>,
+        alt_views: Arc<AltViews>,
         bytes: u64,
         can_sample: bool,
         can_storage: bool,
         can_rt: bool,
         can_ds: bool,
         has_stencil: bool,
+        mutable_format: bool,
     }
 
     struct CachedPipeline {
@@ -96,6 +113,7 @@ mod imp {
         depth_format: vk::Format,
         vertex_binding_slots: Vec<u32>,
         root_desc_count: usize,
+        has_root_uav: bool,
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -164,9 +182,19 @@ mod imp {
         Draw(VkDrawRecord),
     }
 
+    struct StagingBuffer {
+        buffer: vk::Buffer,
+        _memory: vk::DeviceMemory,
+        mapped: *mut u8,
+        capacity: usize,
+    }
+    // SAFETY: protected by `BridgeState::cmd_ring` mutex.
+    unsafe impl Send for StagingBuffer {}
+
     struct RingState {
         ring: CommandRing,
         tex_layouts: HashMap<usize, vk::ImageLayout>,
+        staging: Option<StagingBuffer>,
     }
 
     struct BridgeState {
@@ -238,6 +266,13 @@ mod imp {
         vk_dispatches_ready: AtomicU64,
         vk_dispatches_exec: AtomicU64,
         vk_presents_ok: AtomicU64,
+        tex_uploads_ok: AtomicU64,
+        skip_draw_pso: AtomicU64,
+        skip_draw_rt: AtomicU64,
+        skip_draw_bda: AtomicU64,
+        skip_draw_vb: AtomicU64,
+        skip_disp_pso: AtomicU64,
+        skip_disp_bda: AtomicU64,
         last_report_ms: AtomicU64,
         last_cache_save_ms: AtomicU64,
     }
@@ -308,10 +343,16 @@ mod imp {
                             .unwrap_or(if m == Mode::Vulkan { 4096 } else { 256 });
                         let exec_shadow_compute = std::env::var("VICTORY_VK_EXEC_COMPUTE")
                             .is_ok_and(|v| v == "1");
+                        let staging = if m == Mode::Vulkan {
+                            create_staging_buffer(&backend.device, 16 << 20)
+                        } else {
+                            None
+                        };
                         let cmd_ring = CommandRing::with_slots(backend.device.clone(), 3).ok().map(
                             |ring| RingState {
                                 ring,
                                 tex_layouts: HashMap::new(),
+                                staging,
                             },
                         );
                         tracing::info!(
@@ -414,6 +455,13 @@ mod imp {
                             vk_dispatches_ready: AtomicU64::new(0),
                             vk_dispatches_exec: AtomicU64::new(0),
                             vk_presents_ok: AtomicU64::new(0),
+                            tex_uploads_ok: AtomicU64::new(0),
+                            skip_draw_pso: AtomicU64::new(0),
+                            skip_draw_rt: AtomicU64::new(0),
+                            skip_draw_bda: AtomicU64::new(0),
+                            skip_draw_vb: AtomicU64::new(0),
+                            skip_disp_pso: AtomicU64::new(0),
+                            skip_disp_bda: AtomicU64::new(0),
                             last_report_ms: AtomicU64::new(0),
                             last_cache_save_ms: AtomicU64::new(0),
                         })
@@ -425,6 +473,309 @@ mod imp {
                 }
             })
             .as_ref()
+    }
+
+    fn create_staging_buffer(dev: &victory_vulkan::VulkanDevice, capacity: usize) -> Option<StagingBuffer> {
+        let buf_info = vk::BufferCreateInfo::default()
+            .size(capacity as u64)
+            .usage(vk::BufferUsageFlags::TRANSFER_SRC)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        let buffer = unsafe { dev.device.create_buffer(&buf_info, None) }.ok()?;
+        let req = unsafe { dev.device.get_buffer_memory_requirements(buffer) };
+        let mem_type = dev.find_host_visible_coherent_memory_type(req.memory_type_bits)?;
+        let alloc_info = vk::MemoryAllocateInfo::default()
+            .allocation_size(req.size)
+            .memory_type_index(mem_type);
+        let memory = match unsafe { dev.device.allocate_memory(&alloc_info, None) } {
+            Ok(m) => m,
+            Err(_) => {
+                unsafe { dev.device.destroy_buffer(buffer, None) };
+                return None;
+            }
+        };
+        if unsafe { dev.device.bind_buffer_memory(buffer, memory, 0) }.is_err() {
+            unsafe {
+                dev.device.destroy_buffer(buffer, None);
+                dev.device.free_memory(memory, None);
+            }
+            return None;
+        }
+        let mapped = match unsafe {
+            dev.device
+                .map_memory(memory, 0, capacity as u64, vk::MemoryMapFlags::empty())
+        } {
+            Ok(p) => p.cast::<u8>(),
+            Err(_) => {
+                unsafe {
+                    dev.device.destroy_buffer(buffer, None);
+                    dev.device.free_memory(memory, None);
+                }
+                return None;
+            }
+        };
+        Some(StagingBuffer {
+            buffer,
+            _memory: memory,
+            mapped,
+            capacity,
+        })
+    }
+
+    /// On-demand `VirtualQuery`-validated zero-copy `VK_EXT_external_memory_host` import
+    /// for committed private guest RAM (`MEM_COMMIT | MEM_PRIVATE | PAGE_READWRITE`).
+    fn ensure_host_range_imported(st: &BridgeState, va: usize, len: usize) {
+        if va < 0x10000 || len == 0 {
+            return;
+        }
+        if st.backend.translate_gpu_address(va, len).is_some() {
+            return;
+        }
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ,
+            PAGE_EXECUTE_READWRITE, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
+            VirtualQuery,
+        };
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let queried = unsafe {
+            VirtualQuery(
+                va as *const c_void,
+                &mut info,
+                std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        const READABLE: u32 =
+            PAGE_READONLY | PAGE_READWRITE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE;
+        if queried == 0
+            || info.State != MEM_COMMIT
+            || info.Type != MEM_PRIVATE
+            || (info.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0
+            || (info.Protect & READABLE) == 0
+        {
+            return;
+        }
+        let reg_base = info.BaseAddress as usize;
+        let reg_end = reg_base.saturating_add(info.RegionSize);
+        let req_end = va.saturating_add(len);
+        if req_end > reg_end {
+            return;
+        }
+        let align = (st.backend.device.caps.min_imported_host_pointer_alignment as usize).max(4096);
+        const WINDOW: usize = 4 << 20;
+        let win_start = (va & !(WINDOW - 1)).max(reg_base).next_multiple_of(align);
+        let at = if win_start <= va {
+            win_start
+        } else {
+            (va & !(align - 1)).max(reg_base)
+        };
+        let target_end = req_end.max(at.saturating_add(WINDOW)).min(reg_end) & !(align - 1);
+        if target_end < req_end || target_end <= at {
+            return;
+        }
+
+        let mut map = st.regions.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() >= 2048 {
+            return;
+        }
+        if st.backend.translate_gpu_address(va, len).is_some() {
+            return;
+        }
+        // Clip against any adjacent imported region so there is never an overlap.
+        let mut lo = at;
+        let mut hi = target_end;
+        for (&r_at, &(r_len, _)) in map.iter() {
+            let r_end = r_at.saturating_add(r_len);
+            if r_end <= va && r_end > lo {
+                lo = r_end;
+            }
+            if r_at >= req_end && r_at < hi {
+                hi = r_at;
+            }
+            if r_at < req_end && r_end > va {
+                return;
+            }
+        }
+        lo = lo.next_multiple_of(align);
+        hi &= !(align - 1);
+        if lo > va || hi < req_end || hi <= lo {
+            return;
+        }
+        let final_bytes = hi - lo;
+        let live = st.mem_bytes_live.load(Ordering::Relaxed);
+        if live.saturating_add(final_bytes as u64) > st.max_host_bytes {
+            return;
+        }
+        let t0 = Instant::now();
+        // SAFETY: `VirtualQuery` just verified `[lo, lo + final_bytes)` is committed private RW RAM,
+        // and `on_host_memory_freeing` intercepts every `VirtualFree` before unmapping.
+        if let Ok(region) = unsafe { st.backend.register_host_memory(lo as *mut c_void, final_bytes) } {
+            st.mem_import_us
+                .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+            st.mem_regions_ok.fetch_add(1, Ordering::Relaxed);
+            st.mem_bytes_live
+                .fetch_add(final_bytes as u64, Ordering::Relaxed);
+            st.mem_bytes_total
+                .fetch_add(final_bytes as u64, Ordering::Relaxed);
+            map.insert(lo, (final_bytes, region));
+        }
+    }
+
+    fn translate_bda_or_import(st: &BridgeState, va: usize, len: usize) -> Option<vk::DeviceAddress> {
+        if let Some(bda) = st.backend.translate_gpu_address(va, len) {
+            return Some(bda);
+        }
+        ensure_host_range_imported(st, va, len);
+        st.backend.translate_gpu_address(va, len)
+    }
+
+    fn translate_buffer_or_import(
+        st: &BridgeState,
+        va: usize,
+        len: usize,
+    ) -> Option<(vk::Buffer, u64)> {
+        if let Some(b) = st.backend.host_memory.translate_buffer(va, len) {
+            return Some(b);
+        }
+        ensure_host_range_imported(st, va, len);
+        st.backend.host_memory.translate_buffer(va, len)
+    }
+
+    fn row_texel_stride(fmt: vk::Format, row_pitch: u32) -> Option<u32> {
+        let stride = match fmt {
+            vk::Format::BC1_RGBA_UNORM_BLOCK
+            | vk::Format::BC1_RGBA_SRGB_BLOCK
+            | vk::Format::BC4_UNORM_BLOCK
+            | vk::Format::BC4_SNORM_BLOCK => (row_pitch / 8).checked_mul(4)?,
+            vk::Format::BC2_UNORM_BLOCK
+            | vk::Format::BC2_SRGB_BLOCK
+            | vk::Format::BC3_UNORM_BLOCK
+            | vk::Format::BC3_SRGB_BLOCK
+            | vk::Format::BC5_UNORM_BLOCK
+            | vk::Format::BC5_SNORM_BLOCK
+            | vk::Format::BC6H_UFLOAT_BLOCK
+            | vk::Format::BC6H_SFLOAT_BLOCK
+            | vk::Format::BC7_UNORM_BLOCK
+            | vk::Format::BC7_SRGB_BLOCK => (row_pitch / 16).checked_mul(4)?,
+            vk::Format::R8_UNORM | vk::Format::R8_UINT | vk::Format::R8_SNORM | vk::Format::R8_SINT => {
+                row_pitch
+            }
+            vk::Format::R8G8_UNORM
+            | vk::Format::R8G8_UINT
+            | vk::Format::R16_SFLOAT
+            | vk::Format::R16_UNORM
+            | vk::Format::R16_UINT
+            | vk::Format::B5G6R5_UNORM_PACK16
+            | vk::Format::B5G5R5A1_UNORM_PACK16 => row_pitch / 2,
+            vk::Format::R16G16B16A16_SFLOAT
+            | vk::Format::R16G16B16A16_UNORM
+            | vk::Format::R32G32_SFLOAT
+            | vk::Format::R32G32_UINT => row_pitch / 8,
+            vk::Format::R32G32B32A32_SFLOAT
+            | vk::Format::R32G32B32A32_UINT
+            | vk::Format::R32G32B32A32_SINT => row_pitch / 16,
+            _ => row_pitch / 4,
+        };
+        Some(stride)
+    }
+
+    /// Copies already-detiled mip-0 linear texels into an active `VulkanTexture` in `Mode::Vulkan`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn on_texture_uploaded(
+        res_id: usize,
+        src_data: *const u8,
+        offset: u64,
+        width: u32,
+        height: u32,
+        row_pitch: u32,
+        rows: u32,
+    ) {
+        let Some(st) = get() else {
+            return;
+        };
+        if mode() != Mode::Vulkan || src_data.is_null() || width == 0 || height == 0 || rows == 0 {
+            return;
+        }
+        let Some(tex) = st
+            .textures
+            .read()
+            .ok()
+            .and_then(|t| t.get(&res_id).map(|m| m.tex.clone()))
+        else {
+            return;
+        };
+        if is_depth_format(tex.format) || tex.width != width || tex.height != height {
+            return;
+        }
+        let Some(row_texels) = row_texel_stride(tex.format, row_pitch) else {
+            return;
+        };
+        if row_texels < width {
+            return;
+        }
+        let bytes = (row_pitch as usize).saturating_mul(rows as usize);
+        if bytes == 0 {
+            return;
+        }
+        let Ok(mut guard) = st.cmd_ring.lock() else {
+            return;
+        };
+        let Some(rs) = guard.as_mut() else {
+            return;
+        };
+        let Some(staging) = rs.staging.as_ref() else {
+            return;
+        };
+        if bytes > staging.capacity {
+            return;
+        }
+        let staging_buf = staging.buffer;
+        let dst_ptr = staging.mapped;
+        // SAFETY: `src_data + offset` holds `row_pitch * rows` linear texel bytes;
+        // `dst_ptr` is persistently mapped `HOST_COHERENT` staging memory of size >= `bytes`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(src_data.add(offset as usize), dst_ptr, bytes);
+        }
+        let Ok(mut rec) = rs.ring.begin() else {
+            return;
+        };
+        transition_tex(
+            &mut rec,
+            &mut rs.tex_layouts,
+            res_id,
+            &tex,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+        );
+        let region = vk::BufferImageCopy::default()
+            .buffer_offset(0)
+            .buffer_row_length(row_texels)
+            .buffer_image_height(0)
+            .image_subresource(
+                vk::ImageSubresourceLayers::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .mip_level(0)
+                    .base_array_layer(0)
+                    .layer_count(1),
+            )
+            .image_extent(vk::Extent3D {
+                width,
+                height,
+                depth: 1,
+            });
+        rec.copy_buffer_to_image(
+            staging_buf,
+            tex.image,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            &[region],
+        );
+        transition_tex(
+            &mut rec,
+            &mut rs.tex_layouts,
+            res_id,
+            &tex,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        );
+        if rec.submit_and_wait().is_ok() {
+            st.tex_uploads_ok.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub(crate) fn init() {
@@ -879,6 +1230,10 @@ mod imp {
                                     depth_format: vk::Format::UNDEFINED,
                                     vertex_binding_slots: Vec::new(),
                                     root_desc_count: spec.root_descriptors.len(),
+                                    has_root_uav: spec
+                                        .root_descriptors
+                                        .iter()
+                                        .any(|rd| matches!(rd.class, ResourceClass::Uav)),
                                 },
                             );
                         }
@@ -994,6 +1349,10 @@ mod imp {
                                     depth_format: state.depth_format,
                                     vertex_binding_slots: vb_slots,
                                     root_desc_count: first_spec.root_descriptors.len(),
+                                    has_root_uav: first_spec
+                                        .root_descriptors
+                                        .iter()
+                                        .any(|rd| matches!(rd.class, ResourceClass::Uav)),
                                 },
                             );
                         }
@@ -1350,14 +1709,111 @@ mod imp {
         if mips > 1 { base + (base / 3) } else { base }
     }
 
+    fn format_compat_class(f: vk::Format) -> u8 {
+        match f {
+            vk::Format::R8_UNORM
+            | vk::Format::R8_SNORM
+            | vk::Format::R8_UINT
+            | vk::Format::R8_SINT => 1,
+            vk::Format::R8G8_UNORM
+            | vk::Format::R8G8_SNORM
+            | vk::Format::R8G8_UINT
+            | vk::Format::R8G8_SINT
+            | vk::Format::R16_UNORM
+            | vk::Format::R16_SNORM
+            | vk::Format::R16_UINT
+            | vk::Format::R16_SINT
+            | vk::Format::R16_SFLOAT => 2,
+            vk::Format::R8G8B8A8_UNORM
+            | vk::Format::R8G8B8A8_SRGB
+            | vk::Format::R8G8B8A8_SNORM
+            | vk::Format::R8G8B8A8_UINT
+            | vk::Format::R8G8B8A8_SINT
+            | vk::Format::B8G8R8A8_UNORM
+            | vk::Format::B8G8R8A8_SRGB
+            | vk::Format::A2B10G10R10_UNORM_PACK32
+            | vk::Format::A2B10G10R10_UINT_PACK32
+            | vk::Format::B10G11R11_UFLOAT_PACK32
+            | vk::Format::R16G16_UNORM
+            | vk::Format::R16G16_SNORM
+            | vk::Format::R16G16_UINT
+            | vk::Format::R16G16_SINT
+            | vk::Format::R16G16_SFLOAT
+            | vk::Format::R32_UINT
+            | vk::Format::R32_SINT
+            | vk::Format::R32_SFLOAT => 4,
+            vk::Format::R16G16B16A16_UNORM
+            | vk::Format::R16G16B16A16_SNORM
+            | vk::Format::R16G16B16A16_UINT
+            | vk::Format::R16G16B16A16_SINT
+            | vk::Format::R16G16B16A16_SFLOAT
+            | vk::Format::R32G32_UINT
+            | vk::Format::R32G32_SINT
+            | vk::Format::R32G32_SFLOAT => 8,
+            vk::Format::R32G32B32A32_UINT
+            | vk::Format::R32G32B32A32_SINT
+            | vk::Format::R32G32B32A32_SFLOAT => 16,
+            _ => 0,
+        }
+    }
+
     #[derive(Clone)]
     struct TexHandle {
         tex: Arc<VulkanTexture>,
+        alt_views: Arc<AltViews>,
         can_sample: bool,
         can_storage: bool,
         can_rt: bool,
         can_ds: bool,
         has_stencil: bool,
+        mutable_format: bool,
+    }
+
+    impl TexHandle {
+        /// Returns an attachment-compatible `VkImageView` for `target_fmt` (creating and
+        /// caching an alias `VkImageView` when the image was created with `MUTABLE_FORMAT`
+        /// and `target_fmt` belongs to the same Vulkan format-compatibility class).
+        fn view_for_format(&self, target_fmt: vk::Format) -> Option<vk::ImageView> {
+            if self.tex.format == target_fmt {
+                return Some(self.tex.view);
+            }
+            if !self.mutable_format {
+                return None;
+            }
+            let c0 = format_compat_class(self.tex.format);
+            if c0 == 0 || c0 != format_compat_class(target_fmt) {
+                return None;
+            }
+            let mut map = self.alt_views.views.lock().ok()?;
+            if let Some(&v) = map.get(&target_fmt) {
+                return Some(v);
+            }
+            let view_type = match self.tex.kind {
+                TextureKind::Tex2D => vk::ImageViewType::TYPE_2D,
+                TextureKind::Tex2DArray => vk::ImageViewType::TYPE_2D_ARRAY,
+                TextureKind::Cube => vk::ImageViewType::CUBE,
+                TextureKind::CubeArray => vk::ImageViewType::CUBE_ARRAY,
+                TextureKind::Tex3D => vk::ImageViewType::TYPE_3D,
+            };
+            let range = vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: self.tex.mip_levels,
+                base_array_layer: 0,
+                layer_count: self.tex.array_layers,
+            };
+            let v = self
+                .tex
+                .create_subresource_view(
+                    view_type,
+                    target_fmt,
+                    vk::ImageAspectFlags::COLOR,
+                    range,
+                )
+                .ok()?;
+            map.insert(target_fmt, v);
+            Some(v)
+        }
     }
 
     /// Lazily materializes a real `VulkanTexture` on first shader view, clear, draw, or present,
@@ -1371,11 +1827,13 @@ mod imp {
         {
             return Some(TexHandle {
                 tex: m.tex.clone(),
+                alt_views: m.alt_views.clone(),
                 can_sample: m.can_sample,
                 can_storage: m.can_storage,
                 can_rt: m.can_rt,
                 can_ds: m.can_ds,
                 has_stencil: m.has_stencil,
+                mutable_format: m.mutable_format,
             });
         }
         let meta = st.tex_meta.read().ok()?.get(&res_id).copied()?;
@@ -1460,6 +1918,7 @@ mod imp {
             8 => vk::SampleCountFlags::TYPE_8,
             _ => vk::SampleCountFlags::TYPE_1,
         };
+        let mutable_format = can_rt && !is_depth_format(vk_fmt) && format_compat_class(vk_fmt) != 0;
         let desc = TextureDesc {
             kind,
             width: meta.width,
@@ -1470,43 +1929,53 @@ mod imp {
             format: vk_fmt,
             usage,
             samples,
-            mutable_format: false,
+            mutable_format,
         };
         let mut texs = st.textures.write().ok()?;
         if let Some(existing) = texs.get(&res_id) {
             return Some(TexHandle {
                 tex: existing.tex.clone(),
+                alt_views: existing.alt_views.clone(),
                 can_sample: existing.can_sample,
                 can_storage: existing.can_storage,
                 can_rt: existing.can_rt,
                 can_ds: existing.can_ds,
                 has_stencil: existing.has_stencil,
+                mutable_format: existing.mutable_format,
             });
         }
         match VulkanTexture::new(st.backend.device.clone(), &desc) {
             Ok(tex) => {
                 let arc = Arc::new(tex);
+                let alt_views = Arc::new(AltViews {
+                    dev: st.backend.device.clone(),
+                    views: Mutex::new(HashMap::new()),
+                });
                 st.tex_created_ok.fetch_add(1, Ordering::Relaxed);
                 st.tex_bytes_live.fetch_add(est_bytes, Ordering::Relaxed);
                 texs.insert(
                     res_id,
                     MirroredTex {
                         tex: arc.clone(),
+                        alt_views: alt_views.clone(),
                         bytes: est_bytes,
                         can_sample,
                         can_storage,
                         can_rt,
                         can_ds,
                         has_stencil,
+                        mutable_format,
                     },
                 );
                 Some(TexHandle {
                     tex: arc,
+                    alt_views,
                     can_sample,
                     can_storage,
                     can_rt,
                     can_ds,
                     has_stencil,
+                    mutable_format,
                 })
             }
             Err(e) => {
@@ -1611,7 +2080,7 @@ mod imp {
             View::Constant(address, size) => {
                 let Some(heap) = &st.desc_heap else { return };
                 let len = (*size).max(16) as usize;
-                if let Some(bda) = st.backend.translate_gpu_address(*address as usize, len)
+                if let Some(bda) = translate_bda_or_import(st, *address as usize, len)
                     && heap
                         .write_uniform_buffer(slot % heap.slot_count, bda, len as u64)
                         .is_ok()
@@ -1646,7 +2115,7 @@ mod imp {
                 let Some(heap) = &st.desc_heap else { return };
                 if let Some((ptr, len)) = crate::resource::buffer_bytes(*res_id as _) {
                     let bytes = (len as usize).max(16);
-                    if let Some(bda) = st.backend.translate_gpu_address(ptr as usize, bytes)
+                    if let Some(bda) = translate_bda_or_import(st, ptr as usize, bytes)
                         && heap
                             .write_storage_buffer(slot % heap.slot_count, bda, bytes as u64)
                             .is_ok()
@@ -1670,7 +2139,7 @@ mod imp {
                 let Some(heap) = &st.desc_heap else { return };
                 if let Some((ptr, len)) = crate::resource::buffer_bytes(*res_id as _) {
                     let bytes = (len as usize).max(16);
-                    if let Some(bda) = st.backend.translate_gpu_address(ptr as usize, bytes)
+                    if let Some(bda) = translate_bda_or_import(st, ptr as usize, bytes)
                         && heap
                             .write_storage_buffer(slot % heap.slot_count, bda, bytes as u64)
                             .is_ok()
@@ -1904,8 +2373,10 @@ mod imp {
         if batch.is_empty() {
             return;
         }
-        let native = mode() == Mode::Vulkan;
-        let allow_host_writes = native || st.exec_shadow_compute;
+        // While D3D12 co-executes commands on shared live guest RAM, never double-execute
+        // guest-RAM-mutating dispatches/buffer-copies from Vulkan unless explicitly requested
+        // via `VICTORY_VK_EXEC_COMPUTE=1` (until M8 bypasses D3D12 command execution).
+        let allow_host_writes = st.exec_shadow_compute;
         let Ok(mut ring_guard) = st.cmd_ring.lock() else {
             return;
         };
@@ -2050,12 +2521,8 @@ mod imp {
                 } => {
                     if allow_host_writes
                         && let (Some((sb, so)), Some((db, doff))) = (
-                            st.backend
-                                .host_memory
-                                .translate_buffer(src_va as usize, size as usize),
-                            st.backend
-                                .host_memory
-                                .translate_buffer(dst_va as usize, size as usize),
+                            translate_buffer_or_import(st, src_va as usize, size as usize),
+                            translate_buffer_or_import(st, dst_va as usize, size as usize),
                         )
                     {
                         rec.copy_buffer(sb, so, db, doff, size);
@@ -2082,13 +2549,14 @@ mod imp {
                         .ok()
                         .and_then(|r| r.get(&full_key).map(|c| (c.pso.clone(), c.root_desc_count)));
                     let Some((pso, req_rds)) = pso_entry else {
+                        st.skip_disp_pso.fetch_add(1, Ordering::Relaxed);
                         continue;
                     };
                     let mut bdas = Vec::with_capacity(req_rds);
                     let mut all_bdas_ok = root_guest_vas.len() >= req_rds;
                     if all_bdas_ok {
                         for &va in root_guest_vas.iter().take(req_rds) {
-                            if let Some(bda) = st.backend.translate_gpu_address(va as usize, 16) {
+                            if let Some(bda) = translate_bda_or_import(st, va as usize, 16) {
                                 bdas.push(bda);
                             } else {
                                 all_bdas_ok = false;
@@ -2097,6 +2565,7 @@ mod imp {
                         }
                     }
                     if !all_bdas_ok {
+                        st.skip_disp_bda.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
                     st.vk_dispatches_ready.fetch_add(1, Ordering::Relaxed);
@@ -2146,28 +2615,34 @@ mod imp {
                                 c.depth_format,
                                 c.vertex_binding_slots.clone(),
                                 c.root_desc_count,
+                                c.has_root_uav,
                             )
                         })
                     });
-                    let Some((pso, color_fmts, depth_fmt, vb_slots, req_rds)) = cached else {
+                    let Some((pso, color_fmts, depth_fmt, vb_slots, req_rds, has_root_uav)) = cached else {
+                        st.skip_draw_pso.fetch_add(1, Ordering::Relaxed);
                         continue;
                     };
                     // Validate attachment count + formats match the compiled dynamic-rendering PSO.
-                    if d.targets.len() != color_fmts.len() {
+                    // In D3D12, extra trailing OM render targets or an unused bound DSV when the PSO
+                    // has `DSVFormat == UNKNOWN` are legal; bind only the attachments declared by the PSO.
+                    if d.targets.len() < color_fmts.len() {
+                        st.skip_draw_rt.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
                     let want_depth = depth_fmt != vk::Format::UNDEFINED;
-                    if (d.depth != 0) != want_depth {
+                    if want_depth && d.depth == 0 {
+                        st.skip_draw_rt.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
-                    let mut color_handles = Vec::with_capacity(d.targets.len());
+                    let mut color_handles = Vec::with_capacity(color_fmts.len());
                     let mut att_ok = true;
-                    for (i, &tid) in d.targets.iter().enumerate() {
+                    for (i, &tid) in d.targets.iter().take(color_fmts.len()).enumerate() {
                         if let Some(th) = materialize_texture(st, tid, true)
                             && th.can_rt
-                            && th.tex.format == color_fmts[i]
+                            && let Some(view) = th.view_for_format(color_fmts[i])
                         {
-                            color_handles.push((tid, th));
+                            color_handles.push((tid, th, view));
                         } else {
                             att_ok = false;
                             break;
@@ -2187,15 +2662,16 @@ mod imp {
                         None
                     };
                     if !att_ok || (color_handles.is_empty() && depth_handle.is_none()) {
+                        st.skip_draw_rt.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
 
-                    // Translate all required root BDAs.
+                    // Translate all required root BDAs (auto-importing committed host pages on demand).
                     let mut bdas = Vec::with_capacity(req_rds);
                     let mut bdas_ok = d.root_guest_vas.len() >= req_rds;
                     if bdas_ok {
                         for &va in d.root_guest_vas.iter().take(req_rds) {
-                            if let Some(bda) = st.backend.translate_gpu_address(va as usize, 16) {
+                            if let Some(bda) = translate_bda_or_import(st, va as usize, 16) {
                                 bdas.push(bda);
                             } else {
                                 bdas_ok = false;
@@ -2204,10 +2680,13 @@ mod imp {
                         }
                     }
                     if !bdas_ok {
+                        st.skip_draw_bda.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
-                    // In shadow mode, skip draws that carry root BDAs (could write guest RAM).
-                    if !allow_host_writes && req_rds > 0 {
+                    // While D3D12 co-executes on shared guest RAM, skip draws with root UAVs
+                    // (read-only root CBV/SRV draws targeting isolated Vulkan RTs are safe).
+                    if !allow_host_writes && has_root_uav {
+                        st.skip_draw_bda.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
 
@@ -2216,10 +2695,8 @@ mod imp {
                     let mut vb_ok = true;
                     for &slot in &vb_slots {
                         if let Some(&(_, va, sz)) = d.vertex_vas.iter().find(|&&(s, _, _)| s == slot)
-                            && let Some((buf, off)) = st
-                                .backend
-                                .host_memory
-                                .translate_buffer(va as usize, sz.max(16) as usize)
+                            && let Some((buf, off)) =
+                                translate_buffer_or_import(st, va as usize, sz.max(16) as usize)
                         {
                             bound_vbs.push((slot, buf, off));
                         } else {
@@ -2228,18 +2705,19 @@ mod imp {
                         }
                     }
                     if !vb_ok {
+                        st.skip_draw_vb.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
                     let bound_ib = match d.kind {
                         VkDrawKind::Indexed { .. } => {
                             let Some((va, sz, is_u32)) = d.index_va else {
+                                st.skip_draw_vb.fetch_add(1, Ordering::Relaxed);
                                 continue;
                             };
-                            let Some((buf, off)) = st
-                                .backend
-                                .host_memory
-                                .translate_buffer(va as usize, sz.max(4) as usize)
+                            let Some((buf, off)) =
+                                translate_buffer_or_import(st, va as usize, sz.max(4) as usize)
                             else {
+                                st.skip_draw_vb.fetch_add(1, Ordering::Relaxed);
                                 continue;
                             };
                             Some((
@@ -2261,7 +2739,7 @@ mod imp {
 
                     // Transition all color + depth attachments to optimal attachment layouts.
                     let (mut area_w, mut area_h) = (u32::MAX, u32::MAX);
-                    for &(tid, ref th) in &color_handles {
+                    for &(tid, ref th, _) in &color_handles {
                         transition_tex(
                             &mut rec,
                             layouts,
@@ -2295,7 +2773,7 @@ mod imp {
                     };
                     let color_atts: Vec<ColorAttachment> = color_handles
                         .iter()
-                        .map(|(_, th)| ColorAttachment::load(th.tex.view))
+                        .map(|(_, _, view)| ColorAttachment::load(*view))
                         .collect();
                     let depth_att = depth_handle
                         .as_ref()
@@ -2403,7 +2881,7 @@ mod imp {
                                 }
                             }
                         }
-                        if let Some(&(first_rt, _)) = color_handles.first() {
+                        if let Some(&(first_rt, _, _)) = color_handles.first() {
                             st.last_rendered_rt.store(first_rt, Ordering::Relaxed);
                         }
                     }
@@ -2699,6 +3177,14 @@ mod imp {
         let vk_disp_ready = st.vk_dispatches_ready.load(Ordering::Relaxed);
         let vk_disp_exec = st.vk_dispatches_exec.load(Ordering::Relaxed);
         let vk_presents = st.vk_presents_ok.load(Ordering::Relaxed);
+        let tex_uploads = st.tex_uploads_ok.load(Ordering::Relaxed);
+        let skip_draw_pso = st.skip_draw_pso.load(Ordering::Relaxed);
+        let skip_draw_rt = st.skip_draw_rt.load(Ordering::Relaxed);
+        let skip_draw_bda = st.skip_draw_bda.load(Ordering::Relaxed);
+        let skip_draw_vb = st.skip_draw_vb.load(Ordering::Relaxed);
+        let skip_disp_pso = st.skip_disp_pso.load(Ordering::Relaxed);
+        let skip_disp_bda = st.skip_disp_bda.load(Ordering::Relaxed);
+        let vram = st.backend.device.vram.stats();
         let hwnd_surface = st.hwnd_surface_ok.load(Ordering::Relaxed);
         let unique_samplers = st.sampler_cache.lock().map_or(0, |c| c.len());
         tracing::info!(
@@ -2722,6 +3208,10 @@ mod imp {
             tex_err,
             tex_live,
             tex_mb,
+            vram_blocks = vram.block_count,
+            vram_res_mb = vram.total_block_bytes >> 20,
+            vram_used_mb = vram.used_bytes >> 20,
+            tex_uploads,
             cbv_writes = cbv_ok,
             sampler_writes = samp_ok,
             unique_samplers,
@@ -2738,6 +3228,8 @@ mod imp {
             vk_disp_ready,
             vk_disp_exec,
             vk_presents,
+            skip_draw = %format!("pso={skip_draw_pso},rt={skip_draw_rt},bda={skip_draw_bda},vb={skip_draw_vb}"),
+            skip_disp = %format!("pso={skip_disp_pso},bda={skip_disp_bda}"),
             hwnd_surface,
             "[victory-vulkan] live telemetry"
         );
@@ -2827,6 +3319,17 @@ mod imp {
     ) {
     }
     pub(crate) fn on_texture_released(_res_id: usize) {}
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn on_texture_uploaded(
+        _res_id: usize,
+        _src_data: *const u8,
+        _offset: u64,
+        _width: u32,
+        _height: u32,
+        _row_pitch: u32,
+        _rows: u32,
+    ) {
+    }
     pub(crate) fn on_window_ready(_hwnd: *mut c_void, _width: u32, _height: u32) {}
     pub(crate) fn on_descriptor_view(_slot: u32, _view: &View) {}
     pub(crate) fn on_host_memory_placed(_start: u64, _len: u64) {}
@@ -2870,7 +3373,7 @@ pub(crate) use imp::{
     VkDrawKind, VkDrawRecord, init, is_active, is_native_vulkan, on_compute_pipeline,
     on_descriptor_view, on_frame_presented, on_graphics_pipeline, on_host_memory_freeing,
     on_host_memory_placed, on_list_reset, on_lists_submitted, on_mesh_pipeline,
-    on_shader_translated, on_texture_created, on_texture_released, on_window_ready,
-    present_native_frame, record_clear_color, record_clear_depth, record_copy_buffer,
-    record_copy_resource, record_dispatch, record_draw,
+    on_shader_translated, on_texture_created, on_texture_released, on_texture_uploaded,
+    on_window_ready, present_native_frame, record_clear_color, record_clear_depth,
+    record_copy_buffer, record_copy_resource, record_dispatch, record_draw,
 };
