@@ -7,8 +7,52 @@ use anyhow::{Context, Result, bail};
 use ash::vk;
 
 use crate::device::VulkanDevice;
+use crate::formats::is_depth_format;
 use crate::memory::HostImportRegion;
 use crate::sync::TimelineFence;
+
+/// Dimensionality / view layout of a `VulkanTexture`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextureKind {
+    Tex2D,
+    Tex2DArray,
+    Cube,
+    CubeArray,
+    Tex3D,
+}
+
+/// Full creation descriptor for 2D, 2D-Array, Cube, Cube-Array, 3D, and Depth/Stencil textures.
+#[derive(Debug, Clone, Copy)]
+pub struct TextureDesc {
+    pub kind: TextureKind,
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    pub mip_levels: u32,
+    pub array_layers: u32,
+    pub format: vk::Format,
+    pub usage: vk::ImageUsageFlags,
+    pub samples: vk::SampleCountFlags,
+    pub mutable_format: bool,
+}
+
+impl TextureDesc {
+    /// Convenience constructor for a standard 2D texture (1 mip, 1 layer, 1x MSAA).
+    pub fn tex_2d(width: u32, height: u32, format: vk::Format, usage: vk::ImageUsageFlags) -> Self {
+        Self {
+            kind: TextureKind::Tex2D,
+            width,
+            height,
+            depth: 1,
+            mip_levels: 1,
+            array_layers: 1,
+            format,
+            usage,
+            samples: vk::SampleCountFlags::TYPE_1,
+            mutable_format: false,
+        }
+    }
+}
 
 pub struct VulkanTexture {
     dev: Arc<VulkanDevice>,
@@ -16,33 +60,64 @@ pub struct VulkanTexture {
     pub memory: vk::DeviceMemory,
     pub view: vk::ImageView,
     pub format: vk::Format,
+    pub kind: TextureKind,
     pub width: u32,
     pub height: u32,
+    pub depth: u32,
+    pub mip_levels: u32,
+    pub array_layers: u32,
 }
 
 impl VulkanTexture {
-    /// Creates a 2D `DEVICE_LOCAL` VRAM texture suitable for sampling,
-    /// transfer src/dst, and `VK_KHR_dynamic_rendering` color attachments.
-    pub fn new_2d(
-        dev: Arc<VulkanDevice>,
-        width: u32,
-        height: u32,
-        format: vk::Format,
-        usage: vk::ImageUsageFlags,
-    ) -> Result<Self> {
+    /// Creates a `DEVICE_LOCAL` VRAM texture matching `desc` (2D, 2D-Array, Cube, Cube-Array,
+    /// 3D, or Depth/Stencil) together with a default full-range `VkImageView`.
+    pub fn new(dev: Arc<VulkanDevice>, desc: &TextureDesc) -> Result<Self> {
+        let image_type = match desc.kind {
+            TextureKind::Tex3D => vk::ImageType::TYPE_3D,
+            _ => vk::ImageType::TYPE_2D,
+        };
+        let view_type = match desc.kind {
+            TextureKind::Tex2D => vk::ImageViewType::TYPE_2D,
+            TextureKind::Tex2DArray => vk::ImageViewType::TYPE_2D_ARRAY,
+            TextureKind::Cube => vk::ImageViewType::CUBE,
+            TextureKind::CubeArray => vk::ImageViewType::CUBE_ARRAY,
+            TextureKind::Tex3D => vk::ImageViewType::TYPE_3D,
+        };
+        let mut flags = vk::ImageCreateFlags::empty();
+        if matches!(desc.kind, TextureKind::Cube | TextureKind::CubeArray) {
+            flags |= vk::ImageCreateFlags::CUBE_COMPATIBLE;
+        }
+        if desc.mutable_format {
+            flags |= vk::ImageCreateFlags::MUTABLE_FORMAT;
+        }
+
+        let mip_levels = desc.mip_levels.max(1);
+        let array_layers = match desc.kind {
+            TextureKind::Cube => desc.array_layers.max(6),
+            TextureKind::CubeArray => desc.array_layers.max(6),
+            TextureKind::Tex3D => 1,
+            _ => desc.array_layers.max(1),
+        };
+        let depth = if desc.kind == TextureKind::Tex3D {
+            desc.depth.max(1)
+        } else {
+            1
+        };
+
         let img_info = vk::ImageCreateInfo::default()
-            .image_type(vk::ImageType::TYPE_2D)
-            .format(format)
+            .flags(flags)
+            .image_type(image_type)
+            .format(desc.format)
             .extent(vk::Extent3D {
-                width,
-                height,
-                depth: 1,
+                width: desc.width.max(1),
+                height: desc.height.max(1),
+                depth,
             })
-            .mip_levels(1)
-            .array_layers(1)
-            .samples(vk::SampleCountFlags::TYPE_1)
+            .mip_levels(mip_levels)
+            .array_layers(array_layers)
+            .samples(desc.samples)
             .tiling(vk::ImageTiling::OPTIMAL)
-            .usage(usage)
+            .usage(desc.usage)
             .sharing_mode(vk::SharingMode::EXCLUSIVE)
             .initial_layout(vk::ImageLayout::UNDEFINED);
 
@@ -76,24 +151,21 @@ impl VulkanTexture {
             return Err(e).context("vkBindImageMemory failed");
         }
 
-        let aspect = if matches!(
-            format,
-            vk::Format::D32_SFLOAT | vk::Format::D16_UNORM | vk::Format::D24_UNORM_S8_UINT
-        ) {
+        let aspect = if is_depth_format(desc.format) {
             vk::ImageAspectFlags::DEPTH
         } else {
             vk::ImageAspectFlags::COLOR
         };
         let view_info = vk::ImageViewCreateInfo::default()
             .image(image)
-            .view_type(vk::ImageViewType::TYPE_2D)
-            .format(format)
+            .view_type(view_type)
+            .format(desc.format)
             .subresource_range(vk::ImageSubresourceRange {
                 aspect_mask: aspect,
                 base_mip_level: 0,
-                level_count: 1,
+                level_count: mip_levels,
                 base_array_layer: 0,
-                layer_count: 1,
+                layer_count: array_layers,
             });
         let view = match unsafe { dev.device.create_image_view(&view_info, None) } {
             Ok(v) => v,
@@ -111,10 +183,50 @@ impl VulkanTexture {
             image,
             memory,
             view,
-            format,
-            width,
-            height,
+            format: desc.format,
+            kind: desc.kind,
+            width: desc.width.max(1),
+            height: desc.height.max(1),
+            depth,
+            mip_levels,
+            array_layers,
         })
+    }
+
+    /// Creates a 2D `DEVICE_LOCAL` VRAM texture suitable for sampling,
+    /// transfer src/dst, and `VK_KHR_dynamic_rendering` color attachments.
+    pub fn new_2d(
+        dev: Arc<VulkanDevice>,
+        width: u32,
+        height: u32,
+        format: vk::Format,
+        usage: vk::ImageUsageFlags,
+    ) -> Result<Self> {
+        Self::new(dev, &TextureDesc::tex_2d(width, height, format, usage))
+    }
+
+    /// Creates an auxiliary `VkImageView` (e.g. single mip, slice, SRGB alias, or stencil-only view).
+    /// Caller owns the returned handle and must destroy it via `dev.device.destroy_image_view`.
+    pub fn create_subresource_view(
+        &self,
+        view_type: vk::ImageViewType,
+        format: vk::Format,
+        aspect: vk::ImageAspectFlags,
+        subresource: vk::ImageSubresourceRange,
+    ) -> Result<vk::ImageView> {
+        let mut range = subresource;
+        range.aspect_mask = aspect;
+        let info = vk::ImageViewCreateInfo::default()
+            .image(self.image)
+            .view_type(view_type)
+            .format(format)
+            .subresource_range(range);
+        unsafe {
+            self.dev
+                .device
+                .create_image_view(&info, None)
+                .context("vkCreateImageView(subresource) failed")
+        }
     }
 
     /// Uploads texels directly from a `VK_EXT_external_memory_host`-imported

@@ -60,6 +60,8 @@ impl DescriptorBufferHeap {
             vk::DescriptorType::UNIFORM_BUFFER,
             vk::DescriptorType::SAMPLED_IMAGE,
             vk::DescriptorType::STORAGE_IMAGE,
+            vk::DescriptorType::UNIFORM_TEXEL_BUFFER,
+            vk::DescriptorType::STORAGE_TEXEL_BUFFER,
         ];
         let mutable_lists = [vk::MutableDescriptorTypeListEXT::default()
             .descriptor_types(&mutable_types)];
@@ -190,7 +192,13 @@ impl DescriptorBufferHeap {
         address: vk::DeviceAddress,
         range: u64,
     ) -> Result<()> {
-        self.write_buffer_desc(slot, vk::DescriptorType::STORAGE_BUFFER, address, range)
+        self.write_buffer_desc(
+            slot,
+            vk::DescriptorType::STORAGE_BUFFER,
+            address,
+            range,
+            vk::Format::UNDEFINED,
+        )
     }
 
     /// Writes a `UNIFORM_BUFFER` (CBV) descriptor directly into `slot`.
@@ -200,7 +208,121 @@ impl DescriptorBufferHeap {
         address: vk::DeviceAddress,
         range: u64,
     ) -> Result<()> {
-        self.write_buffer_desc(slot, vk::DescriptorType::UNIFORM_BUFFER, address, range)
+        self.write_buffer_desc(slot, vk::DescriptorType::UNIFORM_BUFFER, address, range, vk::Format::UNDEFINED)
+    }
+
+    /// Writes a `UNIFORM_TEXEL_BUFFER` (typed buffer SRV) descriptor directly into `slot`.
+    pub fn write_uniform_texel_buffer(
+        &self,
+        slot: u32,
+        address: vk::DeviceAddress,
+        range: u64,
+        format: vk::Format,
+    ) -> Result<()> {
+        self.write_buffer_desc(slot, vk::DescriptorType::UNIFORM_TEXEL_BUFFER, address, range, format)
+    }
+
+    /// Writes a `STORAGE_TEXEL_BUFFER` (typed buffer UAV) descriptor directly into `slot`.
+    pub fn write_storage_texel_buffer(
+        &self,
+        slot: u32,
+        address: vk::DeviceAddress,
+        range: u64,
+        format: vk::Format,
+    ) -> Result<()> {
+        self.write_buffer_desc(slot, vk::DescriptorType::STORAGE_TEXEL_BUFFER, address, range, format)
+    }
+
+    /// Writes a `SAMPLED_IMAGE` (texture SRV) descriptor directly into `slot`.
+    pub fn write_sampled_image(
+        &self,
+        slot: u32,
+        image_view: vk::ImageView,
+        image_layout: vk::ImageLayout,
+    ) -> Result<()> {
+        self.write_image_desc(slot, vk::DescriptorType::SAMPLED_IMAGE, image_view, image_layout)
+    }
+
+    /// Writes a `STORAGE_IMAGE` (texture UAV) descriptor directly into `slot`.
+    pub fn write_storage_image(
+        &self,
+        slot: u32,
+        image_view: vk::ImageView,
+        image_layout: vk::ImageLayout,
+    ) -> Result<()> {
+        self.write_image_desc(slot, vk::DescriptorType::STORAGE_IMAGE, image_view, image_layout)
+    }
+
+    /// Writes a `SAMPLER` descriptor directly into `slot` (for a Set 1 sampler heap).
+    pub fn write_sampler(&self, slot: u32, sampler: vk::Sampler) -> Result<()> {
+        if slot >= self.slot_count {
+            bail!("Descriptor slot {slot} out of bounds (max {})", self.slot_count);
+        }
+        let ext_db = self
+            .dev
+            .ext_descriptor_buffer
+            .as_ref()
+            .context("VK_EXT_descriptor_buffer unavailable")?;
+        let get_info = vk::DescriptorGetInfoEXT::default()
+            .ty(vk::DescriptorType::SAMPLER)
+            .data(vk::DescriptorDataEXT {
+                p_sampler: &sampler,
+            });
+        let desc_len = self.dev.caps.sampler_descriptor_size;
+        self.write_raw_descriptor(ext_db, slot, desc_len, &get_info)
+    }
+
+    /// Zeroes out `slot` in mapped GPU memory (null/cleared descriptor).
+    pub fn write_null(&self, slot: u32) -> Result<()> {
+        if slot >= self.slot_count {
+            bail!("Descriptor slot {slot} out of bounds (max {})", self.slot_count);
+        }
+        let byte_off = self.binding_offset as usize + (slot as usize) * self.stride;
+        if byte_off + self.stride > self.total_bytes as usize {
+            bail!(
+                "Descriptor null write overflows buffer ({byte_off}+{} > {})",
+                self.stride,
+                self.total_bytes
+            );
+        }
+        unsafe { std::ptr::write_bytes(self.mapped.add(byte_off), 0, self.stride) };
+        Ok(())
+    }
+
+    fn write_image_desc(
+        &self,
+        slot: u32,
+        ty: vk::DescriptorType,
+        image_view: vk::ImageView,
+        image_layout: vk::ImageLayout,
+    ) -> Result<()> {
+        if slot >= self.slot_count {
+            bail!("Descriptor slot {slot} out of bounds (max {})", self.slot_count);
+        }
+        let ext_db = self
+            .dev
+            .ext_descriptor_buffer
+            .as_ref()
+            .context("VK_EXT_descriptor_buffer unavailable")?;
+        let img_info = vk::DescriptorImageInfo::default()
+            .image_view(image_view)
+            .image_layout(image_layout);
+        let data = match ty {
+            vk::DescriptorType::SAMPLED_IMAGE => vk::DescriptorDataEXT {
+                p_sampled_image: &img_info,
+            },
+            vk::DescriptorType::STORAGE_IMAGE => vk::DescriptorDataEXT {
+                p_storage_image: &img_info,
+            },
+            _ => bail!("Unsupported image descriptor type {ty:?}"),
+        };
+        let get_info = vk::DescriptorGetInfoEXT::default().ty(ty).data(data);
+        let desc_len = match ty {
+            vk::DescriptorType::SAMPLED_IMAGE => self.dev.caps.sampled_image_descriptor_size,
+            vk::DescriptorType::STORAGE_IMAGE => self.dev.caps.storage_image_descriptor_size,
+            _ => self.stride,
+        };
+        self.write_raw_descriptor(ext_db, slot, desc_len, &get_info)
     }
 
     fn write_buffer_desc(
@@ -209,6 +331,7 @@ impl DescriptorBufferHeap {
         ty: vk::DescriptorType,
         address: vk::DeviceAddress,
         range: u64,
+        format: vk::Format,
     ) -> Result<()> {
         if slot >= self.slot_count {
             bail!("Descriptor slot {slot} out of bounds (max {})", self.slot_count);
@@ -222,7 +345,7 @@ impl DescriptorBufferHeap {
         let addr_info = vk::DescriptorAddressInfoEXT::default()
             .address(address)
             .range(range)
-            .format(vk::Format::UNDEFINED);
+            .format(format);
         let data = match ty {
             vk::DescriptorType::STORAGE_BUFFER => vk::DescriptorDataEXT {
                 p_storage_buffer: &addr_info,
@@ -230,20 +353,87 @@ impl DescriptorBufferHeap {
             vk::DescriptorType::UNIFORM_BUFFER => vk::DescriptorDataEXT {
                 p_uniform_buffer: &addr_info,
             },
+            vk::DescriptorType::UNIFORM_TEXEL_BUFFER => vk::DescriptorDataEXT {
+                p_uniform_texel_buffer: &addr_info,
+            },
+            vk::DescriptorType::STORAGE_TEXEL_BUFFER => vk::DescriptorDataEXT {
+                p_storage_texel_buffer: &addr_info,
+            },
             _ => bail!("Unsupported buffer descriptor type {ty:?}"),
         };
         let get_info = vk::DescriptorGetInfoEXT::default().ty(ty).data(data);
-        let byte_off = self.binding_offset as usize + (slot as usize) * self.stride;
         let desc_len = match ty {
             vk::DescriptorType::STORAGE_BUFFER => self.dev.caps.storage_buffer_descriptor_size,
             vk::DescriptorType::UNIFORM_BUFFER => self.dev.caps.uniform_buffer_descriptor_size,
+            vk::DescriptorType::UNIFORM_TEXEL_BUFFER => {
+                self.dev.caps.uniform_texel_buffer_descriptor_size
+            }
+            vk::DescriptorType::STORAGE_TEXEL_BUFFER => {
+                self.dev.caps.storage_texel_buffer_descriptor_size
+            }
             _ => self.stride,
         };
+        self.write_raw_descriptor(ext_db, slot, desc_len, &get_info)
+    }
+
+    fn write_raw_descriptor(
+        &self,
+        ext_db: &ash::ext::descriptor_buffer::Device,
+        slot: u32,
+        desc_len: usize,
+        get_info: &vk::DescriptorGetInfoEXT<'_>,
+    ) -> Result<()> {
+        let byte_off = self.binding_offset as usize + (slot as usize) * self.stride;
         if byte_off + desc_len > self.total_bytes as usize {
-            bail!("Descriptor write overflows buffer ({byte_off}+{desc_len} > {})", self.total_bytes);
+            bail!(
+                "Descriptor write overflows buffer ({byte_off}+{desc_len} > {})",
+                self.total_bytes
+            );
         }
         let dst = unsafe { std::slice::from_raw_parts_mut(self.mapped.add(byte_off), desc_len) };
-        unsafe { ext_db.get_descriptor(&get_info, dst) };
+        unsafe { ext_db.get_descriptor(get_info, dst) };
+        Ok(())
+    }
+
+    /// Binds BOTH a Set 0 resource descriptor buffer and a Set 1 sampler descriptor buffer
+    /// in a single `vkCmdBindDescriptorBuffersEXT` + `vkCmdSetDescriptorBufferOffsetsEXT` pair.
+    ///
+    /// # Safety
+    /// `cmd` must be a recording command buffer from the same Vulkan device, and
+    /// `pipeline_layout` must match `res_heap.set_layout` at set 0 and `samp_heap.set_layout` at set 1.
+    pub unsafe fn bind_resource_and_sampler(
+        cmd: vk::CommandBuffer,
+        bind_point: vk::PipelineBindPoint,
+        pipeline_layout: vk::PipelineLayout,
+        res_heap: &Self,
+        samp_heap: &Self,
+    ) -> Result<()> {
+        let ext_db = res_heap
+            .dev
+            .ext_descriptor_buffer
+            .as_ref()
+            .context("VK_EXT_descriptor_buffer unavailable")?;
+        let bindings = [
+            vk::DescriptorBufferBindingInfoEXT::default()
+                .address(res_heap.device_address)
+                .usage(vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT),
+            vk::DescriptorBufferBindingInfoEXT::default()
+                .address(samp_heap.device_address)
+                .usage(vk::BufferUsageFlags::SAMPLER_DESCRIPTOR_BUFFER_EXT),
+        ];
+        let indices = [0u32, 1u32];
+        let offsets = [0u64, 0u64];
+        unsafe {
+            ext_db.cmd_bind_descriptor_buffers(cmd, &bindings);
+            ext_db.cmd_set_descriptor_buffer_offsets(
+                cmd,
+                bind_point,
+                pipeline_layout,
+                0,
+                &indices,
+                &offsets,
+            );
+        }
         Ok(())
     }
 

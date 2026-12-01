@@ -19,6 +19,8 @@ pub struct DeviceCapabilities {
     pub uniform_buffer_descriptor_size: usize,
     pub sampled_image_descriptor_size: usize,
     pub storage_image_descriptor_size: usize,
+    pub uniform_texel_buffer_descriptor_size: usize,
+    pub storage_texel_buffer_descriptor_size: usize,
     pub sampler_descriptor_size: usize,
     pub has_external_memory_host: bool,
     pub has_buffer_device_address: bool,
@@ -361,6 +363,10 @@ impl VulkanDevice {
             uniform_buffer_descriptor_size: desc_buf_props.uniform_buffer_descriptor_size,
             sampled_image_descriptor_size: desc_buf_props.sampled_image_descriptor_size,
             storage_image_descriptor_size: desc_buf_props.storage_image_descriptor_size,
+            uniform_texel_buffer_descriptor_size: desc_buf_props
+                .uniform_texel_buffer_descriptor_size,
+            storage_texel_buffer_descriptor_size: desc_buf_props
+                .storage_texel_buffer_descriptor_size,
             sampler_descriptor_size: desc_buf_props.sampler_descriptor_size,
             has_external_memory_host,
             has_buffer_device_address: true,

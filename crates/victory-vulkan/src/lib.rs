@@ -33,4 +33,4 @@ pub use shader::{
 };
 pub use swapchain::VulkanSwapchain;
 pub use sync::TimelineFence;
-pub use texture::VulkanTexture;
+pub use texture::{TextureDesc, TextureKind, VulkanTexture};

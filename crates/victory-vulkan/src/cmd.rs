@@ -163,6 +163,67 @@ impl CommandRing {
         Ok(signal_val)
     }
 
+    /// Dispatches a compute shader bound to BOTH Set 0 (`res_heap`) and Set 1 (`samp_heap`)
+    /// `VK_EXT_descriptor_buffer` heaps, then waits on the timeline semaphore.
+    pub fn dispatch_dual_heap_compute_sync(
+        &mut self,
+        pipeline: vk::Pipeline,
+        layout: vk::PipelineLayout,
+        res_heap: &DescriptorBufferHeap,
+        samp_heap: &DescriptorBufferHeap,
+        push_constants: &[u8],
+        groups: [u32; 3],
+    ) -> Result<u64> {
+        let d = &self.dev.device;
+        let signal_val = self.fence.reserve_signal();
+        unsafe {
+            d.reset_command_buffer(self.cmd, vk::CommandBufferResetFlags::empty())?;
+            let begin = vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            d.begin_command_buffer(self.cmd, &begin)?;
+            d.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
+            DescriptorBufferHeap::bind_resource_and_sampler(
+                self.cmd,
+                vk::PipelineBindPoint::COMPUTE,
+                layout,
+                res_heap,
+                samp_heap,
+            )?;
+            if !push_constants.is_empty() {
+                d.cmd_push_constants(
+                    self.cmd,
+                    layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    push_constants,
+                );
+            }
+            d.cmd_dispatch(self.cmd, groups[0], groups[1], groups[2]);
+
+            let barrier = vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+                .dst_access_mask(vk::AccessFlags2::HOST_READ);
+            let dep = vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&barrier));
+            d.cmd_pipeline_barrier2(self.cmd, &dep);
+            d.end_command_buffer(self.cmd)?;
+
+            let cmd_info = vk::CommandBufferSubmitInfo::default().command_buffer(self.cmd);
+            let sig_info = vk::SemaphoreSubmitInfo::default()
+                .semaphore(self.fence.semaphore)
+                .value(signal_val)
+                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS);
+            let submit = vk::SubmitInfo2::default()
+                .command_buffer_infos(std::slice::from_ref(&cmd_info))
+                .signal_semaphore_infos(std::slice::from_ref(&sig_info));
+            d.queue_submit2(self.dev.compute_queue, &[submit], vk::Fence::null())
+                .context("vkQueueSubmit2(dual_heap_compute) failed")?;
+        }
+        self.fence.wait_host(signal_val, u64::MAX)?;
+        Ok(signal_val)
+    }
+
     /// Renders a `VK_EXT_mesh_shader` pass into `target` using `VK_KHR_dynamic_rendering`
     /// (zero `VkRenderPass`), then copies the result directly into zero-copy `readback_dst`
     /// host RAM and waits on the timeline semaphore.
