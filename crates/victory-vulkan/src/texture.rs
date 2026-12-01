@@ -10,6 +10,7 @@ use crate::device::VulkanDevice;
 use crate::formats::is_depth_format;
 use crate::memory::HostImportRegion;
 use crate::sync::TimelineFence;
+use crate::vram::VramAllocation;
 
 /// Dimensionality / view layout of a `VulkanTexture`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +59,8 @@ pub struct VulkanTexture {
     dev: Arc<VulkanDevice>,
     pub image: vk::Image,
     pub memory: vk::DeviceMemory,
+    pub memory_offset: u64,
+    alloc: VramAllocation,
     pub view: vk::ImageView,
     pub format: vk::Format,
     pub kind: TextureKind,
@@ -132,22 +135,20 @@ impl VulkanTexture {
             bail!("No DEVICE_LOCAL memory type for VkImage");
         };
 
-        let alloc_info = vk::MemoryAllocateInfo::default()
-            .allocation_size(req.size)
-            .memory_type_index(mem_type);
-        let memory = match unsafe { dev.device.allocate_memory(&alloc_info, None) } {
-            Ok(m) => m,
+        let alloc = match dev
+            .vram
+            .allocate(&dev.device, mem_type, req.size, req.alignment)
+        {
+            Ok(a) => a,
             Err(e) => {
                 unsafe { dev.device.destroy_image(image, None) };
-                return Err(e).context("vkAllocateMemory for VkImage failed");
+                return Err(e);
             }
         };
 
-        if let Err(e) = unsafe { dev.device.bind_image_memory(image, memory, 0) } {
-            unsafe {
-                dev.device.destroy_image(image, None);
-                dev.device.free_memory(memory, None);
-            }
+        if let Err(e) = unsafe { dev.device.bind_image_memory(image, alloc.memory, alloc.offset) } {
+            unsafe { dev.device.destroy_image(image, None) };
+            dev.vram.free(&dev.device, alloc);
             return Err(e).context("vkBindImageMemory failed");
         }
 
@@ -170,10 +171,8 @@ impl VulkanTexture {
         let view = match unsafe { dev.device.create_image_view(&view_info, None) } {
             Ok(v) => v,
             Err(e) => {
-                unsafe {
-                    dev.device.destroy_image(image, None);
-                    dev.device.free_memory(memory, None);
-                }
+                unsafe { dev.device.destroy_image(image, None) };
+                dev.vram.free(&dev.device, alloc);
                 return Err(e).context("vkCreateImageView failed");
             }
         };
@@ -181,7 +180,9 @@ impl VulkanTexture {
         Ok(Self {
             dev,
             image,
-            memory,
+            memory: alloc.memory,
+            memory_offset: alloc.offset,
+            alloc,
             view,
             format: desc.format,
             kind: desc.kind,
@@ -448,7 +449,7 @@ impl Drop for VulkanTexture {
         unsafe {
             self.dev.device.destroy_image_view(self.view, None);
             self.dev.device.destroy_image(self.image, None);
-            self.dev.device.free_memory(self.memory, None);
         }
+        self.dev.vram.free(&self.dev.device, self.alloc);
     }
 }

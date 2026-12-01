@@ -6,6 +6,8 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use ash::vk;
 
+use crate::vram::{DEFAULT_BLOCK_SIZE, VramAllocator};
+
 /// Verified hardware capabilities exposed by the selected Vulkan GPU.
 #[derive(Debug, Clone)]
 pub struct DeviceCapabilities {
@@ -53,6 +55,7 @@ pub struct VulkanDevice {
     pub graphics_queue_family: u32,
     pub graphics_queue: vk::Queue,
     pub memory_properties: vk::PhysicalDeviceMemoryProperties,
+    pub vram: VramAllocator,
     pub caps: DeviceCapabilities,
 }
 
@@ -402,6 +405,8 @@ impl VulkanDevice {
             has_win32_surface,
         };
 
+        let vram = VramAllocator::new(DEFAULT_BLOCK_SIZE, props.limits.buffer_image_granularity);
+
         Ok(Arc::new(Self {
             entry,
             instance,
@@ -415,6 +420,7 @@ impl VulkanDevice {
             graphics_queue_family,
             graphics_queue,
             memory_properties,
+            vram,
             caps,
         }))
     }
@@ -470,6 +476,7 @@ impl Drop for VulkanDevice {
     fn drop(&mut self) {
         unsafe {
             let _ = self.device.device_wait_idle();
+            self.vram.destroy_all(&self.device);
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);
         }

@@ -53,6 +53,9 @@ Experimental pure-Rust native Linux Vulkan 1.3/1.4 backend for VIctory — zero 
 - **Multi-Pass Async `CommandRing` (`3` slots, `TimelineFence`)**: Recorded **6 back-to-back async frames** combining Compute (`VK_EXT_descriptor_buffer`), depth-tested indexed Vertex+Pixel (`D32_SFLOAT`, verifying near-quad occlusion of far-quad), `LOAD_OP::LOAD` + `VK_EXT_mesh_shader` overlay, and zero-copy host RAM readback in **0.52 ms total** (`100%` exact compute and pixel verification).
 - **Live X11 `VulkanSwapchain` Acquire/Blit/Present/Recreate**: Executed `acquire_next` → `CommandRecorder::blit_image` → `submit_with_semaphores` → `present` across 4 frames including live `recreate(320, 240)`.
 
+### Milestone M7 — `VramAllocator` 64 MiB Block Sub-Allocator (`tests/hardware_m7.rs`)
+- **Bypassed GPU `maxMemoryAllocationCount` (4,096)**: Allocated **5,000 simultaneous live `VulkanTexture`s** in **21.38 ms** (`4.3 µs/texture`) backed by only **2 `64 MiB` `VkDeviceMemory` blocks** (`128 MiB` reserved, `78 MiB` used), verified zero-copy upload + dynamic-rendering clear/readback at non-zero block offsets, and confirmed **2,500 interleaved frees + re-allocations** reused **0 extra blocks** in **10.76 ms**.
+
 ## Build & Run Hardware Tests
 
 ```bash
@@ -62,7 +65,7 @@ git clone --depth=1 --recurse-submodules --shallow-submodules \
 cmake -S third_party/dxil-spirv -B third_party/dxil-spirv/build -G Ninja -DCMAKE_BUILD_TYPE=Release
 ninja -C third_party/dxil-spirv/build -j"$(nproc)"
 
-# 2. Run all 17 native Linux Vulkan hardware tests (M1 + M2 + M3 + M4 + M5a + M5b)
+# 2. Run all 18 native Linux Vulkan hardware tests (M1 + M2 + M3 + M4 + M5a + M5b + M7)
 cargo test --release -- --nocapture --test-threads=1
 
 # 3. Optional: run the 100-shader DXIL -> SPIR-V -> VkShaderModule audit against a local cache

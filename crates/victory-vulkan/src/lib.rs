@@ -15,6 +15,7 @@ pub mod shader;
 pub mod swapchain;
 pub mod sync;
 pub mod texture;
+pub mod vram;
 
 pub use ash::vk;
 pub use backend::{BackendKind, GpuBackend, VulkanBackend};
@@ -34,3 +35,4 @@ pub use shader::{
 pub use swapchain::{AcquiredImage, SurfaceProbe, VulkanSwapchain};
 pub use sync::TimelineFence;
 pub use texture::{TextureDesc, TextureKind, VulkanTexture};
+pub use vram::{DEFAULT_BLOCK_SIZE, VramAllocation, VramAllocator, VramStats};
