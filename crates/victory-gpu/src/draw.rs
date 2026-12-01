@@ -188,6 +188,11 @@ thread_local! {
     /// While a stage's tables are walked (`State::tables`): whether that
     /// stage's shader can store to buffers (`Translated::stores`).
     static STORES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// While `State::bind` walks descriptor tables for `victory-vulkan`:
+    /// texture UAV resource IDs bound (needing `GENERAL` layout) and whether
+    /// any buffer UAV was bound in tables.
+    static VK_BIND_UAV: std::cell::RefCell<(Vec<usize>, bool)> =
+        const { std::cell::RefCell::new((Vec::new(), false)) };
     /// While `State::early_textures` runs the texture pass: the
     /// milliseconds and the bytes that run may take, in place of the
     /// pass's own per frame.
@@ -691,6 +696,12 @@ pub(crate) struct State {
     user: Vec<u32>,
     /// Stage-concatenated root constants mirrored for `victory-vulkan` (`VictoryAbiSpec`).
     vk_user_data: Vec<u32>,
+    /// Texture UAV resource IDs bound by the last `bind()` (for `GENERAL` layout barriers).
+    vk_uav_textures: Vec<usize>,
+    /// Whether the last `bind()` referenced any buffer UAV in descriptor tables.
+    vk_has_buf_uav: bool,
+    /// Whether any stage of the last bound pipeline can store to buffer/global memory (`Translated::stores`).
+    vk_shader_stores: bool,
     /// The tables the last bind made afresh for a program the stand-in for
     /// the indirect light follows (`crate::ambient`): root parameter, bytes
     /// into the view heap.
@@ -2868,6 +2879,13 @@ impl State {
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         if crate::vulkan_bridge::is_active() {
             self.vk_user_data.clear();
+            self.vk_uav_textures.clear();
+            self.vk_has_buf_uav = false;
+            self.vk_shader_stores = false;
+            VK_BIND_UAV.with_borrow_mut(|(texs, has_buf)| {
+                texs.clear();
+                *has_buf = false;
+            });
         }
         #[cfg(feature = "diagnostics")]
         let _face = crate::facewatch::binding(p);
@@ -3001,6 +3019,9 @@ impl State {
         crate::copystat::stage("bind.heaps_root_pso", &mut mark);
         for stage in &p.stages {
             let t = stage.translated();
+            if crate::vulkan_bridge::is_active() {
+                self.vk_shader_stores |= t.stores;
+            }
             STORES.set(t.stores);
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);
@@ -3129,6 +3150,9 @@ impl State {
                         l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
                     }
                 }
+            } else if crate::vulkan_bridge::is_active() {
+                // Keep per-stage `user_data` aligned with `build_graphics_pso`'s `.max(1)` slot.
+                self.vk_user_data.push(0);
             }
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &RootViewBinding { slot, param, biased } in views {
@@ -3333,6 +3357,13 @@ impl State {
             }
             #[cfg(feature = "diagnostics")]
             crate::copystat::stage("bind.roots", &mut mark);
+        }
+        if crate::vulkan_bridge::is_active() {
+            VK_BIND_UAV.with_borrow_mut(|(texs, has_buf)| {
+                self.vk_uav_textures.extend(texs.drain(..));
+                self.vk_has_buf_uav = *has_buf;
+                *has_buf = false;
+            });
         }
         true
     }
@@ -5370,6 +5401,9 @@ impl State {
                     &p.name,
                     rds,
                     self.vk_user_data.clone(),
+                    self.vk_uav_textures.clone(),
+                    self.vk_has_buf_uav,
+                    self.vk_shader_stores,
                     [x, y, z],
                 );
             }
@@ -6820,6 +6854,12 @@ impl State {
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
                         constants = true;
+                        crate::vulkan_bridge::on_constant_view(
+                            index,
+                            host.raw_twin_slot(index),
+                            address,
+                            size,
+                        );
                         // One lookup of the copy for both switches (each
                         // lookup takes the copies' map locks, and this runs
                         // for every table constant buffer of every draw).
@@ -7605,12 +7645,12 @@ impl State {
             .scissors
             .first()
             .map(|r| [r.left, r.top, r.right, r.bottom]);
-        let vertex_vas: Vec<(u32, u64, u32)> = self
+        let vertex_vas: Vec<(u32, u64, u32, u32)> = self
             .vertex
             .iter()
             .enumerate()
             .filter(|(_, v)| v.address != 0 && v.size > 0)
-            .map(|(slot, v)| (slot as u32, v.address, v.size))
+            .map(|(slot, v)| (slot as u32, v.address, v.size, v.stride))
             .collect();
         let index_va = (self.index.address != 0 && self.index.size > 0)
             .then_some((self.index.address, self.index.size, self.index.format == 42));
@@ -7627,6 +7667,7 @@ impl State {
                 stencil: self.stencil,
                 root_sources,
                 user_data: self.vk_user_data.clone(),
+                uav_textures: self.vk_uav_textures.clone(),
                 vertex_vas,
                 index_va,
                 kind,
@@ -8195,6 +8236,9 @@ impl State {
                                 &p.name,
                                 rds,
                                 self.vk_user_data.clone(),
+                                self.vk_uav_textures.clone(),
+                                self.vk_has_buf_uav,
+                                self.vk_shader_stores,
                                 arguments,
                             );
                         }
@@ -8959,6 +9003,21 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
     const UNORDERED_ACCESS: u32 = 0x8;
     let placed = crate::descriptor::host::placed_texture(view);
     let view = placed.as_ref().unwrap_or(view);
+    if kind == ResourceType::Uav && crate::vulkan_bridge::is_active() {
+        let is_buf = crate::descriptor::host::buffer_range(view).is_some()
+            || matches!(view, View::Unordered(r, _, _) if crate::resource::buffer_bytes(*r as This).is_some())
+            || matches!(view, View::Placed(true, resource, _) if resource[0] == 1);
+        VK_BIND_UAV.with_borrow_mut(|(texs, has_buf)| {
+            if is_buf {
+                *has_buf = true;
+            } else if let View::Unordered(r, _, _) = view {
+                let id = *r;
+                if id != 0 && !texs.contains(&id) {
+                    texs.push(id);
+                }
+            }
+        });
+    }
     // Buffer views read title memory: their range is copied at submission;
     // what shaders write through unordered access goes back to it after.
     if let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(view) {

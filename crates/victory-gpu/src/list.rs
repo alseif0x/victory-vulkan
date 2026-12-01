@@ -2261,12 +2261,16 @@ fn clear_uav_on_host(
         };
         list.list.SetDescriptorHeaps(&[Some(v.shader.clone())]);
         match values {
-            ClearValues::Uint(values) => list
-                .list
-                .ClearUnorderedAccessViewUint(gpu, cpu, &texture, &values, rects),
-            ClearValues::Float(values) => list
-                .list
-                .ClearUnorderedAccessViewFloat(gpu, cpu, &texture, &values, rects),
+            ClearValues::Uint(values) => {
+                list.list
+                    .ClearUnorderedAccessViewUint(gpu, cpu, &texture, &values, rects);
+                crate::vulkan_bridge::record_clear_uav_uint(list.vk_id(), resource as usize, values);
+            }
+            ClearValues::Float(values) => {
+                list.list
+                    .ClearUnorderedAccessViewFloat(gpu, cpu, &texture, &values, rects);
+                crate::vulkan_bridge::record_clear_uav_float(list.vk_id(), resource as usize, values);
+            }
         }
     }
     crate::external::output_written(resource);

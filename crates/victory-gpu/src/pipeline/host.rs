@@ -1357,9 +1357,7 @@ impl HostPipeline {
             cull = g.rasterizer.CullMode.0,
             "host graphics state"
         );
-        if rect_gs.is_none()
-            && let Some(vs_t) = stages[0].0.translated()
-        {
+        if let Some(vs_t) = stages[0].0.translated() {
             let ps_info = stages
                 .get(1)
                 .and_then(|(s, _)| s.translated())
@@ -1368,6 +1366,7 @@ impl HostPipeline {
                 &format!("{shaders:?}"),
                 &vs_t.host,
                 &vs_t.host.dxil,
+                rect_gs.as_deref(),
                 ps_info,
                 g,
             );

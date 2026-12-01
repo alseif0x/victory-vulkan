@@ -19,14 +19,14 @@ mod imp {
     use std::sync::{Arc, Mutex, OnceLock, RwLock};
     use std::time::Instant;
 
-    use victory_shader::emit::{HostShader, StaticSampler};
+    use victory_shader::emit::{HostShader, RayTracing, StaticSampler};
     use victory_vulkan::{
         ColorAttachment, CommandRecorder, CommandRing, ComputePipelineCreate, DepthAttachment,
         DescriptorBufferHeap, DxilConverter, GeometryStage, GpuBackend, GraphicsPipelineCreate,
-        GraphicsPipelineState, HostImportRegion, PipelineCache, ResourceClass, StaticSamplerDesc,
-        TextureDesc, TextureKind, VictoryAbiSpec, VictoryRootDescriptor, VulkanBackend,
-        VulkanPipeline, VulkanSwapchain, VulkanTexture, dxgi_to_vk_format, has_stencil_aspect,
-        is_depth_format, shader::create_shader_module, vk,
+        GraphicsPipelineState, HostImportRegion, PipelineCache, PlaneCompositor, ResourceClass,
+        StaticSamplerDesc, TextureDesc, TextureKind, VictoryAbiSpec, VictoryRootDescriptor,
+        VulkanBackend, VulkanPipeline, VulkanSwapchain, VulkanTexture, dxgi_to_vk_format,
+        has_stencil_aspect, is_depth_format, shader::create_shader_module, vk,
     };
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -56,15 +56,18 @@ mod imp {
             dxil: Vec<u8>,
             spec: VictoryAbiSpec,
             samplers: Vec<StaticSamplerDesc>,
+            uses_rt: bool,
         },
         Graphics {
             key: String,
             is_mesh: bool,
             first_dxil: Vec<u8>,
             first_spec: VictoryAbiSpec,
+            gs_dxil: Option<Vec<u8>>,
             ps: Option<(Vec<u8>, VictoryAbiSpec)>,
             samplers: Vec<StaticSamplerDesc>,
             state: GraphicsPipelineState,
+            uses_rt: bool,
         },
     }
 
@@ -114,6 +117,8 @@ mod imp {
         vertex_binding_slots: Vec<u32>,
         root_desc_count: usize,
         has_root_uav: bool,
+        uses_raw_memory: bool,
+        uses_rt_table: bool,
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -174,7 +179,8 @@ mod imp {
         pub(crate) stencil: Option<u32>,
         pub(crate) root_sources: Vec<VkRootSource>,
         pub(crate) user_data: Vec<u32>,
-        pub(crate) vertex_vas: Vec<(u32, u64, u32)>,
+        pub(crate) uav_textures: Vec<usize>,
+        pub(crate) vertex_vas: Vec<(u32, u64, u32, u32)>,
         pub(crate) index_va: Option<(u64, u32, bool)>,
         pub(crate) kind: VkDrawKind,
     }
@@ -183,6 +189,14 @@ mod imp {
         ClearColor {
             res_id: usize,
             color: [f32; 4],
+        },
+        ClearUavUint {
+            res_id: usize,
+            values: [u32; 4],
+        },
+        ClearUavFloat {
+            res_id: usize,
+            values: [f32; 4],
         },
         ClearDepth {
             res_id: usize,
@@ -204,12 +218,18 @@ mod imp {
             pso_key: String,
             root_sources: Vec<VkRootSource>,
             user_data: Vec<u32>,
+            uav_textures: Vec<usize>,
+            has_buf_uav: bool,
+            shader_stores: bool,
             groups: [u32; 3],
         },
         DispatchIndirect {
             pso_key: String,
             root_sources: Vec<VkRootSource>,
             user_data: Vec<u32>,
+            uav_textures: Vec<usize>,
+            has_buf_uav: bool,
+            shader_stores: bool,
             args_va: u64,
         },
         Draw(VkDrawRecord),
@@ -242,6 +262,8 @@ mod imp {
         ring: CommandRing,
         tex_layouts: HashMap<usize, vk::ImageLayout>,
         staging: Option<StagingBuffer>,
+        vb_staging: Option<StagingBuffer>,
+        vb_cursor: usize,
     }
 
     struct BridgeState {
@@ -251,9 +273,12 @@ mod imp {
         pipeline_cache: Option<PipelineCache>,
         cmd_ring: Mutex<Option<RingState>>,
         swapchain: Mutex<Option<VulkanSwapchain>>,
+        compositor: Mutex<Option<PlaneCompositor>>,
         aux_strides: Option<MappedBdaBuffer>,
         aux_memory_dir: Option<MappedBdaBuffer>,
         aux_scratch: Option<MappedBdaBuffer>,
+        cbv_ring: Option<MappedBdaBuffer>,
+        cbv_cursor: AtomicU64,
         pso_fast_tx: Option<SyncSender<PsoJob>>,
         pso_gfx_tx: Option<SyncSender<PsoJob>>,
         pso_slow_tx: Option<SyncSender<PsoJob>>,
@@ -347,7 +372,7 @@ mod imp {
                                 vk::DescriptorType::STORAGE_BUFFER
                             };
                             let mut made = None;
-                            for slots in [1_048_576u32, 524_288, 262_144, 65_536] {
+                            for slots in [2_097_152u32, 1_048_576, 524_288, 262_144, 65_536] {
                                 match DescriptorBufferHeap::new(backend.device.clone(), ty, slots) {
                                     Ok(h) => {
                                         made = Some(h);
@@ -401,15 +426,28 @@ mod imp {
                         let exec_shadow_compute = std::env::var("VICTORY_VK_EXEC_COMPUTE")
                             .is_ok_and(|v| v == "1");
                         let staging = if m == Mode::Vulkan {
-                            create_staging_buffer(&backend.device, 16 << 20)
+                            create_staging_buffer(
+                                &backend.device,
+                                16 << 20,
+                                vk::BufferUsageFlags::TRANSFER_SRC,
+                            )
                         } else {
                             None
                         };
+                        let vb_staging = create_staging_buffer(
+                            &backend.device,
+                            8 << 20,
+                            vk::BufferUsageFlags::VERTEX_BUFFER
+                                | vk::BufferUsageFlags::INDEX_BUFFER
+                                | vk::BufferUsageFlags::INDIRECT_BUFFER,
+                        );
                         let cmd_ring = CommandRing::with_slots(backend.device.clone(), 3).ok().map(
                             |ring| RingState {
                                 ring,
                                 tex_layouts: HashMap::new(),
                                 staging,
+                                vb_staging,
+                                vb_cursor: 0,
                             },
                         );
                         // Synthetic victory-shader tables (zeroed HOST_VISIBLE | BDA):
@@ -422,6 +460,7 @@ mod imp {
                             (victory_shader::emit::MEMORY_PAGES as usize) * 8,
                         );
                         let aux_scratch = create_mapped_bda_buffer(&backend.device, 1 << 20);
+                        let cbv_ring = create_mapped_bda_buffer(&backend.device, 16 << 20);
                         tracing::info!(
                             mode = ?m,
                             gpu = %c.device_name,
@@ -488,9 +527,12 @@ mod imp {
                             pipeline_cache,
                             cmd_ring: Mutex::new(cmd_ring),
                             swapchain: Mutex::new(None),
+                            compositor: Mutex::new(None),
                             aux_strides,
                             aux_memory_dir,
                             aux_scratch,
+                            cbv_ring,
+                            cbv_cursor: AtomicU64::new(0),
                             pso_fast_tx: Some(pso_fast_tx),
                             pso_gfx_tx: Some(pso_gfx_tx),
                             pso_slow_tx: Some(pso_slow_tx),
@@ -569,10 +611,14 @@ mod imp {
             .as_ref()
     }
 
-    fn create_staging_buffer(dev: &victory_vulkan::VulkanDevice, capacity: usize) -> Option<StagingBuffer> {
+    fn create_staging_buffer(
+        dev: &victory_vulkan::VulkanDevice,
+        capacity: usize,
+        usage: vk::BufferUsageFlags,
+    ) -> Option<StagingBuffer> {
         let buf_info = vk::BufferCreateInfo::default()
             .size(capacity as u64)
-            .usage(vk::BufferUsageFlags::TRANSFER_SRC)
+            .usage(usage)
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         let buffer = unsafe { dev.device.create_buffer(&buf_info, None) }.ok()?;
         let req = unsafe { dev.device.get_buffer_memory_requirements(buffer) };
@@ -863,6 +909,89 @@ mod imp {
         st.backend.host_memory.translate_buffer(va, len)
     }
 
+    /// Safely stages a transient/MEM_MAPPED vertex or index buffer into our persistently
+    /// mapped `HOST_VISIBLE | HOST_COHERENT` ring buffer (zero `VK_EXT_external_memory_host`
+    /// unmap hazard even for short-lived `MEM_MAPPED` UI vertex ring buffers).
+    fn stage_transient_buffer(
+        vb_staging: Option<&StagingBuffer>,
+        vb_cursor: &mut usize,
+        va: usize,
+        len: usize,
+    ) -> Option<(vk::Buffer, u64)> {
+        let sb = vb_staging?;
+        if va < 0x10000 || len == 0 || len > sb.capacity / 2 {
+            return None;
+        }
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+            PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, VirtualQuery,
+        };
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let queried = unsafe {
+            VirtualQuery(
+                va as *const c_void,
+                &mut info,
+                std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        const READABLE: u32 =
+            PAGE_READONLY | PAGE_READWRITE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE;
+        if queried == 0
+            || info.State != MEM_COMMIT
+            || (info.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0
+            || (info.Protect & READABLE) == 0
+        {
+            return None;
+        }
+        let reg_end = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+        if va.saturating_add(len) > reg_end {
+            return None;
+        }
+        let aligned = (*vb_cursor).next_multiple_of(16);
+        let offset = if aligned.saturating_add(len) <= sb.capacity {
+            aligned
+        } else {
+            0
+        };
+        *vb_cursor = offset + len;
+        // SAFETY: `VirtualQuery` just confirmed `[va, va + len)` is committed readable memory;
+        // `sb.mapped + offset` is persistently mapped coherent memory with capacity >= offset + len.
+        unsafe {
+            std::ptr::copy_nonoverlapping(va as *const u8, sb.mapped.add(offset), len);
+        }
+        Some((sb.buffer, offset as u64))
+    }
+
+    fn vk_format_byte_size(fmt: vk::Format) -> u32 {
+        match fmt {
+            vk::Format::R8_UNORM | vk::Format::R8_SNORM | vk::Format::R8_UINT | vk::Format::R8_SINT => 1,
+            vk::Format::R8G8_UNORM
+            | vk::Format::R8G8_SNORM
+            | vk::Format::R8G8_UINT
+            | vk::Format::R8G8_SINT
+            | vk::Format::R16_UNORM
+            | vk::Format::R16_SNORM
+            | vk::Format::R16_UINT
+            | vk::Format::R16_SINT
+            | vk::Format::R16_SFLOAT => 2,
+            vk::Format::R16G16B16A16_UNORM
+            | vk::Format::R16G16B16A16_SNORM
+            | vk::Format::R16G16B16A16_UINT
+            | vk::Format::R16G16B16A16_SINT
+            | vk::Format::R16G16B16A16_SFLOAT
+            | vk::Format::R32G32_UINT
+            | vk::Format::R32G32_SINT
+            | vk::Format::R32G32_SFLOAT => 8,
+            vk::Format::R32G32B32_UINT
+            | vk::Format::R32G32B32_SINT
+            | vk::Format::R32G32B32_SFLOAT => 12,
+            vk::Format::R32G32B32A32_UINT
+            | vk::Format::R32G32B32A32_SINT
+            | vk::Format::R32G32B32A32_SFLOAT => 16,
+            _ => 4,
+        }
+    }
+
     fn row_texel_stride(fmt: vk::Format, row_pitch: u32) -> Option<u32> {
         let stride = match fmt {
             vk::Format::BC1_RGBA_UNORM_BLOCK
@@ -901,12 +1030,15 @@ mod imp {
         Some(stride)
     }
 
-    /// Copies already-detiled mip-0 linear texels into an active `VulkanTexture` in `Mode::Vulkan`.
+    /// Copies already-detiled linear texels for any mip/layer into a `VulkanTexture`
+    /// in `Mode::Vulkan` (materializing the texture eagerly if it has not been bound yet).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn on_texture_uploaded(
         res_id: usize,
         src_data: *const u8,
         offset: u64,
+        mip_level: u32,
+        array_layer: u32,
         width: u32,
         height: u32,
         row_pitch: u32,
@@ -918,21 +1050,27 @@ mod imp {
         if mode() != Mode::Vulkan || src_data.is_null() || width == 0 || height == 0 || rows == 0 {
             return;
         }
-        let Some(tex) = st
-            .textures
-            .read()
-            .ok()
-            .and_then(|t| t.get(&res_id).map(|m| m.tex.clone()))
-        else {
+        let Some(th) = materialize_texture(st, res_id, false) else {
             return;
         };
-        if is_depth_format(tex.format) || tex.width != width || tex.height != height {
+        let tex = th.tex;
+        if is_depth_format(tex.format)
+            || mip_level >= tex.mip_levels
+            || array_layer >= tex.array_layers
+        {
+            return;
+        }
+        let mip_w = (tex.width >> mip_level).max(1);
+        let mip_h = (tex.height >> mip_level).max(1);
+        let copy_w = width.min(mip_w);
+        let copy_h = height.min(mip_h);
+        if copy_w == 0 || copy_h == 0 {
             return;
         }
         let Some(row_texels) = row_texel_stride(tex.format, row_pitch) else {
             return;
         };
-        if row_texels < width {
+        if row_texels < copy_w {
             return;
         }
         let bytes = (row_pitch as usize).saturating_mul(rows as usize);
@@ -958,8 +1096,15 @@ mod imp {
         unsafe {
             std::ptr::copy_nonoverlapping(src_data.add(offset as usize), dst_ptr, bytes);
         }
-        let Ok(mut rec) = rs.ring.begin() else {
-            return;
+        let mut rec = match rs.ring.begin() {
+            Ok(r) => r,
+            Err(e) => {
+                static ERR: AtomicU64 = AtomicU64::new(0);
+                if ERR.fetch_add(1, Ordering::Relaxed) < 8 {
+                    tracing::warn!(error = %format!("{e:#}"), "[victory-vulkan] CommandRing::begin failed");
+                }
+                return;
+            }
         };
         transition_tex(
             &mut rec,
@@ -975,13 +1120,13 @@ mod imp {
             .image_subresource(
                 vk::ImageSubresourceLayers::default()
                     .aspect_mask(vk::ImageAspectFlags::COLOR)
-                    .mip_level(0)
-                    .base_array_layer(0)
+                    .mip_level(mip_level)
+                    .base_array_layer(array_layer)
                     .layer_count(1),
             )
             .image_extent(vk::Extent3D {
-                width,
-                height,
+                width: copy_w,
+                height: copy_h,
                 depth: 1,
             });
         rec.copy_buffer_to_image(
@@ -1246,21 +1391,21 @@ mod imp {
                 .enumerate()
                 .map(|(loc, e)| {
                     let slot = (e.InputSlot as usize).min(31);
+                    let fmt = dxgi_to_vk_format(e.Format.0 as u32)
+                        .unwrap_or(vk::Format::R32G32B32A32_SFLOAT);
+                    let elem_bytes = vk_format_byte_size(fmt);
                     let off = if e.AlignedByteOffset == D3D12_APPEND_ALIGNED_ELEMENT {
                         let o = running_off[slot];
-                        running_off[slot] = o.saturating_add(16);
+                        running_off[slot] = o.saturating_add(elem_bytes);
                         o
                     } else {
-                        running_off[slot] = e.AlignedByteOffset.saturating_add(16);
+                        running_off[slot] = e.AlignedByteOffset.saturating_add(elem_bytes);
                         e.AlignedByteOffset
                     };
                     vk::VertexInputAttributeDescription::default()
                         .location(loc as u32)
                         .binding(e.InputSlot)
-                        .format(
-                            dxgi_to_vk_format(e.Format.0 as u32)
-                                .unwrap_or(vk::Format::R32G32B32A32_SFLOAT),
-                        )
+                        .format(fmt)
                         .offset(off)
                 })
                 .collect();
@@ -1276,6 +1421,7 @@ mod imp {
             _ => vk::SampleCountFlags::TYPE_1,
         };
 
+        let dynamic_vertex_stride = !vertex_bindings.is_empty();
         GraphicsPipelineState {
             color_formats,
             depth_format: depth_vk,
@@ -1295,6 +1441,7 @@ mod imp {
             blend_attachments,
             vertex_bindings,
             vertex_attributes,
+            dynamic_vertex_stride,
             sample_count,
         }
     }
@@ -1408,6 +1555,7 @@ mod imp {
                 dxil,
                 spec,
                 samplers,
+                uses_rt,
             } => {
                 let compiled = match DxilConverter::compile_victory_shader(&dxil, &spec) {
                     Ok(c) => c,
@@ -1464,6 +1612,15 @@ mod imp {
                                         .root_descriptors
                                         .iter()
                                         .any(|rd| matches!(rd.class, ResourceClass::Uav) && rd.slot < 250),
+                                    uses_raw_memory: spec
+                                        .root_descriptors
+                                        .iter()
+                                        .any(|rd| rd.slot == u32::from(victory_shader::emit::SLOT_MEMORY)),
+                                    uses_rt_table: uses_rt
+                                        || spec
+                                            .root_descriptors
+                                            .iter()
+                                            .any(|rd| rd.slot == u32::from(victory_shader::emit::SLOT_RT_TABLE)),
                                 },
                             );
                         }
@@ -1481,9 +1638,11 @@ mod imp {
                 is_mesh,
                 first_dxil,
                 first_spec,
+                gs_dxil,
                 ps,
                 samplers,
                 state,
+                uses_rt,
             } => {
                 let prefix = if is_mesh { "ms" } else { "vs" };
                 let err_counter = if is_mesh {
@@ -1505,6 +1664,20 @@ mod imp {
                         }
                         return;
                     }
+                };
+                let gs_spv = if let Some(gs_bytes) = gs_dxil {
+                    match DxilConverter::compile_victory_shader(&gs_bytes, &VictoryAbiSpec::default()) {
+                        Ok(c) => Some(c),
+                        Err(e) => {
+                            let errs = err_counter.fetch_add(1, Ordering::Relaxed);
+                            if errs < 10 {
+                                tracing::warn!(prefix, key, error = %format!("{e:#}"), "[victory-vulkan] rect_gs dxil-spirv failed");
+                            }
+                            return;
+                        }
+                    }
+                } else {
+                    None
                 };
                 let ps_spv = if let Some((ps_dxil, ps_spec)) = ps {
                     match DxilConverter::compile_victory_shader(&ps_dxil, &ps_spec) {
@@ -1541,6 +1714,13 @@ mod imp {
                     GeometryStage::Mesh {
                         spirv: &first_spv.words,
                         entry_point: &first_spv.entry_point,
+                    }
+                } else if let Some(ref gs) = gs_spv {
+                    GeometryStage::VertexGeometry {
+                        vs_spirv: &first_spv.words,
+                        vs_entry: &first_spv.entry_point,
+                        gs_spirv: &gs.words,
+                        gs_entry: &gs.entry_point,
                     }
                 } else {
                     GeometryStage::Vertex {
@@ -1583,6 +1763,15 @@ mod imp {
                                         .root_descriptors
                                         .iter()
                                         .any(|rd| matches!(rd.class, ResourceClass::Uav) && rd.slot < 250),
+                                    uses_raw_memory: first_spec
+                                        .root_descriptors
+                                        .iter()
+                                        .any(|rd| rd.slot == u32::from(victory_shader::emit::SLOT_MEMORY)),
+                                    uses_rt_table: uses_rt
+                                        || first_spec
+                                            .root_descriptors
+                                            .iter()
+                                            .any(|rd| rd.slot == u32::from(victory_shader::emit::SLOT_RT_TABLE)),
                                 },
                             );
                         }
@@ -1635,6 +1824,7 @@ mod imp {
             dxil: cs.dxil.clone(),
             spec,
             samplers,
+            uses_rt: !matches!(cs.ray_tracing, RayTracing::NoWalks),
         });
     }
 
@@ -1647,19 +1837,20 @@ mod imp {
         ps: Option<(&HostShader, &[u8])>,
         g: &GraphicsState,
     ) {
-        build_graphics_pso(key, true, ms, ms_dxil, ps, g);
+        build_graphics_pso(key, true, ms, ms_dxil, None, ps, g);
     }
 
-    /// Compiles a real `victory-shader` Vertex + optional Pixel pipeline into a real
-    /// `VkGraphicsPipeline` (`VK_KHR_dynamic_rendering`).
+    /// Compiles a real `victory-shader` Vertex (+ optional Geometry + optional Pixel)
+    /// pipeline into a real `VkGraphicsPipeline` (`VK_KHR_dynamic_rendering`).
     pub(crate) fn on_graphics_pipeline(
         key: &str,
         vs: &HostShader,
         vs_dxil: &[u8],
+        gs_dxil: Option<&[u8]>,
         ps: Option<(&HostShader, &[u8])>,
         g: &GraphicsState,
     ) {
-        build_graphics_pso(key, false, vs, vs_dxil, ps, g);
+        build_graphics_pso(key, false, vs, vs_dxil, gs_dxil, ps, g);
     }
 
     fn build_graphics_pso(
@@ -1667,6 +1858,7 @@ mod imp {
         is_mesh: bool,
         first: &HostShader,
         first_dxil: &[u8],
+        gs_dxil: Option<&[u8]>,
         ps: Option<(&HostShader, &[u8])>,
         g: &GraphicsState,
     ) {
@@ -1723,15 +1915,19 @@ mod imp {
             None
         };
 
+        let uses_rt = !matches!(first.ray_tracing, RayTracing::NoWalks)
+            || ps.is_some_and(|(p, _)| !matches!(p.ray_tracing, RayTracing::NoWalks));
         let state = convert_graphics_state(g, !is_mesh);
         let _ = tx.try_send(PsoJob::Graphics {
             key: key.to_owned(),
             is_mesh,
             first_dxil: first_dxil.to_vec(),
             first_spec,
+            gs_dxil: gs_dxil.map(|b| b.to_vec()),
             ps: ps_job,
             samplers,
             state,
+            uses_rt,
         });
     }
 
@@ -2140,7 +2336,7 @@ mod imp {
             8 => vk::SampleCountFlags::TYPE_8,
             _ => vk::SampleCountFlags::TYPE_1,
         };
-        let mutable_format = can_rt && !is_depth_format(vk_fmt) && format_compat_class(vk_fmt) != 0;
+        let mutable_format = (can_rt || can_storage) && !is_depth_format(vk_fmt) && format_compat_class(vk_fmt) != 0;
         let desc = TextureDesc {
             kind,
             width: meta.width,
@@ -2291,25 +2487,103 @@ mod imp {
         }
     }
 
-    /// Mirrors live shader-visible descriptor writes (`View::Constant`, `View::Sampler`,
-    /// `View::ConsoleSampler`, `View::Shader`, `View::Unordered`) straight into
-    /// `DescriptorBufferHeap` Set 0 / Set 1 in O(1).
-    pub(crate) fn on_descriptor_view(slot: u32, view: &View) {
+    /// Copies a transient/per-draw constant buffer into `cbv_ring` (lock-free atomic cursor)
+    /// and returns its 64-bit GPU `VkDeviceAddress`.
+    fn stage_cbv_bda(st: &BridgeState, va: usize, len: usize) -> Option<vk::DeviceAddress> {
+        let ring = st.cbv_ring.as_ref()?;
+        let copy_len = len.clamp(16, 65_536);
+        let aligned = copy_len.next_multiple_of(256) as u64;
+        if va < 0x10000 || aligned as usize > ring.capacity / 2 {
+            return None;
+        }
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+            PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, VirtualQuery,
+        };
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let queried = unsafe {
+            VirtualQuery(
+                va as *const c_void,
+                &mut info,
+                std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        const READABLE: u32 =
+            PAGE_READONLY | PAGE_READWRITE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE;
+        if queried == 0
+            || info.State != MEM_COMMIT
+            || (info.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0
+            || (info.Protect & READABLE) == 0
+        {
+            return None;
+        }
+        let reg_end = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+        let avail = reg_end.saturating_sub(va).min(copy_len);
+        if avail == 0 {
+            return None;
+        }
+        let cap = ring.capacity as u64;
+        let raw_pos = st.cbv_cursor.fetch_add(aligned, Ordering::Relaxed);
+        let mut off = raw_pos % cap;
+        if off + aligned > cap {
+            off = 0;
+        }
+        // SAFETY: `VirtualQuery` confirmed `[va, va + avail)` is committed readable memory;
+        // `ring.mapped + off` has capacity >= `aligned`.
+        unsafe {
+            let dst = ring.mapped.add(off as usize);
+            std::ptr::copy_nonoverlapping(va as *const u8, dst, avail);
+            if avail < aligned as usize {
+                std::ptr::write_bytes(dst.add(avail), 0, aligned as usize - avail);
+            }
+        }
+        Some(ring.bda + off)
+    }
+
+    /// Mirrors a dynamic per-draw constant buffer (`View::Constant`) into BOTH `slot`
+    /// and its raw twin `raw_slot` as `STORAGE_BUFFER` descriptors (`dxil-spirv` compiles
+    /// all bindless `ResourceDescriptorHeap` CBVs with `BINDLESS_CBV_SSBO_EMULATION`).
+    pub(crate) fn on_constant_view(slot: u32, raw_slot: Option<u32>, address: u64, size: u32) {
         let Some(st) = get() else {
             return;
         };
+        let Some(heap) = &st.desc_heap else {
+            return;
+        };
+        let len = (size as usize).clamp(16, 65_536);
+        let bda = stage_cbv_bda(st, address as usize, len)
+            .or_else(|| translate_bda_or_import(st, address as usize, len));
+        let Some(bda) = bda else {
+            return;
+        };
+        let aligned_len = (len as u64).next_multiple_of(256);
+        let mut wrote = false;
+        if slot < heap.slot_count && heap.write_storage_buffer(slot, bda, aligned_len).is_ok() {
+            wrote = true;
+        }
+        if let Some(rs) = raw_slot
+            && rs < heap.slot_count
+            && heap.write_storage_buffer(rs, bda, aligned_len).is_ok()
+        {
+            wrote = true;
+        }
+        if wrote {
+            st.cbv_writes_ok.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Mirrors live shader-visible descriptor writes (`View::Constant`, `View::Sampler`,
+    /// `View::ConsoleSampler`, `View::Shader`, `View::Unordered`) straight into
+    /// `DescriptorBufferHeap` Set 0 / Set 1 (including raw twin slots for buffer/CBV views).
+    pub(crate) fn on_descriptor_view(slot: u32, raw_slot: Option<u32>, view: &View) {
+        let Some(st) = get() else {
+            return;
+        };
+        let placed = crate::descriptor::host::placed_texture(view);
+        let view = placed.as_ref().unwrap_or(view);
         match view {
             View::Constant(address, size) => {
-                let Some(heap) = &st.desc_heap else { return };
-                if slot >= heap.slot_count {
-                    return;
-                }
-                let len = (*size).max(16) as usize;
-                if let Some(bda) = translate_bda_or_import(st, *address as usize, len)
-                    && heap.write_uniform_buffer(slot, bda, len as u64).is_ok()
-                {
-                    st.cbv_writes_ok.fetch_add(1, Ordering::Relaxed);
-                }
+                on_constant_view(slot, raw_slot, *address, *size);
             }
             View::Sampler(words) => {
                 let Some(heap) = &st.samp_heap else { return };
@@ -2340,53 +2614,105 @@ mod imp {
                     st.sampler_writes_ok.fetch_add(1, Ordering::Relaxed);
                 }
             }
-            View::Shader(res_id, _) => {
+            View::Placed(is_uav, _, _) => {
                 let Some(heap) = &st.desc_heap else { return };
                 if slot >= heap.slot_count {
                     return;
                 }
-                if let Some((ptr, len)) = crate::resource::buffer_bytes(*res_id as _) {
+                if let Some((addr, len)) = crate::descriptor::host::buffer_range(view) {
                     let bytes = (len as usize).max(16);
-                    if let Some(bda) = translate_bda_or_import(st, ptr as usize, bytes)
-                        && heap.write_storage_buffer(slot, bda, bytes as u64).is_ok()
-                    {
-                        st.buf_srv_writes_ok.fetch_add(1, Ordering::Relaxed);
+                    if let Some(bda) = translate_bda_or_import(st, addr as usize, bytes) {
+                        if heap.write_storage_buffer(slot, bda, bytes as u64).is_ok() {
+                            if *is_uav {
+                                st.buf_uav_writes_ok.fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                st.buf_srv_writes_ok.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        if let Some(rs) = raw_slot
+                            && rs < heap.slot_count
+                        {
+                            let _ = heap.write_storage_buffer(rs, bda, bytes as u64);
+                        }
+                    }
+                }
+            }
+            View::Shader(res_id, desc) => {
+                let Some(heap) = &st.desc_heap else { return };
+                if slot >= heap.slot_count {
+                    return;
+                }
+                let buf_span = crate::descriptor::host::buffer_range(view).or_else(|| {
+                    crate::resource::buffer_bytes(*res_id as _).map(|(p, l)| (p as u64, l))
+                });
+                if let Some((addr, len)) = buf_span {
+                    let bytes = (len as usize).max(16);
+                    if let Some(bda) = translate_bda_or_import(st, addr as usize, bytes) {
+                        if heap.write_storage_buffer(slot, bda, bytes as u64).is_ok() {
+                            st.buf_srv_writes_ok.fetch_add(1, Ordering::Relaxed);
+                        }
+                        if let Some(rs) = raw_slot
+                            && rs < heap.slot_count
+                        {
+                            let _ = heap.write_storage_buffer(rs, bda, bytes as u64);
+                        }
                     }
                 } else if let Some(th) = materialize_texture(st, *res_id, false)
                     && th.can_sample
-                    && heap
+                {
+                    let img_view = desc
+                        .as_ref()
+                        .and_then(|d| (d[0] != 0).then(|| dxgi_to_vk_format(d[0])).flatten())
+                        .and_then(|fmt| th.view_for_format(fmt))
+                        .unwrap_or(th.tex.view);
+                    if heap
                         .write_sampled_image(
                             slot,
-                            th.tex.view,
+                            img_view,
                             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                         )
                         .is_ok()
-                {
-                    st.tex_srv_writes_ok.fetch_add(1, Ordering::Relaxed);
+                    {
+                        st.tex_srv_writes_ok.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             }
-            View::Unordered(res_id, _, _) => {
+            View::Unordered(res_id, _, desc) => {
                 let Some(heap) = &st.desc_heap else { return };
                 if slot >= heap.slot_count {
                     return;
                 }
-                if let Some((ptr, len)) = crate::resource::buffer_bytes(*res_id as _) {
+                let buf_span = crate::descriptor::host::buffer_range(view).or_else(|| {
+                    crate::resource::buffer_bytes(*res_id as _).map(|(p, l)| (p as u64, l))
+                });
+                if let Some((addr, len)) = buf_span {
                     let bytes = (len as usize).max(16);
-                    if let Some(bda) = translate_bda_or_import(st, ptr as usize, bytes)
-                        && heap.write_storage_buffer(slot, bda, bytes as u64).is_ok()
-                    {
-                        st.buf_uav_writes_ok.fetch_add(1, Ordering::Relaxed);
+                    if let Some(bda) = translate_bda_or_import(st, addr as usize, bytes) {
+                        if heap.write_storage_buffer(slot, bda, bytes as u64).is_ok() {
+                            st.buf_uav_writes_ok.fetch_add(1, Ordering::Relaxed);
+                        }
+                        if let Some(rs) = raw_slot
+                            && rs < heap.slot_count
+                        {
+                            let _ = heap.write_storage_buffer(rs, bda, bytes as u64);
+                        }
                     }
                 } else if let Some(th) = materialize_texture(st, *res_id, false)
                     && th.can_storage
-                    && heap
-                        .write_storage_image(slot, th.tex.view, vk::ImageLayout::GENERAL)
-                        .is_ok()
                 {
-                    st.tex_uav_writes_ok.fetch_add(1, Ordering::Relaxed);
+                    let img_view = desc
+                        .as_ref()
+                        .and_then(|d| (d[0] != 0).then(|| dxgi_to_vk_format(d[0])).flatten())
+                        .and_then(|fmt| th.view_for_format(fmt))
+                        .unwrap_or(th.tex.view);
+                    if heap
+                        .write_storage_image(slot, img_view, vk::ImageLayout::GENERAL)
+                        .is_ok()
+                    {
+                        st.tex_uav_writes_ok.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             }
-            _ => {}
         }
     }
 
@@ -2404,6 +2730,20 @@ mod imp {
             return;
         }
         push_cmd(list_id, VkCmd::ClearColor { res_id, color });
+    }
+
+    pub(crate) fn record_clear_uav_uint(list_id: usize, res_id: usize, values: [u32; 4]) {
+        if !is_active() || res_id == 0 {
+            return;
+        }
+        push_cmd(list_id, VkCmd::ClearUavUint { res_id, values });
+    }
+
+    pub(crate) fn record_clear_uav_float(list_id: usize, res_id: usize, values: [f32; 4]) {
+        if !is_active() || res_id == 0 {
+            return;
+        }
+        push_cmd(list_id, VkCmd::ClearUavFloat { res_id, values });
     }
 
     pub(crate) fn record_clear_depth(
@@ -2450,11 +2790,15 @@ mod imp {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_dispatch(
         list_id: usize,
         pso_key: &str,
         root_sources: Vec<VkRootSource>,
         user_data: Vec<u32>,
+        uav_textures: Vec<usize>,
+        has_buf_uav: bool,
+        shader_stores: bool,
         groups: [u32; 3],
     ) {
         if !is_active() || groups[0] == 0 || groups[1] == 0 || groups[2] == 0 {
@@ -2466,16 +2810,23 @@ mod imp {
                 pso_key: pso_key.to_owned(),
                 root_sources,
                 user_data,
+                uav_textures,
+                has_buf_uav,
+                shader_stores,
                 groups,
             },
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_dispatch_indirect(
         list_id: usize,
         pso_key: &str,
         root_sources: Vec<VkRootSource>,
         user_data: Vec<u32>,
+        uav_textures: Vec<usize>,
+        has_buf_uav: bool,
+        shader_stores: bool,
         args_va: u64,
     ) {
         if !is_active() || args_va == 0 {
@@ -2487,6 +2838,9 @@ mod imp {
                 pso_key: pso_key.to_owned(),
                 root_sources,
                 user_data,
+                uav_textures,
+                has_buf_uav,
+                shader_stores,
                 args_va,
             },
         );
@@ -2603,6 +2957,23 @@ mod imp {
         layouts.insert(res_id, new_layout);
     }
 
+    fn fit_user_data<'a>(
+        pso: &VulkanPipeline,
+        bda_count: usize,
+        user_data: &'a [u32],
+        scratch: &'a mut [u32; 64],
+    ) -> &'a [u32] {
+        let want_bytes = (pso.push_constant_bytes as usize).saturating_sub(bda_count * 8);
+        let want_words = (want_bytes / 4).min(64);
+        if user_data.len() == want_words {
+            return user_data;
+        }
+        let copy = user_data.len().min(want_words);
+        scratch[..copy].copy_from_slice(&user_data[..copy]);
+        scratch[copy..want_words].fill(0);
+        &scratch[..want_words]
+    }
+
     /// Flushes and executes all Vulkan commands recorded into `list_ids` in exact
     /// submission order on the 3-slot async `CommandRing`.
     pub(crate) fn on_lists_submitted(list_ids: &[usize]) {
@@ -2631,10 +3002,22 @@ mod imp {
         let Some(rs) = ring_guard.as_mut() else {
             return;
         };
-        let Ok(mut rec) = rs.ring.begin() else {
-            return;
+        let mut rec = match rs.ring.begin() {
+            Ok(r) => r,
+            Err(e) => {
+                static ERR: AtomicU64 = AtomicU64::new(0);
+                if ERR.fetch_add(1, Ordering::Relaxed) < 8 {
+                    tracing::warn!(error = %format!("{e:#}"), "[victory-vulkan] CommandRing::begin failed");
+                }
+                return;
+            }
         };
         let layouts = &mut rs.tex_layouts;
+        let vb_staging = rs.vb_staging.as_ref();
+        let vb_cursor = &mut rs.vb_cursor;
+        let batch_len = batch.len();
+        let mut batch_exec_psos: Vec<String> = Vec::new();
+        let log_big_batch = batch_len >= 25;
         let mut recorded_gpu_work = false;
 
         for cmd in batch {
@@ -2663,7 +3046,92 @@ mod imp {
                             None,
                         );
                         rec.end_rendering();
+                        if th.can_sample {
+                            transition_tex(
+                                &mut rec,
+                                layouts,
+                                res_id,
+                                &th.tex,
+                                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                            );
+                        }
                         st.last_rendered_rt.store(res_id, Ordering::Relaxed);
+                        st.vk_clears_ok.fetch_add(1, Ordering::Relaxed);
+                        recorded_gpu_work = true;
+                    }
+                }
+                VkCmd::ClearUavUint { res_id, values } => {
+                    if let Some(th) = materialize_texture(st, res_id, false)
+                        && !is_depth_format(th.tex.format)
+                    {
+                        transition_tex(
+                            &mut rec,
+                            layouts,
+                            res_id,
+                            &th.tex,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        );
+                        let sub = vk::ImageSubresourceRange::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .level_count(th.tex.mip_levels)
+                            .layer_count(th.tex.array_layers);
+                        let clear_val = vk::ClearColorValue { uint32: values };
+                        unsafe {
+                            st.backend.device.device.cmd_clear_color_image(
+                                rec.raw(),
+                                th.tex.image,
+                                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                                &clear_val,
+                                &[sub],
+                            );
+                        }
+                        if th.can_sample {
+                            transition_tex(
+                                &mut rec,
+                                layouts,
+                                res_id,
+                                &th.tex,
+                                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                            );
+                        }
+                        st.vk_clears_ok.fetch_add(1, Ordering::Relaxed);
+                        recorded_gpu_work = true;
+                    }
+                }
+                VkCmd::ClearUavFloat { res_id, values } => {
+                    if let Some(th) = materialize_texture(st, res_id, false)
+                        && !is_depth_format(th.tex.format)
+                    {
+                        transition_tex(
+                            &mut rec,
+                            layouts,
+                            res_id,
+                            &th.tex,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        );
+                        let sub = vk::ImageSubresourceRange::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .level_count(th.tex.mip_levels)
+                            .layer_count(th.tex.array_layers);
+                        let clear_val = vk::ClearColorValue { float32: values };
+                        unsafe {
+                            st.backend.device.device.cmd_clear_color_image(
+                                rec.raw(),
+                                th.tex.image,
+                                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                                &clear_val,
+                                &[sub],
+                            );
+                        }
+                        if th.can_sample {
+                            transition_tex(
+                                &mut rec,
+                                layouts,
+                                res_id,
+                                &th.tex,
+                                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                            );
+                        }
                         st.vk_clears_ok.fetch_add(1, Ordering::Relaxed);
                         recorded_gpu_work = true;
                     }
@@ -2758,6 +3226,24 @@ mod imp {
                             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                             &[region],
                         );
+                        if src.can_sample {
+                            transition_tex(
+                                &mut rec,
+                                layouts,
+                                src_res,
+                                &src.tex,
+                                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                            );
+                        }
+                        if dst.can_sample {
+                            transition_tex(
+                                &mut rec,
+                                layouts,
+                                dst_res,
+                                &dst.tex,
+                                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                            );
+                        }
                         st.vk_copies_ok.fetch_add(1, Ordering::Relaxed);
                         recorded_gpu_work = true;
                     }
@@ -2788,18 +3274,31 @@ mod imp {
                     pso_key,
                     root_sources,
                     user_data,
+                    uav_textures,
+                    has_buf_uav,
+                    shader_stores,
                     groups,
                 } => {
                     let full_key = format!("cs:{pso_key}");
-                    let pso_entry = st
-                        .pipelines
-                        .read()
-                        .ok()
-                        .and_then(|r| r.get(&full_key).map(|c| (c.pso.clone(), c.root_desc_count)));
-                    let Some((pso, req_rds)) = pso_entry else {
+                    let pso_entry = st.pipelines.read().ok().and_then(|r| {
+                        r.get(&full_key).map(|c| {
+                            (
+                                c.pso.clone(),
+                                c.root_desc_count,
+                                c.has_root_uav,
+                                c.uses_raw_memory,
+                                c.uses_rt_table,
+                            )
+                        })
+                    });
+                    let Some((pso, req_rds, has_root_uav, uses_raw_memory, uses_rt_table)) = pso_entry else {
                         st.skip_disp_pso.fetch_add(1, Ordering::Relaxed);
                         continue;
                     };
+                    if uses_rt_table || uses_raw_memory {
+                        st.skip_disp_bda.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
                     let mut bdas = Vec::with_capacity(req_rds);
                     let mut all_bdas_ok = root_sources.len() >= req_rds;
                     if all_bdas_ok {
@@ -2817,12 +3316,47 @@ mod imp {
                         continue;
                     }
                     st.vk_dispatches_ready.fetch_add(1, Ordering::Relaxed);
-                    // Only dispatch compute shaders that can mutate zero-copy host RAM when
-                    // Vulkan owns execution (`VICTORY_BACKEND=vulkan` or `VICTORY_VK_EXEC_COMPUTE=1`).
-                    if allow_host_writes
+                    // Pure image-only compute shaders (no buffer/global stores, no root UAVs,
+                    // no buffer table UAVs, no raw SLOT_MEMORY) can ONLY write isolated Vulkan
+                    // VRAM textures (e.g. menu/SDR tonemap & composite) and are 100% safe to run
+                    // alongside D3D12 without touching shared guest RAM.
+                    let safe_image_only =
+                        !shader_stores && !has_root_uav && !has_buf_uav && !uses_raw_memory;
+                    static DISP_LOGGED: AtomicU64 = AtomicU64::new(0);
+                    if DISP_LOGGED.fetch_add(1, Ordering::Relaxed) < 12 {
+                        let uav_hex: Vec<String> =
+                            uav_textures.iter().map(|id| format!("{id:#x}")).collect();
+                        tracing::info!(
+                            pso_key,
+                            ?groups,
+                            shader_stores,
+                            has_root_uav,
+                            has_buf_uav,
+                            uses_raw_memory,
+                            safe_image_only,
+                            ?uav_hex,
+                            "[victory-vulkan] dispatch sample"
+                        );
+                    }
+                    if (allow_host_writes || safe_image_only)
                         && let (Some(res_heap), Some(samp_heap)) = (&st.desc_heap, &st.samp_heap)
                     {
+                        let mut uav_handles = Vec::with_capacity(uav_textures.len());
+                        for &tid in &uav_textures {
+                            if let Some(th) = materialize_texture(st, tid, true) {
+                                transition_tex(
+                                    &mut rec,
+                                    layouts,
+                                    tid,
+                                    &th.tex,
+                                    vk::ImageLayout::GENERAL,
+                                );
+                                uav_handles.push((tid, th));
+                            }
+                        }
                         rec.bind_compute_pipeline(&pso);
+                        let mut ud_pad = [0u32; 64];
+                        let ud = fit_user_data(&pso, bdas.len(), &user_data, &mut ud_pad);
                         if rec
                             .bind_descriptor_heaps(
                                 vk::PipelineBindPoint::COMPUTE,
@@ -2831,12 +3365,20 @@ mod imp {
                                 samp_heap,
                             )
                             .is_ok()
+                            && (!pso.has_static_samplers()
+                                || rec
+                                    .bind_embedded_samplers(
+                                        vk::PipelineBindPoint::COMPUTE,
+                                        pso.layout,
+                                        2,
+                                    )
+                                    .is_ok())
                             && rec
                                 .push_victory_abi(
                                     pso.layout,
                                     vk::ShaderStageFlags::COMPUTE,
                                     &bdas,
-                                    &user_data,
+                                    ud,
                                 )
                                 .is_ok()
                         {
@@ -2848,7 +3390,21 @@ mod imp {
                                 vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
                             );
                             st.vk_dispatches_exec.fetch_add(1, Ordering::Relaxed);
+                            if log_big_batch && batch_exec_psos.len() < 16 {
+                                batch_exec_psos.push(format!("cs:{pso_key}@{groups:?}"));
+                            }
                             recorded_gpu_work = true;
+                        }
+                        for (tid, th) in &uav_handles {
+                            if th.can_sample {
+                                transition_tex(
+                                    &mut rec,
+                                    layouts,
+                                    *tid,
+                                    &th.tex,
+                                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                                );
+                            }
                         }
                     }
                 }
@@ -2856,18 +3412,31 @@ mod imp {
                     pso_key,
                     root_sources,
                     user_data,
+                    uav_textures,
+                    has_buf_uav,
+                    shader_stores,
                     args_va,
                 } => {
                     let full_key = format!("cs:{pso_key}");
-                    let pso_entry = st
-                        .pipelines
-                        .read()
-                        .ok()
-                        .and_then(|r| r.get(&full_key).map(|c| (c.pso.clone(), c.root_desc_count)));
-                    let Some((pso, req_rds)) = pso_entry else {
+                    let pso_entry = st.pipelines.read().ok().and_then(|r| {
+                        r.get(&full_key).map(|c| {
+                            (
+                                c.pso.clone(),
+                                c.root_desc_count,
+                                c.has_root_uav,
+                                c.uses_raw_memory,
+                                c.uses_rt_table,
+                            )
+                        })
+                    });
+                    let Some((pso, req_rds, has_root_uav, uses_raw_memory, uses_rt_table)) = pso_entry else {
                         st.skip_disp_pso.fetch_add(1, Ordering::Relaxed);
                         continue;
                     };
+                    if uses_rt_table || uses_raw_memory {
+                        st.skip_disp_bda.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
                     let mut bdas = Vec::with_capacity(req_rds);
                     let mut all_bdas_ok = root_sources.len() >= req_rds;
                     if all_bdas_ok {
@@ -2891,10 +3460,27 @@ mod imp {
                         continue;
                     };
                     st.vk_dispatches_ready.fetch_add(1, Ordering::Relaxed);
-                    if allow_host_writes
+                    let safe_image_only =
+                        !shader_stores && !has_root_uav && !has_buf_uav && !uses_raw_memory;
+                    if (allow_host_writes || safe_image_only)
                         && let (Some(res_heap), Some(samp_heap)) = (&st.desc_heap, &st.samp_heap)
                     {
+                        let mut uav_handles = Vec::with_capacity(uav_textures.len());
+                        for &tid in &uav_textures {
+                            if let Some(th) = materialize_texture(st, tid, true) {
+                                transition_tex(
+                                    &mut rec,
+                                    layouts,
+                                    tid,
+                                    &th.tex,
+                                    vk::ImageLayout::GENERAL,
+                                );
+                                uav_handles.push((tid, th));
+                            }
+                        }
                         rec.bind_compute_pipeline(&pso);
+                        let mut ud_pad = [0u32; 64];
+                        let ud = fit_user_data(&pso, bdas.len(), &user_data, &mut ud_pad);
                         if rec
                             .bind_descriptor_heaps(
                                 vk::PipelineBindPoint::COMPUTE,
@@ -2903,12 +3489,20 @@ mod imp {
                                 samp_heap,
                             )
                             .is_ok()
+                            && (!pso.has_static_samplers()
+                                || rec
+                                    .bind_embedded_samplers(
+                                        vk::PipelineBindPoint::COMPUTE,
+                                        pso.layout,
+                                        2,
+                                    )
+                                    .is_ok())
                             && rec
                                 .push_victory_abi(
                                     pso.layout,
                                     vk::ShaderStageFlags::COMPUTE,
                                     &bdas,
-                                    &user_data,
+                                    ud,
                                 )
                                 .is_ok()
                         {
@@ -2920,7 +3514,21 @@ mod imp {
                                 vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
                             );
                             st.vk_dispatches_exec.fetch_add(1, Ordering::Relaxed);
+                            if log_big_batch && batch_exec_psos.len() < 16 {
+                                batch_exec_psos.push(format!("cs_ind:{pso_key}"));
+                            }
                             recorded_gpu_work = true;
+                        }
+                        for (tid, th) in &uav_handles {
+                            if th.can_sample {
+                                transition_tex(
+                                    &mut rec,
+                                    layouts,
+                                    *tid,
+                                    &th.tex,
+                                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                                );
+                            }
                         }
                     }
                 }
@@ -2936,13 +3544,40 @@ mod imp {
                                 c.vertex_binding_slots.clone(),
                                 c.root_desc_count,
                                 c.has_root_uav,
+                                c.uses_raw_memory,
+                                c.uses_rt_table,
                             )
                         })
                     });
-                    let Some((pso, color_fmts, depth_fmt, vb_slots, req_rds, has_root_uav)) = cached else {
+                    let Some((
+                        pso,
+                        color_fmts,
+                        depth_fmt,
+                        vb_slots,
+                        req_rds,
+                        has_root_uav,
+                        uses_raw_memory,
+                        uses_rt_table,
+                    )) = cached
+                    else {
                         st.skip_draw_pso.fetch_add(1, Ordering::Relaxed);
                         continue;
                     };
+                    if uses_rt_table || uses_raw_memory {
+                        st.skip_draw_bda.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    if !allow_host_writes
+                        && matches!(
+                            d.kind,
+                            VkDrawKind::Indirect { .. }
+                                | VkDrawKind::IndexedIndirect { .. }
+                                | VkDrawKind::MeshIndirect { .. }
+                        )
+                    {
+                        st.skip_draw_bda.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
                     // Validate attachment count + formats match the compiled dynamic-rendering PSO.
                     // In D3D12, extra trailing OM render targets or an unused bound DSV when the PSO
                     // has `DSVFormat == UNKNOWN` are legal; bind only the attachments declared by the PSO.
@@ -3010,15 +3645,25 @@ mod imp {
                         continue;
                     }
 
-                    // Translate vertex & index buffers if required.
-                    let mut bound_vbs: Vec<(u32, vk::Buffer, u64)> = Vec::new();
+                    // Translate vertex & index buffers (zero-copy BDA pool first, falling back to
+                    // transient staging ring for MEM_MAPPED UI vertex/index buffers).
+                    let mut bound_vbs: Vec<(u32, vk::Buffer, u64, u64)> = Vec::new();
                     let mut vb_ok = true;
                     for &slot in &vb_slots {
-                        if let Some(&(_, va, sz)) = d.vertex_vas.iter().find(|&&(s, _, _)| s == slot)
+                        if let Some(&(_, va, sz, stride)) =
+                            d.vertex_vas.iter().find(|&&(s, _, _, _)| s == slot)
                             && let Some((buf, off)) =
                                 translate_buffer_or_import(st, va as usize, sz.max(16) as usize)
+                                    .or_else(|| {
+                                        stage_transient_buffer(
+                                            vb_staging,
+                                            vb_cursor,
+                                            va as usize,
+                                            sz.max(16) as usize,
+                                        )
+                                    })
                         {
-                            bound_vbs.push((slot, buf, off));
+                            bound_vbs.push((slot, buf, off, u64::from(stride)));
                         } else {
                             vb_ok = false;
                             break;
@@ -3036,6 +3681,14 @@ mod imp {
                             };
                             let Some((buf, off)) =
                                 translate_buffer_or_import(st, va as usize, sz.max(4) as usize)
+                                    .or_else(|| {
+                                        stage_transient_buffer(
+                                            vb_staging,
+                                            vb_cursor,
+                                            va as usize,
+                                            sz.max(4) as usize,
+                                        )
+                                    })
                             else {
                                 st.skip_draw_vb.fetch_add(1, Ordering::Relaxed);
                                 continue;
@@ -3058,6 +3711,22 @@ mod imp {
                     };
 
                     // Transition all color + depth attachments to optimal attachment layouts.
+                    let mut draw_uav_handles = Vec::new();
+                    for &tid in &d.uav_textures {
+                        if !color_handles.iter().any(|(c, _, _)| *c == tid)
+                            && depth_handle.as_ref().is_none_or(|(did, _)| *did != tid)
+                            && let Some(th) = materialize_texture(st, tid, false)
+                        {
+                            transition_tex(
+                                &mut rec,
+                                layouts,
+                                tid,
+                                &th.tex,
+                                vk::ImageLayout::GENERAL,
+                            );
+                            draw_uav_handles.push((tid, th));
+                        }
+                    }
                     let (mut area_w, mut area_h) = (u32::MAX, u32::MAX);
                     for &(tid, ref th, _) in &color_handles {
                         transition_tex(
@@ -3146,11 +3815,9 @@ mod imp {
                         rec.set_stencil_reference(sref);
                     }
                     rec.bind_graphics_pipeline(&pso);
-                    let stages = if d.is_mesh {
-                        vk::ShaderStageFlags::MESH_EXT | vk::ShaderStageFlags::FRAGMENT
-                    } else {
-                        vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT
-                    };
+                    let stages = pso.push_constant_stages;
+                    let mut ud_pad = [0u32; 64];
+                    let ud = fit_user_data(&pso, bdas.len(), &d.user_data, &mut ud_pad);
                     if rec
                         .bind_descriptor_heaps(
                             vk::PipelineBindPoint::GRAPHICS,
@@ -3159,12 +3826,20 @@ mod imp {
                             samp_heap,
                         )
                         .is_ok()
+                        && (!pso.has_static_samplers()
+                            || rec
+                                .bind_embedded_samplers(
+                                    vk::PipelineBindPoint::GRAPHICS,
+                                    pso.layout,
+                                    2,
+                                )
+                                .is_ok())
                         && rec
-                            .push_victory_abi(pso.layout, stages, &bdas, &d.user_data)
+                            .push_victory_abi(pso.layout, stages, &bdas, ud)
                             .is_ok()
                     {
-                        for (slot, buf, off) in bound_vbs {
-                            rec.bind_vertex_buffers(slot, &[buf], &[off]);
+                        for (slot, buf, off, stride) in bound_vbs {
+                            rec.bind_vertex_buffers_with_strides(slot, &[buf], &[off], &[stride]);
                         }
                         if let Some((buf, off, ty)) = bound_ib {
                             rec.bind_index_buffer(buf, off, ty);
@@ -3272,29 +3947,97 @@ mod imp {
                                 }
                             }
                         }
+                        if log_big_batch && batch_exec_psos.len() < 16 {
+                            batch_exec_psos.push(format!("{prefix}:{}", d.pso_key));
+                        }
                         if let Some(&(first_rt, _, _)) = color_handles.first() {
                             st.last_rendered_rt.store(first_rt, Ordering::Relaxed);
                         }
+                        static DRAW_LOGGED: AtomicU64 = AtomicU64::new(0);
+                        if DRAW_LOGGED.fetch_add(1, Ordering::Relaxed) < 8 {
+                            let rts: Vec<String> = color_handles
+                                .iter()
+                                .map(|(tid, th, _)| {
+                                    format!("{tid:#x}({}x{:?})", th.tex.width, th.tex.format)
+                                })
+                                .collect();
+                            tracing::info!(
+                                pso = %d.pso_key,
+                                ?rts,
+                                vp = ?d.viewport,
+                                kind = ?d.kind,
+                                uavs = d.uav_textures.len(),
+                                "[victory-vulkan] draw sample"
+                            );
+                        }
                     }
                     rec.end_rendering();
+                    // Transition sampleable color attachments and UAV textures back to
+                    // SHADER_READ_ONLY_OPTIMAL so subsequent bindless passes sample cleanly.
+                    for &(tid, ref th, _) in &color_handles {
+                        if th.can_sample {
+                            transition_tex(
+                                &mut rec,
+                                layouts,
+                                tid,
+                                &th.tex,
+                                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                            );
+                        }
+                    }
+                    for (tid, th) in &draw_uav_handles {
+                        if th.can_sample {
+                            transition_tex(
+                                &mut rec,
+                                layouts,
+                                *tid,
+                                &th.tex,
+                                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                            );
+                        }
+                    }
                 }
             }
         }
 
-        if recorded_gpu_work && rec.submit().is_ok() {
-            st.cmd_submits_ok.fetch_add(1, Ordering::Relaxed);
+        if recorded_gpu_work {
+            if log_big_batch {
+                static BIG_LOG: AtomicU64 = AtomicU64::new(0);
+                if BIG_LOG.fetch_add(1, Ordering::Relaxed) < 8 {
+                    tracing::info!(
+                        batch_len,
+                        exec = ?batch_exec_psos,
+                        "[victory-vulkan] submitting 3D batch"
+                    );
+                }
+            }
+            match rec.submit() {
+                Ok(_) => {
+                    st.cmd_submits_ok.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(e) => {
+                    static ERR: AtomicU64 = AtomicU64::new(0);
+                    if ERR.fetch_add(1, Ordering::Relaxed) < 8 {
+                        tracing::warn!(error = %format!("{e:#}"), "[victory-vulkan] CommandRecorder::submit failed");
+                    }
+                }
+            }
         }
     }
 
-    /// Native `VICTORY_BACKEND=vulkan` presentation: acquires the next image from
-    /// `VulkanSwapchain::from_win32`, blits the natively rendered `VulkanTexture`
-    /// (or clears to status color if not yet rendered), and presents directly via
-    /// `vkQueuePresentKHR` (zero DXGI / zero `vkd3d-proton` swapchain).
+    /// Native `VICTORY_BACKEND=vulkan` two-plane presentation: acquires the next image
+    /// from `VulkanSwapchain::from_win32`, alpha-composites the optional overlay plane
+    /// over the base scene plane via `PlaneCompositor` (bilinear resampling + NaN-safe
+    /// premultiplied alpha), and presents directly via `vkQueuePresentKHR` (zero DXGI).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn present_native_frame(
         hwnd: *mut c_void,
         width: u32,
         height: u32,
         base_res_id: usize,
+        overlay_res_id: usize,
+        base_rect: [f32; 4],
+        over_rect: [f32; 4],
         frame: u64,
     ) -> bool {
         let Some(st) = get() else {
@@ -3348,11 +4091,47 @@ mod imp {
         } else {
             st.last_rendered_rt.load(Ordering::Relaxed)
         };
-        let src_tex = st
+        let (base_tex, over_tex) = st
             .textures
             .read()
             .ok()
-            .and_then(|t| t.get(&src_id).map(|m| m.tex.clone()));
+            .map(|t| {
+                let b = t.get(&src_id).filter(|m| m.can_sample).map(|m| m.tex.clone());
+                let o = (overlay_res_id != 0)
+                    .then(|| {
+                        t.get(&overlay_res_id)
+                            .filter(|m| m.can_sample)
+                            .map(|m| m.tex.clone())
+                    })
+                    .flatten();
+                (b, o)
+            })
+            .unwrap_or((None, None));
+        static PRESENT_LOGGED: AtomicU64 = AtomicU64::new(0);
+        if PRESENT_LOGGED.fetch_add(1, Ordering::Relaxed) < 6 {
+            tracing::info!(
+                frame,
+                base_res_id = format_args!("{base_res_id:#x}"),
+                overlay_res_id = format_args!("{overlay_res_id:#x}"),
+                base_dims = ?base_tex.as_ref().map(|t| (t.width, t.height, t.format)),
+                over_dims = ?over_tex.as_ref().map(|t| (t.width, t.height, t.format)),
+                swap_extent = ?(acq.extent.width, acq.extent.height),
+                "[victory-vulkan] present_native_frame planes"
+            );
+        }
+
+        let mut comp_guard = st.compositor.lock().unwrap_or_else(|e| e.into_inner());
+        let need_comp = comp_guard
+            .as_ref()
+            .is_none_or(|c| c.target_format() != sc.format);
+        if need_comp {
+            match PlaneCompositor::new(st.backend.device.clone(), sc.format) {
+                Ok(c) => *comp_guard = Some(c),
+                Err(e) => {
+                    tracing::warn!(error = %format!("{e:#}"), "[victory-vulkan] PlaneCompositor::new failed");
+                }
+            }
+        }
 
         let Ok(mut ring_guard) = st.cmd_ring.lock() else {
             return false;
@@ -3368,66 +4147,53 @@ mod imp {
             .level_count(1)
             .layer_count(1);
 
-        if let Some(tex) = src_tex {
-            transition_tex(
-                &mut rec,
-                &mut rs.tex_layouts,
-                src_id,
-                &tex,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-            );
+        if let Some(comp) = comp_guard.as_mut()
+            && (base_tex.is_some() || over_tex.is_some())
+        {
+            if let Some(ref b) = base_tex {
+                transition_tex(
+                    &mut rec,
+                    &mut rs.tex_layouts,
+                    src_id,
+                    b,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                );
+            }
+            if let Some(ref o) = over_tex {
+                transition_tex(
+                    &mut rec,
+                    &mut rs.tex_layouts,
+                    overlay_res_id,
+                    o,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                );
+            }
             rec.image_barrier(
                 acq.image,
                 sc_sub,
                 vk::ImageLayout::UNDEFINED,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
                 vk::PipelineStageFlags2::TOP_OF_PIPE,
                 vk::AccessFlags2::NONE,
-                vk::PipelineStageFlags2::TRANSFER,
-                vk::AccessFlags2::TRANSFER_WRITE,
+                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
             );
-            let blit = vk::ImageBlit::default()
-                .src_subresource(
-                    vk::ImageSubresourceLayers::default()
-                        .aspect_mask(vk::ImageAspectFlags::COLOR)
-                        .layer_count(1),
-                )
-                .src_offsets([
-                    vk::Offset3D { x: 0, y: 0, z: 0 },
-                    vk::Offset3D {
-                        x: tex.width as i32,
-                        y: tex.height as i32,
-                        z: 1,
-                    },
-                ])
-                .dst_subresource(
-                    vk::ImageSubresourceLayers::default()
-                        .aspect_mask(vk::ImageAspectFlags::COLOR)
-                        .layer_count(1),
-                )
-                .dst_offsets([
-                    vk::Offset3D { x: 0, y: 0, z: 0 },
-                    vk::Offset3D {
-                        x: acq.extent.width as i32,
-                        y: acq.extent.height as i32,
-                        z: 1,
-                    },
-                ]);
-            rec.blit_image(
-                tex.image,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                acq.image,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &[blit],
-                vk::Filter::LINEAR,
+            comp.compose(
+                &mut rec,
+                acq.view,
+                acq.extent,
+                base_tex.as_ref().map(|t| t.view),
+                base_rect,
+                over_tex.as_ref().map(|t| t.view),
+                over_rect,
             );
             rec.image_barrier(
                 acq.image,
                 sc_sub,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
                 vk::ImageLayout::PRESENT_SRC_KHR,
-                vk::PipelineStageFlags2::TRANSFER,
-                vk::AccessFlags2::TRANSFER_WRITE,
+                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
                 vk::PipelineStageFlags2::BOTTOM_OF_PIPE,
                 vk::AccessFlags2::NONE,
             );
@@ -3693,7 +4459,8 @@ mod imp {
         pub(crate) stencil: Option<u32>,
         pub(crate) root_sources: Vec<VkRootSource>,
         pub(crate) user_data: Vec<u32>,
-        pub(crate) vertex_vas: Vec<(u32, u64, u32)>,
+        pub(crate) uav_textures: Vec<usize>,
+        pub(crate) vertex_vas: Vec<(u32, u64, u32, u32)>,
         pub(crate) index_va: Option<(u64, u32, bool)>,
         pub(crate) kind: VkDrawKind,
     }
@@ -3722,6 +4489,7 @@ mod imp {
         _key: &str,
         _vs: &HostShader,
         _vs_dxil: &[u8],
+        _gs_dxil: Option<&[u8]>,
         _ps: Option<(&HostShader, &[u8])>,
         _g: &GraphicsState,
     ) {
@@ -3745,6 +4513,8 @@ mod imp {
         _res_id: usize,
         _src_data: *const u8,
         _offset: u64,
+        _mip_level: u32,
+        _array_layer: u32,
         _width: u32,
         _height: u32,
         _row_pitch: u32,
@@ -3752,13 +4522,16 @@ mod imp {
     ) {
     }
     pub(crate) fn on_window_ready(_hwnd: *mut c_void, _width: u32, _height: u32) {}
-    pub(crate) fn on_descriptor_view(_slot: u32, _view: &View) {}
+    pub(crate) fn on_descriptor_view(_slot: u32, _raw_slot: Option<u32>, _view: &View) {}
+    pub(crate) fn on_constant_view(_slot: u32, _raw_slot: Option<u32>, _address: u64, _size: u32) {}
     pub(crate) fn on_strides_heap_created(_count: u32) {}
     pub(crate) fn on_stride_written(_index: u32, _word: u32) {}
     pub(crate) fn on_view_address_written(_index: u32, _address: u64) {}
     pub(crate) fn on_host_memory_placed(_start: u64, _len: u64) {}
     pub(crate) fn on_host_memory_freeing(_at: usize, _len: usize) {}
     pub(crate) fn record_clear_color(_list_id: usize, _res_id: usize, _color: [f32; 4]) {}
+    pub(crate) fn record_clear_uav_uint(_list_id: usize, _res_id: usize, _values: [u32; 4]) {}
+    pub(crate) fn record_clear_uav_float(_list_id: usize, _res_id: usize, _values: [f32; 4]) {}
     pub(crate) fn record_clear_depth(
         _list_id: usize,
         _res_id: usize,
@@ -3770,30 +4543,42 @@ mod imp {
     }
     pub(crate) fn record_copy_resource(_list_id: usize, _src_res: usize, _dst_res: usize) {}
     pub(crate) fn record_copy_buffer(_list_id: usize, _src_va: u64, _dst_va: u64, _size: u64) {}
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_dispatch(
         _list_id: usize,
         _pso_key: &str,
         _root_sources: Vec<VkRootSource>,
         _user_data: Vec<u32>,
+        _uav_textures: Vec<usize>,
+        _has_buf_uav: bool,
+        _shader_stores: bool,
         _groups: [u32; 3],
     ) {
     }
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_dispatch_indirect(
         _list_id: usize,
         _pso_key: &str,
         _root_sources: Vec<VkRootSource>,
         _user_data: Vec<u32>,
+        _uav_textures: Vec<usize>,
+        _has_buf_uav: bool,
+        _shader_stores: bool,
         _args_va: u64,
     ) {
     }
     pub(crate) fn record_draw(_list_id: usize, _draw: VkDrawRecord) {}
     pub(crate) fn on_list_reset(_list_id: usize) {}
     pub(crate) fn on_lists_submitted(_list_ids: &[usize]) {}
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn present_native_frame(
         _hwnd: *mut c_void,
         _width: u32,
         _height: u32,
         _base_res_id: usize,
+        _overlay_res_id: usize,
+        _base_rect: [f32; 4],
+        _over_rect: [f32; 4],
         _frame: u64,
     ) -> bool {
         false
@@ -3803,11 +4588,11 @@ mod imp {
 
 pub(crate) use imp::{
     VkDrawKind, VkDrawRecord, VkRootSource, bypass_d3d12, init, is_active, is_native_vulkan,
-    on_compute_pipeline, on_descriptor_view, on_frame_presented, on_graphics_pipeline,
+    on_compute_pipeline, on_constant_view, on_descriptor_view, on_frame_presented, on_graphics_pipeline,
     on_host_memory_freeing, on_host_memory_placed, on_list_reset, on_lists_submitted,
     on_mesh_pipeline, on_shader_translated, on_stride_written, on_strides_heap_created,
     on_texture_created, on_texture_released, on_texture_uploaded, on_view_address_written,
     on_window_ready, present_native_frame, record_clear_color, record_clear_depth,
-    record_copy_buffer, record_copy_resource, record_dispatch, record_dispatch_indirect,
-    record_draw,
+    record_clear_uav_float, record_clear_uav_uint, record_copy_buffer, record_copy_resource,
+    record_dispatch, record_dispatch_indirect, record_draw,
 };

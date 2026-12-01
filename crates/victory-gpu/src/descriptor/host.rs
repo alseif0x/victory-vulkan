@@ -5153,10 +5153,15 @@ impl HostHeap {
         self.free.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    #[inline]
+    pub(crate) fn raw_twin_slot(&self, index: u32) -> Option<u32> {
+        (self.raw != 0).then_some(self.raw + index)
+    }
+
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
     /// host cannot.
     pub(crate) fn make_at(&self, index: u32, view: &View) {
-        crate::vulkan_bridge::on_descriptor_view(index, view);
+        crate::vulkan_bridge::on_descriptor_view(index, self.raw_twin_slot(index), view);
         let kept = make_twinned(view, self.at(index), self.twin(index));
         let stand_in = if kept.is_none() {
             neutral_for(view, self.at(index))
@@ -5190,6 +5195,7 @@ impl HostHeap {
             }
             let twins = self.twins.get(index as usize).is_some();
             let emit = |made: &ListView, views: &ListViews| -> Listed {
+                crate::vulkan_bridge::on_descriptor_view(index, self.raw_twin_slot(index), &made.view);
                 self.copy_from(index, views.slot(made.at));
                 if made.twin && twins {
                     self.copy_from(self.raw + index, views.slot(made.at + 1));
@@ -5865,7 +5871,7 @@ impl HostHeap {
             let kept = if later {
                 None
             } else {
-                crate::vulkan_bridge::on_descriptor_view(index, &view);
+                crate::vulkan_bridge::on_descriptor_view(index, self.raw_twin_slot(index), &view);
                 make_twinned(&view, self.at(index), self.twin(index))
             };
             let stand_in = if kept.is_none() && !self.sampler {

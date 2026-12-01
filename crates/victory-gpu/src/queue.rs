@@ -1457,6 +1457,7 @@ extern "system" fn present(
             .filter(|&over_res| base_res != Some(over_res));
         let overlay = over_res.and_then(take_copy);
         let resource = texture.as_ref().map_or(0, |t| t.0);
+        let overlay_resource = overlay.as_ref().map_or(0, |t| t.0);
         // The movie class belongs to this title frame. Decide it here, before
         // the async line can separate the present from the plane upload that
         // caused it, and carry the answer with the present.
@@ -1468,7 +1469,15 @@ extern "system" fn present(
             this,
             texture.map(|(_, copy, state)| (copy, state)),
             overlay.map(|(_, copy, state)| (copy, state)),
-            Shown { frame, resource, spaces, video, placement, first: crate::frame_bound::take_first() },
+            Shown {
+                frame,
+                resource,
+                overlay_resource,
+                spaces,
+                video,
+                placement,
+                first: crate::frame_bound::take_first(),
+            },
         );
         called.end();
         #[cfg(feature = "diagnostics")]
@@ -1508,7 +1517,15 @@ extern "system" fn present(
             texture,
             state,
             overlay.as_ref().map(|(_, tex, st)| (*tex, *st)),
-            Shown { frame, resource: resource as usize, spaces, video, placement, first: crate::frame_bound::take_first() },
+            Shown {
+                frame,
+                resource: resource as usize,
+                overlay_resource: overlay.as_ref().map_or(0, |(over_res, ..)| *over_res as usize),
+                spaces,
+                video,
+                placement,
+                first: crate::frame_bound::take_first(),
+            },
         );
         crate::resource::host_transition(resource, state);
         if let Some((over_res, _, over_state)) = overlay {
@@ -1592,6 +1609,7 @@ fn frame_ends() {
 struct Shown {
     frame: u64,
     resource: usize,
+    overlay_resource: usize,
     /// The title's colour space number for each plane (`hdr::UNKNOWN_SPACE`
     /// when absent or with `VICTORY_HDR` off).
     spaces: [u32; 2],
@@ -1630,7 +1648,22 @@ fn show_planes(
     if crate::vulkan_bridge::is_native_vulkan() {
         // SAFETY: live texture resource.
         let desc = unsafe { texture.GetDesc() };
-        let _ = host.present_vulkan_native(what.resource, desc.Width as u32, desc.Height, what.frame);
+        let base_uv = what.placement[0].uv(desc.Width, desc.Height);
+        let over_uv = overlay.map_or([0.0, 0.0, 1.0, 1.0], |(ov, _)| {
+            // SAFETY: live overlay resource.
+            let od = unsafe { ov.GetDesc() };
+            let uv = what.placement[1].uv(od.Width, od.Height);
+            [uv[0], uv[1], uv[2], uv[3]]
+        });
+        let _ = host.present_vulkan_native(
+            what.resource,
+            what.overlay_resource,
+            [base_uv[0], base_uv[1], base_uv[2], base_uv[3]],
+            over_uv,
+            desc.Width as u32,
+            desc.Height,
+            what.frame,
+        );
         return;
     }
     let shown = host.present_placed(texture, state, overlay, what.placement, what.spaces, what.frame, what.video);

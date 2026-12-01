@@ -1635,6 +1635,32 @@ impl PreludeUpload {
             // SAFETY: an open list; both locations name live resources.
             unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
         }
+        if crate::vulkan_bridge::is_native_vulkan() && !self.staging.data.is_null() {
+            // SAFETY: live texture descriptor.
+            let mips = unsafe { texture.GetDesc() }.MipLevels.max(1) as u32;
+            for (i, (fp, &rows)) in self
+                .staging
+                .footprints
+                .iter()
+                .zip(self.staging.rows.iter())
+                .enumerate()
+            {
+                let sub = self.staging.first.saturating_sub(self.staging.level0) + i as u32;
+                let mip_level = sub % mips;
+                let array_layer = sub / mips;
+                crate::vulkan_bridge::on_texture_uploaded(
+                    self.resource as usize,
+                    self.staging.data,
+                    fp.Offset,
+                    mip_level,
+                    array_layer,
+                    fp.Footprint.Width,
+                    fp.Footprint.Height,
+                    fp.Footprint.RowPitch,
+                    rows,
+                );
+            }
+        }
     }
 }
 
@@ -1718,19 +1744,30 @@ fn record_upload(
         // SAFETY: an open list; both locations name live resources.
         unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
-    if staging.first == 0
-        && !staging.data.is_null()
-        && let (Some(fp), Some(&rows)) = (staging.footprints.first(), staging.rows.first())
-    {
-        crate::vulkan_bridge::on_texture_uploaded(
-            resource as usize,
-            staging.data,
-            fp.Offset,
-            fp.Footprint.Width,
-            fp.Footprint.Height,
-            fp.Footprint.RowPitch,
-            rows,
-        );
+    if crate::vulkan_bridge::is_native_vulkan() && !staging.data.is_null() {
+        // SAFETY: live texture descriptor.
+        let mips = unsafe { texture.GetDesc() }.MipLevels.max(1) as u32;
+        for (i, (fp, &rows)) in staging
+            .footprints
+            .iter()
+            .zip(staging.rows.iter())
+            .enumerate()
+        {
+            let sub = staging.first.saturating_sub(staging.level0) + i as u32;
+            let mip_level = sub % mips;
+            let array_layer = sub / mips;
+            crate::vulkan_bridge::on_texture_uploaded(
+                resource as usize,
+                staging.data,
+                fp.Offset,
+                mip_level,
+                array_layer,
+                fp.Footprint.Width,
+                fp.Footprint.Height,
+                fp.Footprint.RowPitch,
+                rows,
+            );
+        }
     }
     if guarded {
         // SAFETY: an open list; no predicate from here on (the title's lists

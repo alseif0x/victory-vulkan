@@ -16191,9 +16191,13 @@ impl Host {
         self.present_placed(texture, state, overlay, [crate::compose::Placement::WHOLE; 2], [crate::hdr::UNKNOWN_SPACE; 2], frame, video)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn present_vulkan_native(
         &self,
         res_id: usize,
+        overlay_res_id: usize,
+        base_rect: [f32; 4],
+        over_rect: [f32; 4],
         width: u32,
         height: u32,
         frame: u64,
@@ -16219,6 +16223,9 @@ impl Host {
             width,
             height,
             res_id,
+            overlay_res_id,
+            base_rect,
+            over_rect,
             frame,
         )
     }
