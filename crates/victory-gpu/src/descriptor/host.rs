@@ -5153,6 +5153,7 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
     /// host cannot.
     pub(crate) fn make_at(&self, index: u32, view: &View) {
+        crate::vulkan_bridge::on_descriptor_view(index, view);
         let kept = make_twinned(view, self.at(index), self.twin(index));
         let stand_in = if kept.is_none() {
             neutral_for(view, self.at(index))
@@ -5861,6 +5862,7 @@ impl HostHeap {
             let kept = if later {
                 None
             } else {
+                crate::vulkan_bridge::on_descriptor_view(index, &view);
                 make_twinned(&view, self.at(index), self.twin(index))
             };
             let stand_in = if kept.is_none() && !self.sampler {

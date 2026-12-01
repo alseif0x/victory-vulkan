@@ -28,6 +28,7 @@ mod imp {
     };
     use windows::Win32::Graphics::Direct3D12::*;
 
+    use crate::descriptor::View;
     use crate::pipeline::host::GraphicsState;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,13 +70,16 @@ mod imp {
         desc_heap: Option<DescriptorBufferHeap>,
         samp_heap: Option<DescriptorBufferHeap>,
         pipeline_cache: Option<PipelineCache>,
-        pso_tx: Option<SyncSender<PsoJob>>,
+        pso_fast_tx: Option<SyncSender<PsoJob>>,
+        pso_slow_tx: Option<SyncSender<PsoJob>>,
         cache_dir: Option<PathBuf>,
         max_host_bytes: u64,
         seen_shaders: Mutex<HashSet<String>>,
         seen_psos: Mutex<HashSet<String>>,
         /// Live zero-copy `VK_EXT_external_memory_host` regions keyed by aligned guest base.
         regions: Mutex<HashMap<usize, (usize, Arc<HostImportRegion>)>>,
+        /// Deduplicated `VkSampler` cache keyed by raw D3D12 sampler words (avoids 4K sampler limit).
+        sampler_cache: Mutex<HashMap<[u32; 13], vk::Sampler>>,
         next_desc_slot: AtomicU32,
         // Live telemetry counters
         shaders_ok: AtomicU64,
@@ -98,6 +102,8 @@ mod imp {
         mem_import_us: AtomicU64,
         mem_freed: AtomicU64,
         desc_writes_ok: AtomicU64,
+        cbv_writes_ok: AtomicU64,
+        sampler_writes_ok: AtomicU64,
         last_report_ms: AtomicU64,
         last_cache_save_ms: AtomicU64,
     }
@@ -181,11 +187,19 @@ mod imp {
                             max_host_mb = max_mb,
                             "[victory-vulkan] initialized native Vulkan bridge"
                         );
-                        let (pso_tx, pso_rx) = sync_channel::<PsoJob>(2048);
+                        let (pso_fast_tx, pso_fast_rx) = sync_channel::<PsoJob>(2048);
+                        let (pso_slow_tx, pso_slow_rx) = sync_channel::<PsoJob>(512);
                         let _ = std::thread::Builder::new()
-                            .name("victory-vk-pso".into())
+                            .name("victory-vk-pso-fast".into())
                             .spawn(move || {
-                                for job in pso_rx {
+                                for job in pso_fast_rx {
+                                    run_pso_job(job);
+                                }
+                            });
+                        let _ = std::thread::Builder::new()
+                            .name("victory-vk-pso-slow".into())
+                            .spawn(move || {
+                                for job in pso_slow_rx {
                                     run_pso_job(job);
                                 }
                             });
@@ -194,12 +208,14 @@ mod imp {
                             desc_heap,
                             samp_heap,
                             pipeline_cache,
-                            pso_tx: Some(pso_tx),
+                            pso_fast_tx: Some(pso_fast_tx),
+                            pso_slow_tx: Some(pso_slow_tx),
                             cache_dir,
                             max_host_bytes: max_mb << 20,
                             seen_shaders: Mutex::new(HashSet::new()),
                             seen_psos: Mutex::new(HashSet::new()),
                             regions: Mutex::new(HashMap::new()),
+                            sampler_cache: Mutex::new(HashMap::new()),
                             next_desc_slot: AtomicU32::new(0),
                             shaders_ok: AtomicU64::new(0),
                             shaders_err: AtomicU64::new(0),
@@ -221,6 +237,8 @@ mod imp {
                             mem_import_us: AtomicU64::new(0),
                             mem_freed: AtomicU64::new(0),
                             desc_writes_ok: AtomicU64::new(0),
+                            cbv_writes_ok: AtomicU64::new(0),
+                            sampler_writes_ok: AtomicU64::new(0),
                             last_report_ms: AtomicU64::new(0),
                             last_cache_save_ms: AtomicU64::new(0),
                         })
@@ -755,7 +773,12 @@ mod imp {
         let Some(st) = get() else {
             return;
         };
-        let Some(tx) = &st.pso_tx else {
+        let tx = if cs.dxil.len() >= 96_000 {
+            st.pso_slow_tx.as_ref()
+        } else {
+            st.pso_fast_tx.as_ref()
+        };
+        let Some(tx) = tx else {
             return;
         };
         {
@@ -819,7 +842,7 @@ mod imp {
         let Some(st) = get() else {
             return;
         };
-        let Some(tx) = &st.pso_tx else {
+        let Some(tx) = &st.pso_fast_tx else {
             return;
         };
         let prefix = if is_mesh { "ms" } else { "vs" };
@@ -965,6 +988,93 @@ mod imp {
         }
     }
 
+    fn get_or_create_sampler(st: &BridgeState, desc: &D3D12_SAMPLER_DESC) -> Option<vk::Sampler> {
+        // SAFETY: D3D12_SAMPLER_DESC is 52 bytes (13 u32 words), POD layout.
+        let key: [u32; 13] = unsafe { std::ptr::from_ref(desc).cast::<[u32; 13]>().read_unaligned() };
+        let mut cache = st.sampler_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&s) = cache.get(&key) {
+            return Some(s);
+        }
+        // Cap unique sampler allocations safely below Vulkan's 4000 limit.
+        if cache.len() >= 2048 {
+            return cache.values().next().copied();
+        }
+        let f = desc.Filter.0 as u32;
+        let aniso = (f & 0x40) != 0;
+        let cmp = (f & 0x80) != 0;
+        let min_linear = aniso || (f & 0x10) != 0;
+        let mag_linear = aniso || (f & 0x04) != 0;
+        let mip_linear = (f & 0x01) != 0;
+        let info = vk::SamplerCreateInfo::default()
+            .mag_filter(if mag_linear { vk::Filter::LINEAR } else { vk::Filter::NEAREST })
+            .min_filter(if min_linear { vk::Filter::LINEAR } else { vk::Filter::NEAREST })
+            .mipmap_mode(if mip_linear {
+                vk::SamplerMipmapMode::LINEAR
+            } else {
+                vk::SamplerMipmapMode::NEAREST
+            })
+            .address_mode_u(map_address_mode(desc.AddressU.0 as u32))
+            .address_mode_v(map_address_mode(desc.AddressV.0 as u32))
+            .address_mode_w(map_address_mode(desc.AddressW.0 as u32))
+            .mip_lod_bias(desc.MipLODBias)
+            .anisotropy_enable(aniso)
+            .max_anisotropy(desc.MaxAnisotropy.clamp(1, 16) as f32)
+            .compare_enable(cmp)
+            .compare_op(map_compare_op(desc.ComparisonFunc.0 as u32))
+            .min_lod(desc.MinLOD)
+            .max_lod(desc.MaxLOD)
+            .border_color(vk::BorderColor::FLOAT_TRANSPARENT_BLACK);
+        // SAFETY: valid Vulkan device and sampler create info.
+        let sampler = unsafe { st.backend.device.device.create_sampler(&info, None) }.ok()?;
+        cache.insert(key, sampler);
+        Some(sampler)
+    }
+
+    /// Mirrors live shader-visible descriptor writes (`View::Constant`, `View::Sampler`,
+    /// `View::ConsoleSampler`) straight into `DescriptorBufferHeap` Set 0 / Set 1 in O(1).
+    pub(crate) fn on_descriptor_view(slot: u32, view: &View) {
+        let Some(st) = get() else {
+            return;
+        };
+        match view {
+            View::Constant(address, size) => {
+                let Some(heap) = &st.desc_heap else { return };
+                let len = (*size).max(16) as usize;
+                if let Some(bda) = st.backend.translate_gpu_address(*address as usize, len)
+                    && heap
+                        .write_uniform_buffer(slot % heap.slot_count, bda, len as u64)
+                        .is_ok()
+                {
+                    st.cbv_writes_ok.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            View::Sampler(words) => {
+                let Some(heap) = &st.samp_heap else { return };
+                // SAFETY: 13 words in D3D12_SAMPLER_DESC layout.
+                let desc = unsafe {
+                    std::ptr::from_ref(words)
+                        .cast::<D3D12_SAMPLER_DESC>()
+                        .read_unaligned()
+                };
+                if let Some(vk_s) = get_or_create_sampler(st, &desc)
+                    && heap.write_sampler(slot % heap.slot_count, vk_s).is_ok()
+                {
+                    st.sampler_writes_ok.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            View::ConsoleSampler(words) => {
+                let Some(heap) = &st.samp_heap else { return };
+                let desc = crate::sampler::console(words, false);
+                if let Some(vk_s) = get_or_create_sampler(st, &desc)
+                    && heap.write_sampler(slot % heap.slot_count, vk_s).is_ok()
+                {
+                    st.sampler_writes_ok.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Periodic live telemetry report (every 10 s while frames are presenting)
     /// and periodic `VkPipelineCache` flush to disk (every 30 s).
     pub(crate) fn on_frame_presented(frame: u64) {
@@ -1020,6 +1130,9 @@ mod imp {
             0.0
         };
         let d_ok = st.desc_writes_ok.load(Ordering::Relaxed);
+        let cbv_ok = st.cbv_writes_ok.load(Ordering::Relaxed);
+        let samp_ok = st.sampler_writes_ok.load(Ordering::Relaxed);
+        let unique_samplers = st.sampler_cache.lock().map_or(0, |c| c.len());
         tracing::info!(
             frame,
             mode = ?mode(),
@@ -1037,6 +1150,9 @@ mod imp {
             host_live_mb = live_mb,
             avg_import_ms = format_args!("{avg_import_ms:.2}"),
             desc_buf_writes = d_ok,
+            cbv_writes = cbv_ok,
+            sampler_writes = samp_ok,
+            unique_samplers,
             "[victory-vulkan] live shadow telemetry"
         );
     }
@@ -1046,6 +1162,7 @@ mod imp {
 mod imp {
     use victory_shader::emit::HostShader;
 
+    use crate::descriptor::View;
     use crate::pipeline::host::GraphicsState;
 
     pub(crate) fn init() {}
@@ -1067,12 +1184,13 @@ mod imp {
         _g: &GraphicsState,
     ) {
     }
+    pub(crate) fn on_descriptor_view(_slot: u32, _view: &View) {}
     pub(crate) fn on_host_memory_placed(_start: u64, _len: u64) {}
     pub(crate) fn on_host_memory_freeing(_at: usize, _len: usize) {}
     pub(crate) fn on_frame_presented(_frame: u64) {}
 }
 
 pub(crate) use imp::{
-    init, on_compute_pipeline, on_frame_presented, on_graphics_pipeline, on_host_memory_freeing,
-    on_host_memory_placed, on_mesh_pipeline, on_shader_translated,
+    init, on_compute_pipeline, on_descriptor_view, on_frame_presented, on_graphics_pipeline,
+    on_host_memory_freeing, on_host_memory_placed, on_mesh_pipeline, on_shader_translated,
 };
