@@ -692,12 +692,137 @@ impl<'a> CommandRecorder<'a> {
         Ok(())
     }
 
+    pub fn draw_indirect(
+        &mut self,
+        buffer: vk::Buffer,
+        offset: u64,
+        draw_count: u32,
+        stride: u32,
+    ) {
+        unsafe {
+            self.ring
+                .dev
+                .device
+                .cmd_draw_indirect(self.cmd, buffer, offset, draw_count, stride);
+        }
+    }
+
+    pub fn draw_indirect_count(
+        &mut self,
+        buffer: vk::Buffer,
+        offset: u64,
+        count_buffer: vk::Buffer,
+        count_offset: u64,
+        max_draw_count: u32,
+        stride: u32,
+    ) {
+        unsafe {
+            self.ring.dev.device.cmd_draw_indirect_count(
+                self.cmd,
+                buffer,
+                offset,
+                count_buffer,
+                count_offset,
+                max_draw_count,
+                stride,
+            );
+        }
+    }
+
+    pub fn draw_indexed_indirect(
+        &mut self,
+        buffer: vk::Buffer,
+        offset: u64,
+        draw_count: u32,
+        stride: u32,
+    ) {
+        unsafe {
+            self.ring
+                .dev
+                .device
+                .cmd_draw_indexed_indirect(self.cmd, buffer, offset, draw_count, stride);
+        }
+    }
+
+    pub fn draw_indexed_indirect_count(
+        &mut self,
+        buffer: vk::Buffer,
+        offset: u64,
+        count_buffer: vk::Buffer,
+        count_offset: u64,
+        max_draw_count: u32,
+        stride: u32,
+    ) {
+        unsafe {
+            self.ring.dev.device.cmd_draw_indexed_indirect_count(
+                self.cmd,
+                buffer,
+                offset,
+                count_buffer,
+                count_offset,
+                max_draw_count,
+                stride,
+            );
+        }
+    }
+
+    pub fn draw_mesh_tasks_indirect(
+        &mut self,
+        buffer: vk::Buffer,
+        offset: u64,
+        draw_count: u32,
+        stride: u32,
+    ) -> Result<()> {
+        let Some(ext_mesh) = self.ring.dev.ext_mesh_shader.as_ref() else {
+            bail!("Device does not support VK_EXT_mesh_shader");
+        };
+        unsafe {
+            ext_mesh.cmd_draw_mesh_tasks_indirect(self.cmd, buffer, offset, draw_count, stride);
+        }
+        Ok(())
+    }
+
+    pub fn draw_mesh_tasks_indirect_count(
+        &mut self,
+        buffer: vk::Buffer,
+        offset: u64,
+        count_buffer: vk::Buffer,
+        count_offset: u64,
+        max_draw_count: u32,
+        stride: u32,
+    ) -> Result<()> {
+        let Some(ext_mesh) = self.ring.dev.ext_mesh_shader.as_ref() else {
+            bail!("Device does not support VK_EXT_mesh_shader");
+        };
+        unsafe {
+            ext_mesh.cmd_draw_mesh_tasks_indirect_count(
+                self.cmd,
+                buffer,
+                offset,
+                count_buffer,
+                count_offset,
+                max_draw_count,
+                stride,
+            );
+        }
+        Ok(())
+    }
+
     pub fn dispatch(&mut self, group_x: u32, group_y: u32, group_z: u32) {
         unsafe {
             self.ring
                 .dev
                 .device
                 .cmd_dispatch(self.cmd, group_x, group_y, group_z);
+        }
+    }
+
+    pub fn dispatch_indirect(&mut self, buffer: vk::Buffer, offset: u64) {
+        unsafe {
+            self.ring
+                .dev
+                .device
+                .cmd_dispatch_indirect(self.cmd, buffer, offset);
         }
     }
 

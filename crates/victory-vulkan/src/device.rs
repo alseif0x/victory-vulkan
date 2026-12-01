@@ -254,6 +254,7 @@ impl VulkanDevice {
         let mut enable12 = vk::PhysicalDeviceVulkan12Features::default()
             .buffer_device_address(true)
             .timeline_semaphore(true)
+            .draw_indirect_count(feat12.draw_indirect_count == vk::TRUE)
             .scalar_block_layout(feat12.scalar_block_layout == vk::TRUE)
             .shader_float16(feat12.shader_float16 == vk::TRUE)
             .shader_int8(feat12.shader_int8 == vk::TRUE)
@@ -314,6 +315,7 @@ impl VulkanDevice {
             .null_descriptor(feat_robust2.null_descriptor == vk::TRUE);
         let base_features = vk::PhysicalDeviceFeatures::default()
             .robust_buffer_access(supported_base.robust_buffer_access == vk::TRUE)
+            .multi_draw_indirect(supported_base.multi_draw_indirect == vk::TRUE)
             .independent_blend(supported_base.independent_blend == vk::TRUE)
             .dual_src_blend(supported_base.dual_src_blend == vk::TRUE)
             .geometry_shader(supported_base.geometry_shader == vk::TRUE)
