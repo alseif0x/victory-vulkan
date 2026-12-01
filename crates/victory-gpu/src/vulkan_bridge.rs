@@ -134,6 +134,24 @@ mod imp {
         Mesh {
             groups: [u32; 3],
         },
+        Indirect {
+            args_va: u64,
+            stride: u32,
+            max_count: u32,
+            count_va: Option<u64>,
+        },
+        IndexedIndirect {
+            args_va: u64,
+            stride: u32,
+            max_count: u32,
+            count_va: Option<u64>,
+        },
+        MeshIndirect {
+            args_va: u64,
+            stride: u32,
+            max_count: u32,
+            count_va: Option<u64>,
+        },
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -188,6 +206,12 @@ mod imp {
             user_data: Vec<u32>,
             groups: [u32; 3],
         },
+        DispatchIndirect {
+            pso_key: String,
+            root_sources: Vec<VkRootSource>,
+            user_data: Vec<u32>,
+            args_va: u64,
+        },
         Draw(VkDrawRecord),
     }
 
@@ -237,6 +261,7 @@ mod imp {
         max_host_bytes: u64,
         max_tex_bytes: u64,
         exec_shadow_compute: bool,
+        bypass_d3d12: bool,
         seen_shaders: Mutex<HashSet<String>>,
         seen_psos: Mutex<HashSet<String>>,
         /// Live retained `VulkanPipeline` registry ready for `CommandRecorder` execution.
@@ -473,6 +498,10 @@ mod imp {
                             max_host_bytes: max_mb << 20,
                             max_tex_bytes: max_tex_mb << 20,
                             exec_shadow_compute,
+                            bypass_d3d12: m == Mode::Vulkan
+                                && std::env::var("VICTORY_VK_BYPASS_D3D12")
+                                    .ok()
+                                    .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
                             seen_shaders: Mutex::new(HashSet::new()),
                             seen_psos: Mutex::new(HashSet::new()),
                             pipelines: RwLock::new(HashMap::new()),
@@ -985,6 +1014,10 @@ mod imp {
         mode() == Mode::Vulkan
     }
 
+    pub(crate) fn bypass_d3d12() -> bool {
+        get().is_some_and(|st| st.bypass_d3d12)
+    }
+
     fn collect_root_descriptors(stages: &[&HostShader]) -> Vec<VictoryRootDescriptor> {
         let mut rds: Vec<VictoryRootDescriptor> = stages
             .iter()
@@ -1166,10 +1199,12 @@ mod imp {
             3 => vk::CullModeFlags::BACK,
             _ => vk::CullModeFlags::NONE,
         };
+        // Negative Vulkan viewport height flips screen-space Y to match D3D12 NDC (+Y up),
+        // which also inverts triangle winding; mirror that inversion in `front_face`.
         let front_face = if g.rasterizer.FrontCounterClockwise.as_bool() {
-            vk::FrontFace::COUNTER_CLOCKWISE
-        } else {
             vk::FrontFace::CLOCKWISE
+        } else {
+            vk::FrontFace::COUNTER_CLOCKWISE
         };
 
         let make_stencil = |f: &D3D12_DEPTH_STENCILOP_DESC| {
@@ -2436,6 +2471,27 @@ mod imp {
         );
     }
 
+    pub(crate) fn record_dispatch_indirect(
+        list_id: usize,
+        pso_key: &str,
+        root_sources: Vec<VkRootSource>,
+        user_data: Vec<u32>,
+        args_va: u64,
+    ) {
+        if !is_active() || args_va == 0 {
+            return;
+        }
+        push_cmd(
+            list_id,
+            VkCmd::DispatchIndirect {
+                pso_key: pso_key.to_owned(),
+                root_sources,
+                user_data,
+                args_va,
+            },
+        );
+    }
+
     pub(crate) fn record_draw(list_id: usize, draw: VkDrawRecord) {
         if !is_active() {
             return;
@@ -2566,9 +2622,9 @@ mod imp {
             return;
         }
         // While D3D12 co-executes commands on shared live guest RAM, never double-execute
-        // guest-RAM-mutating dispatches/buffer-copies from Vulkan unless explicitly requested
-        // via `VICTORY_VK_EXEC_COMPUTE=1` (until M8 bypasses D3D12 command execution).
-        let allow_host_writes = st.exec_shadow_compute;
+        // guest-RAM-mutating dispatches/buffer-copies from Vulkan unless Vulkan owns execution
+        // (`VICTORY_VK_BYPASS_D3D12=1`) or `VICTORY_VK_EXEC_COMPUTE=1` is explicitly set.
+        let allow_host_writes = st.bypass_d3d12 || st.exec_shadow_compute;
         let Ok(mut ring_guard) = st.cmd_ring.lock() else {
             return;
         };
@@ -2796,6 +2852,78 @@ mod imp {
                         }
                     }
                 }
+                VkCmd::DispatchIndirect {
+                    pso_key,
+                    root_sources,
+                    user_data,
+                    args_va,
+                } => {
+                    let full_key = format!("cs:{pso_key}");
+                    let pso_entry = st
+                        .pipelines
+                        .read()
+                        .ok()
+                        .and_then(|r| r.get(&full_key).map(|c| (c.pso.clone(), c.root_desc_count)));
+                    let Some((pso, req_rds)) = pso_entry else {
+                        st.skip_disp_pso.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    };
+                    let mut bdas = Vec::with_capacity(req_rds);
+                    let mut all_bdas_ok = root_sources.len() >= req_rds;
+                    if all_bdas_ok {
+                        for &src in root_sources.iter().take(req_rds) {
+                            if let Some(bda) = resolve_root_source(st, src) {
+                                bdas.push(bda);
+                            } else {
+                                all_bdas_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !all_bdas_ok {
+                        st.skip_disp_bda.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    let Some((arg_buf, arg_off)) =
+                        translate_buffer_or_import(st, args_va as usize, 12)
+                    else {
+                        st.skip_disp_bda.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    };
+                    st.vk_dispatches_ready.fetch_add(1, Ordering::Relaxed);
+                    if allow_host_writes
+                        && let (Some(res_heap), Some(samp_heap)) = (&st.desc_heap, &st.samp_heap)
+                    {
+                        rec.bind_compute_pipeline(&pso);
+                        if rec
+                            .bind_descriptor_heaps(
+                                vk::PipelineBindPoint::COMPUTE,
+                                pso.layout,
+                                res_heap,
+                                samp_heap,
+                            )
+                            .is_ok()
+                            && rec
+                                .push_victory_abi(
+                                    pso.layout,
+                                    vk::ShaderStageFlags::COMPUTE,
+                                    &bdas,
+                                    &user_data,
+                                )
+                                .is_ok()
+                        {
+                            rec.dispatch_indirect(arg_buf, arg_off);
+                            rec.memory_barrier(
+                                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                                vk::AccessFlags2::SHADER_WRITE,
+                                vk::PipelineStageFlags2::ALL_COMMANDS,
+                                vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+                            );
+                            st.vk_dispatches_exec.fetch_add(1, Ordering::Relaxed);
+                            recorded_gpu_work = true;
+                        }
+                    }
+                }
                 VkCmd::Draw(d) => {
                     let prefix = if d.is_mesh { "ms" } else { "vs" };
                     let full_key = format!("{prefix}:{}", d.pso_key);
@@ -2901,7 +3029,7 @@ mod imp {
                         continue;
                     }
                     let bound_ib = match d.kind {
-                        VkDrawKind::Indexed { .. } => {
+                        VkDrawKind::Indexed { .. } | VkDrawKind::IndexedIndirect { .. } => {
                             let Some((va, sz, is_u32)) = d.index_va else {
                                 st.skip_draw_vb.fetch_add(1, Ordering::Relaxed);
                                 continue;
@@ -2972,21 +3100,24 @@ mod imp {
                         .map(|(_, dh)| DepthAttachment::load(dh.tex.view, dh.has_stencil));
 
                     rec.begin_rendering(area, &color_atts, depth_att.as_ref());
+                    // Negative Vulkan viewport height flips Y to match D3D12 NDC (+Y up).
                     let vp = if let Some(v) = d.viewport {
+                        let w = v[2].max(1.0);
+                        let h = v[3].max(1.0);
                         vk::Viewport {
                             x: v[0],
-                            y: v[1],
-                            width: v[2].max(1.0),
-                            height: v[3].max(1.0),
+                            y: v[1] + h,
+                            width: w,
+                            height: -h,
                             min_depth: v[4].clamp(0.0, 1.0),
                             max_depth: v[5].clamp(0.0, 1.0),
                         }
                     } else {
                         vk::Viewport {
                             x: 0.0,
-                            y: 0.0,
+                            y: area_h as f32,
                             width: area_w as f32,
-                            height: area_h as f32,
+                            height: -(area_h as f32),
                             min_depth: 0.0,
                             max_depth: 1.0,
                         }
@@ -3070,6 +3201,74 @@ mod imp {
                                 if rec.draw_mesh_tasks(groups[0], groups[1], groups[2]).is_ok() {
                                     st.vk_mesh_draws_ok.fetch_add(1, Ordering::Relaxed);
                                     recorded_gpu_work = true;
+                                }
+                            }
+                            VkDrawKind::Indirect {
+                                args_va,
+                                stride,
+                                max_count,
+                                count_va,
+                            } => {
+                                let req = (stride as usize).saturating_mul(max_count.max(1) as usize).max(16);
+                                if let Some((ab, ao)) = translate_buffer_or_import(st, args_va as usize, req) {
+                                    if let Some(cva) = count_va {
+                                        if let Some((cb, co)) = translate_buffer_or_import(st, cva as usize, 4) {
+                                            rec.draw_indirect_count(ab, ao, cb, co, max_count, stride);
+                                            st.vk_draws_ok.fetch_add(1, Ordering::Relaxed);
+                                            recorded_gpu_work = true;
+                                        }
+                                    } else {
+                                        rec.draw_indirect(ab, ao, max_count, stride);
+                                        st.vk_draws_ok.fetch_add(1, Ordering::Relaxed);
+                                        recorded_gpu_work = true;
+                                    }
+                                }
+                            }
+                            VkDrawKind::IndexedIndirect {
+                                args_va,
+                                stride,
+                                max_count,
+                                count_va,
+                            } => {
+                                let req = (stride as usize).saturating_mul(max_count.max(1) as usize).max(20);
+                                if let Some((ab, ao)) = translate_buffer_or_import(st, args_va as usize, req) {
+                                    if let Some(cva) = count_va {
+                                        if let Some((cb, co)) = translate_buffer_or_import(st, cva as usize, 4) {
+                                            rec.draw_indexed_indirect_count(ab, ao, cb, co, max_count, stride);
+                                            st.vk_draws_ok.fetch_add(1, Ordering::Relaxed);
+                                            recorded_gpu_work = true;
+                                        }
+                                    } else {
+                                        rec.draw_indexed_indirect(ab, ao, max_count, stride);
+                                        st.vk_draws_ok.fetch_add(1, Ordering::Relaxed);
+                                        recorded_gpu_work = true;
+                                    }
+                                }
+                            }
+                            VkDrawKind::MeshIndirect {
+                                args_va,
+                                stride,
+                                max_count,
+                                count_va,
+                            } => {
+                                let req = (stride as usize).saturating_mul(max_count.max(1) as usize).max(12);
+                                if let Some((ab, ao)) = translate_buffer_or_import(st, args_va as usize, req) {
+                                    let ok = if let Some(cva) = count_va {
+                                        translate_buffer_or_import(st, cva as usize, 4).is_some_and(
+                                            |(cb, co)| {
+                                                rec.draw_mesh_tasks_indirect_count(
+                                                    ab, ao, cb, co, max_count, stride,
+                                                )
+                                                .is_ok()
+                                            },
+                                        )
+                                    } else {
+                                        rec.draw_mesh_tasks_indirect(ab, ao, max_count, stride).is_ok()
+                                    };
+                                    if ok {
+                                        st.vk_mesh_draws_ok.fetch_add(1, Ordering::Relaxed);
+                                        recorded_gpu_work = true;
+                                    }
                                 }
                             }
                         }
@@ -3454,6 +3653,24 @@ mod imp {
         Mesh {
             groups: [u32; 3],
         },
+        Indirect {
+            args_va: u64,
+            stride: u32,
+            max_count: u32,
+            count_va: Option<u64>,
+        },
+        IndexedIndirect {
+            args_va: u64,
+            stride: u32,
+            max_count: u32,
+            count_va: Option<u64>,
+        },
+        MeshIndirect {
+            args_va: u64,
+            stride: u32,
+            max_count: u32,
+            count_va: Option<u64>,
+        },
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -3486,6 +3703,9 @@ mod imp {
         false
     }
     pub(crate) fn is_native_vulkan() -> bool {
+        false
+    }
+    pub(crate) fn bypass_d3d12() -> bool {
         false
     }
     pub(crate) fn on_shader_translated(_hash: &str, _stage: &str, _dxil_bytes: &[u8]) {}
@@ -3558,6 +3778,14 @@ mod imp {
         _groups: [u32; 3],
     ) {
     }
+    pub(crate) fn record_dispatch_indirect(
+        _list_id: usize,
+        _pso_key: &str,
+        _root_sources: Vec<VkRootSource>,
+        _user_data: Vec<u32>,
+        _args_va: u64,
+    ) {
+    }
     pub(crate) fn record_draw(_list_id: usize, _draw: VkDrawRecord) {}
     pub(crate) fn on_list_reset(_list_id: usize) {}
     pub(crate) fn on_lists_submitted(_list_ids: &[usize]) {}
@@ -3574,11 +3802,12 @@ mod imp {
 }
 
 pub(crate) use imp::{
-    VkDrawKind, VkDrawRecord, VkRootSource, init, is_active, is_native_vulkan,
+    VkDrawKind, VkDrawRecord, VkRootSource, bypass_d3d12, init, is_active, is_native_vulkan,
     on_compute_pipeline, on_descriptor_view, on_frame_presented, on_graphics_pipeline,
     on_host_memory_freeing, on_host_memory_placed, on_list_reset, on_lists_submitted,
     on_mesh_pipeline, on_shader_translated, on_stride_written, on_strides_heap_created,
     on_texture_created, on_texture_released, on_texture_uploaded, on_view_address_written,
     on_window_ready, present_native_frame, record_clear_color, record_clear_depth,
-    record_copy_buffer, record_copy_resource, record_dispatch, record_draw,
+    record_copy_buffer, record_copy_resource, record_dispatch, record_dispatch_indirect,
+    record_draw,
 };

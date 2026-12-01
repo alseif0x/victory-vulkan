@@ -5360,7 +5360,9 @@ impl State {
                 });
             }
             // SAFETY: an open list with everything set.
-            unsafe { list.list.Dispatch(x, y, z) };
+            if !crate::vulkan_bridge::bypass_d3d12() {
+                unsafe { list.list.Dispatch(x, y, z) };
+            }
             if crate::vulkan_bridge::is_active() {
                 let rds = self.vk_collect_root_vas(p, true);
                 crate::vulkan_bridge::record_dispatch(
@@ -6325,7 +6327,9 @@ impl State {
                     }
                     self.program_draw(list);
                     // SAFETY: an open list with the pipeline bound and a grid within host limits.
-                    unsafe { l6.DispatchMesh(x, y, z) };
+                    if !crate::vulkan_bridge::bypass_d3d12() {
+                        unsafe { l6.DispatchMesh(x, y, z) };
+                    }
                     if crate::vulkan_bridge::is_active() {
                         self.vk_record_draw(
                             list,
@@ -7040,10 +7044,12 @@ impl State {
                 }
             }
             // SAFETY: an open list with everything set.
-            unsafe {
-                list.list
-                    .DrawInstanced(count, instances, from, first_instance)
-            };
+            if !crate::vulkan_bridge::bypass_d3d12() {
+                unsafe {
+                    list.list
+                        .DrawInstanced(count, instances, from, first_instance)
+                };
+            }
             if crate::vulkan_bridge::is_active() {
                 self.vk_record_draw(
                     list,
@@ -7501,10 +7507,12 @@ impl State {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
             // SAFETY: an open list with everything set.
-            unsafe {
-                list.list
-                    .DrawIndexedInstanced(indices, instances, first, base, first_instance)
-            };
+            if !crate::vulkan_bridge::bypass_d3d12() {
+                unsafe {
+                    list.list
+                        .DrawIndexedInstanced(indices, instances, first, base, first_instance)
+                };
+            }
             if crate::vulkan_bridge::is_active() {
                 self.vk_record_draw(
                     list,
@@ -8175,7 +8183,54 @@ impl State {
                     check_steps = c.ready.steps(c.compare);
                     self.record_check_before(list, p, c, &check_steps, &execute);
                 }
-                execute(list);
+                if !crate::vulkan_bridge::bypass_d3d12() {
+                    execute(list);
+                }
+                if crate::vulkan_bridge::is_active() {
+                    match kind {
+                        DISPATCH => {
+                            let rds = self.vk_collect_root_vas(p, true);
+                            crate::vulkan_bridge::record_dispatch_indirect(
+                                list.vk_id(),
+                                &p.name,
+                                rds,
+                                self.vk_user_data.clone(),
+                                arguments,
+                            );
+                        }
+                        DRAW => self.vk_record_draw(
+                            list,
+                            false,
+                            crate::vulkan_bridge::VkDrawKind::Indirect {
+                                args_va: arguments,
+                                stride,
+                                max_count: max,
+                                count_va: count,
+                            },
+                        ),
+                        INDEXED => self.vk_record_draw(
+                            list,
+                            false,
+                            crate::vulkan_bridge::VkDrawKind::IndexedIndirect {
+                                args_va: arguments,
+                                stride,
+                                max_count: max,
+                                count_va: count,
+                            },
+                        ),
+                        MESH => self.vk_record_draw(
+                            list,
+                            true,
+                            crate::vulkan_bridge::VkDrawKind::MeshIndirect {
+                                args_va: arguments,
+                                stride,
+                                max_count: max,
+                                count_va: count,
+                            },
+                        ),
+                        _ => {}
+                    }
+                }
                 if let Some(stamp) = stamp {
                     crate::host::call_stamps::stamp_done(list, stamp);
                 }
