@@ -18,7 +18,7 @@ pub mod texture;
 
 pub use ash::vk;
 pub use backend::{BackendKind, GpuBackend, VulkanBackend};
-pub use cmd::{CommandRing, MeshDrawParams};
+pub use cmd::{ColorAttachment, CommandRecorder, CommandRing, DepthAttachment, MeshDrawParams};
 pub use descriptors::DescriptorBufferHeap;
 pub use device::{DeviceCapabilities, VulkanDevice};
 pub use formats::{dxgi_to_vk_format, has_stencil_aspect, is_depth_format};
@@ -31,6 +31,6 @@ pub use shader::{
     CompileOptions, CompiledSpirv, DxilConverter, MeshPipelineDesc, ResourceClass, ShaderStage,
     VictoryAbiSpec, VictoryRootDescriptor,
 };
-pub use swapchain::VulkanSwapchain;
+pub use swapchain::{AcquiredImage, VulkanSwapchain};
 pub use sync::TimelineFence;
 pub use texture::{TextureDesc, TextureKind, VulkanTexture};

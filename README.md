@@ -49,6 +49,10 @@ Experimental pure-Rust native Linux Vulkan 1.3/1.4 backend for VIctory — zero 
 - **Dual-Heap `VK_EXT_descriptor_buffer` Texture Sampling**: Bound Set 0 (`MUTABLE_EXT` with `STORAGE_BUFFER`, `UNIFORM_BUFFER`, `SAMPLED_IMAGE`, `STORAGE_IMAGE`, `UNIFORM_TEXEL_BUFFER`, `STORAGE_TEXEL_BUFFER`, `NULL`) + Set 1 (`SAMPLER`, `4 B/slot`), uploaded `64×64 RGBA8` zero-copy to `VulkanTexture`, sampled via Set 0 + Set 1, and verified **4,096 / 4,096 pixels** directly in zero-copy host RAM in **0.10 ms**.
 - **Multi-Dimensional `VulkanTexture` + Views**: Verified `2D-Array` (mipmapped + slice view), `Cube` (`MUTABLE_FORMAT` + `SRGB` alias view), `3D` volume (`32×32×16`), and `D32_SFLOAT_S8_UINT` depth + stencil-only views written directly into `DescriptorBufferHeap`.
 
+### Milestone M5b — Multi-Slot Async `CommandRing` + `CommandRecorder` + `VulkanSwapchain` Acquire/Blit/Present (`tests/hardware_m5b.rs`)
+- **Multi-Pass Async `CommandRing` (`3` slots, `TimelineFence`)**: Recorded **6 back-to-back async frames** combining Compute (`VK_EXT_descriptor_buffer`), depth-tested indexed Vertex+Pixel (`D32_SFLOAT`, verifying near-quad occlusion of far-quad), `LOAD_OP::LOAD` + `VK_EXT_mesh_shader` overlay, and zero-copy host RAM readback in **0.52 ms total** (`100%` exact compute and pixel verification).
+- **Live X11 `VulkanSwapchain` Acquire/Blit/Present/Recreate**: Executed `acquire_next` → `CommandRecorder::blit_image` → `submit_with_semaphores` → `present` across 4 frames including live `recreate(320, 240)`.
+
 ## Build & Run Hardware Tests
 
 ```bash
@@ -58,7 +62,7 @@ git clone --depth=1 --recurse-submodules --shallow-submodules \
 cmake -S third_party/dxil-spirv -B third_party/dxil-spirv/build -G Ninja -DCMAKE_BUILD_TYPE=Release
 ninja -C third_party/dxil-spirv/build -j"$(nproc)"
 
-# 2. Run all 15 native Linux Vulkan hardware tests (M1 + M2 + M3 + M4 + M5)
+# 2. Run all 17 native Linux Vulkan hardware tests (M1 + M2 + M3 + M4 + M5a + M5b)
 cargo test --release -- --nocapture --test-threads=1
 
 # 3. Optional: run the 100-shader DXIL -> SPIR-V -> VkShaderModule audit against a local cache

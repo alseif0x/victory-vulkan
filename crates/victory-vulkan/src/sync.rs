@@ -1,4 +1,4 @@
-//! 1:1 Xbox D3D12.X fence abstraction backed by `VK_KHR_timeline_semaphore`.
+//! 1:1 D3D12 timeline fence abstraction backed by `VK_KHR_timeline_semaphore`.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};

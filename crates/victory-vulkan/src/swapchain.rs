@@ -1,5 +1,6 @@
-//! Native Linux X11 (`VK_KHR_xlib_surface`) and Wayland (`VK_KHR_wayland_surface`)
-//! `VK_KHR_swapchain` presentation using `VK_KHR_dynamic_rendering` (zero `VkRenderPass`).
+//! Native X11 (`VK_KHR_xlib_surface`), Wayland (`VK_KHR_wayland_surface`), and
+//! Win32 (`VK_KHR_win32_surface`) `VK_KHR_swapchain` presentation using
+//! `VK_KHR_dynamic_rendering` (zero `VkRenderPass`).
 
 use std::sync::Arc;
 
@@ -10,7 +11,19 @@ use crate::cmd::MeshDrawParams;
 use crate::device::VulkanDevice;
 use crate::sync::TimelineFence;
 
-/// Native Vulkan swapchain presenting directly to an X11 or Wayland surface.
+/// An acquired swapchain image and its paired binary synchronization semaphores.
+#[derive(Clone, Copy, Debug)]
+pub struct AcquiredImage {
+    pub image_index: u32,
+    pub image: vk::Image,
+    pub view: vk::ImageView,
+    pub extent: vk::Extent2D,
+    pub format: vk::Format,
+    pub image_available: vk::Semaphore,
+    pub render_finished: vk::Semaphore,
+}
+
+/// Native Vulkan swapchain presenting directly to an X11, Wayland, or Win32 surface.
 pub struct VulkanSwapchain {
     dev: Arc<VulkanDevice>,
     khr_surface: ash::khr::surface::Instance,
@@ -18,13 +31,15 @@ pub struct VulkanSwapchain {
     pub surface: vk::SurfaceKHR,
     pub swapchain: vk::SwapchainKHR,
     pub format: vk::Format,
+    pub color_space: vk::ColorSpaceKHR,
     pub extent: vk::Extent2D,
     pub images: Vec<vk::Image>,
     pub views: Vec<vk::ImageView>,
     cmd_pool: vk::CommandPool,
     cmd: vk::CommandBuffer,
-    image_available: vk::Semaphore,
-    render_finished: vk::Semaphore,
+    image_available: Vec<vk::Semaphore>,
+    render_finished: Vec<vk::Semaphore>,
+    sem_cursor: usize,
     fence: TimelineFence,
 }
 
@@ -108,29 +123,22 @@ impl VulkanSwapchain {
         Self::from_surface(dev, surface, width, height)
     }
 
-    fn from_surface(
-        dev: Arc<VulkanDevice>,
+    #[allow(clippy::type_complexity)]
+    fn create_swapchain_objects(
+        dev: &VulkanDevice,
+        khr_surface: &ash::khr::surface::Instance,
+        khr_swapchain: &ash::khr::swapchain::Device,
         surface: vk::SurfaceKHR,
         width: u32,
         height: u32,
-    ) -> Result<Self> {
-        let khr_surface = ash::khr::surface::Instance::new(&dev.entry, &dev.instance);
-        let khr_swapchain = ash::khr::swapchain::Device::new(&dev.instance, &dev.device);
-
-        let supported = unsafe {
-            khr_surface
-                .get_physical_device_surface_support(
-                    dev.physical_device,
-                    dev.graphics_queue_family,
-                    surface,
-                )
-                .context("vkGetPhysicalDeviceSurfaceSupportKHR failed")?
-        };
-        if !supported {
-            unsafe { khr_surface.destroy_surface(surface, None) };
-            bail!("Graphics queue family does not support presentation to this surface");
-        }
-
+        old_swapchain: vk::SwapchainKHR,
+    ) -> Result<(
+        vk::SwapchainKHR,
+        vk::SurfaceFormatKHR,
+        vk::Extent2D,
+        Vec<vk::Image>,
+        Vec<vk::ImageView>,
+    )> {
         let surf_caps = unsafe {
             khr_surface
                 .get_physical_device_surface_capabilities(dev.physical_device, surface)
@@ -189,21 +197,23 @@ impl VulkanSwapchain {
             .image_color_space(surface_format.color_space)
             .image_extent(extent)
             .image_array_layers(1)
-            .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_DST)
+            .image_usage(
+                vk::ImageUsageFlags::COLOR_ATTACHMENT
+                    | vk::ImageUsageFlags::TRANSFER_DST
+                    | vk::ImageUsageFlags::TRANSFER_SRC,
+            )
             .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
             .pre_transform(surf_caps.current_transform)
             .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
             .present_mode(present_mode)
-            .clipped(true);
+            .clipped(true)
+            .old_swapchain(old_swapchain);
 
-        let swapchain = match unsafe { khr_swapchain.create_swapchain(&sc_info, None) } {
-            Ok(sc) => sc,
-            Err(e) => {
-                unsafe { khr_surface.destroy_surface(surface, None) };
-                return Err(e).context("vkCreateSwapchainKHR failed");
-            }
+        let swapchain = unsafe {
+            khr_swapchain
+                .create_swapchain(&sc_info, None)
+                .context("vkCreateSwapchainKHR failed")?
         };
-
         let images = unsafe { khr_swapchain.get_swapchain_images(swapchain)? };
         let mut views = Vec::with_capacity(images.len());
         for &img in &images {
@@ -220,6 +230,47 @@ impl VulkanSwapchain {
             let view = unsafe { dev.device.create_image_view(&view_info, None)? };
             views.push(view);
         }
+        Ok((swapchain, surface_format, extent, images, views))
+    }
+
+    fn from_surface(
+        dev: Arc<VulkanDevice>,
+        surface: vk::SurfaceKHR,
+        width: u32,
+        height: u32,
+    ) -> Result<Self> {
+        let khr_surface = ash::khr::surface::Instance::new(&dev.entry, &dev.instance);
+        let khr_swapchain = ash::khr::swapchain::Device::new(&dev.instance, &dev.device);
+
+        let supported = unsafe {
+            khr_surface
+                .get_physical_device_surface_support(
+                    dev.physical_device,
+                    dev.graphics_queue_family,
+                    surface,
+                )
+                .context("vkGetPhysicalDeviceSurfaceSupportKHR failed")?
+        };
+        if !supported {
+            unsafe { khr_surface.destroy_surface(surface, None) };
+            bail!("Graphics queue family does not support presentation to this surface");
+        }
+
+        let (swapchain, surface_format, extent, images, views) = match Self::create_swapchain_objects(
+            &dev,
+            &khr_surface,
+            &khr_swapchain,
+            surface,
+            width,
+            height,
+            vk::SwapchainKHR::null(),
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                unsafe { khr_surface.destroy_surface(surface, None) };
+                return Err(e);
+            }
+        };
 
         let pool_info = vk::CommandPoolCreateInfo::default()
             .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
@@ -231,9 +282,14 @@ impl VulkanSwapchain {
             .command_buffer_count(1);
         let cmd = unsafe { dev.device.allocate_command_buffers(&alloc_info)?[0] };
 
+        let sem_count = images.len().max(2);
         let sem_info = vk::SemaphoreCreateInfo::default();
-        let image_available = unsafe { dev.device.create_semaphore(&sem_info, None)? };
-        let render_finished = unsafe { dev.device.create_semaphore(&sem_info, None)? };
+        let mut image_available = Vec::with_capacity(sem_count);
+        let mut render_finished = Vec::with_capacity(sem_count);
+        for _ in 0..sem_count {
+            image_available.push(unsafe { dev.device.create_semaphore(&sem_info, None)? });
+            render_finished.push(unsafe { dev.device.create_semaphore(&sem_info, None)? });
+        }
         let fence = TimelineFence::new(dev.clone(), 0)?;
 
         Ok(Self {
@@ -243,6 +299,7 @@ impl VulkanSwapchain {
             surface,
             swapchain,
             format: surface_format.format,
+            color_space: surface_format.color_space,
             extent,
             images,
             views,
@@ -250,29 +307,98 @@ impl VulkanSwapchain {
             cmd,
             image_available,
             render_finished,
+            sem_cursor: 0,
             fence,
         })
+    }
+
+    /// Recreates the swapchain for a new surface extent (e.g. window resize).
+    pub fn recreate(&mut self, width: u32, height: u32) -> Result<()> {
+        unsafe {
+            self.dev
+                .device
+                .device_wait_idle()
+                .context("vkDeviceWaitIdle before swapchain recreate failed")?;
+        }
+        let old = self.swapchain;
+        let (swapchain, surface_format, extent, images, views) = Self::create_swapchain_objects(
+            &self.dev,
+            &self.khr_surface,
+            &self.khr_swapchain,
+            self.surface,
+            width,
+            height,
+            old,
+        )?;
+        unsafe {
+            for &v in &self.views {
+                self.dev.device.destroy_image_view(v, None);
+            }
+            self.khr_swapchain.destroy_swapchain(old, None);
+        }
+        self.swapchain = swapchain;
+        self.format = surface_format.format;
+        self.color_space = surface_format.color_space;
+        self.extent = extent;
+        self.images = images;
+        self.views = views;
+        Ok(())
+    }
+
+    /// Acquires the next presentable swapchain image and returns it along with
+    /// the binary semaphores to pass into `CommandRecorder::submit_with_semaphores`.
+    pub fn acquire_next(&mut self) -> Result<AcquiredImage> {
+        let slot = self.sem_cursor % self.image_available.len();
+        self.sem_cursor = self.sem_cursor.wrapping_add(1);
+        let img_avail = self.image_available[slot];
+        let ren_done = self.render_finished[slot];
+
+        let (image_index, _suboptimal) = unsafe {
+            self.khr_swapchain
+                .acquire_next_image(self.swapchain, u64::MAX, img_avail, vk::Fence::null())
+                .context("vkAcquireNextImageKHR failed")?
+        };
+        let idx = image_index as usize;
+        Ok(AcquiredImage {
+            image_index,
+            image: self.images[idx],
+            view: self.views[idx],
+            extent: self.extent,
+            format: self.format,
+            image_available: img_avail,
+            render_finished: ren_done,
+        })
+    }
+
+    /// Presents a previously acquired swapchain image after `render_finished` is signalled.
+    /// Returns `Ok(true)` if the swapchain reported suboptimal (caller should `recreate`).
+    pub fn present(&mut self, image_index: u32, render_finished: vk::Semaphore) -> Result<bool> {
+        let wait_sems = [render_finished];
+        let swapchains = [self.swapchain];
+        let indices = [image_index];
+        let present_info = vk::PresentInfoKHR::default()
+            .wait_semaphores(&wait_sems)
+            .swapchains(&swapchains)
+            .image_indices(&indices);
+        unsafe {
+            self.khr_swapchain
+                .queue_present(self.dev.graphics_queue, &present_info)
+                .context("vkQueuePresentKHR failed")
+        }
     }
 
     /// Acquires the next swapchain image, renders a `VK_EXT_mesh_shader` pass via
     /// `VK_KHR_dynamic_rendering` (zero `VkRenderPass`), and presents it via `vkQueuePresentKHR`.
     pub fn present_mesh_frame(&mut self, draw: &MeshDrawParams<'_>) -> Result<u32> {
-        let Some(ext_mesh) = self.dev.ext_mesh_shader.as_ref() else {
+        if self.dev.ext_mesh_shader.is_none() {
             bail!("Device does not support VK_EXT_mesh_shader");
-        };
-        let (image_index, _suboptimal) = unsafe {
-            self.khr_swapchain
-                .acquire_next_image(
-                    self.swapchain,
-                    u64::MAX,
-                    self.image_available,
-                    vk::Fence::null(),
-                )
-                .context("vkAcquireNextImageKHR failed")?
-        };
-
-        let image = self.images[image_index as usize];
-        let view = self.views[image_index as usize];
+        }
+        let acquired = self.acquire_next()?;
+        let ext_mesh = self
+            .dev
+            .ext_mesh_shader
+            .as_ref()
+            .expect("checked ext_mesh_shader above");
         let d = &self.dev.device;
         let signal_val = self.fence.reserve_signal();
         let subresource = vk::ImageSubresourceRange::default()
@@ -292,14 +418,14 @@ impl VulkanSwapchain {
                 .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
                 .old_layout(vk::ImageLayout::UNDEFINED)
                 .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                .image(image)
+                .image(acquired.image)
                 .subresource_range(subresource);
             let dep_color =
                 vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&to_color));
             d.cmd_pipeline_barrier2(self.cmd, &dep_color);
 
             let color_att = vk::RenderingAttachmentInfo::default()
-                .image_view(view)
+                .image_view(acquired.view)
                 .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
                 .load_op(vk::AttachmentLoadOp::CLEAR)
                 .store_op(vk::AttachmentStoreOp::STORE)
@@ -310,7 +436,7 @@ impl VulkanSwapchain {
                 });
             let render_area = vk::Rect2D {
                 offset: vk::Offset2D { x: 0, y: 0 },
-                extent: self.extent,
+                extent: acquired.extent,
             };
             let rendering_info = vk::RenderingInfo::default()
                 .render_area(render_area)
@@ -321,8 +447,8 @@ impl VulkanSwapchain {
             let viewport = vk::Viewport {
                 x: 0.0,
                 y: 0.0,
-                width: self.extent.width as f32,
-                height: self.extent.height as f32,
+                width: acquired.extent.width as f32,
+                height: acquired.extent.height as f32,
                 min_depth: 0.0,
                 max_depth: 1.0,
             };
@@ -350,7 +476,7 @@ impl VulkanSwapchain {
                 .dst_stage_mask(vk::PipelineStageFlags2::BOTTOM_OF_PIPE)
                 .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
                 .new_layout(vk::ImageLayout::PRESENT_SRC_KHR)
-                .image(image)
+                .image(acquired.image)
                 .subresource_range(subresource);
             let dep_present = vk::DependencyInfo::default()
                 .image_memory_barriers(std::slice::from_ref(&to_present));
@@ -358,12 +484,12 @@ impl VulkanSwapchain {
             d.end_command_buffer(self.cmd)?;
 
             let wait_info = vk::SemaphoreSubmitInfo::default()
-                .semaphore(self.image_available)
+                .semaphore(acquired.image_available)
                 .stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT);
             let cmd_info = vk::CommandBufferSubmitInfo::default().command_buffer(self.cmd);
             let sig_infos = [
                 vk::SemaphoreSubmitInfo::default()
-                    .semaphore(self.render_finished)
+                    .semaphore(acquired.render_finished)
                     .stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT),
                 vk::SemaphoreSubmitInfo::default()
                     .semaphore(self.fence.semaphore)
@@ -376,20 +502,10 @@ impl VulkanSwapchain {
                 .signal_semaphore_infos(&sig_infos);
             d.queue_submit2(self.dev.graphics_queue, &[submit], vk::Fence::null())
                 .context("vkQueueSubmit2(swapchain present) failed")?;
-
-            let wait_sems = [self.render_finished];
-            let swapchains = [self.swapchain];
-            let indices = [image_index];
-            let present_info = vk::PresentInfoKHR::default()
-                .wait_semaphores(&wait_sems)
-                .swapchains(&swapchains)
-                .image_indices(&indices);
-            self.khr_swapchain
-                .queue_present(self.dev.graphics_queue, &present_info)
-                .context("vkQueuePresentKHR failed")?;
         }
+        let _ = self.present(acquired.image_index, acquired.render_finished)?;
         self.fence.wait_host(signal_val, u64::MAX)?;
-        Ok(image_index)
+        Ok(acquired.image_index)
     }
 }
 
@@ -397,8 +513,12 @@ impl Drop for VulkanSwapchain {
     fn drop(&mut self) {
         unsafe {
             let _ = self.dev.device.device_wait_idle();
-            self.dev.device.destroy_semaphore(self.render_finished, None);
-            self.dev.device.destroy_semaphore(self.image_available, None);
+            for &s in &self.render_finished {
+                self.dev.device.destroy_semaphore(s, None);
+            }
+            for &s in &self.image_available {
+                self.dev.device.destroy_semaphore(s, None);
+            }
             self.dev.device.destroy_command_pool(self.cmd_pool, None);
             for &v in &self.views {
                 self.dev.device.destroy_image_view(v, None);

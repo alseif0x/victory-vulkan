@@ -1,4 +1,5 @@
-//! Minimal compute/transfer command ring synchronized with `TimelineFence`.
+//! Multi-frame-in-flight command ring and unified graphics/mesh/compute/transfer
+//! command recorder synchronized via `VK_KHR_timeline_semaphore`.
 
 use std::sync::Arc;
 
@@ -8,6 +9,7 @@ use ash::vk;
 use crate::descriptors::DescriptorBufferHeap;
 use crate::device::VulkanDevice;
 use crate::memory::HostImportRegion;
+use crate::pipeline::VulkanPipeline;
 use crate::sync::TimelineFence;
 use crate::texture::VulkanTexture;
 
@@ -21,18 +23,97 @@ pub struct MeshDrawParams<'a> {
     pub groups: [u32; 3],
 }
 
+/// Color attachment descriptor for `VK_KHR_dynamic_rendering`.
+#[derive(Clone, Copy, Debug)]
+pub struct ColorAttachment {
+    pub view: vk::ImageView,
+    pub load_op: vk::AttachmentLoadOp,
+    pub store_op: vk::AttachmentStoreOp,
+    pub clear_color: [f32; 4],
+}
+
+impl ColorAttachment {
+    pub fn clear(view: vk::ImageView, clear_color: [f32; 4]) -> Self {
+        Self {
+            view,
+            load_op: vk::AttachmentLoadOp::CLEAR,
+            store_op: vk::AttachmentStoreOp::STORE,
+            clear_color,
+        }
+    }
+
+    pub fn load(view: vk::ImageView) -> Self {
+        Self {
+            view,
+            load_op: vk::AttachmentLoadOp::LOAD,
+            store_op: vk::AttachmentStoreOp::STORE,
+            clear_color: [0.0; 4],
+        }
+    }
+}
+
+/// Depth/stencil attachment descriptor for `VK_KHR_dynamic_rendering`.
+#[derive(Clone, Copy, Debug)]
+pub struct DepthAttachment {
+    pub view: vk::ImageView,
+    pub load_op: vk::AttachmentLoadOp,
+    pub store_op: vk::AttachmentStoreOp,
+    pub clear_depth: f32,
+    pub clear_stencil: u32,
+    pub has_stencil: bool,
+}
+
+impl DepthAttachment {
+    pub fn clear(view: vk::ImageView, clear_depth: f32, has_stencil: bool) -> Self {
+        Self {
+            view,
+            load_op: vk::AttachmentLoadOp::CLEAR,
+            store_op: vk::AttachmentStoreOp::STORE,
+            clear_depth,
+            clear_stencil: 0,
+            has_stencil,
+        }
+    }
+
+    pub fn load(view: vk::ImageView, has_stencil: bool) -> Self {
+        Self {
+            view,
+            load_op: vk::AttachmentLoadOp::LOAD,
+            store_op: vk::AttachmentStoreOp::STORE,
+            clear_depth: 1.0,
+            clear_stencil: 0,
+            has_stencil,
+        }
+    }
+}
+
+struct CommandSlot {
+    cmd: vk::CommandBuffer,
+    last_timeline_value: u64,
+}
+
+/// Reusable multi-slot command ring synchronized by a single `TimelineFence`.
 pub struct CommandRing {
     dev: Arc<VulkanDevice>,
     pool: vk::CommandPool,
-    cmd: vk::CommandBuffer,
+    slots: Vec<CommandSlot>,
+    cursor: usize,
     fence: TimelineFence,
 }
 
 impl CommandRing {
+    /// Creates a 1-slot command ring (suitable for synchronous or simple helpers).
     pub fn new(dev: Arc<VulkanDevice>) -> Result<Self> {
+        Self::with_slots(dev, 1)
+    }
+
+    /// Creates an N-slot command ring enabling up to `slot_count` concurrent
+    /// GPU submissions in flight without CPU-side pipeline stalls.
+    pub fn with_slots(dev: Arc<VulkanDevice>, slot_count: usize) -> Result<Self> {
+        let count = slot_count.max(1);
         let pool_info = vk::CommandPoolCreateInfo::default()
             .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
-            .queue_family_index(dev.compute_queue_family);
+            .queue_family_index(dev.graphics_queue_family);
         let pool = unsafe {
             dev.device
                 .create_command_pool(&pool_info, None)
@@ -41,18 +122,88 @@ impl CommandRing {
         let alloc_info = vk::CommandBufferAllocateInfo::default()
             .command_pool(pool)
             .level(vk::CommandBufferLevel::PRIMARY)
-            .command_buffer_count(1);
-        let cmd = unsafe {
+            .command_buffer_count(count as u32);
+        let cmds = unsafe {
             dev.device
                 .allocate_command_buffers(&alloc_info)
-                .context("vkAllocateCommandBuffers failed")?[0]
+                .context("vkAllocateCommandBuffers failed")?
         };
+        let slots = cmds
+            .into_iter()
+            .map(|cmd| CommandSlot {
+                cmd,
+                last_timeline_value: 0,
+            })
+            .collect();
         let fence = TimelineFence::new(dev.clone(), 0)?;
         Ok(Self {
             dev,
             pool,
-            cmd,
+            slots,
+            cursor: 0,
             fence,
+        })
+    }
+
+    /// Number of command buffer slots in this ring.
+    pub fn slot_count(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Blocks the host until `timeline_value` has completed on the GPU.
+    pub fn wait(&self, timeline_value: u64) -> Result<()> {
+        if timeline_value == 0 {
+            return Ok(());
+        }
+        self.fence.wait_host(timeline_value, u64::MAX)
+    }
+
+    /// Reads the latest completed timeline value from the GPU without blocking.
+    pub fn completed_value(&self) -> Result<u64> {
+        self.fence.current_value()
+    }
+
+    /// Waits for all in-flight submissions recorded on this ring to complete.
+    pub fn wait_idle(&self) -> Result<()> {
+        let max_val = self
+            .slots
+            .iter()
+            .map(|s| s.last_timeline_value)
+            .max()
+            .unwrap_or(0);
+        self.wait(max_val)
+    }
+
+    /// Begins recording into the next available ring slot.
+    ///
+    /// If that slot's previous submission is still in flight on the GPU, waits
+    /// only for that slot's timeline value before resetting its command buffer.
+    pub fn begin(&mut self) -> Result<CommandRecorder<'_>> {
+        let slot_idx = self.cursor % self.slots.len();
+        self.cursor = self.cursor.wrapping_add(1);
+        let prev_val = self.slots[slot_idx].last_timeline_value;
+        if prev_val > 0 {
+            let done = self.fence.current_value()?;
+            if done < prev_val {
+                self.fence.wait_host(prev_val, u64::MAX)?;
+            }
+        }
+        let cmd = self.slots[slot_idx].cmd;
+        let d = &self.dev.device;
+        unsafe {
+            d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
+                .context("vkResetCommandBuffer failed")?;
+            let begin = vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            d.begin_command_buffer(cmd, &begin)
+                .context("vkBeginCommandBuffer failed")?;
+        }
+        Ok(CommandRecorder {
+            ring: self,
+            slot_idx,
+            cmd,
+            in_render_pass: false,
+            submitted: false,
         })
     }
 
@@ -65,48 +216,17 @@ impl CommandRing {
         push_constants: &[u8],
         groups: [u32; 3],
     ) -> Result<u64> {
-        let d = &self.dev.device;
-        let signal_val = self.fence.reserve_signal();
-        unsafe {
-            d.reset_command_buffer(self.cmd, vk::CommandBufferResetFlags::empty())?;
-            let begin = vk::CommandBufferBeginInfo::default()
-                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-            d.begin_command_buffer(self.cmd, &begin)?;
-            d.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
-            if !push_constants.is_empty() {
-                d.cmd_push_constants(
-                    self.cmd,
-                    layout,
-                    vk::ShaderStageFlags::COMPUTE,
-                    0,
-                    push_constants,
-                );
-            }
-            d.cmd_dispatch(self.cmd, groups[0], groups[1], groups[2]);
-
-            // Make GPU shader writes visible to HOST_COHERENT zero-copy memory.
-            let barrier = vk::MemoryBarrier2::default()
-                .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-                .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
-                .dst_stage_mask(vk::PipelineStageFlags2::HOST)
-                .dst_access_mask(vk::AccessFlags2::HOST_READ);
-            let dep = vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&barrier));
-            d.cmd_pipeline_barrier2(self.cmd, &dep);
-            d.end_command_buffer(self.cmd)?;
-
-            let cmd_info = vk::CommandBufferSubmitInfo::default().command_buffer(self.cmd);
-            let sig_info = vk::SemaphoreSubmitInfo::default()
-                .semaphore(self.fence.semaphore)
-                .value(signal_val)
-                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS);
-            let submit = vk::SubmitInfo2::default()
-                .command_buffer_infos(std::slice::from_ref(&cmd_info))
-                .signal_semaphore_infos(std::slice::from_ref(&sig_info));
-            d.queue_submit2(self.dev.compute_queue, &[submit], vk::Fence::null())
-                .context("vkQueueSubmit2 failed")?;
+        let mut rec = self.begin()?;
+        rec.bind_pipeline(vk::PipelineBindPoint::COMPUTE, pipeline);
+        if !push_constants.is_empty() {
+            rec.push_constants(layout, vk::ShaderStageFlags::COMPUTE, 0, push_constants);
         }
-        self.fence.wait_host(signal_val, u64::MAX)?;
-        Ok(signal_val)
+        rec.dispatch(groups[0], groups[1], groups[2]);
+        rec.host_readback_barrier(
+            vk::PipelineStageFlags2::COMPUTE_SHADER,
+            vk::AccessFlags2::SHADER_WRITE,
+        );
+        rec.submit_and_wait()
     }
 
     /// Records a compute dispatch bound to a `DescriptorBufferHeap` at set 0,
@@ -115,52 +235,22 @@ impl CommandRing {
         &mut self,
         pipeline: vk::Pipeline,
         layout: vk::PipelineLayout,
-        heap: &crate::descriptors::DescriptorBufferHeap,
+        heap: &DescriptorBufferHeap,
         push_constants: &[u8],
         groups: [u32; 3],
     ) -> Result<u64> {
-        let d = &self.dev.device;
-        let signal_val = self.fence.reserve_signal();
-        unsafe {
-            d.reset_command_buffer(self.cmd, vk::CommandBufferResetFlags::empty())?;
-            let begin = vk::CommandBufferBeginInfo::default()
-                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-            d.begin_command_buffer(self.cmd, &begin)?;
-            d.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
-            heap.bind(self.cmd, vk::PipelineBindPoint::COMPUTE, layout, 0)?;
-            if !push_constants.is_empty() {
-                d.cmd_push_constants(
-                    self.cmd,
-                    layout,
-                    vk::ShaderStageFlags::COMPUTE,
-                    0,
-                    push_constants,
-                );
-            }
-            d.cmd_dispatch(self.cmd, groups[0], groups[1], groups[2]);
-
-            let barrier = vk::MemoryBarrier2::default()
-                .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-                .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
-                .dst_stage_mask(vk::PipelineStageFlags2::HOST)
-                .dst_access_mask(vk::AccessFlags2::HOST_READ);
-            let dep = vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&barrier));
-            d.cmd_pipeline_barrier2(self.cmd, &dep);
-            d.end_command_buffer(self.cmd)?;
-
-            let cmd_info = vk::CommandBufferSubmitInfo::default().command_buffer(self.cmd);
-            let sig_info = vk::SemaphoreSubmitInfo::default()
-                .semaphore(self.fence.semaphore)
-                .value(signal_val)
-                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS);
-            let submit = vk::SubmitInfo2::default()
-                .command_buffer_infos(std::slice::from_ref(&cmd_info))
-                .signal_semaphore_infos(std::slice::from_ref(&sig_info));
-            d.queue_submit2(self.dev.compute_queue, &[submit], vk::Fence::null())
-                .context("vkQueueSubmit2(descriptor_buffer) failed")?;
+        let mut rec = self.begin()?;
+        rec.bind_pipeline(vk::PipelineBindPoint::COMPUTE, pipeline);
+        rec.bind_resource_heap(vk::PipelineBindPoint::COMPUTE, layout, heap)?;
+        if !push_constants.is_empty() {
+            rec.push_constants(layout, vk::ShaderStageFlags::COMPUTE, 0, push_constants);
         }
-        self.fence.wait_host(signal_val, u64::MAX)?;
-        Ok(signal_val)
+        rec.dispatch(groups[0], groups[1], groups[2]);
+        rec.host_readback_barrier(
+            vk::PipelineStageFlags2::COMPUTE_SHADER,
+            vk::AccessFlags2::SHADER_WRITE,
+        );
+        rec.submit_and_wait()
     }
 
     /// Dispatches a compute shader bound to BOTH Set 0 (`res_heap`) and Set 1 (`samp_heap`)
@@ -174,54 +264,18 @@ impl CommandRing {
         push_constants: &[u8],
         groups: [u32; 3],
     ) -> Result<u64> {
-        let d = &self.dev.device;
-        let signal_val = self.fence.reserve_signal();
-        unsafe {
-            d.reset_command_buffer(self.cmd, vk::CommandBufferResetFlags::empty())?;
-            let begin = vk::CommandBufferBeginInfo::default()
-                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-            d.begin_command_buffer(self.cmd, &begin)?;
-            d.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
-            DescriptorBufferHeap::bind_resource_and_sampler(
-                self.cmd,
-                vk::PipelineBindPoint::COMPUTE,
-                layout,
-                res_heap,
-                samp_heap,
-            )?;
-            if !push_constants.is_empty() {
-                d.cmd_push_constants(
-                    self.cmd,
-                    layout,
-                    vk::ShaderStageFlags::COMPUTE,
-                    0,
-                    push_constants,
-                );
-            }
-            d.cmd_dispatch(self.cmd, groups[0], groups[1], groups[2]);
-
-            let barrier = vk::MemoryBarrier2::default()
-                .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-                .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
-                .dst_stage_mask(vk::PipelineStageFlags2::HOST)
-                .dst_access_mask(vk::AccessFlags2::HOST_READ);
-            let dep = vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&barrier));
-            d.cmd_pipeline_barrier2(self.cmd, &dep);
-            d.end_command_buffer(self.cmd)?;
-
-            let cmd_info = vk::CommandBufferSubmitInfo::default().command_buffer(self.cmd);
-            let sig_info = vk::SemaphoreSubmitInfo::default()
-                .semaphore(self.fence.semaphore)
-                .value(signal_val)
-                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS);
-            let submit = vk::SubmitInfo2::default()
-                .command_buffer_infos(std::slice::from_ref(&cmd_info))
-                .signal_semaphore_infos(std::slice::from_ref(&sig_info));
-            d.queue_submit2(self.dev.compute_queue, &[submit], vk::Fence::null())
-                .context("vkQueueSubmit2(dual_heap_compute) failed")?;
+        let mut rec = self.begin()?;
+        rec.bind_pipeline(vk::PipelineBindPoint::COMPUTE, pipeline);
+        rec.bind_descriptor_heaps(vk::PipelineBindPoint::COMPUTE, layout, res_heap, samp_heap)?;
+        if !push_constants.is_empty() {
+            rec.push_constants(layout, vk::ShaderStageFlags::COMPUTE, 0, push_constants);
         }
-        self.fence.wait_host(signal_val, u64::MAX)?;
-        Ok(signal_val)
+        rec.dispatch(groups[0], groups[1], groups[2]);
+        rec.host_readback_barrier(
+            vk::PipelineStageFlags2::COMPUTE_SHADER,
+            vk::AccessFlags2::SHADER_WRITE,
+        );
+        rec.submit_and_wait()
     }
 
     /// Renders a `VK_EXT_mesh_shader` pass into `target` using `VK_KHR_dynamic_rendering`
@@ -234,141 +288,656 @@ impl CommandRing {
         readback_dst: &HostImportRegion,
         dst_offset: u64,
     ) -> Result<u64> {
-        let Some(ext_mesh) = self.dev.ext_mesh_shader.as_ref() else {
-            bail!("Device does not support VK_EXT_mesh_shader");
-        };
-        let d = &self.dev.device;
-        let signal_val = self.fence.reserve_signal();
         let subresource = vk::ImageSubresourceRange::default()
             .aspect_mask(vk::ImageAspectFlags::COLOR)
             .level_count(1)
             .layer_count(1);
+        let render_area = vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 0 },
+            extent: vk::Extent2D {
+                width: target.width,
+                height: target.height,
+            },
+        };
+        let viewport = vk::Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: target.width as f32,
+            height: target.height as f32,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        };
 
-        unsafe {
-            d.reset_command_buffer(self.cmd, vk::CommandBufferResetFlags::empty())?;
-            let begin = vk::CommandBufferBeginInfo::default()
-                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-            d.begin_command_buffer(self.cmd, &begin)?;
-
-            // Transition UNDEFINED -> COLOR_ATTACHMENT_OPTIMAL.
-            let to_color = vk::ImageMemoryBarrier2::default()
-                .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
-                .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
-                .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
-                .old_layout(vk::ImageLayout::UNDEFINED)
-                .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                .image(target.image)
-                .subresource_range(subresource);
-            let dep_color =
-                vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&to_color));
-            d.cmd_pipeline_barrier2(self.cmd, &dep_color);
-
-            let color_att = vk::RenderingAttachmentInfo::default()
-                .image_view(target.view)
-                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                .load_op(vk::AttachmentLoadOp::CLEAR)
-                .store_op(vk::AttachmentStoreOp::STORE)
-                .clear_value(vk::ClearValue {
-                    color: vk::ClearColorValue {
-                        float32: draw.clear_color,
-                    },
-                });
-            let render_area = vk::Rect2D {
-                offset: vk::Offset2D { x: 0, y: 0 },
-                extent: vk::Extent2D {
-                    width: target.width,
-                    height: target.height,
-                },
-            };
-            let rendering_info = vk::RenderingInfo::default()
-                .render_area(render_area)
-                .layer_count(1)
-                .color_attachments(std::slice::from_ref(&color_att));
-
-            d.cmd_begin_rendering(self.cmd, &rendering_info);
-            let viewport = vk::Viewport {
-                x: 0.0,
-                y: 0.0,
-                width: target.width as f32,
-                height: target.height as f32,
-                min_depth: 0.0,
-                max_depth: 1.0,
-            };
-            d.cmd_set_viewport(self.cmd, 0, &[viewport]);
-            d.cmd_set_scissor(self.cmd, 0, &[render_area]);
-            d.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::GRAPHICS, draw.pipeline);
-            if let Some(heap) = draw.heap {
-                heap.bind(self.cmd, vk::PipelineBindPoint::GRAPHICS, draw.layout, 0)?;
-            }
-            if !draw.push_constants.is_empty() {
-                d.cmd_push_constants(
-                    self.cmd,
-                    draw.layout,
-                    vk::ShaderStageFlags::MESH_EXT | vk::ShaderStageFlags::FRAGMENT,
-                    0,
-                    draw.push_constants,
-                );
-            }
-            ext_mesh.cmd_draw_mesh_tasks(self.cmd, draw.groups[0], draw.groups[1], draw.groups[2]);
-            d.cmd_end_rendering(self.cmd);
-
-            // Transition COLOR_ATTACHMENT_OPTIMAL -> TRANSFER_SRC_OPTIMAL.
-            let to_src = vk::ImageMemoryBarrier2::default()
-                .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
-                .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
-                .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
-                .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
-                .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
-                .image(target.image)
-                .subresource_range(subresource);
-            let dep_src =
-                vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&to_src));
-            d.cmd_pipeline_barrier2(self.cmd, &dep_src);
-
-            let copy = vk::BufferImageCopy::default()
-                .buffer_offset(dst_offset)
-                .image_subresource(
-                    vk::ImageSubresourceLayers::default()
-                        .aspect_mask(vk::ImageAspectFlags::COLOR)
-                        .layer_count(1),
-                )
-                .image_extent(vk::Extent3D {
-                    width: target.width,
-                    height: target.height,
-                    depth: 1,
-                });
-            d.cmd_copy_image_to_buffer(
-                self.cmd,
-                target.image,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                readback_dst.buffer,
-                &[copy],
+        let mut rec = self.begin()?;
+        rec.image_barrier(
+            target.image,
+            subresource,
+            vk::ImageLayout::UNDEFINED,
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            vk::PipelineStageFlags2::TOP_OF_PIPE,
+            vk::AccessFlags2::NONE,
+            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+        );
+        rec.begin_rendering(
+            render_area,
+            &[ColorAttachment::clear(target.view, draw.clear_color)],
+            None,
+        );
+        rec.set_viewport(viewport);
+        rec.set_scissor(render_area);
+        rec.bind_pipeline(vk::PipelineBindPoint::GRAPHICS, draw.pipeline);
+        if let Some(heap) = draw.heap {
+            rec.bind_resource_heap(vk::PipelineBindPoint::GRAPHICS, draw.layout, heap)?;
+        }
+        if !draw.push_constants.is_empty() {
+            rec.push_constants(
+                draw.layout,
+                vk::ShaderStageFlags::MESH_EXT | vk::ShaderStageFlags::FRAGMENT,
+                0,
+                draw.push_constants,
             );
+        }
+        rec.draw_mesh_tasks(draw.groups[0], draw.groups[1], draw.groups[2])?;
+        rec.end_rendering();
 
-            let host_barrier = vk::MemoryBarrier2::default()
-                .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
-                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-                .dst_stage_mask(vk::PipelineStageFlags2::HOST)
-                .dst_access_mask(vk::AccessFlags2::HOST_READ);
-            let dep_host = vk::DependencyInfo::default()
-                .memory_barriers(std::slice::from_ref(&host_barrier));
-            d.cmd_pipeline_barrier2(self.cmd, &dep_host);
-            d.end_command_buffer(self.cmd)?;
+        rec.image_barrier(
+            target.image,
+            subresource,
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+            vk::PipelineStageFlags2::TRANSFER,
+            vk::AccessFlags2::TRANSFER_READ,
+        );
+        let copy = vk::BufferImageCopy::default()
+            .buffer_offset(dst_offset)
+            .image_subresource(
+                vk::ImageSubresourceLayers::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .layer_count(1),
+            )
+            .image_extent(vk::Extent3D {
+                width: target.width,
+                height: target.height,
+                depth: 1,
+            });
+        rec.copy_image_to_buffer(
+            target.image,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            readback_dst.buffer,
+            &[copy],
+        );
+        rec.host_readback_barrier(
+            vk::PipelineStageFlags2::TRANSFER,
+            vk::AccessFlags2::TRANSFER_WRITE,
+        );
+        rec.submit_and_wait()
+    }
+}
 
-            let cmd_info = vk::CommandBufferSubmitInfo::default().command_buffer(self.cmd);
-            let sig_info = vk::SemaphoreSubmitInfo::default()
-                .semaphore(self.fence.semaphore)
+/// Active command buffer recording handle borrowed from a `CommandRing`.
+///
+/// Supports arbitrary combinations of Compute, Vertex+Pixel Graphics, Mesh+Pixel
+/// (`VK_EXT_mesh_shader`), `VK_KHR_dynamic_rendering`, `VK_EXT_descriptor_buffer`
+/// dual heaps, transfers, and Synchronization2 barriers within a single submission.
+pub struct CommandRecorder<'a> {
+    ring: &'a mut CommandRing,
+    slot_idx: usize,
+    cmd: vk::CommandBuffer,
+    in_render_pass: bool,
+    submitted: bool,
+}
+
+impl<'a> CommandRecorder<'a> {
+    /// Returns the underlying raw Vulkan command buffer handle.
+    pub fn raw(&self) -> vk::CommandBuffer {
+        self.cmd
+    }
+
+    pub fn bind_pipeline(&mut self, bind_point: vk::PipelineBindPoint, pipeline: vk::Pipeline) {
+        unsafe {
+            self.ring
+                .dev
+                .device
+                .cmd_bind_pipeline(self.cmd, bind_point, pipeline);
+        }
+    }
+
+    pub fn bind_compute_pipeline(&mut self, pso: &VulkanPipeline) {
+        self.bind_pipeline(vk::PipelineBindPoint::COMPUTE, pso.pipeline);
+    }
+
+    pub fn bind_graphics_pipeline(&mut self, pso: &VulkanPipeline) {
+        self.bind_pipeline(vk::PipelineBindPoint::GRAPHICS, pso.pipeline);
+    }
+
+    /// Binds Set 0 (`ResourceDescriptorHeap`) via `VK_EXT_descriptor_buffer`.
+    pub fn bind_resource_heap(
+        &mut self,
+        bind_point: vk::PipelineBindPoint,
+        layout: vk::PipelineLayout,
+        res_heap: &DescriptorBufferHeap,
+    ) -> Result<()> {
+        unsafe { res_heap.bind(self.cmd, bind_point, layout, 0) }
+    }
+
+    /// Binds BOTH Set 0 (`ResourceDescriptorHeap`) and Set 1 (`SamplerDescriptorHeap`)
+    /// via `VK_EXT_descriptor_buffer` in a single driver call.
+    pub fn bind_descriptor_heaps(
+        &mut self,
+        bind_point: vk::PipelineBindPoint,
+        layout: vk::PipelineLayout,
+        res_heap: &DescriptorBufferHeap,
+        samp_heap: &DescriptorBufferHeap,
+    ) -> Result<()> {
+        unsafe {
+            DescriptorBufferHeap::bind_resource_and_sampler(
+                self.cmd, bind_point, layout, res_heap, samp_heap,
+            )
+        }
+    }
+
+    /// Pushes raw constant bytes to `layout`.
+    pub fn push_constants(
+        &mut self,
+        layout: vk::PipelineLayout,
+        stages: vk::ShaderStageFlags,
+        offset: u32,
+        data: &[u8],
+    ) {
+        if data.is_empty() {
+            return;
+        }
+        unsafe {
+            self.ring
+                .dev
+                .device
+                .cmd_push_constants(self.cmd, layout, stages, offset, data);
+        }
+    }
+
+    /// Packs root descriptors (64-bit `VkDeviceAddress` at `[0 .. 8*N)`) followed by
+    /// 32-bit root constants at `[8*N ..)` matching `VictoryAbiSpec` and pushes them
+    /// in a single `vkCmdPushConstants` call.
+    pub fn push_victory_abi(
+        &mut self,
+        layout: vk::PipelineLayout,
+        stages: vk::ShaderStageFlags,
+        root_bdas: &[u64],
+        user_data: &[u32],
+    ) -> Result<()> {
+        let total_bytes = root_bdas.len() * 8 + user_data.len() * 4;
+        if total_bytes == 0 {
+            return Ok(());
+        }
+        let max_bytes = self.ring.dev.caps.max_push_constants_size as usize;
+        if total_bytes > max_bytes || total_bytes > 256 {
+            bail!(
+                "push_victory_abi payload ({total_bytes} B) exceeds device push constant limit ({max_bytes} B)"
+            );
+        }
+        let mut buf = [0u8; 256];
+        let mut off = 0usize;
+        for &bda in root_bdas {
+            buf[off..off + 8].copy_from_slice(&bda.to_le_bytes());
+            off += 8;
+        }
+        for &word in user_data {
+            buf[off..off + 4].copy_from_slice(&word.to_le_bytes());
+            off += 4;
+        }
+        self.push_constants(layout, stages, 0, &buf[..total_bytes]);
+        Ok(())
+    }
+
+    /// Begins a `VK_KHR_dynamic_rendering` pass (zero `VkRenderPass` / `VkFramebuffer`).
+    pub fn begin_rendering(
+        &mut self,
+        area: vk::Rect2D,
+        colors: &[ColorAttachment],
+        depth: Option<&DepthAttachment>,
+    ) {
+        if self.in_render_pass {
+            self.end_rendering();
+        }
+        let vk_colors: Vec<vk::RenderingAttachmentInfo<'_>> = colors
+            .iter()
+            .map(|c| {
+                vk::RenderingAttachmentInfo::default()
+                    .image_view(c.view)
+                    .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .load_op(c.load_op)
+                    .store_op(c.store_op)
+                    .clear_value(vk::ClearValue {
+                        color: vk::ClearColorValue {
+                            float32: c.clear_color,
+                        },
+                    })
+            })
+            .collect();
+
+        let depth_info = depth.map(|d| {
+            vk::RenderingAttachmentInfo::default()
+                .image_view(d.view)
+                .image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+                .load_op(d.load_op)
+                .store_op(d.store_op)
+                .clear_value(vk::ClearValue {
+                    depth_stencil: vk::ClearDepthStencilValue {
+                        depth: d.clear_depth,
+                        stencil: d.clear_stencil,
+                    },
+                })
+        });
+
+        let mut info = vk::RenderingInfo::default()
+            .render_area(area)
+            .layer_count(1)
+            .color_attachments(&vk_colors);
+        if let Some(ref d_info) = depth_info {
+            info = info.depth_attachment(d_info);
+            if depth.is_some_and(|d| d.has_stencil) {
+                info = info.stencil_attachment(d_info);
+            }
+        }
+        unsafe {
+            self.ring.dev.device.cmd_begin_rendering(self.cmd, &info);
+        }
+        self.in_render_pass = true;
+    }
+
+    /// Ends the currently active `VK_KHR_dynamic_rendering` pass (if any).
+    pub fn end_rendering(&mut self) {
+        if self.in_render_pass {
+            unsafe {
+                self.ring.dev.device.cmd_end_rendering(self.cmd);
+            }
+            self.in_render_pass = false;
+        }
+    }
+
+    pub fn set_viewport(&mut self, viewport: vk::Viewport) {
+        unsafe {
+            self.ring
+                .dev
+                .device
+                .cmd_set_viewport(self.cmd, 0, &[viewport]);
+        }
+    }
+
+    pub fn set_viewports(&mut self, viewports: &[vk::Viewport]) {
+        if !viewports.is_empty() {
+            unsafe {
+                self.ring
+                    .dev
+                    .device
+                    .cmd_set_viewport(self.cmd, 0, viewports);
+            }
+        }
+    }
+
+    pub fn set_scissor(&mut self, scissor: vk::Rect2D) {
+        unsafe {
+            self.ring
+                .dev
+                .device
+                .cmd_set_scissor(self.cmd, 0, &[scissor]);
+        }
+    }
+
+    pub fn set_scissors(&mut self, scissors: &[vk::Rect2D]) {
+        if !scissors.is_empty() {
+            unsafe {
+                self.ring.dev.device.cmd_set_scissor(self.cmd, 0, scissors);
+            }
+        }
+    }
+
+    pub fn set_blend_constants(&mut self, constants: [f32; 4]) {
+        unsafe {
+            self.ring
+                .dev
+                .device
+                .cmd_set_blend_constants(self.cmd, &constants);
+        }
+    }
+
+    pub fn set_stencil_reference(&mut self, reference: u32) {
+        unsafe {
+            self.ring.dev.device.cmd_set_stencil_reference(
+                self.cmd,
+                vk::StencilFaceFlags::FRONT_AND_BACK,
+                reference,
+            );
+        }
+    }
+
+    pub fn bind_vertex_buffers(
+        &mut self,
+        first_binding: u32,
+        buffers: &[vk::Buffer],
+        offsets: &[u64],
+    ) {
+        if !buffers.is_empty() {
+            unsafe {
+                self.ring
+                    .dev
+                    .device
+                    .cmd_bind_vertex_buffers(self.cmd, first_binding, buffers, offsets);
+            }
+        }
+    }
+
+    pub fn bind_index_buffer(
+        &mut self,
+        buffer: vk::Buffer,
+        offset: u64,
+        index_type: vk::IndexType,
+    ) {
+        unsafe {
+            self.ring
+                .dev
+                .device
+                .cmd_bind_index_buffer(self.cmd, buffer, offset, index_type);
+        }
+    }
+
+    pub fn draw(
+        &mut self,
+        vertex_count: u32,
+        instance_count: u32,
+        first_vertex: u32,
+        first_instance: u32,
+    ) {
+        unsafe {
+            self.ring.dev.device.cmd_draw(
+                self.cmd,
+                vertex_count,
+                instance_count,
+                first_vertex,
+                first_instance,
+            );
+        }
+    }
+
+    pub fn draw_indexed(
+        &mut self,
+        index_count: u32,
+        instance_count: u32,
+        first_index: u32,
+        vertex_offset: i32,
+        first_instance: u32,
+    ) {
+        unsafe {
+            self.ring.dev.device.cmd_draw_indexed(
+                self.cmd,
+                index_count,
+                instance_count,
+                first_index,
+                vertex_offset,
+                first_instance,
+            );
+        }
+    }
+
+    pub fn draw_mesh_tasks(&mut self, group_x: u32, group_y: u32, group_z: u32) -> Result<()> {
+        let Some(ext_mesh) = self.ring.dev.ext_mesh_shader.as_ref() else {
+            bail!("Device does not support VK_EXT_mesh_shader");
+        };
+        unsafe {
+            ext_mesh.cmd_draw_mesh_tasks(self.cmd, group_x, group_y, group_z);
+        }
+        Ok(())
+    }
+
+    pub fn dispatch(&mut self, group_x: u32, group_y: u32, group_z: u32) {
+        unsafe {
+            self.ring
+                .dev
+                .device
+                .cmd_dispatch(self.cmd, group_x, group_y, group_z);
+        }
+    }
+
+    pub fn copy_buffer(
+        &mut self,
+        src: vk::Buffer,
+        src_offset: u64,
+        dst: vk::Buffer,
+        dst_offset: u64,
+        size: u64,
+    ) {
+        let region = vk::BufferCopy {
+            src_offset,
+            dst_offset,
+            size,
+        };
+        unsafe {
+            self.ring
+                .dev
+                .device
+                .cmd_copy_buffer(self.cmd, src, dst, &[region]);
+        }
+    }
+
+    pub fn copy_buffer_to_image(
+        &mut self,
+        src: vk::Buffer,
+        dst: vk::Image,
+        dst_layout: vk::ImageLayout,
+        regions: &[vk::BufferImageCopy],
+    ) {
+        if !regions.is_empty() {
+            unsafe {
+                self.ring
+                    .dev
+                    .device
+                    .cmd_copy_buffer_to_image(self.cmd, src, dst, dst_layout, regions);
+            }
+        }
+    }
+
+    pub fn copy_image_to_buffer(
+        &mut self,
+        src: vk::Image,
+        src_layout: vk::ImageLayout,
+        dst: vk::Buffer,
+        regions: &[vk::BufferImageCopy],
+    ) {
+        if !regions.is_empty() {
+            unsafe {
+                self.ring
+                    .dev
+                    .device
+                    .cmd_copy_image_to_buffer(self.cmd, src, src_layout, dst, regions);
+            }
+        }
+    }
+
+    pub fn copy_image(
+        &mut self,
+        src: vk::Image,
+        src_layout: vk::ImageLayout,
+        dst: vk::Image,
+        dst_layout: vk::ImageLayout,
+        regions: &[vk::ImageCopy],
+    ) {
+        if !regions.is_empty() {
+            unsafe {
+                self.ring
+                    .dev
+                    .device
+                    .cmd_copy_image(self.cmd, src, src_layout, dst, dst_layout, regions);
+            }
+        }
+    }
+
+    pub fn blit_image(
+        &mut self,
+        src: vk::Image,
+        src_layout: vk::ImageLayout,
+        dst: vk::Image,
+        dst_layout: vk::ImageLayout,
+        regions: &[vk::ImageBlit],
+        filter: vk::Filter,
+    ) {
+        if !regions.is_empty() {
+            unsafe {
+                self.ring
+                    .dev
+                    .device
+                    .cmd_blit_image(self.cmd, src, src_layout, dst, dst_layout, regions, filter);
+            }
+        }
+    }
+
+    pub fn memory_barrier(
+        &mut self,
+        src_stage: vk::PipelineStageFlags2,
+        src_access: vk::AccessFlags2,
+        dst_stage: vk::PipelineStageFlags2,
+        dst_access: vk::AccessFlags2,
+    ) {
+        let barrier = vk::MemoryBarrier2::default()
+            .src_stage_mask(src_stage)
+            .src_access_mask(src_access)
+            .dst_stage_mask(dst_stage)
+            .dst_access_mask(dst_access);
+        let dep = vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&barrier));
+        unsafe {
+            self.ring.dev.device.cmd_pipeline_barrier2(self.cmd, &dep);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn image_barrier(
+        &mut self,
+        image: vk::Image,
+        subresource: vk::ImageSubresourceRange,
+        old_layout: vk::ImageLayout,
+        new_layout: vk::ImageLayout,
+        src_stage: vk::PipelineStageFlags2,
+        src_access: vk::AccessFlags2,
+        dst_stage: vk::PipelineStageFlags2,
+        dst_access: vk::AccessFlags2,
+    ) {
+        let barrier = vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(src_stage)
+            .src_access_mask(src_access)
+            .dst_stage_mask(dst_stage)
+            .dst_access_mask(dst_access)
+            .old_layout(old_layout)
+            .new_layout(new_layout)
+            .image(image)
+            .subresource_range(subresource);
+        let dep =
+            vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&barrier));
+        unsafe {
+            self.ring.dev.device.cmd_pipeline_barrier2(self.cmd, &dep);
+        }
+    }
+
+    /// Makes prior GPU writes visible to HOST_COHERENT zero-copy memory.
+    pub fn host_readback_barrier(
+        &mut self,
+        src_stage: vk::PipelineStageFlags2,
+        src_access: vk::AccessFlags2,
+    ) {
+        self.memory_barrier(
+            src_stage,
+            src_access,
+            vk::PipelineStageFlags2::HOST,
+            vk::AccessFlags2::HOST_READ,
+        );
+    }
+
+    /// Finishes recording and submits asynchronously to the graphics+compute queue,
+    /// returning the monotonically increasing timeline value signalled upon completion.
+    pub fn submit(self) -> Result<u64> {
+        self.submit_with_semaphores(None, None)
+    }
+
+    /// Finishes recording and submits asynchronously with optional binary wait/signal
+    /// semaphores (e.g. swapchain `image_available` and `render_finished`).
+    pub fn submit_with_semaphores(
+        mut self,
+        wait_sem: Option<(vk::Semaphore, vk::PipelineStageFlags2)>,
+        signal_sem: Option<(vk::Semaphore, vk::PipelineStageFlags2)>,
+    ) -> Result<u64> {
+        self.submit_inner(wait_sem, signal_sem)
+    }
+
+    fn submit_inner(
+        &mut self,
+        wait_sem: Option<(vk::Semaphore, vk::PipelineStageFlags2)>,
+        signal_sem: Option<(vk::Semaphore, vk::PipelineStageFlags2)>,
+    ) -> Result<u64> {
+        if self.in_render_pass {
+            self.end_rendering();
+        }
+        let d = &self.ring.dev.device;
+        let signal_val = self.ring.fence.reserve_signal();
+        unsafe {
+            d.end_command_buffer(self.cmd)
+                .context("vkEndCommandBuffer failed")?;
+
+            let mut waits = [vk::SemaphoreSubmitInfo::default(); 1];
+            let wait_count = if let Some((sem, stage)) = wait_sem {
+                waits[0] = vk::SemaphoreSubmitInfo::default()
+                    .semaphore(sem)
+                    .stage_mask(stage);
+                1
+            } else {
+                0
+            };
+
+            let mut signals = [vk::SemaphoreSubmitInfo::default(); 2];
+            signals[0] = vk::SemaphoreSubmitInfo::default()
+                .semaphore(self.ring.fence.semaphore)
                 .value(signal_val)
                 .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS);
+            let sig_count = if let Some((sem, stage)) = signal_sem {
+                signals[1] = vk::SemaphoreSubmitInfo::default()
+                    .semaphore(sem)
+                    .stage_mask(stage);
+                2
+            } else {
+                1
+            };
+
+            let cmd_info = vk::CommandBufferSubmitInfo::default().command_buffer(self.cmd);
             let submit = vk::SubmitInfo2::default()
+                .wait_semaphore_infos(&waits[..wait_count])
                 .command_buffer_infos(std::slice::from_ref(&cmd_info))
-                .signal_semaphore_infos(std::slice::from_ref(&sig_info));
-            d.queue_submit2(self.dev.graphics_queue, &[submit], vk::Fence::null())
-                .context("vkQueueSubmit2(mesh+dynamic_rendering) failed")?;
+                .signal_semaphore_infos(&signals[..sig_count]);
+            d.queue_submit2(self.ring.dev.graphics_queue, &[submit], vk::Fence::null())
+                .context("vkQueueSubmit2 failed")?;
         }
-        self.fence.wait_host(signal_val, u64::MAX)?;
+        self.ring.slots[self.slot_idx].last_timeline_value = signal_val;
+        self.submitted = true;
         Ok(signal_val)
+    }
+
+    /// Finishes recording, submits, and waits synchronously on the host for completion.
+    pub fn submit_and_wait(mut self) -> Result<u64> {
+        let val = self.submit_inner(None, None)?;
+        self.ring.fence.wait_host(val, u64::MAX)?;
+        Ok(val)
+    }
+}
+
+impl Drop for CommandRecorder<'_> {
+    fn drop(&mut self) {
+        if !self.submitted {
+            if self.in_render_pass {
+                self.end_rendering();
+            }
+            unsafe {
+                let _ = self.ring.dev.device.end_command_buffer(self.cmd);
+            }
+        }
     }
 }
 
