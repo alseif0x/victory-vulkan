@@ -6,6 +6,7 @@
 
 pub mod backend;
 pub mod cmd;
+pub mod compose;
 pub mod descriptors;
 pub mod device;
 pub mod formats;
@@ -20,6 +21,7 @@ pub mod vram;
 pub use ash::vk;
 pub use backend::{BackendKind, GpuBackend, VulkanBackend};
 pub use cmd::{ColorAttachment, CommandRecorder, CommandRing, DepthAttachment, MeshDrawParams};
+pub use compose::PlaneCompositor;
 pub use descriptors::DescriptorBufferHeap;
 pub use device::{DeviceCapabilities, VulkanDevice};
 pub use formats::{dxgi_to_vk_format, has_stencil_aspect, is_depth_format};

@@ -123,6 +123,7 @@ fn m5b_multipass_async_command_ring() {
                 .format(vk::Format::R32G32B32_SFLOAT)
                 .offset(0),
         ],
+        dynamic_vertex_stride: false,
         sample_count: vk::SampleCountFlags::TYPE_1,
     };
     let vs_pso = VulkanPipeline::new_graphics(
@@ -658,4 +659,158 @@ fn m5b_swapchain_acquire_blit_present_and_recreate() {
         XDestroyWindow(dpy, win);
         XCloseDisplay(dpy);
     }
+}
+
+#[test]
+fn hardware_plane_compositor_blends_overlay_over_base() {
+    let backend = VulkanBackend::new(64).expect("VulkanBackend");
+    let dev = backend.device.clone();
+    let mut ring = CommandRing::new(dev.clone()).expect("CommandRing");
+    let mut comp = victory_vulkan::PlaneCompositor::new(dev.clone(), vk::Format::R8G8B8A8_UNORM)
+        .expect("PlaneCompositor");
+
+    let base = VulkanTexture::new_2d(
+        dev.clone(),
+        32,
+        32,
+        vk::Format::R8G8B8A8_UNORM,
+        vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+    )
+    .expect("base");
+    let over = VulkanTexture::new_2d(
+        dev.clone(),
+        64,
+        64,
+        vk::Format::R8G8B8A8_UNORM,
+        vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+    )
+    .expect("over");
+    let out = VulkanTexture::new_2d(
+        dev.clone(),
+        32,
+        32,
+        vk::Format::R8G8B8A8_UNORM,
+        vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
+    )
+    .expect("out");
+
+    let sub = vk::ImageSubresourceRange::default()
+        .aspect_mask(vk::ImageAspectFlags::COLOR)
+        .level_count(1)
+        .layer_count(1);
+
+    // Clear base = (1.0, 0.0, 0.0, 1.0) and premultiplied overlay = (0.0, 0.5, 0.0, 0.5).
+    // Expected composite = o.rgb + s.rgb * (1 - o.a) = (0.5, 0.5, 0.0, 1.0) ~= (128, 128, 0, 255).
+    let mut rec = ring.begin().expect("begin");
+    for (img, view, w, h, col) in [
+        (base.image, base.view, 32, 32, [1.0, 0.0, 0.0, 1.0]),
+        (over.image, over.view, 64, 64, [0.0, 0.5, 0.0, 0.5]),
+    ] {
+        rec.image_barrier(
+            img,
+            sub,
+            vk::ImageLayout::UNDEFINED,
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            vk::PipelineStageFlags2::TOP_OF_PIPE,
+            vk::AccessFlags2::NONE,
+            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+        );
+        rec.begin_rendering(
+            vk::Rect2D {
+                offset: vk::Offset2D { x: 0, y: 0 },
+                extent: vk::Extent2D { width: w, height: h },
+            },
+            &[ColorAttachment::clear(view, col)],
+            None,
+        );
+        rec.end_rendering();
+        rec.image_barrier(
+            img,
+            sub,
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+            vk::PipelineStageFlags2::FRAGMENT_SHADER,
+            vk::AccessFlags2::SHADER_SAMPLED_READ,
+        );
+    }
+    rec.image_barrier(
+        out.image,
+        sub,
+        vk::ImageLayout::UNDEFINED,
+        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+        vk::PipelineStageFlags2::TOP_OF_PIPE,
+        vk::AccessFlags2::NONE,
+        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+        vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+    );
+    comp.compose(
+        &mut rec,
+        out.view,
+        vk::Extent2D {
+            width: 32,
+            height: 32,
+        },
+        Some(base.view),
+        [0.0, 0.0, 1.0, 1.0],
+        Some(over.view),
+        [0.0, 0.0, 1.0, 1.0],
+    );
+    rec.image_barrier(
+        out.image,
+        sub,
+        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+        vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+        vk::PipelineStageFlags2::TRANSFER,
+        vk::AccessFlags2::TRANSFER_READ,
+    );
+
+    let align = dev.caps.min_imported_host_pointer_alignment.max(4096) as usize;
+    let total_bytes = (32usize * 32 * 4).next_multiple_of(align);
+    let mut raw_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { libc::posix_memalign(&mut raw_ptr, align, total_bytes) },
+        0
+    );
+    let region = unsafe { backend.register_host_memory(raw_ptr, total_bytes) }
+        .expect("register_host_memory");
+    let copy = vk::BufferImageCopy::default()
+        .image_subresource(
+            vk::ImageSubresourceLayers::default()
+                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                .layer_count(1),
+        )
+        .image_extent(vk::Extent3D {
+            width: 32,
+            height: 32,
+            depth: 1,
+        });
+    rec.copy_image_to_buffer(
+        out.image,
+        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+        region.buffer,
+        &[copy],
+    );
+    rec.host_readback_barrier(
+        vk::PipelineStageFlags2::TRANSFER,
+        vk::AccessFlags2::TRANSFER_WRITE,
+    );
+    rec.submit().expect("submit");
+    ring.wait_idle().expect("wait_idle");
+
+    let buf = unsafe { std::slice::from_raw_parts(raw_ptr.cast::<u8>(), 32 * 32 * 4) };
+    let px = [buf[0], buf[1], buf[2], buf[3]];
+    drop(region);
+    unsafe { libc::free(raw_ptr) };
+    assert!(
+        (px[0] as i32 - 128).abs() <= 2
+            && (px[1] as i32 - 128).abs() <= 2
+            && px[2] <= 2
+            && px[3] == 255,
+        "unexpected blended pixel: {px:?}"
+    );
 }

@@ -140,6 +140,7 @@ pub struct GraphicsPipelineState {
     pub blend_attachments: Vec<vk::PipelineColorBlendAttachmentState>,
     pub vertex_bindings: Vec<vk::VertexInputBindingDescription>,
     pub vertex_attributes: Vec<vk::VertexInputAttributeDescription>,
+    pub dynamic_vertex_stride: bool,
     pub sample_count: vk::SampleCountFlags,
 }
 
@@ -171,15 +172,28 @@ impl Default for GraphicsPipelineState {
             blend_attachments: Vec::new(),
             vertex_bindings: Vec::new(),
             vertex_attributes: Vec::new(),
+            dynamic_vertex_stride: false,
             sample_count: vk::SampleCountFlags::TYPE_1,
         }
     }
 }
 
-/// Primary geometry stage for a Vulkan graphics pipeline (Vertex or Mesh).
+/// Primary geometry stage for a Vulkan graphics pipeline (Vertex, Vertex+Geometry, or Mesh).
 pub enum GeometryStage<'a> {
-    Vertex { spirv: &'a [u32], entry_point: &'a str },
-    Mesh { spirv: &'a [u32], entry_point: &'a str },
+    Vertex {
+        spirv: &'a [u32],
+        entry_point: &'a str,
+    },
+    VertexGeometry {
+        vs_spirv: &'a [u32],
+        vs_entry: &'a str,
+        gs_spirv: &'a [u32],
+        gs_entry: &'a str,
+    },
+    Mesh {
+        spirv: &'a [u32],
+        entry_point: &'a str,
+    },
 }
 
 /// Parameters for creating a `victory-shader`-ABI Vulkan Graphics/Mesh pipeline.
@@ -191,7 +205,7 @@ pub struct GraphicsPipelineCreate<'a> {
     pub state: &'a GraphicsPipelineState,
 }
 
-/// Compiled native Vulkan Compute, Vertex+Pixel, or Mesh+Pixel pipeline.
+/// Compiled native Vulkan Compute, Vertex+Pixel, Vertex+Geometry+Pixel, or Mesh+Pixel pipeline.
 pub struct VulkanPipeline {
     dev: Arc<VulkanDevice>,
     pub pipeline: vk::Pipeline,
@@ -199,6 +213,7 @@ pub struct VulkanPipeline {
     pub is_compute: bool,
     pub is_mesh: bool,
     pub push_constant_bytes: u32,
+    pub push_constant_stages: vk::ShaderStageFlags,
     static_sampler_set_layout: Option<vk::DescriptorSetLayout>,
     static_samplers: Vec<vk::Sampler>,
 }
@@ -278,6 +293,11 @@ fn create_static_sampler_set(
 }
 
 impl VulkanPipeline {
+    /// Returns `true` if this pipeline's layout includes Set 2 (`EMBEDDED_IMMUTABLE_SAMPLERS_EXT`).
+    pub fn has_static_samplers(&self) -> bool {
+        self.static_sampler_set_layout.is_some()
+    }
+
     /// Creates a native `VkComputePipeline` matching the `victory-shader` ABI
     /// (Set 0 = `res_set_layout`, Set 1 = `samp_set_layout`, optional Set 2 = static samplers).
     pub fn new_compute(
@@ -381,6 +401,7 @@ impl VulkanPipeline {
             is_compute: true,
             is_mesh: false,
             push_constant_bytes: pc_bytes,
+            push_constant_stages: vk::ShaderStageFlags::COMPUTE,
             static_sampler_set_layout: static_layout,
             static_samplers,
         })
@@ -395,23 +416,35 @@ impl VulkanPipeline {
         samp_set_layout: vk::DescriptorSetLayout,
         create: &GraphicsPipelineCreate<'_>,
     ) -> Result<Self> {
-        let (is_mesh, geom_stage, geom_spv, geom_ep_str) = match create.geometry {
+        let (is_mesh, geom_stage, geom_spv, geom_ep_str, gs_info) = match create.geometry {
             GeometryStage::Vertex { spirv, entry_point } => {
-                (false, vk::ShaderStageFlags::VERTEX, spirv, entry_point)
+                (false, vk::ShaderStageFlags::VERTEX, spirv, entry_point, None)
             }
+            GeometryStage::VertexGeometry {
+                vs_spirv,
+                vs_entry,
+                gs_spirv,
+                gs_entry,
+            } => (
+                false,
+                vk::ShaderStageFlags::VERTEX,
+                vs_spirv,
+                vs_entry,
+                Some((gs_spirv, gs_entry)),
+            ),
             GeometryStage::Mesh { spirv, entry_point } => {
                 if !dev.caps.has_mesh_shader {
                     bail!("Device does not support VK_EXT_mesh_shader");
                 }
-                (true, vk::ShaderStageFlags::MESH_EXT, spirv, entry_point)
+                (true, vk::ShaderStageFlags::MESH_EXT, spirv, entry_point, None)
             }
         };
 
         let max_pc = dev.caps.max_push_constants_size;
         let pc_bytes = create.push_constant_bytes.min(max_pc);
         let geom_mod = create_shader_module(&dev, geom_spv)?;
-        let pixel_mod = match create.pixel {
-            Some((ps_spv, _)) => match create_shader_module(&dev, ps_spv) {
+        let gs_mod = match gs_info {
+            Some((gs_spv, _)) => match create_shader_module(&dev, gs_spv) {
                 Ok(m) => Some(m),
                 Err(e) => {
                     unsafe { dev.device.destroy_shader_module(geom_mod, None) };
@@ -420,18 +453,39 @@ impl VulkanPipeline {
             },
             None => None,
         };
+        let pixel_mod = match create.pixel {
+            Some((ps_spv, _)) => match create_shader_module(&dev, ps_spv) {
+                Ok(m) => Some(m),
+                Err(e) => {
+                    unsafe {
+                        if let Some(gm) = gs_mod {
+                            dev.device.destroy_shader_module(gm, None);
+                        }
+                        dev.device.destroy_shader_module(geom_mod, None);
+                    }
+                    return Err(e);
+                }
+            },
+            None => None,
+        };
 
         let geom_ep = CString::new(geom_ep_str)?;
+        let gs_ep = match gs_info {
+            Some((_, ep)) => Some(CString::new(ep)?),
+            None => None,
+        };
         let pixel_ep = match create.pixel {
             Some((_, ep)) => Some(CString::new(ep)?),
             None => None,
         };
 
-        let pc_stages = if pixel_mod.is_some() {
-            geom_stage | vk::ShaderStageFlags::FRAGMENT
-        } else {
-            geom_stage
-        };
+        let mut pc_stages = geom_stage;
+        if gs_mod.is_some() {
+            pc_stages |= vk::ShaderStageFlags::GEOMETRY;
+        }
+        if pixel_mod.is_some() {
+            pc_stages |= vk::ShaderStageFlags::FRAGMENT;
+        }
 
         let (static_layout, static_samplers) =
             match create_static_sampler_set(&dev, create.static_samplers, pc_stages) {
@@ -440,6 +494,9 @@ impl VulkanPipeline {
                     unsafe {
                         if let Some(pm) = pixel_mod {
                             dev.device.destroy_shader_module(pm, None);
+                        }
+                        if let Some(gm) = gs_mod {
+                            dev.device.destroy_shader_module(gm, None);
                         }
                         dev.device.destroy_shader_module(geom_mod, None);
                     }
@@ -472,6 +529,9 @@ impl VulkanPipeline {
                     if let Some(pm) = pixel_mod {
                         dev.device.destroy_shader_module(pm, None);
                     }
+                    if let Some(gm) = gs_mod {
+                        dev.device.destroy_shader_module(gm, None);
+                    }
                     dev.device.destroy_shader_module(geom_mod, None);
                     if let Some(sl) = static_layout {
                         dev.device.destroy_descriptor_set_layout(sl, None);
@@ -490,6 +550,14 @@ impl VulkanPipeline {
                 .module(geom_mod)
                 .name(&geom_ep),
         ];
+        if let (Some(gm), Some(gep)) = (gs_mod, &gs_ep) {
+            stages.push(
+                vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::GEOMETRY)
+                    .module(gm)
+                    .name(gep),
+            );
+        }
         if let (Some(pm), Some(pep)) = (pixel_mod, &pixel_ep) {
             stages.push(
                 vk::PipelineShaderStageCreateInfo::default()
@@ -538,7 +606,15 @@ impl VulkanPipeline {
         let color_blend =
             vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_atts);
 
-        let dyn_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+        let mut dyn_states = vec![
+            vk::DynamicState::VIEWPORT,
+            vk::DynamicState::SCISSOR,
+            vk::DynamicState::BLEND_CONSTANTS,
+            vk::DynamicState::STENCIL_REFERENCE,
+        ];
+        if !is_mesh && st.dynamic_vertex_stride {
+            dyn_states.push(vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE);
+        }
         let dynamic_state =
             vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
 
@@ -582,6 +658,9 @@ impl VulkanPipeline {
                     if let Some(pm) = pixel_mod {
                         dev.device.destroy_shader_module(pm, None);
                     }
+                    if let Some(gm) = gs_mod {
+                        dev.device.destroy_shader_module(gm, None);
+                    }
                     dev.device.destroy_shader_module(geom_mod, None);
                     if let Some(sl) = static_layout {
                         dev.device.destroy_descriptor_set_layout(sl, None);
@@ -598,6 +677,9 @@ impl VulkanPipeline {
             if let Some(pm) = pixel_mod {
                 dev.device.destroy_shader_module(pm, None);
             }
+            if let Some(gm) = gs_mod {
+                dev.device.destroy_shader_module(gm, None);
+            }
             dev.device.destroy_shader_module(geom_mod, None);
         }
 
@@ -608,6 +690,7 @@ impl VulkanPipeline {
             is_compute: false,
             is_mesh,
             push_constant_bytes: pc_bytes,
+            push_constant_stages: pc_stages,
             static_sampler_set_layout: static_layout,
             static_samplers,
         })

@@ -439,6 +439,23 @@ impl<'a> CommandRecorder<'a> {
         }
     }
 
+    /// Binds an `EMBEDDED_IMMUTABLE_SAMPLERS_EXT` descriptor set (e.g. Set 2 static samplers)
+    /// for a pipeline using `VK_EXT_descriptor_buffer`.
+    pub fn bind_embedded_samplers(
+        &mut self,
+        bind_point: vk::PipelineBindPoint,
+        layout: vk::PipelineLayout,
+        set: u32,
+    ) -> Result<()> {
+        let Some(ext_db) = self.ring.dev.ext_descriptor_buffer.as_ref() else {
+            bail!("Device does not support VK_EXT_descriptor_buffer");
+        };
+        unsafe {
+            ext_db.cmd_bind_descriptor_buffer_embedded_samplers(self.cmd, bind_point, layout, set);
+        }
+        Ok(())
+    }
+
     /// Pushes raw constant bytes to `layout`.
     pub fn push_constants(
         &mut self,
@@ -626,6 +643,27 @@ impl<'a> CommandRecorder<'a> {
                     .dev
                     .device
                     .cmd_bind_vertex_buffers(self.cmd, first_binding, buffers, offsets);
+            }
+        }
+    }
+
+    pub fn bind_vertex_buffers_with_strides(
+        &mut self,
+        first_binding: u32,
+        buffers: &[vk::Buffer],
+        offsets: &[u64],
+        strides: &[u64],
+    ) {
+        if !buffers.is_empty() {
+            unsafe {
+                self.ring.dev.device.cmd_bind_vertex_buffers2(
+                    self.cmd,
+                    first_binding,
+                    buffers,
+                    offsets,
+                    None,
+                    Some(strides),
+                );
             }
         }
     }
