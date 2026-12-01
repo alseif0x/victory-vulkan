@@ -5364,7 +5364,7 @@ impl State {
             if crate::vulkan_bridge::is_active() {
                 let rds = self.vk_collect_root_vas(p, true);
                 crate::vulkan_bridge::record_dispatch(
-                    list as *const _ as usize,
+                    list.vk_id(),
                     &p.name,
                     rds,
                     self.vk_user_data.clone(),
@@ -7578,7 +7578,7 @@ impl State {
         let index_va = (self.index.address != 0 && self.index.size > 0)
             .then_some((self.index.address, self.index.size, self.index.format == 42));
         crate::vulkan_bridge::record_draw(
-            list as *const _ as usize,
+            list.vk_id(),
             crate::vulkan_bridge::VkDrawRecord {
                 pso_key: p.name.clone(),
                 is_mesh,

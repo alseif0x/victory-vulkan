@@ -1361,8 +1361,8 @@ mod imp {
     }
 
     /// Lazily materializes a real `VulkanTexture` on first shader view, clear, draw, or present,
-    /// bounded by `VICTORY_VK_MAX_TEX_MB`.
-    fn materialize_texture(st: &BridgeState, res_id: usize) -> Option<TexHandle> {
+    /// bounded by `VICTORY_VK_MAX_TEX_MB` (with `+256 MiB` priority headroom for render/depth targets).
+    fn materialize_texture(st: &BridgeState, res_id: usize, priority_rt: bool) -> Option<TexHandle> {
         if res_id == 0 {
             return None;
         }
@@ -1404,7 +1404,12 @@ mod imp {
 
         let est_bytes = estimate_tex_bytes(meta.width, meta.height, depth, layers, mip_levels, vk_fmt);
         let live = st.tex_bytes_live.load(Ordering::Relaxed);
-        if live.saturating_add(est_bytes) > st.max_tex_bytes {
+        let cap = if priority_rt {
+            st.max_tex_bytes.saturating_add(256 << 20)
+        } else {
+            st.max_tex_bytes
+        };
+        if live.saturating_add(est_bytes) > cap {
             return None;
         }
 
@@ -1648,7 +1653,7 @@ mod imp {
                     {
                         st.buf_srv_writes_ok.fetch_add(1, Ordering::Relaxed);
                     }
-                } else if let Some(th) = materialize_texture(st, *res_id)
+                } else if let Some(th) = materialize_texture(st, *res_id, false)
                     && th.can_sample
                     && heap
                         .write_sampled_image(
@@ -1672,7 +1677,7 @@ mod imp {
                     {
                         st.buf_uav_writes_ok.fetch_add(1, Ordering::Relaxed);
                     }
-                } else if let Some(th) = materialize_texture(st, *res_id)
+                } else if let Some(th) = materialize_texture(st, *res_id, false)
                     && th.can_storage
                     && heap
                         .write_storage_image(
@@ -1916,7 +1921,7 @@ mod imp {
         for cmd in batch {
             match cmd {
                 VkCmd::ClearColor { res_id, color } => {
-                    if let Some(th) = materialize_texture(st, res_id)
+                    if let Some(th) = materialize_texture(st, res_id, true)
                         && th.can_rt
                     {
                         transition_tex(
@@ -1951,7 +1956,7 @@ mod imp {
                     clear_depth,
                     clear_stencil,
                 } => {
-                    if let Some(th) = materialize_texture(st, res_id)
+                    if let Some(th) = materialize_texture(st, res_id, true)
                         && th.can_ds
                         && (clear_depth || clear_stencil)
                     {
@@ -1985,8 +1990,8 @@ mod imp {
                 }
                 VkCmd::CopyResource { src_res, dst_res } => {
                     if let (Some(src), Some(dst)) = (
-                        materialize_texture(st, src_res),
-                        materialize_texture(st, dst_res),
+                        materialize_texture(st, src_res, true),
+                        materialize_texture(st, dst_res, true),
                     ) && src.tex.width == dst.tex.width
                         && src.tex.height == dst.tex.height
                         && src.tex.format == dst.tex.format
@@ -2158,7 +2163,7 @@ mod imp {
                     let mut color_handles = Vec::with_capacity(d.targets.len());
                     let mut att_ok = true;
                     for (i, &tid) in d.targets.iter().enumerate() {
-                        if let Some(th) = materialize_texture(st, tid)
+                        if let Some(th) = materialize_texture(st, tid, true)
                             && th.can_rt
                             && th.tex.format == color_fmts[i]
                         {
@@ -2169,7 +2174,7 @@ mod imp {
                         }
                     }
                     let depth_handle = if want_depth {
-                        if let Some(dh) = materialize_texture(st, d.depth)
+                        if let Some(dh) = materialize_texture(st, d.depth, true)
                             && dh.can_ds
                             && dh.tex.format == depth_fmt
                         {

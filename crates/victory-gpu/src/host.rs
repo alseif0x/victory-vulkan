@@ -9748,7 +9748,7 @@ impl Host {
         };
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         if crate::vulkan_bridge::is_active() {
-            let ids: Vec<usize> = runs.iter().map(|r| (*r) as *const HostList as usize).collect();
+            let ids: Vec<usize> = runs.iter().map(|r| r.vk_id()).collect();
             crate::vulkan_bridge::on_lists_submitted(&ids);
         }
         // What goes to the queue from here goes behind what was published
@@ -11133,8 +11133,13 @@ impl HostList {
 
     /// Only after the list's last submission finished (every one is waited
     /// for).
+    /// Stable identity for this host command list across moves into submission queues.
+    pub(crate) fn vk_id(&self) -> usize {
+        self.list.as_raw() as usize
+    }
+
     pub(crate) fn reset(&self) {
-        crate::vulkan_bridge::on_list_reset(self as *const _ as usize);
+        crate::vulkan_bridge::on_list_reset(self.vk_id());
         // Before the epoch moves on below.
         let left_open = self.still_left_open();
         self.changed_something();

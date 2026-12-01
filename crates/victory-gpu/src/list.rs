@@ -1300,7 +1300,7 @@ extern "system" fn copy_buffer_region(
         && let Some(from) = buffer_range(src, src_offset, len)
     {
         crate::vulkan_bridge::record_copy_buffer(
-            list as *const _ as usize,
+            list.vk_id(),
             from as u64,
             to as u64,
             len,
@@ -1381,7 +1381,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             return;
         };
         crate::vulkan_bridge::record_copy_resource(
-            list as *const _ as usize,
+            list.vk_id(),
             src as usize,
             dst as usize,
         );
@@ -1977,7 +1977,7 @@ extern "system" fn clear_rtv(
             list.record_discards();
             list.list.ClearRenderTargetView(rtv, color, rects);
             crate::vulkan_bridge::record_clear_color(
-                list as *const _ as usize,
+                list.vk_id(),
                 record.resource as usize,
                 *color,
             );
@@ -2034,7 +2034,7 @@ extern "system" fn clear_dsv(
                 .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
         };
         crate::vulkan_bridge::record_clear_depth(
-            list as *const _ as usize,
+            list.vk_id(),
             record.resource as usize,
             depth,
             u32::from(stencil),
