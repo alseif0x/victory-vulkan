@@ -148,6 +148,7 @@ impl VulkanDevice {
         let has_mutable_descriptor_type = has_ext(ash::ext::mutable_descriptor_type::NAME);
         let has_mesh_shader = has_ext(ash::ext::mesh_shader::NAME);
         let has_fragment_shader_barycentric = has_ext(ash::khr::fragment_shader_barycentric::NAME);
+        let has_robustness2 = has_ext(ash::ext::robustness2::NAME);
         let has_ray_query = has_ext(ash::khr::ray_query::NAME);
         let has_push_descriptor = has_ext(ash::khr::push_descriptor::NAME);
         let has_swapchain = has_surface && has_ext(ash::khr::swapchain::NAME);
@@ -172,6 +173,7 @@ impl VulkanDevice {
         let mut feat13 = vk::PhysicalDeviceVulkan13Features::default();
         let mut feat_mesh = vk::PhysicalDeviceMeshShaderFeaturesEXT::default();
         let mut feat_bary = vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR::default();
+        let mut feat_robust2 = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
         let supported_base = {
             let mut feat2 = vk::PhysicalDeviceFeatures2::default()
                 .push_next(&mut feat11)
@@ -183,12 +185,19 @@ impl VulkanDevice {
             if has_fragment_shader_barycentric {
                 feat2 = feat2.push_next(&mut feat_bary);
             }
+            if has_robustness2 {
+                feat2 = feat2.push_next(&mut feat_robust2);
+            }
             unsafe { instance.get_physical_device_features2(physical_device, &mut feat2) };
             feat2.features
         };
         let enable_mesh_shader = has_mesh_shader && feat_mesh.mesh_shader == vk::TRUE;
         let enable_barycentric =
             has_fragment_shader_barycentric && feat_bary.fragment_shader_barycentric == vk::TRUE;
+        let enable_robustness2 = has_robustness2
+            && (feat_robust2.robust_buffer_access2 == vk::TRUE
+                || feat_robust2.robust_image_access2 == vk::TRUE
+                || feat_robust2.null_descriptor == vk::TRUE);
 
         if feat12.buffer_device_address == vk::FALSE {
             bail!("GPU '{device_name}' lacks required bufferDeviceAddress");
@@ -231,6 +240,9 @@ impl VulkanDevice {
         }
         if enable_barycentric {
             enabled_exts.push(ash::khr::fragment_shader_barycentric::NAME.as_ptr());
+        }
+        if enable_robustness2 {
+            enabled_exts.push(ash::ext::robustness2::NAME.as_ptr());
         }
 
         let mut enable11 = vk::PhysicalDeviceVulkan11Features::default()
@@ -296,7 +308,12 @@ impl VulkanDevice {
             .task_shader(feat_mesh.task_shader == vk::TRUE);
         let mut enable_bary = vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR::default()
             .fragment_shader_barycentric(true);
+        let mut enable_robust2 = vk::PhysicalDeviceRobustness2FeaturesEXT::default()
+            .robust_buffer_access2(feat_robust2.robust_buffer_access2 == vk::TRUE)
+            .robust_image_access2(feat_robust2.robust_image_access2 == vk::TRUE)
+            .null_descriptor(feat_robust2.null_descriptor == vk::TRUE);
         let base_features = vk::PhysicalDeviceFeatures::default()
+            .robust_buffer_access(supported_base.robust_buffer_access == vk::TRUE)
             .independent_blend(supported_base.independent_blend == vk::TRUE)
             .dual_src_blend(supported_base.dual_src_blend == vk::TRUE)
             .geometry_shader(supported_base.geometry_shader == vk::TRUE)
@@ -343,6 +360,9 @@ impl VulkanDevice {
         }
         if enable_barycentric {
             dev_info = dev_info.push_next(&mut enable_bary);
+        }
+        if enable_robustness2 {
+            dev_info = dev_info.push_next(&mut enable_robust2);
         }
 
         let device = unsafe {
