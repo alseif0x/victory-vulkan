@@ -21,19 +21,19 @@ use crate::host::host;
 /// A stream's graphics state, owned (the title's stream lives only for the
 /// creation call). Subobjects the stream leaves out keep D3D12's defaults.
 pub(crate) struct GraphicsState {
-    pub(super) blend: D3D12_BLEND_DESC,
-    pub(super) sample_mask: u32,
-    pub(super) rasterizer: D3D12_RASTERIZER_DESC,
-    pub(super) depth: D3D12_DEPTH_STENCIL_DESC,
-    pub(super) depth_bounds: bool,
+    pub(crate) blend: D3D12_BLEND_DESC,
+    pub(crate) sample_mask: u32,
+    pub(crate) rasterizer: D3D12_RASTERIZER_DESC,
+    pub(crate) depth: D3D12_DEPTH_STENCIL_DESC,
+    pub(crate) depth_bounds: bool,
     /// Input elements, their names pointing into `names`.
-    pub(super) inputs: Vec<D3D12_INPUT_ELEMENT_DESC>,
+    pub(crate) inputs: Vec<D3D12_INPUT_ELEMENT_DESC>,
     pub(super) names: Vec<CString>,
     pub(super) strip_cut: D3D12_INDEX_BUFFER_STRIP_CUT_VALUE,
     pub(crate) topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE,
     pub(crate) targets: D3D12_RT_FORMAT_ARRAY,
-    pub(super) depth_format: DXGI_FORMAT,
-    pub(super) samples: DXGI_SAMPLE_DESC,
+    pub(crate) depth_format: DXGI_FORMAT,
+    pub(crate) samples: DXGI_SAMPLE_DESC,
 }
 
 impl Clone for GraphicsState {
@@ -1129,6 +1129,9 @@ impl HostPipeline {
             };
             tracing::info!(?shaders, "host pipeline");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            if let Some(cs_t) = stages[0].0.translated() {
+                crate::vulkan_bridge::on_compute_pipeline(&name, &cs_t.host);
+            }
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
@@ -1217,6 +1220,15 @@ impl HostPipeline {
             };
             tracing::info!(?shaders, "host mesh pipeline");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            if let Some(ms_t) = stages[0].0.translated() {
+                let ms_bytes = code_bytes(&ms);
+                let ps_bytes = code_bytes(&ps);
+                let ps_info = stages
+                    .get(1)
+                    .and_then(|(s, _)| s.translated())
+                    .map(|t| (&t.host, ps_bytes.as_slice()));
+                crate::vulkan_bridge::on_mesh_pipeline(&name, &ms_t.host, &ms_bytes, ps_info, g);
+            }
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
@@ -1339,6 +1351,21 @@ impl HostPipeline {
             cull = g.rasterizer.CullMode.0,
             "host graphics state"
         );
+        if rect_gs.is_none()
+            && let Some(vs_t) = stages[0].0.translated()
+        {
+            let ps_info = stages
+                .get(1)
+                .and_then(|(s, _)| s.translated())
+                .map(|t| (&t.host, t.host.dxil.as_slice()));
+            crate::vulkan_bridge::on_graphics_pipeline(
+                &format!("{shaders:?}"),
+                &vs_t.host,
+                &vs_t.host.dxil,
+                ps_info,
+                g,
+            );
+        }
         Some(HostPipeline {
             compute: false,
             mesh: false,
