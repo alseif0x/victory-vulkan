@@ -17225,6 +17225,7 @@ impl Host {
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(width, height, format = format.0, "presenting to a window");
+            crate::vulkan_bridge::on_window_ready(hwnd.0, width, height);
             self.log_video_memory("right after the swap chain is made");
             let watch = present_watch::Watch::new(&swap_chain, hwnd, picked, chain_kind);
             Ok(Presenter {

@@ -4551,6 +4551,17 @@ fn hand_out_resource(
     if desc.dimension != BUFFER {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
         textures().insert(at);
+        crate::vulkan_bridge::on_texture_created(
+            at,
+            desc.dimension,
+            desc.width as u32,
+            desc.height,
+            u32::from(desc.depth_or_array_size),
+            u32::from(desc.mip_levels),
+            desc.format,
+            desc.sample_count,
+            desc.flags,
+        );
         crate::texback::replaced(resource.data() as usize);
         if !fills(&desc) {
             TARGET_TEXTURES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -4578,6 +4589,7 @@ impl Drop for Resource {
         // in it, under its lock.
         if self.desc.dimension != BUFFER {
             let address = std::ptr::from_ref::<Resource>(self) as usize;
+            crate::vulkan_bridge::on_texture_released(address);
             crate::texback::released(address);
             textures().remove(&address);
             if !fills(&self.desc) {

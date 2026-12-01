@@ -14,19 +14,21 @@ mod imp {
     use std::collections::{HashMap, HashSet};
     use std::ffi::c_void;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
     use std::sync::mpsc::{SyncSender, sync_channel};
-    use std::sync::{Arc, Mutex, OnceLock};
+    use std::sync::{Arc, Mutex, OnceLock, RwLock};
     use std::time::Instant;
 
     use victory_shader::emit::{HostShader, StaticSampler};
     use victory_vulkan::{
-        ComputePipelineCreate, DescriptorBufferHeap, DxilConverter, GeometryStage, GpuBackend,
-        GraphicsPipelineCreate, GraphicsPipelineState, HostImportRegion, PipelineCache,
-        ResourceClass, StaticSamplerDesc, VictoryAbiSpec, VictoryRootDescriptor, VulkanBackend,
-        VulkanPipeline, dxgi_to_vk_format, has_stencil_aspect, shader::create_shader_module, vk,
+        CommandRing, ComputePipelineCreate, DescriptorBufferHeap, DxilConverter, GeometryStage,
+        GpuBackend, GraphicsPipelineCreate, GraphicsPipelineState, HostImportRegion, PipelineCache,
+        ResourceClass, StaticSamplerDesc, TextureDesc, TextureKind, VictoryAbiSpec,
+        VictoryRootDescriptor, VulkanBackend, VulkanPipeline, VulkanSwapchain, VulkanTexture,
+        dxgi_to_vk_format, has_stencil_aspect, is_depth_format, shader::create_shader_module, vk,
     };
     use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 
     use crate::descriptor::View;
     use crate::pipeline::host::GraphicsState;
@@ -65,22 +67,51 @@ mod imp {
         },
     }
 
+    #[derive(Clone, Copy)]
+    struct RawTexMeta {
+        dimension: u32,
+        width: u32,
+        height: u32,
+        depth_or_array: u32,
+        mip_levels: u32,
+        dxgi_format: u32,
+        sample_count: u32,
+        flags: u32,
+    }
+
+    struct MirroredTex {
+        tex: Arc<VulkanTexture>,
+        bytes: u64,
+        can_sample: bool,
+        can_storage: bool,
+    }
+
     struct BridgeState {
         backend: VulkanBackend,
         desc_heap: Option<DescriptorBufferHeap>,
         samp_heap: Option<DescriptorBufferHeap>,
         pipeline_cache: Option<PipelineCache>,
+        cmd_ring: Mutex<Option<CommandRing>>,
+        swapchain: Mutex<Option<VulkanSwapchain>>,
         pso_fast_tx: Option<SyncSender<PsoJob>>,
         pso_slow_tx: Option<SyncSender<PsoJob>>,
         cache_dir: Option<PathBuf>,
         max_host_bytes: u64,
+        max_tex_bytes: u64,
         seen_shaders: Mutex<HashSet<String>>,
         seen_psos: Mutex<HashSet<String>>,
+        /// Live retained `VulkanPipeline` registry ready for `CommandRecorder` execution.
+        pipelines: RwLock<HashMap<String, Arc<VulkanPipeline>>>,
         /// Live zero-copy `VK_EXT_external_memory_host` regions keyed by aligned guest base.
         regions: Mutex<HashMap<usize, (usize, Arc<HostImportRegion>)>>,
         /// Deduplicated `VkSampler` cache keyed by raw D3D12 sampler words (avoids 4K sampler limit).
         sampler_cache: Mutex<HashMap<[u32; 13], vk::Sampler>>,
+        /// Lightweight texture metadata registered on `hand_out_resource` (zero VRAM until bound).
+        tex_meta: RwLock<HashMap<usize, RawTexMeta>>,
+        /// Lazily materialized real `VulkanTexture`s keyed by guest resource pointer.
+        textures: RwLock<HashMap<usize, MirroredTex>>,
         next_desc_slot: AtomicU32,
+        hwnd_surface_ok: AtomicBool,
         // Live telemetry counters
         shaders_ok: AtomicU64,
         shaders_err: AtomicU64,
@@ -101,9 +132,17 @@ mod imp {
         mem_bytes_total: AtomicU64,
         mem_import_us: AtomicU64,
         mem_freed: AtomicU64,
+        tex_created_ok: AtomicU64,
+        tex_created_err: AtomicU64,
+        tex_bytes_live: AtomicU64,
         desc_writes_ok: AtomicU64,
         cbv_writes_ok: AtomicU64,
         sampler_writes_ok: AtomicU64,
+        tex_srv_writes_ok: AtomicU64,
+        tex_uav_writes_ok: AtomicU64,
+        buf_srv_writes_ok: AtomicU64,
+        buf_uav_writes_ok: AtomicU64,
+        cmd_submits_ok: AtomicU64,
         last_report_ms: AtomicU64,
         last_cache_save_ms: AtomicU64,
     }
@@ -168,6 +207,11 @@ mod imp {
                             .ok()
                             .and_then(|s| s.trim().parse().ok())
                             .unwrap_or(512);
+                        let max_tex_mb: u64 = std::env::var("VICTORY_VK_MAX_TEX_MB")
+                            .ok()
+                            .and_then(|s| s.trim().parse().ok())
+                            .unwrap_or(if m == Mode::Vulkan { 4096 } else { 256 });
+                        let cmd_ring = CommandRing::with_slots(backend.device.clone(), 3).ok();
                         tracing::info!(
                             mode = ?m,
                             gpu = %c.device_name,
@@ -183,8 +227,11 @@ mod imp {
                             desc_stride = c.max_resource_descriptor_size,
                             mesh_shader = c.has_mesh_shader,
                             dyn_render = c.has_dynamic_rendering,
+                            win32_surf = c.has_win32_surface,
+                            cmd_ring_slots = cmd_ring.as_ref().map_or(0, CommandRing::slot_count),
                             dxil_spirv = %format!("{maj}.{min}.{pat}"),
                             max_host_mb = max_mb,
+                            max_tex_mb,
                             "[victory-vulkan] initialized native Vulkan bridge"
                         );
                         let (pso_fast_tx, pso_fast_rx) = sync_channel::<PsoJob>(2048);
@@ -208,15 +255,22 @@ mod imp {
                             desc_heap,
                             samp_heap,
                             pipeline_cache,
+                            cmd_ring: Mutex::new(cmd_ring),
+                            swapchain: Mutex::new(None),
                             pso_fast_tx: Some(pso_fast_tx),
                             pso_slow_tx: Some(pso_slow_tx),
                             cache_dir,
                             max_host_bytes: max_mb << 20,
+                            max_tex_bytes: max_tex_mb << 20,
                             seen_shaders: Mutex::new(HashSet::new()),
                             seen_psos: Mutex::new(HashSet::new()),
+                            pipelines: RwLock::new(HashMap::new()),
                             regions: Mutex::new(HashMap::new()),
                             sampler_cache: Mutex::new(HashMap::new()),
+                            tex_meta: RwLock::new(HashMap::new()),
+                            textures: RwLock::new(HashMap::new()),
                             next_desc_slot: AtomicU32::new(0),
+                            hwnd_surface_ok: AtomicBool::new(false),
                             shaders_ok: AtomicU64::new(0),
                             shaders_err: AtomicU64::new(0),
                             modules_ok: AtomicU64::new(0),
@@ -236,9 +290,17 @@ mod imp {
                             mem_bytes_total: AtomicU64::new(0),
                             mem_import_us: AtomicU64::new(0),
                             mem_freed: AtomicU64::new(0),
+                            tex_created_ok: AtomicU64::new(0),
+                            tex_created_err: AtomicU64::new(0),
+                            tex_bytes_live: AtomicU64::new(0),
                             desc_writes_ok: AtomicU64::new(0),
                             cbv_writes_ok: AtomicU64::new(0),
                             sampler_writes_ok: AtomicU64::new(0),
+                            tex_srv_writes_ok: AtomicU64::new(0),
+                            tex_uav_writes_ok: AtomicU64::new(0),
+                            buf_srv_writes_ok: AtomicU64::new(0),
+                            buf_uav_writes_ok: AtomicU64::new(0),
+                            cmd_submits_ok: AtomicU64::new(0),
                             last_report_ms: AtomicU64::new(0),
                             last_cache_save_ms: AtomicU64::new(0),
                         })
@@ -667,10 +729,13 @@ mod imp {
                         static_samplers: &samplers,
                     },
                 ) {
-                    Ok(_pso) => {
+                    Ok(pso) => {
                         st.pso_build_us
                             .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
                         st.pso_compute_ok.fetch_add(1, Ordering::Relaxed);
+                        if let Ok(mut reg) = st.pipelines.write() {
+                            reg.insert(format!("cs:{key}"), Arc::new(pso));
+                        }
                     }
                     Err(e) => {
                         let errs = st.pso_compute_err.fetch_add(1, Ordering::Relaxed);
@@ -751,10 +816,13 @@ mod imp {
                         state: &state,
                     },
                 ) {
-                    Ok(_pso) => {
+                    Ok(pso) => {
                         st.pso_build_us
                             .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
                         ok_counter.fetch_add(1, Ordering::Relaxed);
+                        if let Ok(mut reg) = st.pipelines.write() {
+                            reg.insert(format!("{prefix}:{key}"), Arc::new(pso));
+                        }
                     }
                     Err(e) => {
                         let errs = err_counter.fetch_add(1, Ordering::Relaxed);
@@ -1030,8 +1098,284 @@ mod imp {
         Some(sampler)
     }
 
+    /// Registers lightweight texture metadata on resource creation (0 VRAM until bound).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn on_texture_created(
+        res_id: usize,
+        dimension: u32,
+        width: u32,
+        height: u32,
+        depth_or_array: u32,
+        mip_levels: u32,
+        dxgi_format: u32,
+        sample_count: u32,
+        flags: u32,
+    ) {
+        let Some(st) = get() else {
+            return;
+        };
+        if width == 0 || height == 0 {
+            return;
+        }
+        if let Ok(mut meta) = st.tex_meta.write() {
+            meta.insert(
+                res_id,
+                RawTexMeta {
+                    dimension,
+                    width,
+                    height,
+                    depth_or_array: depth_or_array.max(1),
+                    mip_levels: mip_levels.max(1),
+                    dxgi_format,
+                    sample_count: sample_count.max(1),
+                    flags,
+                },
+            );
+        }
+    }
+
+    /// Releases any mirrored `VulkanTexture` and metadata when the guest resource drops.
+    pub(crate) fn on_texture_released(res_id: usize) {
+        let Some(st) = get() else {
+            return;
+        };
+        if let Ok(mut meta) = st.tex_meta.write() {
+            meta.remove(&res_id);
+        }
+        if let Ok(mut texs) = st.textures.write()
+            && let Some(removed) = texs.remove(&res_id)
+        {
+            st.tex_bytes_live
+                .fetch_sub(removed.bytes, Ordering::Relaxed);
+        }
+    }
+
+    fn estimate_tex_bytes(w: u32, h: u32, d: u32, layers: u32, mips: u32, fmt: vk::Format) -> u64 {
+        let bpp: u64 = match fmt {
+            vk::Format::R32G32B32A32_SFLOAT
+            | vk::Format::R32G32B32A32_UINT
+            | vk::Format::R32G32B32A32_SINT => 16,
+            vk::Format::R16G16B16A16_SFLOAT
+            | vk::Format::R16G16B16A16_UNORM
+            | vk::Format::R32G32_SFLOAT
+            | vk::Format::D32_SFLOAT_S8_UINT => 8,
+            vk::Format::BC1_RGBA_UNORM_BLOCK
+            | vk::Format::BC1_RGBA_SRGB_BLOCK
+            | vk::Format::BC4_UNORM_BLOCK
+            | vk::Format::BC4_SNORM_BLOCK => 1,
+            vk::Format::R8_UNORM | vk::Format::R8_UINT | vk::Format::R8_SNORM => 1,
+            vk::Format::R16_SFLOAT | vk::Format::R16_UNORM | vk::Format::D16_UNORM => 2,
+            _ => 4,
+        };
+        let base = u64::from(w) * u64::from(h) * u64::from(d) * u64::from(layers) * bpp;
+        if mips > 1 { base + (base / 3) } else { base }
+    }
+
+    /// Lazily materializes a real `VulkanTexture` on first shader view bind,
+    /// bounded by `VICTORY_VK_MAX_TEX_MB`.
+    fn materialize_texture(st: &BridgeState, res_id: usize) -> Option<(Arc<VulkanTexture>, bool, bool)> {
+        if let Ok(texs) = st.textures.read()
+            && let Some(m) = texs.get(&res_id)
+        {
+            return Some((m.tex.clone(), m.can_sample, m.can_storage));
+        }
+        let meta = st.tex_meta.read().ok()?.get(&res_id).copied()?;
+        // Typeless depth formats with ALLOW_DEPTH_STENCIL must map to depth formats.
+        let allow_dsv = (meta.flags & 0x2) != 0;
+        let vk_fmt = if allow_dsv {
+            match meta.dxgi_format {
+                39 => vk::Format::D32_SFLOAT,
+                53 => vk::Format::D16_UNORM,
+                19 => vk::Format::D32_SFLOAT_S8_UINT,
+                44 => vk::Format::D24_UNORM_S8_UINT,
+                other => dxgi_to_vk_format(other)?,
+            }
+        } else {
+            dxgi_to_vk_format(meta.dxgi_format)?
+        };
+        let (kind, depth, layers) = match meta.dimension {
+            4 => (TextureKind::Tex3D, meta.depth_or_array.max(1), 1),
+            3 if meta.depth_or_array > 1 => (TextureKind::Tex2DArray, 1, meta.depth_or_array),
+            3 | 2 => (TextureKind::Tex2D, 1, 1),
+            _ => return None,
+        };
+        let max_dim = meta.width.max(meta.height).max(depth).max(1);
+        let max_mips = 32 - max_dim.leading_zeros();
+        let mip_levels = meta.mip_levels.clamp(1, max_mips);
+
+        let est_bytes = estimate_tex_bytes(meta.width, meta.height, depth, layers, mip_levels, vk_fmt);
+        let live = st.tex_bytes_live.load(Ordering::Relaxed);
+        if live.saturating_add(est_bytes) > st.max_tex_bytes {
+            return None;
+        }
+
+        // Query exact optimal-tiling format features from the physical device so every
+        // usage flag is 100% valid on the GPU driver (zero invalid vkCreateImage calls).
+        let fmt_props = unsafe {
+            st.backend
+                .device
+                .instance
+                .get_physical_device_format_properties(st.backend.device.physical_device, vk_fmt)
+        };
+        let feat = fmt_props.optimal_tiling_features;
+        let mut usage = vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
+        let mut can_sample = false;
+        let mut can_storage = false;
+        if is_depth_format(vk_fmt) {
+            if feat.contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT) {
+                usage |= vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
+            }
+            if (meta.flags & 0x8) == 0 && feat.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE) {
+                usage |= vk::ImageUsageFlags::SAMPLED;
+                can_sample = true;
+            }
+        } else {
+            if (meta.flags & 0x1) != 0 && feat.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT) {
+                usage |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
+            }
+            if (meta.flags & 0x4) != 0 && feat.contains(vk::FormatFeatureFlags::STORAGE_IMAGE) {
+                usage |= vk::ImageUsageFlags::STORAGE;
+                can_storage = true;
+            }
+            if (meta.flags & 0x8) == 0 && feat.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE) {
+                usage |= vk::ImageUsageFlags::SAMPLED;
+                can_sample = true;
+            }
+        }
+        if !can_sample && !can_storage {
+            return None;
+        }
+        let samples = match meta.sample_count {
+            2 => vk::SampleCountFlags::TYPE_2,
+            4 => vk::SampleCountFlags::TYPE_4,
+            8 => vk::SampleCountFlags::TYPE_8,
+            _ => vk::SampleCountFlags::TYPE_1,
+        };
+        let desc = TextureDesc {
+            kind,
+            width: meta.width,
+            height: meta.height,
+            depth,
+            mip_levels,
+            array_layers: layers,
+            format: vk_fmt,
+            usage,
+            samples,
+            mutable_format: false,
+        };
+        let mut texs = st.textures.write().ok()?;
+        if let Some(existing) = texs.get(&res_id) {
+            return Some((existing.tex.clone(), existing.can_sample, existing.can_storage));
+        }
+        match VulkanTexture::new(st.backend.device.clone(), &desc) {
+            Ok(tex) => {
+                let arc = Arc::new(tex);
+                st.tex_created_ok.fetch_add(1, Ordering::Relaxed);
+                st.tex_bytes_live.fetch_add(est_bytes, Ordering::Relaxed);
+                texs.insert(
+                    res_id,
+                    MirroredTex {
+                        tex: arc.clone(),
+                        bytes: est_bytes,
+                        can_sample,
+                        can_storage,
+                    },
+                );
+                Some((arc, can_sample, can_storage))
+            }
+            Err(e) => {
+                let errs = st.tex_created_err.fetch_add(1, Ordering::Relaxed);
+                if errs < 8 {
+                    tracing::warn!(
+                        dxgi = meta.dxgi_format,
+                        ?vk_fmt,
+                        w = meta.width,
+                        h = meta.height,
+                        error = %format!("{e:#}"),
+                        "[victory-vulkan] VulkanTexture::new failed"
+                    );
+                }
+                // Drop metadata so we don't retry an unsupported shape every draw.
+                if let Ok(mut meta_map) = st.tex_meta.write() {
+                    meta_map.remove(&res_id);
+                }
+                None
+            }
+        }
+    }
+
+    /// Probes (in `shadow` mode) or initializes (`vulkan` mode) a native Win32
+    /// `VK_KHR_win32_surface` + `VulkanSwapchain` on the game's live `HWND`.
+    pub(crate) fn on_window_ready(hwnd: *mut c_void, width: u32, height: u32) {
+        let Some(st) = get() else {
+            return;
+        };
+        if hwnd.is_null() || !st.backend.device.caps.has_win32_surface {
+            return;
+        }
+        // SAFETY: querying our own module's HINSTANCE.
+        let hinstance = unsafe { GetModuleHandleW(None) }
+            .map(|h| h.0 as isize)
+            .unwrap_or(0);
+        let hwnd_raw = hwnd as isize;
+        let dev = &st.backend.device;
+        match mode() {
+            Mode::Shadow => {
+                if st.hwnd_surface_ok.load(Ordering::Relaxed) {
+                    return;
+                }
+                // SAFETY: `hwnd` is the live window just verified by the presenter.
+                match unsafe { VulkanSwapchain::probe_win32_surface(dev, hinstance, hwnd_raw) } {
+                    Ok(probe) => {
+                        if probe.supported {
+                            st.hwnd_surface_ok.store(true, Ordering::Relaxed);
+                        }
+                        tracing::info!(
+                            supported = probe.supported,
+                            width,
+                            height,
+                            extent = ?(probe.current_extent.width, probe.current_extent.height),
+                            formats = probe.format_count,
+                            present_modes = ?probe.present_modes,
+                            "[victory-vulkan] Win32 HWND surface verified"
+                        );
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %format!("{e:#}"), "[victory-vulkan] Win32 HWND surface probe failed");
+                    }
+                }
+            }
+            Mode::Vulkan => {
+                let mut sc_slot = st.swapchain.lock().unwrap_or_else(|e| e.into_inner());
+                if sc_slot.is_none() {
+                    // SAFETY: live HWND outlives the swapchain.
+                    match unsafe {
+                        VulkanSwapchain::from_win32(dev.clone(), hinstance, hwnd_raw, width, height)
+                    } {
+                        Ok(sc) => {
+                            st.hwnd_surface_ok.store(true, Ordering::Relaxed);
+                            tracing::info!(
+                                format = ?sc.format,
+                                width = sc.extent.width,
+                                height = sc.extent.height,
+                                images = sc.images.len(),
+                                "[victory-vulkan] native VulkanSwapchain::from_win32 created"
+                            );
+                            *sc_slot = Some(sc);
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %format!("{e:#}"), "[victory-vulkan] VulkanSwapchain::from_win32 failed");
+                        }
+                    }
+                }
+            }
+            Mode::D3d12 => {}
+        }
+    }
+
     /// Mirrors live shader-visible descriptor writes (`View::Constant`, `View::Sampler`,
-    /// `View::ConsoleSampler`) straight into `DescriptorBufferHeap` Set 0 / Set 1 in O(1).
+    /// `View::ConsoleSampler`, `View::Shader`, `View::Unordered`) straight into
+    /// `DescriptorBufferHeap` Set 0 / Set 1 in O(1).
     pub(crate) fn on_descriptor_view(slot: u32, view: &View) {
         let Some(st) = get() else {
             return;
@@ -1071,17 +1415,82 @@ mod imp {
                     st.sampler_writes_ok.fetch_add(1, Ordering::Relaxed);
                 }
             }
+            View::Shader(res_id, _) => {
+                let Some(heap) = &st.desc_heap else { return };
+                if let Some((ptr, len)) = crate::resource::buffer_bytes(*res_id as _) {
+                    let bytes = (len as usize).max(16);
+                    if let Some(bda) = st.backend.translate_gpu_address(ptr as usize, bytes)
+                        && heap
+                            .write_storage_buffer(slot % heap.slot_count, bda, bytes as u64)
+                            .is_ok()
+                    {
+                        st.buf_srv_writes_ok.fetch_add(1, Ordering::Relaxed);
+                    }
+                } else if let Some((tex, can_sample, _)) = materialize_texture(st, *res_id)
+                    && can_sample
+                    && heap
+                        .write_sampled_image(
+                            slot % heap.slot_count,
+                            tex.view,
+                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        )
+                        .is_ok()
+                {
+                    st.tex_srv_writes_ok.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            View::Unordered(res_id, _, _) => {
+                let Some(heap) = &st.desc_heap else { return };
+                if let Some((ptr, len)) = crate::resource::buffer_bytes(*res_id as _) {
+                    let bytes = (len as usize).max(16);
+                    if let Some(bda) = st.backend.translate_gpu_address(ptr as usize, bytes)
+                        && heap
+                            .write_storage_buffer(slot % heap.slot_count, bda, bytes as u64)
+                            .is_ok()
+                    {
+                        st.buf_uav_writes_ok.fetch_add(1, Ordering::Relaxed);
+                    }
+                } else if let Some((tex, _, can_storage)) = materialize_texture(st, *res_id)
+                    && can_storage
+                    && heap
+                        .write_storage_image(
+                            slot % heap.slot_count,
+                            tex.view,
+                            vk::ImageLayout::GENERAL,
+                        )
+                        .is_ok()
+                {
+                    st.tex_uav_writes_ok.fetch_add(1, Ordering::Relaxed);
+                }
+            }
             _ => {}
         }
     }
 
-    /// Periodic live telemetry report (every 10 s while frames are presenting)
-    /// and periodic `VkPipelineCache` flush to disk (every 30 s).
+    /// Periodic live telemetry report (every 10 s while frames are presenting),
+    /// periodic `CommandRing` async submission heartbeat, and `VkPipelineCache` flush (30 s).
     pub(crate) fn on_frame_presented(frame: u64) {
         let Some(st) = get() else {
             return;
         };
         let now = crate::host::now_ms();
+
+        // Exercise the 3-slot async CommandRing + TimelineFence live every 60 frames.
+        if frame.is_multiple_of(60)
+            && let Ok(mut guard) = st.cmd_ring.try_lock()
+            && let Some(ring) = guard.as_mut()
+            && let Ok(mut rec) = ring.begin()
+        {
+            rec.memory_barrier(
+                vk::PipelineStageFlags2::ALL_COMMANDS,
+                vk::AccessFlags2::MEMORY_WRITE,
+                vk::PipelineStageFlags2::ALL_COMMANDS,
+                vk::AccessFlags2::MEMORY_READ,
+            );
+            if rec.submit().is_ok() {
+                st.cmd_submits_ok.fetch_add(1, Ordering::Relaxed);
+            }
+        }
 
         // Periodically persist driver VkPipelineCache every 30 s.
         let last_save = st.last_cache_save_ms.load(Ordering::Relaxed);
@@ -1115,6 +1524,7 @@ mod imp {
         let p_ms_err = st.pso_mesh_err.load(Ordering::Relaxed);
         let p_vs_ok = st.pso_graphics_ok.load(Ordering::Relaxed);
         let p_vs_err = st.pso_graphics_err.load(Ordering::Relaxed);
+        let p_cached = st.pipelines.read().map_or(0, |r| r.len());
         let p_total = p_cs_ok + p_ms_ok + p_vs_ok;
         let avg_pso_ms = if p_total > 0 {
             (st.pso_build_us.load(Ordering::Relaxed) as f64) / (p_total as f64 * 1000.0)
@@ -1129,9 +1539,19 @@ mod imp {
         } else {
             0.0
         };
+        let tex_ok = st.tex_created_ok.load(Ordering::Relaxed);
+        let tex_err = st.tex_created_err.load(Ordering::Relaxed);
+        let tex_live = st.textures.read().map_or(0, |t| t.len());
+        let tex_mb = st.tex_bytes_live.load(Ordering::Relaxed) >> 20;
         let d_ok = st.desc_writes_ok.load(Ordering::Relaxed);
         let cbv_ok = st.cbv_writes_ok.load(Ordering::Relaxed);
         let samp_ok = st.sampler_writes_ok.load(Ordering::Relaxed);
+        let tex_srv = st.tex_srv_writes_ok.load(Ordering::Relaxed);
+        let tex_uav = st.tex_uav_writes_ok.load(Ordering::Relaxed);
+        let buf_srv = st.buf_srv_writes_ok.load(Ordering::Relaxed);
+        let buf_uav = st.buf_uav_writes_ok.load(Ordering::Relaxed);
+        let cmd_submits = st.cmd_submits_ok.load(Ordering::Relaxed);
+        let hwnd_surface = st.hwnd_surface_ok.load(Ordering::Relaxed);
         let unique_samplers = st.sampler_cache.lock().map_or(0, |c| c.len());
         tracing::info!(
             frame,
@@ -1144,15 +1564,26 @@ mod imp {
             pso_cs = %format!("{p_cs_ok}/{}", p_cs_ok + p_cs_err),
             pso_ms = %format!("{p_ms_ok}/{}", p_ms_ok + p_ms_err),
             pso_vs = %format!("{p_vs_ok}/{}", p_vs_ok + p_vs_err),
+            pso_cached = p_cached,
             avg_pso_ms = format_args!("{avg_pso_ms:.2}"),
             host_regions_ok = r_ok,
             host_regions_err = r_err,
             host_live_mb = live_mb,
             avg_import_ms = format_args!("{avg_import_ms:.2}"),
+            tex_ok,
+            tex_err,
+            tex_live,
+            tex_mb,
             desc_buf_writes = d_ok,
             cbv_writes = cbv_ok,
             sampler_writes = samp_ok,
             unique_samplers,
+            tex_srv,
+            tex_uav,
+            buf_srv,
+            buf_uav,
+            cmd_submits,
+            hwnd_surface,
             "[victory-vulkan] live shadow telemetry"
         );
     }
@@ -1160,6 +1591,7 @@ mod imp {
 
 #[cfg(not(feature = "vulkan"))]
 mod imp {
+    use std::ffi::c_void;
     use victory_shader::emit::HostShader;
 
     use crate::descriptor::View;
@@ -1184,6 +1616,21 @@ mod imp {
         _g: &GraphicsState,
     ) {
     }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn on_texture_created(
+        _res_id: usize,
+        _dimension: u32,
+        _width: u32,
+        _height: u32,
+        _depth_or_array: u32,
+        _mip_levels: u32,
+        _dxgi_format: u32,
+        _sample_count: u32,
+        _flags: u32,
+    ) {
+    }
+    pub(crate) fn on_texture_released(_res_id: usize) {}
+    pub(crate) fn on_window_ready(_hwnd: *mut c_void, _width: u32, _height: u32) {}
     pub(crate) fn on_descriptor_view(_slot: u32, _view: &View) {}
     pub(crate) fn on_host_memory_placed(_start: u64, _len: u64) {}
     pub(crate) fn on_host_memory_freeing(_at: usize, _len: usize) {}
@@ -1193,4 +1640,5 @@ mod imp {
 pub(crate) use imp::{
     init, on_compute_pipeline, on_descriptor_view, on_frame_presented, on_graphics_pipeline,
     on_host_memory_freeing, on_host_memory_placed, on_mesh_pipeline, on_shader_translated,
+    on_texture_created, on_texture_released, on_window_ready,
 };
