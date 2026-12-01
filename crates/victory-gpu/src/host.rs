@@ -9747,6 +9747,10 @@ impl Host {
             }
         };
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        if crate::vulkan_bridge::is_active() {
+            let ids: Vec<usize> = runs.iter().map(|r| (*r) as *const HostList as usize).collect();
+            crate::vulkan_bridge::on_lists_submitted(&ids);
+        }
         // What goes to the queue from here goes behind what was published
         // (with `VICTORY_SUBMIT_SPLIT` unset nothing ever is, and this
         // returns at once).
@@ -11130,6 +11134,7 @@ impl HostList {
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
+        crate::vulkan_bridge::on_list_reset(self as *const _ as usize);
         // Before the epoch moves on below.
         let left_open = self.still_left_open();
         self.changed_something();
@@ -16179,6 +16184,38 @@ impl Host {
         video: bool,
     ) -> Option<bool> {
         self.present_placed(texture, state, overlay, [crate::compose::Placement::WHOLE; 2], [crate::hdr::UNKNOWN_SPACE; 2], frame, video)
+    }
+
+    pub(crate) fn present_vulkan_native(
+        &self,
+        res_id: usize,
+        width: u32,
+        height: u32,
+        frame: u64,
+    ) -> bool {
+        static NATIVE_HWND: OnceLock<Option<isize>> = OnceLock::new();
+        let Some(hwnd_raw) = *NATIVE_HWND.get_or_init(|| {
+            make_window(width.max(64), height.max(64))
+                .ok()
+                .map(|h| h.0 as isize)
+        }) else {
+            return false;
+        };
+        let mut msg = MSG::default();
+        // SAFETY: pumping messages for the window owned by this thread.
+        unsafe {
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        crate::vulkan_bridge::present_native_frame(
+            hwnd_raw as *mut std::ffi::c_void,
+            width,
+            height,
+            res_id,
+            frame,
+        )
     }
 
     /// [`Host::present_planes`] with each plane's source rectangle and place

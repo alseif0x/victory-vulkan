@@ -689,6 +689,8 @@ pub(crate) struct State {
     /// report of a removed device, `crate::host::indirects`).
     #[cfg(feature = "diagnostics")]
     user: Vec<u32>,
+    /// Stage-concatenated root constants mirrored for `victory-vulkan` (`VictoryAbiSpec`).
+    vk_user_data: Vec<u32>,
     /// The tables the last bind made afresh for a program the stand-in for
     /// the indirect light follows (`crate::ambient`): root parameter, bytes
     /// into the view heap.
@@ -2864,6 +2866,9 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        if crate::vulkan_bridge::is_active() {
+            self.vk_user_data.clear();
+        }
         #[cfg(feature = "diagnostics")]
         let _face = crate::facewatch::binding(p);
         #[cfg(feature = "diagnostics")]
@@ -3108,6 +3113,13 @@ impl State {
                 {
                     self.user.clear();
                     self.user.extend_from_slice(values);
+                }
+                if crate::vulkan_bridge::is_active() {
+                    if values.is_empty() {
+                        self.vk_user_data.push(0);
+                    } else {
+                        self.vk_user_data.extend_from_slice(values);
+                    }
                 }
                 // SAFETY: an open list; `values` covers the parameter.
                 unsafe {
@@ -5349,6 +5361,16 @@ impl State {
             }
             // SAFETY: an open list with everything set.
             unsafe { list.list.Dispatch(x, y, z) };
+            if crate::vulkan_bridge::is_active() {
+                let rds = self.vk_collect_root_vas(p, true);
+                crate::vulkan_bridge::record_dispatch(
+                    list as *const _ as usize,
+                    &p.name,
+                    rds,
+                    self.vk_user_data.clone(),
+                    [x, y, z],
+                );
+            }
         }
         if let Some(stamp) = stamp {
             crate::host::call_stamps::stamp_done(list, stamp);
@@ -6304,6 +6326,13 @@ impl State {
                     self.program_draw(list);
                     // SAFETY: an open list with the pipeline bound and a grid within host limits.
                     unsafe { l6.DispatchMesh(x, y, z) };
+                    if crate::vulkan_bridge::is_active() {
+                        self.vk_record_draw(
+                            list,
+                            true,
+                            crate::vulkan_bridge::VkDrawKind::Mesh { groups: [x, y, z] },
+                        );
+                    }
                     self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
                     self.mesh_scissor(list, false);
                     self.finish_depth_writes(list);
@@ -7015,6 +7044,18 @@ impl State {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            if crate::vulkan_bridge::is_active() {
+                self.vk_record_draw(
+                    list,
+                    false,
+                    crate::vulkan_bridge::VkDrawKind::Instanced {
+                        vertices: count,
+                        instances,
+                        first_vertex: from,
+                        first_instance,
+                    },
+                );
+            }
             if let Some((_, scissor)) = &frontend {
                 viewports(list, &self.viewports);
                 // interface_band only answers with a scissor when the title set one
@@ -7464,6 +7505,19 @@ impl State {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
+            if crate::vulkan_bridge::is_active() {
+                self.vk_record_draw(
+                    list,
+                    false,
+                    crate::vulkan_bridge::VkDrawKind::Indexed {
+                        indices,
+                        instances,
+                        first_index: first,
+                        vertex_offset: base,
+                        first_instance,
+                    },
+                );
+            }
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             self.finish_depth_writes(list);
             DRAWN.fetch_add(1, Ordering::Relaxed);
@@ -7478,6 +7532,71 @@ impl State {
 }
 
 impl State {
+    fn vk_collect_root_vas(&self, p: &HostPipeline, compute: bool) -> Vec<u64> {
+        let mut keys: Vec<(u32, u8)> = p
+            .stages
+            .iter()
+            .flat_map(|s| {
+                let h = &s.translated().host;
+                let c = h.root_cbvs.iter().map(|&r| (u32::from(r), 0u8));
+                let sr = h.root_srvs.iter().map(|&r| (u32::from(r), 1u8));
+                let u = h.root_uavs.iter().map(|&r| (u32::from(r), 2u8));
+                c.chain(sr).chain(u)
+            })
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+        let roots = self.roots_ref(compute);
+        keys.into_iter()
+            .map(|(slot, _)| match roots.get(slot as usize) {
+                Some(&Root::View(va)) => va,
+                _ => 0,
+            })
+            .collect()
+    }
+
+    fn vk_record_draw(&self, list: &HostList, is_mesh: bool, kind: crate::vulkan_bridge::VkDrawKind) {
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            return;
+        };
+        let root_guest_vas = self.vk_collect_root_vas(p, false);
+        let viewport = self
+            .viewports
+            .first()
+            .map(|v| [v.TopLeftX, v.TopLeftY, v.Width, v.Height, v.MinDepth, v.MaxDepth]);
+        let scissor = self
+            .scissors
+            .first()
+            .map(|r| [r.left, r.top, r.right, r.bottom]);
+        let vertex_vas: Vec<(u32, u64, u32)> = self
+            .vertex
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.address != 0 && v.size > 0)
+            .map(|(slot, v)| (slot as u32, v.address, v.size))
+            .collect();
+        let index_va = (self.index.address != 0 && self.index.size > 0)
+            .then_some((self.index.address, self.index.size, self.index.format == 42));
+        crate::vulkan_bridge::record_draw(
+            list as *const _ as usize,
+            crate::vulkan_bridge::VkDrawRecord {
+                pso_key: p.name.clone(),
+                is_mesh,
+                targets: self.targets.clone(),
+                depth: self.depth,
+                viewport,
+                scissor,
+                blend: self.blend,
+                stencil: self.stencil,
+                root_guest_vas,
+                user_data: self.vk_user_data.clone(),
+                vertex_vas,
+                index_va,
+                kind,
+            },
+        );
+    }
+
     fn finish_depth_writes(&mut self, list: &HostList) {
         if list.twins_written() {
             self.replay(list);

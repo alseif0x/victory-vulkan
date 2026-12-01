@@ -1627,6 +1627,12 @@ fn show_planes(
         return;
     }
     crate::frame_bound::present_begins(what.first);
+    if crate::vulkan_bridge::is_native_vulkan() {
+        // SAFETY: live texture resource.
+        let desc = unsafe { texture.GetDesc() };
+        let _ = host.present_vulkan_native(what.resource, desc.Width as u32, desc.Height, what.frame);
+        return;
+    }
     let shown = host.present_placed(texture, state, overlay, what.placement, what.spaces, what.frame, what.video);
     #[cfg(feature = "diagnostics")]
     blinks(what.frame, what.resource as This, state, shown);
