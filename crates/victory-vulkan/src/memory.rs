@@ -178,6 +178,19 @@ impl HostMemoryPool {
         }
     }
 
+    /// Translates any guest/host virtual address inside an imported region into
+    /// its backing `(vk::Buffer, byte_offset)` for vertex/index buffer binds and transfers.
+    pub fn translate_buffer(&self, guest_va: usize, len: usize) -> Option<(vk::Buffer, u64)> {
+        let map = self.regions.read().unwrap_or_else(|e| e.into_inner());
+        let (&base, region) = map.range(..=guest_va).next_back()?;
+        let off = guest_va.checked_sub(base)?;
+        if off.checked_add(len)? <= region.size {
+            Some((region.buffer, off as u64))
+        } else {
+            None
+        }
+    }
+
     /// Removes a host region from the translation table (caller must ensure no
     /// in-flight GPU work still references it before freeing the underlying RAM).
     pub fn forget(&self, host_ptr: usize) -> Option<Arc<HostImportRegion>> {
