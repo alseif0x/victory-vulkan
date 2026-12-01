@@ -11,6 +11,15 @@ use crate::cmd::MeshDrawParams;
 use crate::device::VulkanDevice;
 use crate::sync::TimelineFence;
 
+/// Non-destructive surface capability probe result for a native window handle.
+#[derive(Clone, Debug)]
+pub struct SurfaceProbe {
+    pub supported: bool,
+    pub current_extent: vk::Extent2D,
+    pub format_count: usize,
+    pub present_modes: Vec<vk::PresentModeKHR>,
+}
+
 /// An acquired swapchain image and its paired binary synchronization semaphores.
 #[derive(Clone, Copy, Debug)]
 pub struct AcquiredImage {
@@ -94,6 +103,64 @@ impl VulkanSwapchain {
                 .context("vkCreateWaylandSurfaceKHR failed")?
         };
         Self::from_surface(dev, surface, width, height)
+    }
+
+    /// Non-destructively probes a Win32 `HINSTANCE` + `HWND` for Vulkan surface
+    /// presentation support without creating a swapchain (safe alongside DXGI in shadow mode).
+    ///
+    /// # Safety
+    /// `hinstance` and `hwnd` must be valid Win32 handles for the duration of the call.
+    pub unsafe fn probe_win32_surface(
+        dev: &VulkanDevice,
+        hinstance: vk::HINSTANCE,
+        hwnd: vk::HWND,
+    ) -> Result<SurfaceProbe> {
+        if !dev.caps.has_win32_surface {
+            bail!("Instance lacks VK_KHR_win32_surface");
+        }
+        let win32 = ash::khr::win32_surface::Instance::new(&dev.entry, &dev.instance);
+        let khr_surface = ash::khr::surface::Instance::new(&dev.entry, &dev.instance);
+        let create_info = vk::Win32SurfaceCreateInfoKHR::default()
+            .hinstance(hinstance)
+            .hwnd(hwnd);
+        let surface = unsafe {
+            win32
+                .create_win32_surface(&create_info, None)
+                .context("vkCreateWin32SurfaceKHR probe failed")?
+        };
+        let supported = unsafe {
+            khr_surface
+                .get_physical_device_surface_support(
+                    dev.physical_device,
+                    dev.graphics_queue_family,
+                    surface,
+                )
+                .unwrap_or(false)
+        };
+        let current_extent = unsafe {
+            khr_surface
+                .get_physical_device_surface_capabilities(dev.physical_device, surface)
+                .map(|c| c.current_extent)
+                .unwrap_or_default()
+        };
+        let format_count = unsafe {
+            khr_surface
+                .get_physical_device_surface_formats(dev.physical_device, surface)
+                .map(|f| f.len())
+                .unwrap_or(0)
+        };
+        let present_modes = unsafe {
+            khr_surface
+                .get_physical_device_surface_present_modes(dev.physical_device, surface)
+                .unwrap_or_default()
+        };
+        unsafe { khr_surface.destroy_surface(surface, None) };
+        Ok(SurfaceProbe {
+            supported,
+            current_extent,
+            format_count,
+            present_modes,
+        })
     }
 
     /// Creates a `VK_KHR_swapchain` targeting an existing Win32 `HINSTANCE` + `HWND`

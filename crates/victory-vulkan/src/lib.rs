@@ -31,6 +31,6 @@ pub use shader::{
     CompileOptions, CompiledSpirv, DxilConverter, MeshPipelineDesc, ResourceClass, ShaderStage,
     VictoryAbiSpec, VictoryRootDescriptor,
 };
-pub use swapchain::{AcquiredImage, VulkanSwapchain};
+pub use swapchain::{AcquiredImage, SurfaceProbe, VulkanSwapchain};
 pub use sync::TimelineFence;
 pub use texture::{TextureDesc, TextureKind, VulkanTexture};
