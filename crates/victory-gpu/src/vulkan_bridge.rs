@@ -717,6 +717,22 @@ mod imp {
                         return;
                     }
                 };
+                let pc_bytes = spec.push_constant_bytes();
+                let max_pc = st.backend.device.caps.max_push_constants_size;
+                if pc_bytes > max_pc {
+                    let errs = st.pso_compute_err.fetch_add(1, Ordering::Relaxed);
+                    if errs < 10 {
+                        tracing::warn!(
+                            key,
+                            pc_bytes,
+                            max_pc,
+                            rds = spec.root_descriptors.len(),
+                            words = spec.total_root_constant_words,
+                            "[victory-vulkan] skipping compute PSO exceeding maxPushConstantsSize"
+                        );
+                    }
+                    return;
+                }
                 match VulkanPipeline::new_compute(
                     st.backend.device.clone(),
                     st.pipeline_cache.as_ref(),
@@ -725,7 +741,7 @@ mod imp {
                     &ComputePipelineCreate {
                         spirv: &compiled.words,
                         entry_point: &compiled.entry_point,
-                        push_constant_bytes: spec.push_constant_bytes(),
+                        push_constant_bytes: pc_bytes,
                         static_samplers: &samplers,
                     },
                 ) {
@@ -789,6 +805,23 @@ mod imp {
                 } else {
                     None
                 };
+                let pc_bytes = first_spec.push_constant_bytes();
+                let max_pc = st.backend.device.caps.max_push_constants_size;
+                if pc_bytes > max_pc {
+                    let errs = err_counter.fetch_add(1, Ordering::Relaxed);
+                    if errs < 10 {
+                        tracing::warn!(
+                            prefix,
+                            key,
+                            pc_bytes,
+                            max_pc,
+                            rds = first_spec.root_descriptors.len(),
+                            words = first_spec.total_root_constant_words,
+                            "[victory-vulkan] skipping graphics PSO exceeding maxPushConstantsSize"
+                        );
+                    }
+                    return;
+                }
                 let geometry = if is_mesh {
                     GeometryStage::Mesh {
                         spirv: &first_spv.words,
@@ -811,7 +844,7 @@ mod imp {
                     &GraphicsPipelineCreate {
                         geometry,
                         pixel,
-                        push_constant_bytes: first_spec.push_constant_bytes(),
+                        push_constant_bytes: pc_bytes,
                         static_samplers: &samplers,
                         state: &state,
                     },
@@ -1295,7 +1328,8 @@ mod imp {
                         "[victory-vulkan] VulkanTexture::new failed"
                     );
                 }
-                // Drop metadata so we don't retry an unsupported shape every draw.
+                // Drop `texs` write lock before acquiring `tex_meta` write lock (consistent lock order).
+                drop(texs);
                 if let Ok(mut meta_map) = st.tex_meta.write() {
                     meta_map.remove(&res_id);
                 }
