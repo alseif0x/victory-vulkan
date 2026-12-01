@@ -11,6 +11,7 @@ use ash::vk;
 pub struct DeviceCapabilities {
     pub device_name: String,
     pub api_version: u32,
+    pub max_push_constants_size: u32,
     pub min_imported_host_pointer_alignment: u64,
     pub descriptor_buffer_offset_alignment: u64,
     pub max_resource_descriptor_size: usize,
@@ -158,12 +159,12 @@ impl VulkanDevice {
         }
         unsafe { instance.get_physical_device_properties2(physical_device, &mut props2) };
 
-        // Query Vulkan 1.1 + 1.2 + 1.3 + Mesh Shader features.
+        // Query Vulkan 1.0 + 1.1 + 1.2 + 1.3 + Mesh Shader features.
         let mut feat11 = vk::PhysicalDeviceVulkan11Features::default();
         let mut feat12 = vk::PhysicalDeviceVulkan12Features::default();
         let mut feat13 = vk::PhysicalDeviceVulkan13Features::default();
         let mut feat_mesh = vk::PhysicalDeviceMeshShaderFeaturesEXT::default();
-        let has_shader_int64 = {
+        let supported_base = {
             let mut feat2 = vk::PhysicalDeviceFeatures2::default()
                 .push_next(&mut feat11)
                 .push_next(&mut feat12)
@@ -172,7 +173,7 @@ impl VulkanDevice {
                 feat2 = feat2.push_next(&mut feat_mesh);
             }
             unsafe { instance.get_physical_device_features2(physical_device, &mut feat2) };
-            feat2.features.shader_int64 == vk::TRUE
+            feat2.features
         };
         let enable_mesh_shader = has_mesh_shader && feat_mesh.mesh_shader == vk::TRUE;
 
@@ -220,17 +221,32 @@ impl VulkanDevice {
             .storage_buffer16_bit_access(feat11.storage_buffer16_bit_access == vk::TRUE)
             .uniform_and_storage_buffer16_bit_access(
                 feat11.uniform_and_storage_buffer16_bit_access == vk::TRUE,
-            );
+            )
+            .shader_draw_parameters(feat11.shader_draw_parameters == vk::TRUE);
         let mut enable12 = vk::PhysicalDeviceVulkan12Features::default()
             .buffer_device_address(true)
             .timeline_semaphore(true)
             .scalar_block_layout(feat12.scalar_block_layout == vk::TRUE)
             .shader_float16(feat12.shader_float16 == vk::TRUE)
+            .shader_int8(feat12.shader_int8 == vk::TRUE)
+            .storage_buffer8_bit_access(feat12.storage_buffer8_bit_access == vk::TRUE)
+            .uniform_and_storage_buffer8_bit_access(
+                feat12.uniform_and_storage_buffer8_bit_access == vk::TRUE,
+            )
+            .vulkan_memory_model(feat12.vulkan_memory_model == vk::TRUE)
+            .vulkan_memory_model_device_scope(feat12.vulkan_memory_model_device_scope == vk::TRUE)
+            .subgroup_broadcast_dynamic_id(feat12.subgroup_broadcast_dynamic_id == vk::TRUE)
+            .shader_subgroup_extended_types(feat12.shader_subgroup_extended_types == vk::TRUE)
+            .shader_output_viewport_index(feat12.shader_output_viewport_index == vk::TRUE)
+            .shader_output_layer(feat12.shader_output_layer == vk::TRUE)
             .descriptor_indexing(feat12.descriptor_indexing == vk::TRUE)
             .runtime_descriptor_array(feat12.runtime_descriptor_array == vk::TRUE)
             .descriptor_binding_partially_bound(feat12.descriptor_binding_partially_bound == vk::TRUE)
             .descriptor_binding_variable_descriptor_count(
                 feat12.descriptor_binding_variable_descriptor_count == vk::TRUE,
+            )
+            .shader_uniform_buffer_array_non_uniform_indexing(
+                feat12.shader_uniform_buffer_array_non_uniform_indexing == vk::TRUE,
             )
             .shader_sampled_image_array_non_uniform_indexing(
                 feat12.shader_sampled_image_array_non_uniform_indexing == vk::TRUE,
@@ -240,10 +256,20 @@ impl VulkanDevice {
             )
             .shader_storage_image_array_non_uniform_indexing(
                 feat12.shader_storage_image_array_non_uniform_indexing == vk::TRUE,
+            )
+            .shader_uniform_texel_buffer_array_non_uniform_indexing(
+                feat12.shader_uniform_texel_buffer_array_non_uniform_indexing == vk::TRUE,
+            )
+            .shader_storage_texel_buffer_array_non_uniform_indexing(
+                feat12.shader_storage_texel_buffer_array_non_uniform_indexing == vk::TRUE,
             );
         let mut enable13 = vk::PhysicalDeviceVulkan13Features::default()
             .dynamic_rendering(true)
-            .synchronization2(feat13.synchronization2 == vk::TRUE);
+            .synchronization2(feat13.synchronization2 == vk::TRUE)
+            .shader_demote_to_helper_invocation(feat13.shader_demote_to_helper_invocation == vk::TRUE)
+            .maintenance4(feat13.maintenance4 == vk::TRUE)
+            .subgroup_size_control(feat13.subgroup_size_control == vk::TRUE)
+            .compute_full_subgroups(feat13.compute_full_subgroups == vk::TRUE);
         let mut enable_desc_buf = vk::PhysicalDeviceDescriptorBufferFeaturesEXT::default()
             .descriptor_buffer(true);
         let mut enable_mutable = vk::PhysicalDeviceMutableDescriptorTypeFeaturesEXT::default()
@@ -252,7 +278,33 @@ impl VulkanDevice {
             .mesh_shader(true)
             .task_shader(feat_mesh.task_shader == vk::TRUE);
         let base_features = vk::PhysicalDeviceFeatures::default()
-            .shader_int64(has_shader_int64);
+            .independent_blend(supported_base.independent_blend == vk::TRUE)
+            .dual_src_blend(supported_base.dual_src_blend == vk::TRUE)
+            .geometry_shader(supported_base.geometry_shader == vk::TRUE)
+            .depth_bounds(supported_base.depth_bounds == vk::TRUE)
+            .depth_clamp(supported_base.depth_clamp == vk::TRUE)
+            .fill_mode_non_solid(supported_base.fill_mode_non_solid == vk::TRUE)
+            .sampler_anisotropy(supported_base.sampler_anisotropy == vk::TRUE)
+            .fragment_stores_and_atomics(supported_base.fragment_stores_and_atomics == vk::TRUE)
+            .vertex_pipeline_stores_and_atomics(
+                supported_base.vertex_pipeline_stores_and_atomics == vk::TRUE,
+            )
+            .shader_storage_image_extended_formats(
+                supported_base.shader_storage_image_extended_formats == vk::TRUE,
+            )
+            .shader_storage_image_read_without_format(
+                supported_base.shader_storage_image_read_without_format == vk::TRUE,
+            )
+            .shader_storage_image_write_without_format(
+                supported_base.shader_storage_image_write_without_format == vk::TRUE,
+            )
+            .shader_image_gather_extended(supported_base.shader_image_gather_extended == vk::TRUE)
+            .shader_clip_distance(supported_base.shader_clip_distance == vk::TRUE)
+            .shader_cull_distance(supported_base.shader_cull_distance == vk::TRUE)
+            .shader_resource_min_lod(supported_base.shader_resource_min_lod == vk::TRUE)
+            .shader_int16(supported_base.shader_int16 == vk::TRUE)
+            .shader_int64(supported_base.shader_int64 == vk::TRUE)
+            .shader_float64(supported_base.shader_float64 == vk::TRUE);
 
         let mut dev_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queue_infos)
@@ -301,6 +353,7 @@ impl VulkanDevice {
         let caps = DeviceCapabilities {
             device_name,
             api_version: props.api_version,
+            max_push_constants_size: props.limits.max_push_constants_size,
             min_imported_host_pointer_alignment: host_mem_props.min_imported_host_pointer_alignment,
             descriptor_buffer_offset_alignment: desc_buf_props.descriptor_buffer_offset_alignment,
             max_resource_descriptor_size,

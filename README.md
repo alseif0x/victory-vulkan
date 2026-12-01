@@ -11,15 +11,16 @@ Experimental pure-Rust native Linux Vulkan 1.3/1.4 backend for VIctory — zero 
 - **`crates/victory-vulkan/src/descriptors.rs`**: `DescriptorBufferHeap` backed by `VK_EXT_descriptor_buffer` + `VK_EXT_mutable_descriptor_type` (direct O(1) CPU descriptor writes into persistently mapped GPU memory; zero `VkDescriptorPool` / `vkUpdateDescriptorSets`).
 - **`crates/victory-vulkan/src/texture.rs`**: `VulkanTexture` (`DEVICE_LOCAL` `VkImage` + direct zero-copy host RAM → VRAM uploads without CPU staging + `VK_KHR_dynamic_rendering` passes with zero `VkRenderPass`/`VkFramebuffer`).
 - **`crates/victory-vulkan/src/sync.rs`** & **`src/cmd.rs`**: `TimelineFence` (`VK_KHR_timeline_semaphore`) and `CommandRing` (`synchronization2` + `HOST_COHERENT` barriers).
-- **`crates/victory-vulkan/src/shader.rs`**: FFI bindings to [`HansKristian-Work/dxil-spirv`](https://github.com/HansKristian-Work/dxil-spirv) (SM 6.6 bindless + classic descriptor-table remappers, physical storage buffer, scalar layout) plus BDA compute, descriptor-buffer compute, and `VK_EXT_mesh_shader` + `VK_KHR_dynamic_rendering` graphics pipelines.
-- **`crates/victory-vulkan/src/swapchain.rs`**: Native X11 (`VK_KHR_xlib_surface`) and Wayland (`VK_KHR_wayland_surface`) `VK_KHR_swapchain` presentation using `VK_KHR_dynamic_rendering` (zero `VkRenderPass`).
+- **`crates/victory-vulkan/src/shader.rs`**: FFI bindings to [`HansKristian-Work/dxil-spirv`](https://github.com/HansKristian-Work/dxil-spirv) (SM 6.6 bindless, descriptor-table remappers, and exact `VictoryAbiSpec` root-constant + 64-bit BDA root-descriptor + static-sampler ABI).
+- **`crates/victory-vulkan/src/pipeline.rs`** & **`src/formats.rs`**: Full `VulkanPipeline` (Compute, Vertex+Pixel, and `VK_EXT_mesh_shader` + Pixel over `VK_KHR_dynamic_rendering` + `VK_EXT_descriptor_buffer` + embedded immutable static samplers), disk-backed `PipelineCache`, and DXGI → `VkFormat` mapping.
+- **`crates/victory-vulkan/src/swapchain.rs`**: Native X11 (`VK_KHR_xlib_surface`), Wayland (`VK_KHR_wayland_surface`), and Win32 (`VK_KHR_win32_surface`) `VK_KHR_swapchain` presentation using `VK_KHR_dynamic_rendering` (zero `VkRenderPass`).
 - **`crates/victory-vulkan/src/backend.rs`**: `BackendKind` (`VICTORY_BACKEND=d3d12|vulkan`) and `GpuBackend` trait seam designed to decouple `victory-hle` / `victory-gpu` from host D3D12.
 
 ## Verified Hardware Results (RTX 3070 Ti, Vulkan 1.4.351, Linux x86-64)
 
 ### Milestone M1 — Zero-Copy BDA + `dxil-spirv` FFI (`tests/hardware_m1.rs`)
 - **Device capabilities**: `hostAlign=4096 B`, `descBufAlign=64 B`, all 10 required extensions verified.
-- **Zero-copy BDA compute**: Imported 32 MiB host RAM in **4.21–4.46 ms** (`memType=3`, `HOST_COHERENT`, `0 memcpy`), verified **4,194,304 / 4,194,304 dwords** directly in CPU RAM via 64-bit BDA push constants (`0` descriptor sets) at **5.71 ms/frame (5.87 GB/s R+W)**.
+- **Zero-copy BDA compute**: Imported 32 MiB host RAM in **1.76–4.46 ms** (`memType=3`, `HOST_COHERENT`, `0 memcpy`), verified **4,194,304 / 4,194,304 dwords** directly in CPU RAM via 64-bit BDA push constants (`0` descriptor sets) at **2.07 ms/frame (16.21 GB/s effective R+W)** on an idle GPU.
 - **DXIL → SPIR-V + `spirv-val`**: Linked `dxil-spirv` C API **v2.79.0**; compiled a real SM 6.6 Mesh Shader (`51,084 B` SPIR-V) in **4.01 ms**, validated cleanly with `spirv-val --target-env vulkan1.3`, and created a live `VkShaderModule`.
 
 ### Milestone M2 — Descriptor Buffer + Dynamic Rendering + 100-Shader Audit (`tests/hardware_m2.rs`)
@@ -39,6 +40,11 @@ Experimental pure-Rust native Linux Vulkan 1.3/1.4 backend for VIctory — zero 
   - **Zero-Copy Host Import + GPU Read/Write**: Imported 16 MiB Windows/Wine process RAM in **2.67 ms**, executed BDA compute directly over host RAM, and verified **2,097,152 / 2,097,152 dwords** in **4.68–6.20 ms** (`0 memcpy`, `0 vkd3d-proton`).
   - **`DescriptorBufferHeap`** (`16 B` mutable descriptors) + in-process **`dxil-spirv 2.79.0`** verified cleanly.
 
+### Milestone M4 — `VictoryAbiSpec` Root-Signature ABI + Full Compute/Mesh/Graphics PSOs + `PipelineCache` (`tests/hardware_m4.rs`)
+- **Unified `VictoryAbiSpec` layout** (fits within NVIDIA's `256 B` push-constant limit): `[0..8*N)` 64-bit BDA root descriptors (`space 1`), `[8*N..)` per-stage root constants (`b0, space 0`), Set 0 `ResourceDescriptorHeap` (`MUTABLE_EXT`), Set 1 `SamplerDescriptorHeap` (`SAMPLER`), Set 2 embedded immutable static samplers (`DESCRIPTOR_BUFFER_EXT | EMBEDDED_IMMUTABLE_SAMPLERS_EXT`).
+- **Compute PSO + binary `PipelineCache` round-trip**: Serialized `9,160 B` NVIDIA driver cache; warm `VkComputePipeline` rebuild in **0.02 ms**.
+- **Mesh+PS Dynamic-Rendering PSO**: Built 2-MRT (`RGBA16F` + `RGBA8`) + `D32F` + 2 embedded static samplers `VkGraphicsPipeline` (`VK_EXT_mesh_shader` + `VK_KHR_dynamic_rendering`, `0 VkRenderPass`) in **4.83 ms**.
+
 ## Build & Run Hardware Tests
 
 ```bash
@@ -48,7 +54,7 @@ git clone --depth=1 --recurse-submodules --shallow-submodules \
 cmake -S third_party/dxil-spirv -B third_party/dxil-spirv/build -G Ninja -DCMAKE_BUILD_TYPE=Release
 ninja -C third_party/dxil-spirv/build -j"$(nproc)"
 
-# 2. Run all native Linux Vulkan hardware tests (M1 + M2 + M3)
+# 2. Run all 13 native Linux Vulkan hardware tests (M1 + M2 + M3 + M4)
 cargo test --release -- --nocapture --test-threads=1
 
 # 3. Optional: run the 100-shader DXIL -> SPIR-V -> VkShaderModule audit against a local cache

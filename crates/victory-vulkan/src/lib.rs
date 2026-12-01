@@ -8,7 +8,9 @@ pub mod backend;
 pub mod cmd;
 pub mod descriptors;
 pub mod device;
+pub mod formats;
 pub mod memory;
+pub mod pipeline;
 pub mod shader;
 pub mod swapchain;
 pub mod sync;
@@ -19,8 +21,16 @@ pub use backend::{BackendKind, GpuBackend, VulkanBackend};
 pub use cmd::{CommandRing, MeshDrawParams};
 pub use descriptors::DescriptorBufferHeap;
 pub use device::{DeviceCapabilities, VulkanDevice};
+pub use formats::{dxgi_to_vk_format, has_stencil_aspect, is_depth_format};
 pub use memory::{HostImportRegion, HostMemoryPool};
-pub use shader::{CompileOptions, CompiledSpirv, DxilConverter, MeshPipelineDesc, ShaderStage};
+pub use pipeline::{
+    ComputePipelineCreate, GeometryStage, GraphicsPipelineCreate, GraphicsPipelineState,
+    PipelineCache, StaticSamplerDesc, VulkanPipeline,
+};
+pub use shader::{
+    CompileOptions, CompiledSpirv, DxilConverter, MeshPipelineDesc, ResourceClass, ShaderStage,
+    VictoryAbiSpec, VictoryRootDescriptor,
+};
 pub use swapchain::VulkanSwapchain;
 pub use sync::TimelineFence;
 pub use texture::VulkanTexture;

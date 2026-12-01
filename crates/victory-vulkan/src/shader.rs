@@ -54,6 +54,64 @@ impl From<i32> for ShaderStage {
     }
 }
 
+/// Register space used by `victory-shader` for per-stage root constants (`b0`).
+pub const VICTORY_USER_DATA_SPACE: u32 = 0;
+/// Register space used by `victory-shader` for 64-bit BDA root CBV/SRV/UAV descriptors.
+pub const VICTORY_ROOT_VIEW_SPACE: u32 = 1;
+/// Register space used by `victory-shader` for per-stage static samplers (`s0..`).
+pub const VICTORY_SAMPLER_SPACE: u32 = 0;
+
+/// Resource class for a `victory-shader` root descriptor in `space 1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ResourceClass {
+    Cbv = 0,
+    Srv = 1,
+    Uav = 2,
+}
+
+/// One root descriptor entry (`b<slot>`, `t<slot>`, or `u<slot>` in `space 1`)
+/// packed into the Vulkan push-constant BDA array.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct VictoryRootDescriptor {
+    pub slot: u32,
+    pub class: ResourceClass,
+}
+
+/// Exact `victory-shader` root-signature ABI mapping onto Vulkan 1.4:
+/// - Push constants `[0 .. 8 * root_descriptors.len())`: 64-bit BDA root descriptors (`space 1`)
+/// - Push constants `[8 * N .. +4 * total_root_constant_words)`: per-stage `b0, space 0` user data
+/// - Set 0, Binding 0: SM 6.6 `ResourceDescriptorHeap` (`VK_EXT_descriptor_buffer`)
+/// - Set 1, Binding 0: SM 6.6 `SamplerDescriptorHeap` (`VK_EXT_descriptor_buffer`)
+/// - Set 2, Binding `static_sampler_binding_base + n`: `s<n>, space 0` immutable `VkSampler`s
+#[derive(Debug, Clone, Default)]
+pub struct VictoryAbiSpec {
+    /// 32-bit word offset of this stage's `b0, space 0` root constants inside the
+    /// root-constant section (after the 64-bit BDA root descriptors).
+    pub user_data_word_offset: u32,
+    /// Total 32-bit root constant words across all stages in the pipeline.
+    pub total_root_constant_words: u32,
+    /// Ordered list of root descriptors (`space 1`) exposed as 64-bit BDA push constants.
+    /// Index `i` maps to `root_constant_index = i` (byte offset `8 * i`).
+    pub root_descriptors: Vec<VictoryRootDescriptor>,
+    /// Minimum number of 64-bit root descriptor slots to reserve in push constants
+    /// (useful when compiling standalone DXIL files with `auto_assign_root_descriptors = true`).
+    pub reserved_root_descriptors: u32,
+    /// If `true`, any `space 1` binding not pre-listed in `root_descriptors` is
+    /// assigned the next available BDA slot up to `reserved_root_descriptors`.
+    pub auto_assign_root_descriptors: bool,
+    /// Binding offset in Vulkan descriptor set 2 for this stage's `s0.., space 0` static samplers.
+    pub static_sampler_binding_base: u32,
+}
+
+impl VictoryAbiSpec {
+    /// Total push constant block size in bytes emitted by `dxil-spirv`:
+    /// `8 * root_descriptor_count + 4 * total_root_constant_words`.
+    pub fn push_constant_bytes(&self) -> u32 {
+        let rd_count = (self.root_descriptors.len() as u32).max(self.reserved_root_descriptors);
+        rd_count * 8 + self.total_root_constant_words * 4
+    }
+}
+
 /// Compilation options controlling how DXIL bindings map onto Vulkan descriptor heaps.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CompileOptions {
@@ -111,18 +169,33 @@ struct DxilSpvD3dBinding {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct DxilSpvBindless {
     heap_root_offset: c_uint,
     use_heap: u8,
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct DxilSpvVulkanBinding {
     set: c_uint,
     binding: c_uint,
     root_constant_index: c_uint,
     bindless: DxilSpvBindless,
     descriptor_type: c_int,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DxilSpvPushConstantMapping {
+    offset_in_words: c_uint,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+union DxilSpvCbvVulkanUnion {
+    uniform_binding: DxilSpvVulkanBinding,
+    push_constant: DxilSpvPushConstantMapping,
 }
 
 #[repr(C)]
@@ -146,7 +219,7 @@ struct DxilSpvUavVulkanBinding {
 
 #[repr(C)]
 struct DxilSpvCbvVulkanBinding {
-    uniform_binding: DxilSpvVulkanBinding,
+    vulkan: DxilSpvCbvVulkanUnion,
     push_constant: u8,
 }
 
@@ -159,6 +232,7 @@ const DXIL_SPV_OPTION_SCALAR_BLOCK_LAYOUT: c_int = 20;
 const DXIL_SPV_OPTION_DEAD_CODE_ELIMINATE: c_int = 29;
 const DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_IDENTITY: c_int = 0;
 const DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_SSBO: c_int = 1;
+const DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_BUFFER_DEVICE_ADDRESS: c_int = 3;
 const DXIL_SPV_RESOURCE_KIND_RAW_BUFFER: c_int = 11;
 const DXIL_SPV_RESOURCE_KIND_STRUCTURED_BUFFER: c_int = 12;
 
@@ -294,7 +368,7 @@ unsafe extern "C" fn remap_cbv_bindless(
     }
     unsafe {
         *vk_out = DxilSpvCbvVulkanBinding {
-            uniform_binding: uni,
+            vulkan: DxilSpvCbvVulkanUnion { uniform_binding: uni },
             push_constant: DXIL_SPV_FALSE,
         };
     }
@@ -359,6 +433,7 @@ unsafe extern "C" {
     fn dxil_spv_converter_set_cbv_remapper(converter: *mut c_void, cb: CbvRemapperCb, userdata: *mut c_void);
     fn dxil_spv_converter_set_sampler_remapper(converter: *mut c_void, cb: SamplerRemapperCb, userdata: *mut c_void);
     fn dxil_spv_converter_set_root_constant_word_count(converter: *mut c_void, num_words: c_uint);
+    fn dxil_spv_converter_set_root_descriptor_count(converter: *mut c_void, count: c_uint);
     fn dxil_spv_converter_add_option(
         converter: *mut c_void,
         option: *const DxilSpvOptionBase,
@@ -555,6 +630,366 @@ impl DxilConverter {
         })
     }
 }
+struct VictoryRemapState<'a> {
+    spec: &'a VictoryAbiSpec,
+    assigned: Vec<VictoryRootDescriptor>,
+    rd_limit: u32,
+}
+
+impl<'a> VictoryRemapState<'a> {
+    fn new(spec: &'a VictoryAbiSpec) -> Self {
+        let rd_limit = (spec.root_descriptors.len() as u32).max(spec.reserved_root_descriptors);
+        Self {
+            spec,
+            assigned: spec.root_descriptors.clone(),
+            rd_limit,
+        }
+    }
+
+    fn find_or_assign_root_desc(&mut self, slot: u32, class: ResourceClass) -> Option<u32> {
+        let key = VictoryRootDescriptor { slot, class };
+        if let Some(pos) = self.assigned.iter().position(|x| *x == key) {
+            return Some(pos as u32);
+        }
+        if self.spec.auto_assign_root_descriptors && (self.assigned.len() as u32) < self.rd_limit {
+            let idx = self.assigned.len() as u32;
+            self.assigned.push(key);
+            return Some(idx);
+        }
+        None
+    }
+}
+
+unsafe extern "C" fn remap_srv_victory(
+    userdata: *mut c_void,
+    d3d: *const DxilSpvD3dBinding,
+    vk_out: *mut DxilSpvSrvVulkanBinding,
+) -> u8 {
+    let b = unsafe { &*d3d };
+    let st = unsafe { &mut *userdata.cast::<VictoryRemapState<'_>>() };
+    let mut buf = zeroed_vk_binding();
+    if is_global_heap(b) {
+        buf.bindless.use_heap = DXIL_SPV_TRUE;
+        buf.set = 0;
+        buf.binding = 0;
+        if b.kind == DXIL_SPV_RESOURCE_KIND_RAW_BUFFER || b.kind == DXIL_SPV_RESOURCE_KIND_STRUCTURED_BUFFER {
+            buf.descriptor_type = DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_SSBO;
+        }
+    } else if b.register_space == VICTORY_ROOT_VIEW_SPACE {
+        if let Some(idx) = st.find_or_assign_root_desc(b.register_index, ResourceClass::Srv) {
+            buf.descriptor_type = DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_BUFFER_DEVICE_ADDRESS;
+            buf.root_constant_index = idx;
+        } else {
+            buf.set = 3;
+            buf.binding = b.register_index;
+            buf.descriptor_type = DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_SSBO;
+        }
+    } else {
+        buf.set = b.register_space;
+        buf.binding = b.register_index;
+        if b.kind == DXIL_SPV_RESOURCE_KIND_RAW_BUFFER || b.kind == DXIL_SPV_RESOURCE_KIND_STRUCTURED_BUFFER {
+            buf.descriptor_type = DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_SSBO;
+        }
+    }
+    let mut off = zeroed_vk_binding();
+    off.set = 15;
+    unsafe {
+        *vk_out = DxilSpvSrvVulkanBinding {
+            buffer_binding: buf,
+            offset_binding: off,
+        };
+    }
+    DXIL_SPV_TRUE
+}
+
+unsafe extern "C" fn remap_uav_victory(
+    userdata: *mut c_void,
+    d3d: *const DxilSpvUavD3dBinding,
+    vk_out: *mut DxilSpvUavVulkanBinding,
+) -> u8 {
+    let u = unsafe { &*d3d };
+    let b = &u.d3d_binding;
+    let st = unsafe { &mut *userdata.cast::<VictoryRemapState<'_>>() };
+    let mut buf = zeroed_vk_binding();
+    if is_global_heap(b) {
+        buf.bindless.use_heap = DXIL_SPV_TRUE;
+        buf.set = 0;
+        buf.binding = 0;
+        if b.kind == DXIL_SPV_RESOURCE_KIND_RAW_BUFFER || b.kind == DXIL_SPV_RESOURCE_KIND_STRUCTURED_BUFFER {
+            buf.descriptor_type = DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_SSBO;
+        }
+    } else if b.register_space == VICTORY_ROOT_VIEW_SPACE {
+        if let Some(idx) = st.find_or_assign_root_desc(b.register_index, ResourceClass::Uav) {
+            buf.descriptor_type = DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_BUFFER_DEVICE_ADDRESS;
+            buf.root_constant_index = idx;
+        } else {
+            buf.set = 3;
+            buf.binding = 64 + b.register_index;
+            buf.descriptor_type = DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_SSBO;
+        }
+    } else {
+        buf.set = b.register_space;
+        buf.binding = b.register_index;
+        if b.kind == DXIL_SPV_RESOURCE_KIND_RAW_BUFFER || b.kind == DXIL_SPV_RESOURCE_KIND_STRUCTURED_BUFFER {
+            buf.descriptor_type = DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_SSBO;
+        }
+    }
+    let mut cnt = zeroed_vk_binding();
+    cnt.set = 7;
+    if u.has_counter != 0 && is_global_heap(b) {
+        cnt.bindless.use_heap = DXIL_SPV_TRUE;
+    }
+    let mut off = zeroed_vk_binding();
+    off.set = 15;
+    unsafe {
+        *vk_out = DxilSpvUavVulkanBinding {
+            buffer_binding: buf,
+            counter_binding: cnt,
+            offset_binding: off,
+        };
+    }
+    DXIL_SPV_TRUE
+}
+
+unsafe extern "C" fn remap_cbv_victory(
+    userdata: *mut c_void,
+    d3d: *const DxilSpvD3dBinding,
+    vk_out: *mut DxilSpvCbvVulkanBinding,
+) -> u8 {
+    let b = unsafe { &*d3d };
+    let st = unsafe { &mut *userdata.cast::<VictoryRemapState<'_>>() };
+    if b.register_space == VICTORY_USER_DATA_SPACE && b.register_index == 0 {
+        unsafe {
+            *vk_out = DxilSpvCbvVulkanBinding {
+                vulkan: DxilSpvCbvVulkanUnion {
+                    push_constant: DxilSpvPushConstantMapping {
+                        offset_in_words: st.spec.user_data_word_offset,
+                    },
+                },
+                push_constant: DXIL_SPV_TRUE,
+            };
+        }
+        return DXIL_SPV_TRUE;
+    }
+    let mut uni = zeroed_vk_binding();
+    if is_global_heap(b) {
+        uni.bindless.use_heap = DXIL_SPV_TRUE;
+        uni.set = 0;
+        uni.binding = 0;
+    } else if b.register_space == VICTORY_ROOT_VIEW_SPACE {
+        if let Some(idx) = st.find_or_assign_root_desc(b.register_index, ResourceClass::Cbv) {
+            uni.descriptor_type = DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_BUFFER_DEVICE_ADDRESS;
+            uni.root_constant_index = idx;
+        } else {
+            uni.set = 3;
+            uni.binding = 128 + b.register_index;
+        }
+    } else {
+        uni.set = b.register_space;
+        uni.binding = b.register_index;
+    }
+    unsafe {
+        *vk_out = DxilSpvCbvVulkanBinding {
+            vulkan: DxilSpvCbvVulkanUnion { uniform_binding: uni },
+            push_constant: DXIL_SPV_FALSE,
+        };
+    }
+    DXIL_SPV_TRUE
+}
+
+unsafe extern "C" fn remap_sampler_victory(
+    userdata: *mut c_void,
+    d3d: *const DxilSpvD3dBinding,
+    vk_out: *mut DxilSpvVulkanBinding,
+) -> u8 {
+    let b = unsafe { &*d3d };
+    let st = unsafe { &*userdata.cast::<VictoryRemapState<'_>>() };
+    let mut samp = zeroed_vk_binding();
+    if is_global_heap(b) {
+        samp.bindless.use_heap = DXIL_SPV_TRUE;
+        samp.set = 1;
+        samp.binding = 0;
+    } else if b.register_space == VICTORY_SAMPLER_SPACE {
+        samp.bindless.use_heap = DXIL_SPV_FALSE;
+        samp.set = 2;
+        samp.binding = st.spec.static_sampler_binding_base + b.register_index;
+    } else {
+        samp.set = b.register_space;
+        samp.binding = b.register_index;
+    }
+    unsafe { *vk_out = samp };
+    DXIL_SPV_TRUE
+}
+
+impl DxilConverter {
+    /// Compiles a `victory-shader` DXIL shader onto the exact Vulkan 1.4 root-signature ABI
+    /// (`USER_DATA_SPACE` push constants, `ROOT_CBV_SPACE` 64-bit BDA root descriptors,
+    /// `SAMPLER_SPACE` set-2 static samplers, and SM 6.6 `DescriptorBufferHeap` sets 0 & 1).
+    pub fn compile_victory_shader(
+        dxil_bytes: &[u8],
+        spec: &VictoryAbiSpec,
+    ) -> Result<CompiledSpirv> {
+        if dxil_bytes.len() < 4 {
+            bail!("DXIL input too small ({} bytes)", dxil_bytes.len());
+        }
+
+        struct ThreadAllocGuard;
+        impl Drop for ThreadAllocGuard {
+            fn drop(&mut self) {
+                unsafe { dxil_spv_end_thread_allocator_context() };
+            }
+        }
+        unsafe { dxil_spv_begin_thread_allocator_context() };
+        let _guard = ThreadAllocGuard;
+
+        let mut blob: *mut c_void = ptr::null_mut();
+        let is_dxbc = &dxil_bytes[0..4] == b"DXBC";
+        let parse_res = unsafe {
+            if is_dxbc {
+                dxil_spv_parse_dxil_blob(dxil_bytes.as_ptr().cast(), dxil_bytes.len(), &mut blob)
+            } else {
+                dxil_spv_parse_dxil(dxil_bytes.as_ptr().cast(), dxil_bytes.len(), &mut blob)
+            }
+        };
+        if parse_res != DXIL_SPV_SUCCESS || blob.is_null() {
+            bail!("dxil_spv parse failed (code={parse_res}, dxbc={is_dxbc})");
+        }
+        struct BlobGuard(*mut c_void);
+        impl Drop for BlobGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe { dxil_spv_parsed_blob_free(self.0) };
+                }
+            }
+        }
+        let blob_guard = BlobGuard(blob);
+        let stage = ShaderStage::from(unsafe { dxil_spv_parsed_blob_get_shader_stage(blob_guard.0) });
+
+        let mut converter: *mut c_void = ptr::null_mut();
+        let create_res = unsafe { dxil_spv_create_converter(blob_guard.0, &mut converter) };
+        if create_res != DXIL_SPV_SUCCESS || converter.is_null() {
+            bail!("dxil_spv_create_converter failed (code={create_res})");
+        }
+        struct ConvGuard(*mut c_void);
+        impl Drop for ConvGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe { dxil_spv_converter_free(self.0) };
+                }
+            }
+        }
+        let conv_guard = ConvGuard(converter);
+
+        let mut state = VictoryRemapState::new(spec);
+        let rd_count = state.rd_limit;
+        let ud = std::ptr::from_mut(&mut state).cast::<c_void>();
+        unsafe {
+            dxil_spv_converter_set_srv_remapper(conv_guard.0, remap_srv_victory, ud);
+            dxil_spv_converter_set_uav_remapper(conv_guard.0, remap_uav_victory, ud);
+            dxil_spv_converter_set_cbv_remapper(conv_guard.0, remap_cbv_victory, ud);
+            dxil_spv_converter_set_sampler_remapper(conv_guard.0, remap_sampler_victory, ud);
+            dxil_spv_converter_set_root_descriptor_count(conv_guard.0, rd_count);
+            dxil_spv_converter_set_root_constant_word_count(
+                conv_guard.0,
+                spec.total_root_constant_words,
+            );
+        }
+
+        let opts = [
+            DxilSpvOptionBool {
+                base: DxilSpvOptionBase {
+                    ty: DXIL_SPV_OPTION_BINDLESS_CBV_SSBO_EMULATION,
+                },
+                enable: DXIL_SPV_TRUE,
+            },
+            DxilSpvOptionBool {
+                base: DxilSpvOptionBase {
+                    ty: DXIL_SPV_OPTION_PHYSICAL_STORAGE_BUFFER,
+                },
+                enable: DXIL_SPV_TRUE,
+            },
+            DxilSpvOptionBool {
+                base: DxilSpvOptionBase {
+                    ty: DXIL_SPV_OPTION_SCALAR_BLOCK_LAYOUT,
+                },
+                enable: DXIL_SPV_TRUE,
+            },
+            DxilSpvOptionBool {
+                base: DxilSpvOptionBase {
+                    ty: DXIL_SPV_OPTION_DEAD_CODE_ELIMINATE,
+                },
+                enable: DXIL_SPV_TRUE,
+            },
+        ];
+        for opt in &opts {
+            let _ = unsafe { dxil_spv_converter_add_option(conv_guard.0, &opt.base) };
+        }
+
+        let run_res = unsafe { dxil_spv_converter_run(conv_guard.0) };
+        if run_res != DXIL_SPV_SUCCESS {
+            bail!("dxil_spv_converter_run(victory_abi) failed (code={run_res}, stage={stage:?})");
+        }
+
+        let mut compiled = DxilSpvCompiledSpirv {
+            data: ptr::null(),
+            size: 0,
+        };
+        let get_res = unsafe { dxil_spv_converter_get_compiled_spirv(conv_guard.0, &mut compiled) };
+        if get_res != DXIL_SPV_SUCCESS
+            || compiled.data.is_null()
+            || compiled.size == 0
+            || !compiled.size.is_multiple_of(4)
+        {
+            bail!(
+                "dxil_spv_converter_get_compiled_spirv(victory_abi) failed (code={get_res}, size={})",
+                compiled.size
+            );
+        }
+
+        let word_count = compiled.size / 4;
+        let words =
+            unsafe { std::slice::from_raw_parts(compiled.data.cast::<u32>(), word_count) }.to_vec();
+
+        let mut ep_ptr: *const c_char = ptr::null();
+        let entry_point = if unsafe {
+            dxil_spv_converter_get_compiled_entry_point(conv_guard.0, &mut ep_ptr)
+        } == DXIL_SPV_SUCCESS
+            && !ep_ptr.is_null()
+        {
+            unsafe { CStr::from_ptr(ep_ptr) }
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            "main".to_owned()
+        };
+
+        let workgroup_size = if stage == ShaderStage::Compute {
+            let (mut x, mut y, mut z) = (0, 0, 0);
+            if unsafe {
+                dxil_spv_converter_get_compute_workgroup_dimensions(
+                    conv_guard.0,
+                    &mut x,
+                    &mut y,
+                    &mut z,
+                )
+            } == DXIL_SPV_SUCCESS
+            {
+                Some([x, y, z])
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        Ok(CompiledSpirv {
+            stage,
+            entry_point,
+            words,
+            workgroup_size,
+        })
+    }
+}
 } // mod dxil_ffi
 
 #[cfg(not(feature = "dxil-spirv"))]
@@ -570,6 +1005,13 @@ impl DxilConverter {
     pub fn compile_dxil_to_spirv_with_options(
         _dxil_bytes: &[u8],
         _options: &CompileOptions,
+    ) -> Result<CompiledSpirv> {
+        bail!("victory-vulkan was compiled without the `dxil-spirv` feature")
+    }
+
+    pub fn compile_victory_shader(
+        _dxil_bytes: &[u8],
+        _spec: &VictoryAbiSpec,
     ) -> Result<CompiledSpirv> {
         bail!("victory-vulkan was compiled without the `dxil-spirv` feature")
     }
