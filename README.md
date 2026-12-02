@@ -63,22 +63,26 @@ Experimental pure-Rust native Linux Vulkan 1.3/1.4 backend for VIctory — zero 
 - **M9 / M10**: Native 2-plane `PlaneCompositor`, SSBO twin rewrite for bindless raw buffers, `IndirectLightFilter`, 1D/swizzled views, full-color zero-Xid 3D rendering.
 - **M11 / M12 / M12b**: 32-slot async `CommandRing`, dynamic topology, pass coalescing, spatial `64×36` + `160×90` directional SH ambient, and `EXTENDED_USAGE` cross-format SRV aliasing (`R32_UINT` / `R9G9B9E5`).
 
-### Milestones M13–M15b — D3D12 Submit/View/Draw Bypass & Native `title_window` Swapchain (`feat/broadside-vulkan` `0fce58a`)
+### Milestones M13–M15c — D3D12 Submit/View/Draw/Texture Bypass & Hollow `CreateReservedResource` (`feat/broadside-vulkan` `266b230`)
 
-| Metric (RTX 3070 Ti 8 GiB) | Phase 1 (`cf753d0`, M13+M14) | Phase 2 (`0fce58a`, M15a+M15b) |
-|---|---|---|
-| 3D Frame Rate | `2.1 FPS` | **`3.4–8.3 FPS`** (`29.7–30.1 FPS` menu) |
-| Frame Time Breakdown `ms_f` (3D) | `tot=468–482`, `wait=229–270`, `other=184–219` | `tot=120.1–294.6`, `wait=57.9–189.3`, `other=54.5–132.6` |
-| Shared Host Memory (`shared`) | `11,598 MB` | **`6,022–6,082 MB`** (~5.5 GiB reduction) |
-| Native Swapchain / Windowing | Dual window (`VIctory` + `Americas`) | **Single `Americas` window** (`B8G8R8A8_UNORM` `1912×1072`, 4 images, zero flicker) |
-| Stability | `0` Xids / `0` VK errors | **`0` Xids / `0` VK errors** (`host_regions_ok=4253`) |
+| Metric (RTX 3070 Ti 8 GiB) | Phase 1 (`cf753d0`, M13+M14) | Phase 2 (`0fce58a`, M15a+M15b) | M15c (`266b230`) |
+|---|---|---|---|
+| DXGI Process VRAM (`the card's own`) | — | `5,575 MB` | **`3,468–3,648 MB`** (`-1.9` to `-2.1 GiB`) |
+| Total GPU VRAM (`nvidia-smi`) | — | `~7,658 / 8,192 MiB` | **`5,429–5,707 / 8,192 MiB`** (`~2.0 GiB` saved) |
+| 3D Frame Rate | `2.1 FPS` | `3.4–8.3 FPS` (`29.7–30.1 FPS` menu) | **`3.3–6.2 FPS`** (menu `30.0 FPS`; `vk_mesh=306,734`) |
+| Frame Time Breakdown `ms_f` (3D) | `tot=468–482`, `wait=229–270`, `other=184–219` | `tot=120.1–294.6`, `wait=57.9–189.3`, `other=54.5–132.6` | `tot=160.0–299.7`, `wait=78.3–201.3`, `other=69.3–85.8` |
+| Shared Host Memory (`shared`) | `11,598 MB` | `6,022–6,082 MB` | `6,378–6,570 MB` |
+| Native Swapchain / Windowing | Dual window (`VIctory` + `Americas`) | Single `Americas` window (`B8G8R8A8_UNORM` `1912×1072`, 4 images, zero flicker) | Single `Americas` window (`DIFF_MEAN=11.19 / 9.70`) |
+| Stability | `0` Xids / `0` VK errors | `0` Xids / `0` VK errors | **`0` Xids / `0` VK errors / `0` fallbacks** (`frame=3,797+`) |
 
 - **M15a (`Host::submit_vulkan_bypass`, `PreludeUpload::upload_to_vulkan`, `vk_bypass_draw`)**: Replaces D3D12 `ExecuteCommandLists`, shadow buffer refreshes, and copy-backs with direct Vulkan list submission and bindless `vk_heap_buffer_pass` / `State::vk_heap_buffers` descriptor sync.
 - **M15b (`vk_bypass_buf_views`)**: Skips duplicate D3D12 CBV/SRV/UAV buffer view allocations while preserving Vulkan Set 0 descriptor/stride mirroring.
+- **M15c (`vk_bypass_d3d12_tex`, `HostTexture::new_vk_hollow`, `make_twinned` texture view bypass)**: Replaces committed D3D12 texture copies with zero-VRAM hollow `CreateReservedResource` handles (`D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE`, `0` fallbacks on RTX 3070 Ti), skips D3D12 `CreateShaderResourceView` / `CreateUnorderedAccessView` creation under bypass, and short-circuits `resource::let_go_idle()` so 0-byte hollow handles never thrash `slot_evict` / descriptor slots. Reclaims ~2.0 GiB of physical VRAM on 8 GiB GPUs.
 - **Whole-Span `MEM_PRIVATE` Import & Window Fix**: Extends `ensure_host_range_imported_ex` to register contiguous `AllocationBase` spans up to `1 GiB` (or `128 MiB`-aligned tiles) zero-copy via `VK_EXT_external_memory_host`, and attaches `Host::present_vulkan_native` directly to `title_window()`.
+- **2-Frame Pipelining A/B Benchmark (`VICTORY_VK_PIPELINED=1`)**: Verified as opt-in only — stalled at `frame=5,825` (`37% GPU`, `0` Xids) under heavy 3D load because overlapping frames require Vulkan ownership of guest `ID3D12Fence` waits first (deferred to M15d).
 
 ## Roadmap (Next)
-- **M15c**: Detach D3D12 texture copies (~3–4 GiB VRAM savings on 8 GiB cards) & multi-frame Vulkan queue pipelining.
+- **M15d**: Direct Vulkan `ID3D12Fence` completion ownership + unlock 2-frame `VICTORY_VK_PIPELINED=1` overlap and eliminate remaining `wait=78–201 ms` stall.
 - **Native Linux ELF**: Integrate `victory-vulkan` with a native Linux x86-64 HLE/ELF loader to drop Wine/`.exe` completely.
 
 ## Build & Run Hardware Tests
