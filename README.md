@@ -56,6 +56,31 @@ Experimental pure-Rust native Linux Vulkan 1.3/1.4 backend for VIctory — zero 
 ### Milestone M7 — `VramAllocator` 64 MiB Block Sub-Allocator (`tests/hardware_m7.rs`)
 - **Bypassed GPU `maxMemoryAllocationCount` (4,096)**: Allocated **5,000 simultaneous live `VulkanTexture`s** in **21.38 ms** (`4.3 µs/texture`) backed by only **2 `64 MiB` `VkDeviceMemory` blocks** (`128 MiB` reserved, `78 MiB` used), verified zero-copy upload + dynamic-rendering clear/readback at non-zero block offsets, and confirmed **2,500 interleaved frees + re-allocations** reused **0 extra blocks** in **10.76 ms**.
 
+### Milestones M8–M12b — Live 3D Rendering, `ExecuteIndirect`, `PlaneCompositor` & Spatial SH Ambient
+> Live emulator bridge & hardware results on branch [`feat/broadside-vulkan`](https://github.com/alseif0x/victory-vulkan/tree/feat/broadside-vulkan) (`bece813..0fce58a`) paired with [`2bc40b0..0f8e284`](https://github.com/alseif0x/victory-vulkan/commits/main).
+
+- **M8a / M8b**: 1M-slot `DescriptorBufferHeap`, synthetic BDA tables, indirect `ExecuteIndirect` (`Draw` / `Indexed` / `Dispatch` / `Mesh` + count buffer), live 3D `VK_EXT_mesh_shader` execution.
+- **M9 / M10**: Native 2-plane `PlaneCompositor`, SSBO twin rewrite for bindless raw buffers, `IndirectLightFilter`, 1D/swizzled views, full-color zero-Xid 3D rendering.
+- **M11 / M12 / M12b**: 32-slot async `CommandRing`, dynamic topology, pass coalescing, spatial `64×36` + `160×90` directional SH ambient, and `EXTENDED_USAGE` cross-format SRV aliasing (`R32_UINT` / `R9G9B9E5`).
+
+### Milestones M13–M15b — D3D12 Submit/View/Draw Bypass & Native `title_window` Swapchain (`feat/broadside-vulkan` `0fce58a`)
+
+| Metric (RTX 3070 Ti 8 GiB) | Phase 1 (`cf753d0`, M13+M14) | Phase 2 (`0fce58a`, M15a+M15b) |
+|---|---|---|
+| 3D Frame Rate | `2.1 FPS` | **`3.4–8.3 FPS`** (`29.7–30.1 FPS` menu) |
+| Frame Time Breakdown `ms_f` (3D) | `tot=468–482`, `wait=229–270`, `other=184–219` | `tot=120.1–294.6`, `wait=57.9–189.3`, `other=54.5–132.6` |
+| Shared Host Memory (`shared`) | `11,598 MB` | **`6,022–6,082 MB`** (~5.5 GiB reduction) |
+| Native Swapchain / Windowing | Dual window (`VIctory` + `Americas`) | **Single `Americas` window** (`B8G8R8A8_UNORM` `1912×1072`, 4 images, zero flicker) |
+| Stability | `0` Xids / `0` VK errors | **`0` Xids / `0` VK errors** (`host_regions_ok=4253`) |
+
+- **M15a (`Host::submit_vulkan_bypass`, `PreludeUpload::upload_to_vulkan`, `vk_bypass_draw`)**: Replaces D3D12 `ExecuteCommandLists`, shadow buffer refreshes, and copy-backs with direct Vulkan list submission and bindless `vk_heap_buffer_pass` / `State::vk_heap_buffers` descriptor sync.
+- **M15b (`vk_bypass_buf_views`)**: Skips duplicate D3D12 CBV/SRV/UAV buffer view allocations while preserving Vulkan Set 0 descriptor/stride mirroring.
+- **Whole-Span `MEM_PRIVATE` Import & Window Fix**: Extends `ensure_host_range_imported_ex` to register contiguous `AllocationBase` spans up to `1 GiB` (or `128 MiB`-aligned tiles) zero-copy via `VK_EXT_external_memory_host`, and attaches `Host::present_vulkan_native` directly to `title_window()`.
+
+## Roadmap (Next)
+- **M15c**: Detach D3D12 texture copies (~3–4 GiB VRAM savings on 8 GiB cards) & multi-frame Vulkan queue pipelining.
+- **Native Linux ELF**: Integrate `victory-vulkan` with a native Linux x86-64 HLE/ELF loader to drop Wine/`.exe` completely.
+
 ## Build & Run Hardware Tests
 
 ```bash
