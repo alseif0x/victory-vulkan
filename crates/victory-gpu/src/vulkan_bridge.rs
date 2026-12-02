@@ -7487,7 +7487,9 @@ mod imp {
                     }
                 }
                 VkCmd::AmbientRadiance { rad_res } => {
-                    if let Some(rad_th) = materialize_texture(st, rad_res, false)
+                    let rad_alias = crate::resource::alias_of(rad_res as _);
+                    let rad_id = rad_alias.as_ref().map_or(rad_res, |h| h.get() as usize);
+                    if let Some(rad_th) = materialize_texture(st, rad_id, false)
                         && rad_th.can_sample
                         && let Ok(mut guard) = st.ambient_filter.lock()
                     {
@@ -7503,14 +7505,29 @@ mod imp {
                             }
                         }
                         if let Some(filter) = guard.as_mut() {
+                            static LOG_RAD: std::sync::Once = std::sync::Once::new();
+                            LOG_RAD.call_once(|| {
+                                tracing::info!(
+                                    rad_res = format_args!("{rad_res:#x}"),
+                                    rad_id = format_args!("{rad_id:#x}"),
+                                    fmt = ?rad_th.tex.format,
+                                    w = rad_th.tex.width,
+                                    h = rad_th.tex.height,
+                                    "[victory-vulkan] AmbientRadiance first pass"
+                                );
+                            });
                             transition_tex(
                                 &mut rec,
                                 layouts,
-                                rad_res,
+                                rad_id,
                                 &rad_th.tex,
                                 vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                             );
-                            filter.record_radiance_cells(&mut rec, rad_th.tex.view, 0.06, 20.0, true);
+                            static AMBIENT_ONCE: OnceLock<bool> = OnceLock::new();
+                            let once = *AMBIENT_ONCE.get_or_init(|| {
+                                std::env::var_os("VICTORY_AMBIENT_ONCE").is_some_and(|v| v == "1")
+                            });
+                            filter.record_radiance_cells(&mut rec, rad_th.tex.view, 0.02, 20.0, once);
                             st.vk_ambient_ok.fetch_add(1, Ordering::Relaxed);
                             recorded_gpu_work = true;
                         }
@@ -7524,7 +7541,9 @@ mod imp {
                     strength,
                     radius,
                 } => {
-                    if let Some(light_th) = materialize_texture(st, light_res, false)
+                    let light_alias = crate::resource::alias_of(light_res as _);
+                    let light_id = light_alias.as_ref().map_or(light_res, |h| h.get() as usize);
+                    if let Some(light_th) = materialize_texture(st, light_id, false)
                         && light_th.can_storage
                         && let Ok(mut guard) = st.ambient_filter.lock()
                     {
@@ -7543,18 +7562,28 @@ mod imp {
                             transition_tex(
                                 &mut rec,
                                 layouts,
-                                light_res,
+                                light_id,
                                 &light_th.tex,
                                 vk::ImageLayout::GENERAL,
                             );
-                            let depth_view = if depth_res != 0
-                                && let Some(dth) = materialize_texture(st, depth_res, false)
+                            let depth_alias = if depth_res != 0 {
+                                crate::resource::alias_of(depth_res as _)
+                            } else {
+                                None
+                            };
+                            let depth_id = depth_alias.as_ref().map_or(depth_res, |h| h.get() as usize);
+                            let mut depth_fmt_log = vk::Format::UNDEFINED;
+                            let mut depth_dim_log = (0u32, 0u32);
+                            let depth_view = if depth_id != 0
+                                && let Some(dth) = materialize_texture(st, depth_id, false)
                                 && dth.can_sample
                             {
+                                depth_fmt_log = dth.tex.format;
+                                depth_dim_log = (dth.tex.width, dth.tex.height);
                                 transition_tex(
                                     &mut rec,
                                     layouts,
-                                    depth_res,
+                                    depth_id,
                                     &dth.tex,
                                     if is_depth_format(dth.tex.format) {
                                         vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
@@ -7572,6 +7601,32 @@ mod imp {
                                 let d = [42u32, 4, 0, 0, 0, 0, 0, 0, 0, 0];
                                 light_th.view_for_uav(Some(&d))
                             };
+                            static LOG_RES: std::sync::Once = std::sync::Once::new();
+                            LOG_RES.call_once(|| {
+                                tracing::info!(
+                                    light_res = format_args!("{light_res:#x}"),
+                                    light_id = format_args!("{light_id:#x}"),
+                                    light_fmt = ?light_th.tex.format,
+                                    w = light_th.tex.width,
+                                    h = light_th.tex.height,
+                                    alt_uav_view = (light_view != light_th.tex.view),
+                                    depth_res = format_args!("{depth_res:#x}"),
+                                    depth_id = format_args!("{depth_id:#x}"),
+                                    depth_fmt = ?depth_fmt_log,
+                                    depth_w = depth_dim_log.0,
+                                    depth_h = depth_dim_log.1,
+                                    has_depth = depth_view.is_some(),
+                                    level,
+                                    most,
+                                    strength,
+                                    radius,
+                                    "[victory-vulkan] AmbientResolve first pass"
+                                );
+                            });
+                            static AMBIENT_ONCE_RES: OnceLock<bool> = OnceLock::new();
+                            let once = *AMBIENT_ONCE_RES.get_or_init(|| {
+                                std::env::var_os("VICTORY_AMBIENT_ONCE").is_some_and(|v| v == "1")
+                            });
                             filter.reset_ema_if_black(0.005);
                             filter.record_resolve_diffuse_ex(
                                 &mut rec,
@@ -7585,13 +7640,13 @@ mod imp {
                                 radius,
                                 0.15,
                                 0.577_350_26,
-                                true,
+                                once,
                             );
                             if light_th.can_sample {
                                 transition_tex(
                                     &mut rec,
                                     layouts,
-                                    light_res,
+                                    light_id,
                                     &light_th.tex,
                                     vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                                 );
@@ -7602,7 +7657,9 @@ mod imp {
                     }
                 }
                 VkCmd::AmbientAir { air_res, air_mult } => {
-                    if let Some(air_th) = materialize_texture(st, air_res, false)
+                    let air_alias = crate::resource::alias_of(air_res as _);
+                    let air_id = air_alias.as_ref().map_or(air_res, |h| h.get() as usize);
+                    if let Some(air_th) = materialize_texture(st, air_id, false)
                         && air_th.can_storage
                         && air_th.tex.kind == TextureKind::Tex3D
                         && let Ok(mut guard) = st.ambient_filter.lock()
@@ -7619,10 +7676,23 @@ mod imp {
                             }
                         }
                         if let Some(filter) = guard.as_mut() {
+                            static LOG_AIR: std::sync::Once = std::sync::Once::new();
+                            LOG_AIR.call_once(|| {
+                                tracing::info!(
+                                    air_res = format_args!("{air_res:#x}"),
+                                    air_id = format_args!("{air_id:#x}"),
+                                    fmt = ?air_th.tex.format,
+                                    w = air_th.tex.width,
+                                    h = air_th.tex.height,
+                                    d = air_th.tex.depth,
+                                    air_mult,
+                                    "[victory-vulkan] AmbientAir first pass"
+                                );
+                            });
                             transition_tex(
                                 &mut rec,
                                 layouts,
-                                air_res,
+                                air_id,
                                 &air_th.tex,
                                 vk::ImageLayout::GENERAL,
                             );
@@ -7639,7 +7709,7 @@ mod imp {
                                 transition_tex(
                                     &mut rec,
                                     layouts,
-                                    air_res,
+                                    air_id,
                                     &air_th.tex,
                                     vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                                 );
@@ -7655,7 +7725,9 @@ mod imp {
                     level,
                     sky_keep,
                 } => {
-                    if let Some(refl_th) = materialize_texture(st, refl_res, false)
+                    let refl_alias = crate::resource::alias_of(refl_res as _);
+                    let refl_id = refl_alias.as_ref().map_or(refl_res, |h| h.get() as usize);
+                    if let Some(refl_th) = materialize_texture(st, refl_id, false)
                         && refl_th.can_storage
                         && let Ok(mut guard) = st.ambient_filter.lock()
                     {
@@ -7674,18 +7746,24 @@ mod imp {
                             transition_tex(
                                 &mut rec,
                                 layouts,
-                                refl_res,
+                                refl_id,
                                 &refl_th.tex,
                                 vk::ImageLayout::GENERAL,
                             );
-                            let (depth_view, dw, dh) = if depth_res != 0
-                                && let Some(dth) = materialize_texture(st, depth_res, false)
+                            let depth_alias = if depth_res != 0 {
+                                crate::resource::alias_of(depth_res as _)
+                            } else {
+                                None
+                            };
+                            let depth_id = depth_alias.as_ref().map_or(depth_res, |h| h.get() as usize);
+                            let (depth_view, dw, dh) = if depth_id != 0
+                                && let Some(dth) = materialize_texture(st, depth_id, false)
                                 && dth.can_sample
                             {
                                 transition_tex(
                                     &mut rec,
                                     layouts,
-                                    depth_res,
+                                    depth_id,
                                     &dth.tex,
                                     if is_depth_format(dth.tex.format) {
                                         vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
@@ -7697,6 +7775,23 @@ mod imp {
                             } else {
                                 (None, 0, 0)
                             };
+                            static LOG_SPEC: std::sync::Once = std::sync::Once::new();
+                            LOG_SPEC.call_once(|| {
+                                tracing::info!(
+                                    refl_res = format_args!("{refl_res:#x}"),
+                                    refl_id = format_args!("{refl_id:#x}"),
+                                    fmt = ?refl_th.tex.format,
+                                    w = refl_th.tex.width,
+                                    h = refl_th.tex.height,
+                                    depth_res = format_args!("{depth_res:#x}"),
+                                    depth_id = format_args!("{depth_id:#x}"),
+                                    dw,
+                                    dh,
+                                    level,
+                                    sky_keep,
+                                    "[victory-vulkan] AmbientSpecular first pass"
+                                );
+                            });
                             filter.reset_ema_if_black(0.005);
                             filter.record_reflect_specular(
                                 &mut rec,
@@ -7715,7 +7810,7 @@ mod imp {
                                 transition_tex(
                                     &mut rec,
                                     layouts,
-                                    refl_res,
+                                    refl_id,
                                     &refl_th.tex,
                                     vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                                 );
