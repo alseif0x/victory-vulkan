@@ -5,6 +5,7 @@
 //! `vulkan-1.dll` / `winevulkan.so` during staged migration away from Wine.
 
 pub mod ambient;
+mod ambient_spv;
 pub mod backend;
 pub mod cmd;
 pub mod compose;

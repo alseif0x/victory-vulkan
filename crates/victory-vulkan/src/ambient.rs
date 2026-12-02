@@ -1,22 +1,44 @@
-//! Pure-Rust Vulkan 1.3 indirect-lighting and volumetric-air filter passes.
+//! Pure-Rust Vulkan 1.3 spatial indirect-lighting and volumetric-air filter passes.
 //!
 //! When hardware ray-tracing acceleration structures are disabled, screen-space
-//! probe resolve passes and volumetric inscattering volumes can contain stale
-//! high-chroma spikes, unbounded outdoor sky radiance indoors, or black indoor
-//! regions. [`IndirectLightFilter`] provides three lightweight compute passes
-//! that track average visible scene radiance via an exponential moving average
-//! and sanitize/bound diffuse indirect light and volumetric air inscattering.
+//! probe resolve passes, volumetric inscattering volumes, and missed reflection
+//! rays can contain stale high-chroma spikes, unbounded outdoor sky radiance
+//! indoors, or black indoor regions.
+//!
+//! [`IndirectLightFilter`] averages visible surface radiance into a 64x36 spatial
+//! cell grid, tracks a guarded global temporal EMA, projects cells into 3D view
+//! space from scene depth, gathers 160x90 directional first-order spherical
+//! harmonics points with inverse-square distance weighting, and resolves diffuse
+//! indirect light, volumetric air inscattering, and missed-ray specular light.
 
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use ash::vk;
 
+use crate::ambient_spv::{
+    AMBIENT_AIR_SPV, AMBIENT_GATHER_SPV, AMBIENT_KEEP_SPV, AMBIENT_MEAN_SPV, AMBIENT_PLACE_SPV,
+    AMBIENT_RAISE_SPV, AMBIENT_REFLECT_SPV,
+};
 use crate::cmd::CommandRecorder;
 use crate::device::VulkanDevice;
 use crate::texture::{TextureDesc, TextureKind, VulkanTexture};
 
 const RING_SETS: usize = 64;
+const CX: u32 = 64;
+const CY: u32 = 36;
+const CELLS: u64 = (CX * CY) as u64;
+const PX: u32 = 160;
+const PY: u32 = 90;
+/// `cells[0..CELLS]` radiance, `cells[CELLS]` global EMA, `cells[CELLS+1..2*CELLS+1]`
+/// view-space positions, `cells[2*CELLS+1..]` 25 single-bounce shares per cell.
+const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS) * 16;
+const EMA_CELL_OFFSET: u64 = CELLS * 16;
+/// Three vec4 SH moments (R, G, B) per 160x90 point.
+const POINT_BYTES: u64 = (PX as u64) * (PY as u64) * 3 * 16;
+const DEFAULT_RADIUS: f32 = 0.6;
+const DEFAULT_TAN_Y: f32 = 0.577_350_26;
+const MIN_EMA_INIT_SUM: f32 = 0.005;
 
 struct ComputePass {
     dsl: vk::DescriptorSetLayout,
@@ -34,20 +56,31 @@ impl ComputePass {
     }
 }
 
-/// Reusable Vulkan 1.3 compute filter for indirect lighting and volumetric air.
+/// Reusable Vulkan 1.3 spatial compute filter for indirect lighting, volumetric air,
+/// and missed-ray specular reflections.
 pub struct IndirectLightFilter {
     device: Arc<VulkanDevice>,
     sampler: vk::Sampler,
+    cells_buffer: vk::Buffer,
+    cells_memory: vk::DeviceMemory,
+    points_buffer: vk::Buffer,
+    points_memory: vk::DeviceMemory,
     ema_buffer: vk::Buffer,
     ema_memory: vk::DeviceMemory,
     ema_ptr: *mut f32,
     dummy_depth: VulkanTexture,
     dummy_ready: bool,
+    buffers_ready: bool,
+    need_ema_cell_clear: bool,
+    has_points: bool,
     desc_pool: vk::DescriptorPool,
-    radiance: ComputePass,
-    resolve: ComputePass,
+    keep: ComputePass,
+    mean: ComputePass,
+    place: ComputePass,
+    gather: ComputePass,
+    raise: ComputePass,
     air: ComputePass,
-    specular: ComputePass,
+    reflect: ComputePass,
 }
 
 // SAFETY: `IndirectLightFilter` owns its persistently mapped `ema_ptr` and Vulkan handles,
@@ -55,7 +88,8 @@ pub struct IndirectLightFilter {
 unsafe impl Send for IndirectLightFilter {}
 
 impl IndirectLightFilter {
-    /// Creates the filter pipelines, temporal EMA storage buffer, and descriptor rings.
+    /// Creates the 7 compute filter pipelines, device-local spatial cell/point buffers,
+    /// host-coherent EMA buffer, and descriptor rings.
     pub fn new(device: Arc<VulkanDevice>) -> Result<Self> {
         let raw = &device.device;
 
@@ -69,6 +103,11 @@ impl IndirectLightFilter {
             .max_lod(0.0);
         let sampler = unsafe { raw.create_sampler(&sampler_info, None) }
             .context("vkCreateSampler for IndirectLightFilter")?;
+
+        let (cells_buffer, cells_memory) = create_device_storage_buffer(&device, CELL_BYTES)
+            .context("allocate device-local cells buffer for IndirectLightFilter")?;
+        let (points_buffer, points_memory) = create_device_storage_buffer(&device, POINT_BYTES)
+            .context("allocate device-local points buffer for IndirectLightFilter")?;
 
         // 64-byte HOST_VISIBLE | HOST_COHERENT buffer zero-initialized for temporal EMA vec4.
         let buf_info = vk::BufferCreateInfo::default()
@@ -116,7 +155,7 @@ impl IndirectLightFilter {
         let pool_sizes = [
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-                descriptor_count: (RING_SETS * 2) as u32,
+                descriptor_count: (RING_SETS * 5) as u32,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::STORAGE_IMAGE,
@@ -124,16 +163,16 @@ impl IndirectLightFilter {
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::STORAGE_BUFFER,
-                descriptor_count: (RING_SETS * 4) as u32,
+                descriptor_count: (RING_SETS * 12) as u32,
             },
         ];
         let pool_info = vk::DescriptorPoolCreateInfo::default()
-            .max_sets((RING_SETS * 4) as u32)
+            .max_sets((RING_SETS * 7) as u32)
             .pool_sizes(&pool_sizes);
         let desc_pool = unsafe { raw.create_descriptor_pool(&pool_info, None) }
             .context("vkCreateDescriptorPool for IndirectLightFilter")?;
 
-        let radiance = build_pass(
+        let keep = build_pass(
             raw,
             desc_pool,
             &[
@@ -141,22 +180,60 @@ impl IndirectLightFilter {
                 binding(1, vk::DescriptorType::STORAGE_BUFFER),
             ],
             8,
-            RADIANCE_EMA_SPV,
+            AMBIENT_KEEP_SPV,
         )
-        .context("build radiance_ema pipeline")?;
+        .context("build ambient_keep pipeline")?;
 
-        let resolve = build_pass(
+        let mean = build_pass(
+            raw,
+            desc_pool,
+            &[
+                binding(0, vk::DescriptorType::STORAGE_BUFFER),
+                binding(1, vk::DescriptorType::STORAGE_BUFFER),
+            ],
+            8,
+            AMBIENT_MEAN_SPV,
+        )
+        .context("build ambient_mean pipeline")?;
+
+        let place = build_pass(
+            raw,
+            desc_pool,
+            &[
+                binding(0, vk::DescriptorType::COMBINED_IMAGE_SAMPLER),
+                binding(1, vk::DescriptorType::STORAGE_BUFFER),
+            ],
+            16,
+            AMBIENT_PLACE_SPV,
+        )
+        .context("build ambient_place pipeline")?;
+
+        let gather = build_pass(
+            raw,
+            desc_pool,
+            &[
+                binding(0, vk::DescriptorType::COMBINED_IMAGE_SAMPLER),
+                binding(1, vk::DescriptorType::STORAGE_BUFFER),
+                binding(2, vk::DescriptorType::STORAGE_BUFFER),
+            ],
+            16,
+            AMBIENT_GATHER_SPV,
+        )
+        .context("build ambient_gather pipeline")?;
+
+        let raise = build_pass(
             raw,
             desc_pool,
             &[
                 binding(0, vk::DescriptorType::STORAGE_IMAGE),
                 binding(1, vk::DescriptorType::COMBINED_IMAGE_SAMPLER),
                 binding(2, vk::DescriptorType::STORAGE_BUFFER),
+                binding(3, vk::DescriptorType::STORAGE_BUFFER),
             ],
-            24,
-            RESOLVE_DIFFUSE_SPV,
+            40,
+            AMBIENT_RAISE_SPV,
         )
-        .context("build resolve_diffuse pipeline")?;
+        .context("build ambient_raise pipeline")?;
 
         let air = build_pass(
             raw,
@@ -164,41 +241,55 @@ impl IndirectLightFilter {
             &[
                 binding(0, vk::DescriptorType::STORAGE_IMAGE),
                 binding(1, vk::DescriptorType::STORAGE_BUFFER),
+                binding(2, vk::DescriptorType::STORAGE_BUFFER),
             ],
-            16,
-            CLAMP_AIR_SPV,
+            20,
+            AMBIENT_AIR_SPV,
         )
-        .context("build clamp_air pipeline")?;
+        .context("build ambient_air pipeline")?;
 
-        let specular = build_pass(
+        let reflect = build_pass(
             raw,
             desc_pool,
             &[
                 binding(0, vk::DescriptorType::STORAGE_IMAGE),
-                binding(1, vk::DescriptorType::STORAGE_BUFFER),
+                binding(1, vk::DescriptorType::COMBINED_IMAGE_SAMPLER),
+                binding(2, vk::DescriptorType::STORAGE_BUFFER),
+                binding(3, vk::DescriptorType::STORAGE_BUFFER),
             ],
-            16,
-            CLAMP_SPECULAR_SPV,
+            40,
+            AMBIENT_REFLECT_SPV,
         )
-        .context("build clamp_specular pipeline")?;
+        .context("build ambient_reflect pipeline")?;
 
         Ok(Self {
             device,
             sampler,
+            cells_buffer,
+            cells_memory,
+            points_buffer,
+            points_memory,
             ema_buffer,
             ema_memory,
             ema_ptr,
             dummy_depth,
             dummy_ready: false,
+            buffers_ready: false,
+            need_ema_cell_clear: false,
+            has_points: false,
             desc_pool,
-            radiance,
-            resolve,
+            keep,
+            mean,
+            place,
+            gather,
+            raise,
             air,
-            specular,
+            reflect,
         })
     }
 
-    /// Reads the current `[r, g, b, initialized]` temporal EMA radiance values from coherent host memory.
+    /// Reads the current `[r, g, b, initialized]` global temporal EMA radiance values
+    /// from coherent host memory.
     pub fn read_ema(&self) -> [f32; 4] {
         // SAFETY: `ema_ptr` points to 64 bytes of persistently mapped HOST_COHERENT memory.
         unsafe {
@@ -225,12 +316,64 @@ impl IndirectLightFilter {
                 std::ptr::write_volatile(self.ema_ptr.add(2), 0.0);
                 std::ptr::write_volatile(self.ema_ptr.add(3), 0.0);
             }
+            self.need_ema_cell_clear = true;
             return true;
         }
         false
     }
 
-    /// Samples visible surface radiance (`SHADER_READ_ONLY_OPTIMAL`) into the temporal EMA buffer.
+    fn ensure_buffers_ready(&mut self, rec: &mut CommandRecorder<'_>) {
+        let raw = &self.device.device;
+        let cmd = rec.raw();
+        if !self.buffers_ready {
+            unsafe {
+                raw.cmd_fill_buffer(cmd, self.cells_buffer, 0, CELL_BYTES, 0);
+                raw.cmd_fill_buffer(cmd, self.points_buffer, 0, POINT_BYTES, 0);
+            }
+            rec.memory_barrier(
+                vk::PipelineStageFlags2::TRANSFER,
+                vk::AccessFlags2::TRANSFER_WRITE,
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
+            );
+            self.buffers_ready = true;
+            self.need_ema_cell_clear = false;
+        } else if self.need_ema_cell_clear {
+            unsafe {
+                raw.cmd_fill_buffer(cmd, self.cells_buffer, EMA_CELL_OFFSET, 16, 0);
+            }
+            rec.memory_barrier(
+                vk::PipelineStageFlags2::TRANSFER,
+                vk::AccessFlags2::TRANSFER_WRITE,
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
+            );
+            self.need_ema_cell_clear = false;
+        }
+    }
+
+    fn ensure_dummy_depth(&mut self, rec: &mut CommandRecorder<'_>) -> vk::ImageView {
+        if !self.dummy_ready {
+            rec.image_barrier(
+                self.dummy_depth.image,
+                vk::ImageSubresourceRange::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .level_count(1)
+                    .layer_count(1),
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                vk::PipelineStageFlags2::TOP_OF_PIPE,
+                vk::AccessFlags2::NONE,
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_READ,
+            );
+            self.dummy_ready = true;
+        }
+        self.dummy_depth.view
+    }
+
+    /// Samples visible surface radiance (`SHADER_READ_ONLY_OPTIMAL`) into the 64x36 spatial
+    /// cell grid and updates the guarded global temporal EMA with single-bounce weighting enabled.
     pub fn record_radiance_ema(
         &mut self,
         rec: &mut CommandRecorder<'_>,
@@ -238,49 +381,120 @@ impl IndirectLightFilter {
         follow: f32,
         max_sample: f32,
     ) {
-        let set = self.radiance.next_set();
+        self.record_radiance_cells(rec, rad_view, follow, max_sample, true);
+    }
+
+    /// Samples visible surface radiance (`SHADER_READ_ONLY_OPTIMAL`) into the 64x36 spatial
+    /// cell grid (`keep`) and reduces it into the global temporal EMA (`mean`).
+    pub fn record_radiance_cells(
+        &mut self,
+        rec: &mut CommandRecorder<'_>,
+        rad_view: vk::ImageView,
+        follow: f32,
+        max_sample: f32,
+        once: bool,
+    ) {
+        self.ensure_buffers_ready(rec);
+
+        let keep_set = self.keep.next_set();
         let img_info = [vk::DescriptorImageInfo {
             sampler: self.sampler,
             image_view: rad_view,
             image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
         }];
-        let buf_info = [vk::DescriptorBufferInfo {
-            buffer: self.ema_buffer,
+        let cells_info = [vk::DescriptorBufferInfo {
+            buffer: self.cells_buffer,
             offset: 0,
-            range: 16,
+            range: CELL_BYTES,
         }];
-        let writes = [
+        let keep_writes = [
             vk::WriteDescriptorSet::default()
-                .dst_set(set)
+                .dst_set(keep_set)
                 .dst_binding(0)
                 .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                 .image_info(&img_info),
             vk::WriteDescriptorSet::default()
-                .dst_set(set)
+                .dst_set(keep_set)
                 .dst_binding(1)
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .buffer_info(&buf_info),
+                .buffer_info(&cells_info),
         ];
-        let pc = [follow.to_bits(), max_sample.to_bits()];
+        let keep_pc = [
+            max_sample.max(0.1).to_bits(),
+            if once { 1.0f32 } else { 0.0f32 }.to_bits(),
+        ];
+
+        let mean_set = self.mean.next_set();
+        let ema_info = [vk::DescriptorBufferInfo {
+            buffer: self.ema_buffer,
+            offset: 0,
+            range: 16,
+        }];
+        let mean_writes = [
+            vk::WriteDescriptorSet::default()
+                .dst_set(mean_set)
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&cells_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(mean_set)
+                .dst_binding(1)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&ema_info),
+        ];
+        let mean_pc = [follow.clamp(0.0, 1.0).to_bits(), MIN_EMA_INIT_SUM.to_bits()];
+
         let raw = &self.device.device;
         let cmd = rec.raw();
         unsafe {
-            raw.update_descriptor_sets(&writes, &[]);
-            raw.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.radiance.pipeline);
+            raw.update_descriptor_sets(&keep_writes, &[]);
+            raw.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.keep.pipeline);
             raw.cmd_bind_descriptor_sets(
                 cmd,
                 vk::PipelineBindPoint::COMPUTE,
-                self.radiance.layout,
+                self.keep.layout,
                 0,
-                &[set],
+                &[keep_set],
                 &[],
             );
             raw.cmd_push_constants(
                 cmd,
-                self.radiance.layout,
+                self.keep.layout,
                 vk::ShaderStageFlags::COMPUTE,
                 0,
-                std::slice::from_raw_parts(pc.as_ptr().cast::<u8>(), std::mem::size_of_val(&pc)),
+                std::slice::from_raw_parts(
+                    keep_pc.as_ptr().cast::<u8>(),
+                    std::mem::size_of_val(&keep_pc),
+                ),
+            );
+            raw.cmd_dispatch(cmd, CX / 8, CY / 4, 1);
+        }
+        rec.memory_barrier(
+            vk::PipelineStageFlags2::COMPUTE_SHADER,
+            vk::AccessFlags2::SHADER_WRITE,
+            vk::PipelineStageFlags2::COMPUTE_SHADER,
+            vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
+        );
+        unsafe {
+            raw.update_descriptor_sets(&mean_writes, &[]);
+            raw.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.mean.pipeline);
+            raw.cmd_bind_descriptor_sets(
+                cmd,
+                vk::PipelineBindPoint::COMPUTE,
+                self.mean.layout,
+                0,
+                &[mean_set],
+                &[],
+            );
+            raw.cmd_push_constants(
+                cmd,
+                self.mean.layout,
+                vk::ShaderStageFlags::COMPUTE,
+                0,
+                std::slice::from_raw_parts(
+                    mean_pc.as_ptr().cast::<u8>(),
+                    std::mem::size_of_val(&mean_pc),
+                ),
             );
             raw.cmd_dispatch(cmd, 1, 1, 1);
         }
@@ -289,12 +503,12 @@ impl IndirectLightFilter {
             vk::PipelineStageFlags2::COMPUTE_SHADER,
             vk::AccessFlags2::SHADER_WRITE,
             vk::PipelineStageFlags2::COMPUTE_SHADER,
-            vk::AccessFlags2::SHADER_READ,
+            vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
         );
     }
 
-    /// Scrubs high-chroma probe spikes, bounds bright sky spikes, and raises indoor
-    /// diffuse indirect light (`R32_UINT` packed RGB9E5 in `GENERAL` layout).
+    /// Runs spatial `place` + `gather` (when depth is available) followed by directional SH
+    /// `raise` on diffuse indirect light (`R32_UINT` packed RGB9E5 in `GENERAL` layout).
     #[allow(clippy::too_many_arguments)]
     pub fn record_resolve_diffuse(
         &mut self,
@@ -308,31 +522,164 @@ impl IndirectLightFilter {
         strength: f32,
         near_plane: f32,
     ) {
+        self.record_resolve_diffuse_ex(
+            rec,
+            light_view,
+            depth_view,
+            width,
+            height,
+            level,
+            most,
+            strength,
+            DEFAULT_RADIUS,
+            near_plane,
+            DEFAULT_TAN_Y,
+            true,
+        );
+    }
+
+    /// Full parameterized spatial diffuse indirect-light resolve (`place` -> `gather` -> `raise`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_resolve_diffuse_ex(
+        &mut self,
+        rec: &mut CommandRecorder<'_>,
+        light_view: vk::ImageView,
+        depth_view: Option<vk::ImageView>,
+        width: u32,
+        height: u32,
+        level: f32,
+        most: f32,
+        strength: f32,
+        radius: f32,
+        near_plane: f32,
+        tan_y: f32,
+        once: bool,
+    ) {
         if width == 0 || height == 0 {
             return;
         }
-        let (dview, eff_strength) = if let Some(dv) = depth_view {
-            (dv, strength)
-        } else {
-            if !self.dummy_ready {
-                rec.image_barrier(
-                    self.dummy_depth.image,
-                    vk::ImageSubresourceRange::default()
-                        .aspect_mask(vk::ImageAspectFlags::COLOR)
-                        .level_count(1)
-                        .layer_count(1),
-                    vk::ImageLayout::UNDEFINED,
-                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                    vk::PipelineStageFlags2::TOP_OF_PIPE,
-                    vk::AccessFlags2::NONE,
-                    vk::PipelineStageFlags2::COMPUTE_SHADER,
-                    vk::AccessFlags2::SHADER_READ,
+        self.ensure_buffers_ready(rec);
+
+        let cells_info = [vk::DescriptorBufferInfo {
+            buffer: self.cells_buffer,
+            offset: 0,
+            range: CELL_BYTES,
+        }];
+        let points_info = [vk::DescriptorBufferInfo {
+            buffer: self.points_buffer,
+            offset: 0,
+            range: POINT_BYTES,
+        }];
+
+        let (dview, has_depth, eff_strength) = if let Some(dv) = depth_view {
+            let depth_info = [vk::DescriptorImageInfo {
+                sampler: self.sampler,
+                image_view: dv,
+                image_layout: vk::ImageLayout::READ_ONLY_OPTIMAL,
+            }];
+            let pg_pc = [width, height, near_plane.to_bits(), tan_y.to_bits()];
+
+            let place_set = self.place.next_set();
+            let place_writes = [
+                vk::WriteDescriptorSet::default()
+                    .dst_set(place_set)
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&depth_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(place_set)
+                    .dst_binding(1)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(&cells_info),
+            ];
+
+            let gather_set = self.gather.next_set();
+            let gather_writes = [
+                vk::WriteDescriptorSet::default()
+                    .dst_set(gather_set)
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&depth_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(gather_set)
+                    .dst_binding(1)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(&cells_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(gather_set)
+                    .dst_binding(2)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(&points_info),
+            ];
+
+            let raw = &self.device.device;
+            let cmd = rec.raw();
+            unsafe {
+                raw.update_descriptor_sets(&place_writes, &[]);
+                raw.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.place.pipeline);
+                raw.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.place.layout,
+                    0,
+                    &[place_set],
+                    &[],
                 );
-                self.dummy_ready = true;
+                raw.cmd_push_constants(
+                    cmd,
+                    self.place.layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    std::slice::from_raw_parts(
+                        pg_pc.as_ptr().cast::<u8>(),
+                        std::mem::size_of_val(&pg_pc),
+                    ),
+                );
+                raw.cmd_dispatch(cmd, CX / 8, CY / 4, 1);
             }
-            (self.dummy_depth.view, 0.0)
+            rec.memory_barrier(
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_WRITE,
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_READ,
+            );
+            unsafe {
+                raw.update_descriptor_sets(&gather_writes, &[]);
+                raw.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.gather.pipeline);
+                raw.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.gather.layout,
+                    0,
+                    &[gather_set],
+                    &[],
+                );
+                raw.cmd_push_constants(
+                    cmd,
+                    self.gather.layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    std::slice::from_raw_parts(
+                        pg_pc.as_ptr().cast::<u8>(),
+                        std::mem::size_of_val(&pg_pc),
+                    ),
+                );
+                raw.cmd_dispatch(cmd, PX / 16, PY / 2, 1);
+            }
+            rec.memory_barrier(
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_WRITE,
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_READ,
+            );
+            self.has_points = true;
+            (dv, 1u32, strength)
+        } else {
+            let dummy = self.ensure_dummy_depth(rec);
+            (dummy, 0u32, 0.0)
         };
-        let set = self.resolve.next_set();
+
+        let raise_set = self.raise.next_set();
         let light_info = [vk::DescriptorImageInfo {
             sampler: vk::Sampler::null(),
             image_view: light_view,
@@ -343,55 +690,62 @@ impl IndirectLightFilter {
             image_view: dview,
             image_layout: vk::ImageLayout::READ_ONLY_OPTIMAL,
         }];
-        let buf_info = [vk::DescriptorBufferInfo {
-            buffer: self.ema_buffer,
-            offset: 0,
-            range: 16,
-        }];
-        let writes = [
+        let raise_writes = [
             vk::WriteDescriptorSet::default()
-                .dst_set(set)
+                .dst_set(raise_set)
                 .dst_binding(0)
                 .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
                 .image_info(&light_info),
             vk::WriteDescriptorSet::default()
-                .dst_set(set)
+                .dst_set(raise_set)
                 .dst_binding(1)
                 .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                 .image_info(&depth_info),
             vk::WriteDescriptorSet::default()
-                .dst_set(set)
+                .dst_set(raise_set)
                 .dst_binding(2)
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .buffer_info(&buf_info),
+                .buffer_info(&cells_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(raise_set)
+                .dst_binding(3)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&points_info),
         ];
-        let pc = [
+        let raise_pc = [
             width,
             height,
             level.to_bits(),
             most.to_bits(),
             eff_strength.to_bits(),
+            radius.max(0.05).to_bits(),
             near_plane.to_bits(),
+            tan_y.to_bits(),
+            if once { 1.0f32 } else { 0.0f32 }.to_bits(),
+            has_depth,
         ];
         let raw = &self.device.device;
         let cmd = rec.raw();
         unsafe {
-            raw.update_descriptor_sets(&writes, &[]);
-            raw.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.resolve.pipeline);
+            raw.update_descriptor_sets(&raise_writes, &[]);
+            raw.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.raise.pipeline);
             raw.cmd_bind_descriptor_sets(
                 cmd,
                 vk::PipelineBindPoint::COMPUTE,
-                self.resolve.layout,
+                self.raise.layout,
                 0,
-                &[set],
+                &[raise_set],
                 &[],
             );
             raw.cmd_push_constants(
                 cmd,
-                self.resolve.layout,
+                self.raise.layout,
                 vk::ShaderStageFlags::COMPUTE,
                 0,
-                std::slice::from_raw_parts(pc.as_ptr().cast::<u8>(), std::mem::size_of_val(&pc)),
+                std::slice::from_raw_parts(
+                    raise_pc.as_ptr().cast::<u8>(),
+                    std::mem::size_of_val(&raise_pc),
+                ),
             );
             raw.cmd_dispatch(cmd, width.div_ceil(8), height.div_ceil(8), 1);
         }
@@ -404,7 +758,8 @@ impl IndirectLightFilter {
         );
     }
 
-    /// Bounds 3D volumetric air inscattering (`GENERAL` layout) relative to tracked scene radiance.
+    /// Bounds 3D volumetric air inscattering (`GENERAL` layout) using depth-interpolated
+    /// global EMA and local 160x90 spatial SH point luminance.
     pub fn record_clamp_air(
         &mut self,
         rec: &mut CommandRecorder<'_>,
@@ -417,16 +772,23 @@ impl IndirectLightFilter {
         if width == 0 || height == 0 || depth == 0 {
             return;
         }
+        self.ensure_buffers_ready(rec);
+
         let set = self.air.next_set();
         let air_info = [vk::DescriptorImageInfo {
             sampler: vk::Sampler::null(),
             image_view: air_view,
             image_layout: vk::ImageLayout::GENERAL,
         }];
-        let buf_info = [vk::DescriptorBufferInfo {
-            buffer: self.ema_buffer,
+        let cells_info = [vk::DescriptorBufferInfo {
+            buffer: self.cells_buffer,
             offset: 0,
-            range: 16,
+            range: CELL_BYTES,
+        }];
+        let points_info = [vk::DescriptorBufferInfo {
+            buffer: self.points_buffer,
+            offset: 0,
+            range: POINT_BYTES,
         }];
         let writes = [
             vk::WriteDescriptorSet::default()
@@ -438,9 +800,20 @@ impl IndirectLightFilter {
                 .dst_set(set)
                 .dst_binding(1)
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .buffer_info(&buf_info),
+                .buffer_info(&cells_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(2)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&points_info),
         ];
-        let pc = [width, height, depth, air_mult.to_bits()];
+        let pc = [
+            width,
+            height,
+            depth,
+            air_mult.to_bits(),
+            u32::from(self.has_points),
+        ];
         let raw = &self.device.device;
         let cmd = rec.raw();
         unsafe {
@@ -472,9 +845,8 @@ impl IndirectLightFilter {
         );
     }
 
-    /// Bounds 2D missed-ray specular reflection light (`GENERAL` layout) relative to tracked
-    /// scene radiance, preventing unbounded outdoor sky cube-map bleed on indoor reflective
-    /// surfaces when hardware ray tracing is inactive.
+    /// Bounds 2D missed-ray specular reflection light (`GENERAL` layout) without a depth buffer
+    /// using the gathered 160x90 spatial points and global EMA.
     pub fn record_clamp_specular(
         &mut self,
         rec: &mut CommandRecorder<'_>,
@@ -484,19 +856,74 @@ impl IndirectLightFilter {
         level: f32,
         sky_keep: f32,
     ) {
+        self.record_reflect_specular(
+            rec,
+            refl_view,
+            None,
+            width,
+            height,
+            0,
+            0,
+            level,
+            sky_keep,
+            0.15,
+            DEFAULT_TAN_Y,
+        );
+    }
+
+    /// Resolves 2D missed-ray specular reflection light (`GENERAL` layout) along the surface
+    /// reflected view direction using 160x90 directional SH points (falling back to local point
+    /// mean or global EMA when depth is unavailable).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_reflect_specular(
+        &mut self,
+        rec: &mut CommandRecorder<'_>,
+        refl_view: vk::ImageView,
+        depth_view: Option<vk::ImageView>,
+        width: u32,
+        height: u32,
+        depth_w: u32,
+        depth_h: u32,
+        level: f32,
+        sky_keep: f32,
+        near_plane: f32,
+        tan_y: f32,
+    ) {
         if width == 0 || height == 0 {
             return;
         }
-        let set = self.specular.next_set();
+        self.ensure_buffers_ready(rec);
+
+        let (dview, has_depth, dw, dh) = if let Some(dv) = depth_view
+            && depth_w > 0
+            && depth_h > 0
+        {
+            (dv, 1u32, depth_w, depth_h)
+        } else {
+            let dummy = self.ensure_dummy_depth(rec);
+            (dummy, 0u32, width, height)
+        };
+
+        let set = self.reflect.next_set();
         let refl_info = [vk::DescriptorImageInfo {
             sampler: vk::Sampler::null(),
             image_view: refl_view,
             image_layout: vk::ImageLayout::GENERAL,
         }];
-        let buf_info = [vk::DescriptorBufferInfo {
-            buffer: self.ema_buffer,
+        let depth_info = [vk::DescriptorImageInfo {
+            sampler: self.sampler,
+            image_view: dview,
+            image_layout: vk::ImageLayout::READ_ONLY_OPTIMAL,
+        }];
+        let cells_info = [vk::DescriptorBufferInfo {
+            buffer: self.cells_buffer,
             offset: 0,
-            range: 16,
+            range: CELL_BYTES,
+        }];
+        let points_info = [vk::DescriptorBufferInfo {
+            buffer: self.points_buffer,
+            offset: 0,
+            range: POINT_BYTES,
         }];
         let writes = [
             vk::WriteDescriptorSet::default()
@@ -507,26 +934,47 @@ impl IndirectLightFilter {
             vk::WriteDescriptorSet::default()
                 .dst_set(set)
                 .dst_binding(1)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(&depth_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(2)
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .buffer_info(&buf_info),
+                .buffer_info(&cells_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(3)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&points_info),
         ];
-        let pc = [width, height, level.to_bits(), sky_keep.to_bits()];
+        let pc = [
+            width,
+            height,
+            dw,
+            dh,
+            level.to_bits(),
+            sky_keep.to_bits(),
+            near_plane.to_bits(),
+            tan_y.to_bits(),
+            has_depth,
+            u32::from(self.has_points),
+        ];
         let raw = &self.device.device;
         let cmd = rec.raw();
         unsafe {
             raw.update_descriptor_sets(&writes, &[]);
-            raw.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.specular.pipeline);
+            raw.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.reflect.pipeline);
             raw.cmd_bind_descriptor_sets(
                 cmd,
                 vk::PipelineBindPoint::COMPUTE,
-                self.specular.layout,
+                self.reflect.layout,
                 0,
                 &[set],
                 &[],
             );
             raw.cmd_push_constants(
                 cmd,
-                self.specular.layout,
+                self.reflect.layout,
                 vk::ShaderStageFlags::COMPUTE,
                 0,
                 std::slice::from_raw_parts(pc.as_ptr().cast::<u8>(), std::mem::size_of_val(&pc)),
@@ -547,7 +995,15 @@ impl Drop for IndirectLightFilter {
     fn drop(&mut self) {
         let raw = &self.device.device;
         unsafe {
-            for p in [&self.radiance, &self.resolve, &self.air, &self.specular] {
+            for p in [
+                &self.keep,
+                &self.mean,
+                &self.place,
+                &self.gather,
+                &self.raise,
+                &self.air,
+                &self.reflect,
+            ] {
                 raw.destroy_pipeline(p.pipeline, None);
                 raw.destroy_pipeline_layout(p.layout, None);
                 raw.destroy_descriptor_set_layout(p.dsl, None);
@@ -556,9 +1012,36 @@ impl Drop for IndirectLightFilter {
             raw.unmap_memory(self.ema_memory);
             raw.destroy_buffer(self.ema_buffer, None);
             raw.free_memory(self.ema_memory, None);
+            raw.destroy_buffer(self.points_buffer, None);
+            raw.free_memory(self.points_memory, None);
+            raw.destroy_buffer(self.cells_buffer, None);
+            raw.free_memory(self.cells_memory, None);
             raw.destroy_sampler(self.sampler, None);
         }
     }
+}
+
+fn create_device_storage_buffer(
+    device: &VulkanDevice,
+    size: u64,
+) -> Result<(vk::Buffer, vk::DeviceMemory)> {
+    let raw = &device.device;
+    let buf_info = vk::BufferCreateInfo::default()
+        .size(size)
+        .usage(vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE);
+    let buffer = unsafe { raw.create_buffer(&buf_info, None) }.context("vkCreateBuffer")?;
+    let req = unsafe { raw.get_buffer_memory_requirements(buffer) };
+    let mem_type = device
+        .find_device_local_memory_type(req.memory_type_bits)
+        .or_else(|| device.find_host_memory_type(req.memory_type_bits))
+        .context("no suitable memory type for IndirectLightFilter storage buffer")?;
+    let alloc_info = vk::MemoryAllocateInfo::default()
+        .allocation_size(req.size)
+        .memory_type_index(mem_type);
+    let memory = unsafe { raw.allocate_memory(&alloc_info, None) }.context("vkAllocateMemory")?;
+    unsafe { raw.bind_buffer_memory(buffer, memory, 0) }.context("vkBindBufferMemory")?;
+    Ok((buffer, memory))
 }
 
 fn binding(slot: u32, ty: vk::DescriptorType) -> vk::DescriptorSetLayoutBinding<'static> {
@@ -624,559 +1107,3 @@ fn build_pass(
         cursor: 0,
     })
 }
-
-const RADIANCE_EMA_SPV: &[u32] = &[
-    0x07230203, 0x00010600, 0x0008000b, 0x000000bd, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
-    0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001,
-    0x000b000f, 0x00000005, 0x00000004, 0x6e69616d, 0x00000000, 0x0000000a, 0x00000012, 0x00000023,
-    0x00000046, 0x0000005c, 0x0000008c, 0x00060010, 0x00000004, 0x00000011, 0x00000010, 0x00000010,
-    0x00000001, 0x00040047, 0x0000000a, 0x0000000b, 0x0000001d, 0x00040047, 0x00000012, 0x0000000b,
-    0x0000001b, 0x00040047, 0x00000023, 0x00000021, 0x00000000, 0x00040047, 0x00000023, 0x00000022,
-    0x00000000, 0x00030047, 0x00000044, 0x00000002, 0x00050048, 0x00000044, 0x00000000, 0x00000023,
-    0x00000000, 0x00050048, 0x00000044, 0x00000001, 0x00000023, 0x00000004, 0x00030047, 0x0000008a,
-    0x00000002, 0x00050048, 0x0000008a, 0x00000000, 0x00000023, 0x00000000, 0x00040047, 0x0000008c,
-    0x00000021, 0x00000001, 0x00040047, 0x0000008c, 0x00000022, 0x00000000, 0x00020013, 0x00000002,
-    0x00030021, 0x00000003, 0x00000002, 0x00040015, 0x00000006, 0x00000020, 0x00000000, 0x00040020,
-    0x00000009, 0x00000001, 0x00000006, 0x0004003b, 0x00000009, 0x0000000a, 0x00000001, 0x00030016,
-    0x0000000c, 0x00000020, 0x00040017, 0x0000000d, 0x0000000c, 0x00000002, 0x00040017, 0x00000010,
-    0x00000006, 0x00000003, 0x00040020, 0x00000011, 0x00000001, 0x00000010, 0x0004003b, 0x00000011,
-    0x00000012, 0x00000001, 0x00040017, 0x00000013, 0x00000006, 0x00000002, 0x0004002b, 0x0000000c,
-    0x00000017, 0x3f000000, 0x00040017, 0x0000001d, 0x0000000c, 0x00000003, 0x00090019, 0x00000020,
-    0x0000000c, 0x00000001, 0x00000000, 0x00000000, 0x00000000, 0x00000001, 0x00000000, 0x0003001b,
-    0x00000021, 0x00000020, 0x00040020, 0x00000022, 0x00000000, 0x00000021, 0x0004003b, 0x00000022,
-    0x00000023, 0x00000000, 0x0004002b, 0x0000000c, 0x00000026, 0x00000000, 0x00040017, 0x00000027,
-    0x0000000c, 0x00000004, 0x00020014, 0x0000002a, 0x00040017, 0x0000002c, 0x0000002a, 0x00000003,
-    0x0006002c, 0x0000001d, 0x00000038, 0x00000026, 0x00000026, 0x00000026, 0x0004002b, 0x0000000c,
-    0x0000003e, 0x3e59b3d0, 0x0004002b, 0x0000000c, 0x0000003f, 0x3f371759, 0x0004002b, 0x0000000c,
-    0x00000040, 0x3d93dd98, 0x0006002c, 0x0000001d, 0x00000041, 0x0000003e, 0x0000003f, 0x00000040,
-    0x0004001e, 0x00000044, 0x0000000c, 0x0000000c, 0x00040020, 0x00000045, 0x00000009, 0x00000044,
-    0x0004003b, 0x00000045, 0x00000046, 0x00000009, 0x00040015, 0x00000047, 0x00000020, 0x00000001,
-    0x0004002b, 0x00000047, 0x00000048, 0x00000001, 0x00040020, 0x00000049, 0x00000009, 0x0000000c,
-    0x0004002b, 0x0000000c, 0x0000004e, 0x358637bd, 0x0004002b, 0x00000006, 0x00000059, 0x00000100,
-    0x0004001c, 0x0000005a, 0x0000001d, 0x00000059, 0x00040020, 0x0000005b, 0x00000004, 0x0000005a,
-    0x0004003b, 0x0000005b, 0x0000005c, 0x00000004, 0x00040020, 0x0000005f, 0x00000004, 0x0000001d,
-    0x0004002b, 0x00000006, 0x00000061, 0x00000002, 0x0004002b, 0x00000006, 0x00000062, 0x00000108,
-    0x0004002b, 0x00000006, 0x00000064, 0x00000080, 0x0004002b, 0x00000006, 0x0000006b, 0x00000000,
-    0x0004002b, 0x00000006, 0x0000007c, 0x00000001, 0x0004002b, 0x00000047, 0x00000084, 0x00000000,
-    0x0003001e, 0x0000008a, 0x00000027, 0x00040020, 0x0000008b, 0x0000000c, 0x0000008a, 0x0004003b,
-    0x0000008b, 0x0000008c, 0x0000000c, 0x0004002b, 0x00000006, 0x0000008d, 0x00000003, 0x00040020,
-    0x0000008e, 0x0000000c, 0x0000000c, 0x0004002b, 0x0000000c, 0x00000095, 0x3f800000, 0x00040020,
-    0x0000009a, 0x0000000c, 0x00000027, 0x0005002c, 0x0000000d, 0x000000b2, 0x00000017, 0x00000017,
-    0x0004002b, 0x0000000c, 0x000000b7, 0x3d800000, 0x0005002c, 0x0000000d, 0x000000b8, 0x000000b7,
-    0x000000b7, 0x0004002b, 0x0000000c, 0x000000b9, 0x3b800000, 0x0006002c, 0x0000001d, 0x000000ba,
-    0x000000b9, 0x000000b9, 0x000000b9, 0x00050036, 0x00000002, 0x00000004, 0x00000000, 0x00000003,
-    0x000200f8, 0x00000005, 0x0004003d, 0x00000006, 0x0000000b, 0x0000000a, 0x0004003d, 0x00000010,
-    0x00000014, 0x00000012, 0x0007004f, 0x00000013, 0x00000015, 0x00000014, 0x00000014, 0x00000000,
-    0x00000001, 0x00040070, 0x0000000d, 0x00000016, 0x00000015, 0x00050081, 0x0000000d, 0x00000019,
-    0x00000016, 0x000000b2, 0x00050085, 0x0000000d, 0x0000001c, 0x00000019, 0x000000b8, 0x0004003d,
-    0x00000021, 0x00000024, 0x00000023, 0x00070058, 0x00000027, 0x00000028, 0x00000024, 0x0000001c,
-    0x00000002, 0x00000026, 0x0008004f, 0x0000001d, 0x00000029, 0x00000028, 0x00000028, 0x00000000,
-    0x00000001, 0x00000002, 0x0004009c, 0x0000002c, 0x0000002d, 0x00000029, 0x0004009a, 0x0000002a,
-    0x0000002e, 0x0000002d, 0x000400a8, 0x0000002a, 0x0000002f, 0x0000002e, 0x000300f7, 0x00000031,
-    0x00000000, 0x000400fa, 0x0000002f, 0x00000030, 0x00000031, 0x000200f8, 0x00000030, 0x0004009d,
-    0x0000002c, 0x00000033, 0x00000029, 0x0004009a, 0x0000002a, 0x00000034, 0x00000033, 0x000200f9,
-    0x00000031, 0x000200f8, 0x00000031, 0x000700f5, 0x0000002a, 0x00000035, 0x0000002e, 0x00000005,
-    0x00000034, 0x00000030, 0x00060050, 0x0000002c, 0x000000bb, 0x00000035, 0x00000035, 0x00000035,
-    0x000600a9, 0x0000001d, 0x000000bc, 0x000000bb, 0x00000038, 0x00000029, 0x0007000c, 0x0000001d,
-    0x0000003a, 0x00000001, 0x00000028, 0x000000bc, 0x00000038, 0x00050094, 0x0000000c, 0x00000042,
-    0x0000003a, 0x00000041, 0x00050041, 0x00000049, 0x0000004a, 0x00000046, 0x00000048, 0x0004003d,
-    0x0000000c, 0x0000004b, 0x0000004a, 0x000500ba, 0x0000002a, 0x0000004c, 0x00000042, 0x0000004b,
-    0x000500ba, 0x0000002a, 0x0000004f, 0x00000042, 0x0000004e, 0x000500a7, 0x0000002a, 0x00000050,
-    0x0000004c, 0x0000004f, 0x000300f7, 0x00000052, 0x00000000, 0x000400fa, 0x00000050, 0x00000051,
-    0x00000052, 0x000200f8, 0x00000051, 0x00050088, 0x0000000c, 0x00000056, 0x0000004b, 0x00000042,
-    0x0005008e, 0x0000001d, 0x00000058, 0x0000003a, 0x00000056, 0x000200f9, 0x00000052, 0x000200f8,
-    0x00000052, 0x000700f5, 0x0000001d, 0x000000af, 0x0000003a, 0x00000031, 0x00000058, 0x00000051,
-    0x00050041, 0x0000005f, 0x00000060, 0x0000005c, 0x0000000b, 0x0003003e, 0x00000060, 0x000000af,
-    0x000400e0, 0x00000061, 0x00000061, 0x00000062, 0x000200f9, 0x00000065, 0x000200f8, 0x00000065,
-    0x000700f5, 0x00000006, 0x000000b0, 0x00000064, 0x00000052, 0x0000007e, 0x00000068, 0x000500ac,
-    0x0000002a, 0x0000006c, 0x000000b0, 0x0000006b, 0x000400f6, 0x00000067, 0x00000068, 0x00000000,
-    0x000400fa, 0x0000006c, 0x00000066, 0x00000067, 0x000200f8, 0x00000066, 0x000500b0, 0x0000002a,
-    0x0000006f, 0x0000000b, 0x000000b0, 0x000300f7, 0x00000071, 0x00000000, 0x000400fa, 0x0000006f,
-    0x00000070, 0x00000071, 0x000200f8, 0x00000070, 0x00050080, 0x00000006, 0x00000075, 0x0000000b,
-    0x000000b0, 0x00050041, 0x0000005f, 0x00000076, 0x0000005c, 0x00000075, 0x0004003d, 0x0000001d,
-    0x00000077, 0x00000076, 0x0004003d, 0x0000001d, 0x00000079, 0x00000060, 0x00050081, 0x0000001d,
-    0x0000007a, 0x00000079, 0x00000077, 0x0003003e, 0x00000060, 0x0000007a, 0x000200f9, 0x00000071,
-    0x000200f8, 0x00000071, 0x000400e0, 0x00000061, 0x00000061, 0x00000062, 0x000200f9, 0x00000068,
-    0x000200f8, 0x00000068, 0x000500c2, 0x00000006, 0x0000007e, 0x000000b0, 0x0000007c, 0x000200f9,
-    0x00000065, 0x000200f8, 0x00000067, 0x000500aa, 0x0000002a, 0x00000080, 0x0000000b, 0x0000006b,
-    0x000300f7, 0x00000082, 0x00000000, 0x000400fa, 0x00000080, 0x00000081, 0x00000082, 0x000200f8,
-    0x00000081, 0x00050041, 0x0000005f, 0x00000085, 0x0000005c, 0x00000084, 0x0004003d, 0x0000001d,
-    0x00000086, 0x00000085, 0x00050085, 0x0000001d, 0x00000089, 0x00000086, 0x000000ba, 0x00060041,
-    0x0000008e, 0x0000008f, 0x0000008c, 0x00000084, 0x0000008d, 0x0004003d, 0x0000000c, 0x00000090,
-    0x0000008f, 0x000500b8, 0x0000002a, 0x00000091, 0x00000090, 0x00000017, 0x000300f7, 0x00000093,
-    0x00000000, 0x000400fa, 0x00000091, 0x00000092, 0x0000009c, 0x000200f8, 0x00000092, 0x00050051,
-    0x0000000c, 0x00000096, 0x00000089, 0x00000000, 0x00050051, 0x0000000c, 0x00000097, 0x00000089,
-    0x00000001, 0x00050051, 0x0000000c, 0x00000098, 0x00000089, 0x00000002, 0x00070050, 0x00000027,
-    0x00000099, 0x00000096, 0x00000097, 0x00000098, 0x00000095, 0x00050041, 0x0000009a, 0x0000009b,
-    0x0000008c, 0x00000084, 0x0003003e, 0x0000009b, 0x00000099, 0x000200f9, 0x00000093, 0x000200f8,
-    0x0000009c, 0x00050041, 0x0000009a, 0x0000009d, 0x0000008c, 0x00000084, 0x0004003d, 0x00000027,
-    0x0000009e, 0x0000009d, 0x0008004f, 0x0000001d, 0x0000009f, 0x0000009e, 0x0000009e, 0x00000000,
-    0x00000001, 0x00000002, 0x00050041, 0x00000049, 0x000000a1, 0x00000046, 0x00000084, 0x0004003d,
-    0x0000000c, 0x000000a2, 0x000000a1, 0x00060050, 0x0000001d, 0x000000a3, 0x000000a2, 0x000000a2,
-    0x000000a2, 0x0008000c, 0x0000001d, 0x000000a4, 0x00000001, 0x0000002e, 0x0000009f, 0x00000089,
-    0x000000a3, 0x00060041, 0x0000008e, 0x000000a5, 0x0000008c, 0x00000084, 0x0000006b, 0x00050051,
-    0x0000000c, 0x000000a6, 0x000000a4, 0x00000000, 0x0003003e, 0x000000a5, 0x000000a6, 0x00060041,
-    0x0000008e, 0x000000a7, 0x0000008c, 0x00000084, 0x0000007c, 0x00050051, 0x0000000c, 0x000000a8,
-    0x000000a4, 0x00000001, 0x0003003e, 0x000000a7, 0x000000a8, 0x00060041, 0x0000008e, 0x000000a9,
-    0x0000008c, 0x00000084, 0x00000061, 0x00050051, 0x0000000c, 0x000000aa, 0x000000a4, 0x00000002,
-    0x0003003e, 0x000000a9, 0x000000aa, 0x000200f9, 0x00000093, 0x000200f8, 0x00000093, 0x000200f9,
-    0x00000082, 0x000200f8, 0x00000082, 0x000100fd, 0x00010038,
-];
-
-const RESOLVE_DIFFUSE_SPV: &[u32] = &[
-    0x07230203, 0x00010600, 0x0008000b, 0x000002be, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
-    0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001,
-    0x000a000f, 0x00000005, 0x00000004, 0x6e69616d, 0x00000000, 0x0000008b, 0x00000097, 0x000000a8,
-    0x000000c4, 0x00000109, 0x00060010, 0x00000004, 0x00000011, 0x00000008, 0x00000008, 0x00000001,
-    0x00030003, 0x00000002, 0x000001cc, 0x00040005, 0x00000004, 0x6e69616d, 0x00000000, 0x00040005,
-    0x0000008b, 0x65645f75, 0x00687470, 0x00030005, 0x00000095, 0x00004350, 0x00050006, 0x00000095,
-    0x00000000, 0x74646977, 0x00000068, 0x00050006, 0x00000095, 0x00000001, 0x67696568, 0x00007468,
-    0x00050006, 0x00000095, 0x00000002, 0x6576656c, 0x0000006c, 0x00050006, 0x00000095, 0x00000003,
-    0x74736f6d, 0x00000000, 0x00060006, 0x00000095, 0x00000004, 0x65727473, 0x6874676e, 0x00000000,
-    0x00060006, 0x00000095, 0x00000005, 0x7261656e, 0x616c705f, 0x0000656e, 0x00030005, 0x00000097,
-    0x00006370, 0x00080005, 0x000000a8, 0x475f6c67, 0x61626f6c, 0x766e496c, 0x7461636f, 0x496e6f69,
-    0x00000044, 0x00040005, 0x000000c4, 0x696c5f75, 0x00746867, 0x00040005, 0x00000107, 0x42616d45,
-    0x00006675, 0x00040006, 0x00000107, 0x00000000, 0x00616d65, 0x00040005, 0x00000109, 0x6d655f75,
-    0x00000061, 0x00050005, 0x0000015d, 0x65646e69, 0x6c626178, 0x00000065, 0x00040047, 0x0000008b,
-    0x00000021, 0x00000001, 0x00040047, 0x0000008b, 0x00000022, 0x00000000, 0x00030047, 0x00000095,
-    0x00000002, 0x00050048, 0x00000095, 0x00000000, 0x00000023, 0x00000000, 0x00050048, 0x00000095,
-    0x00000001, 0x00000023, 0x00000004, 0x00050048, 0x00000095, 0x00000002, 0x00000023, 0x00000008,
-    0x00050048, 0x00000095, 0x00000003, 0x00000023, 0x0000000c, 0x00050048, 0x00000095, 0x00000004,
-    0x00000023, 0x00000010, 0x00050048, 0x00000095, 0x00000005, 0x00000023, 0x00000014, 0x00040047,
-    0x000000a8, 0x0000000b, 0x0000001c, 0x00040047, 0x000000c4, 0x00000021, 0x00000000, 0x00040047,
-    0x000000c4, 0x00000022, 0x00000000, 0x00030047, 0x00000107, 0x00000002, 0x00040048, 0x00000107,
-    0x00000000, 0x00000018, 0x00050048, 0x00000107, 0x00000000, 0x00000023, 0x00000000, 0x00030047,
-    0x00000109, 0x00000018, 0x00040047, 0x00000109, 0x00000021, 0x00000002, 0x00040047, 0x00000109,
-    0x00000022, 0x00000000, 0x00030047, 0x0000015d, 0x00000018, 0x00020013, 0x00000002, 0x00030021,
-    0x00000003, 0x00000002, 0x00040015, 0x00000006, 0x00000020, 0x00000000, 0x00030016, 0x00000008,
-    0x00000020, 0x00040017, 0x00000009, 0x00000008, 0x00000003, 0x00040017, 0x00000013, 0x00000008,
-    0x00000002, 0x00040020, 0x00000014, 0x00000007, 0x00000013, 0x0004002b, 0x00000006, 0x0000001b,
-    0x000001ff, 0x0004002b, 0x00000006, 0x0000001f, 0x00000009, 0x0004002b, 0x00000006, 0x00000024,
-    0x00000012, 0x0004002b, 0x00000006, 0x0000002b, 0x0000001b, 0x0004002b, 0x00000008, 0x0000002e,
-    0x41c00000, 0x0004002b, 0x00000008, 0x00000035, 0x00000000, 0x0006002c, 0x00000009, 0x00000036,
-    0x00000035, 0x00000035, 0x00000035, 0x0004002b, 0x00000008, 0x00000037, 0x477f8000, 0x0006002c,
-    0x00000009, 0x00000038, 0x00000037, 0x00000037, 0x00000037, 0x0004002b, 0x00000006, 0x0000003c,
-    0x00000000, 0x00040015, 0x00000047, 0x00000020, 0x00000001, 0x0004002b, 0x00000008, 0x0000004b,
-    0x3089705f, 0x0004002b, 0x00000047, 0x00000050, 0x00000010, 0x0004002b, 0x00000047, 0x00000052,
-    0x00000000, 0x0004002b, 0x00000047, 0x00000053, 0x0000001f, 0x0004002b, 0x00000047, 0x00000056,
-    0x00000018, 0x0004002b, 0x00000008, 0x0000005e, 0x43ffc000, 0x00020014, 0x0000005f, 0x0004002b,
-    0x00000047, 0x00000064, 0x00000001, 0x00040017, 0x0000006b, 0x00000006, 0x00000003, 0x0004002b,
-    0x00000008, 0x00000071, 0x3f000000, 0x0006002c, 0x0000006b, 0x00000075, 0x0000001b, 0x0000001b,
-    0x0000001b, 0x00090019, 0x00000088, 0x00000008, 0x00000001, 0x00000000, 0x00000000, 0x00000000,
-    0x00000001, 0x00000000, 0x0003001b, 0x00000089, 0x00000088, 0x00040020, 0x0000008a, 0x00000000,
-    0x00000089, 0x0004003b, 0x0000008a, 0x0000008b, 0x00000000, 0x0005002c, 0x00000013, 0x0000008e,
-    0x00000035, 0x00000035, 0x0004002b, 0x00000008, 0x0000008f, 0x3f800000, 0x0005002c, 0x00000013,
-    0x00000090, 0x0000008f, 0x0000008f, 0x00040017, 0x00000092, 0x00000008, 0x00000004, 0x0008001e,
-    0x00000095, 0x00000006, 0x00000006, 0x00000008, 0x00000008, 0x00000008, 0x00000008, 0x00040020,
-    0x00000096, 0x00000009, 0x00000095, 0x0004003b, 0x00000096, 0x00000097, 0x00000009, 0x0004002b,
-    0x00000047, 0x00000098, 0x00000005, 0x00040020, 0x00000099, 0x00000009, 0x00000008, 0x0004002b,
-    0x00000008, 0x0000009d, 0x33d6bf95, 0x0004002b, 0x00000008, 0x000000a0, 0x447a0000, 0x00040017,
-    0x000000a4, 0x00000047, 0x00000002, 0x00040020, 0x000000a7, 0x00000001, 0x0000006b, 0x0004003b,
-    0x000000a7, 0x000000a8, 0x00000001, 0x00040017, 0x000000a9, 0x00000006, 0x00000002, 0x00040020,
-    0x000000af, 0x00000009, 0x00000006, 0x00090019, 0x000000c2, 0x00000006, 0x00000001, 0x00000000,
-    0x00000000, 0x00000000, 0x00000002, 0x00000021, 0x00040020, 0x000000c3, 0x00000000, 0x000000c2,
-    0x0004003b, 0x000000c3, 0x000000c4, 0x00000000, 0x00040017, 0x000000c7, 0x00000006, 0x00000004,
-    0x00040017, 0x000000cd, 0x0000005f, 0x00000003, 0x0004002b, 0x00000008, 0x000000eb, 0x3ca3d70a,
-    0x0004002b, 0x00000008, 0x000000f2, 0x40200000, 0x0003001e, 0x00000107, 0x00000092, 0x00040020,
-    0x00000108, 0x0000000c, 0x00000107, 0x0004003b, 0x00000108, 0x00000109, 0x0000000c, 0x0004002b,
-    0x00000006, 0x0000010a, 0x00000003, 0x00040020, 0x0000010b, 0x0000000c, 0x00000008, 0x0004002b,
-    0x00000047, 0x0000012a, 0x00000004, 0x0004002b, 0x00000008, 0x00000135, 0x43c80000, 0x0004002b,
-    0x00000008, 0x0000013b, 0x41400000, 0x0004002b, 0x00000008, 0x0000013f, 0x40000000, 0x0004002b,
-    0x00000008, 0x00000140, 0x41900000, 0x0004002b, 0x00000047, 0x00000149, 0x00000008, 0x0004002b,
-    0x00000006, 0x0000014d, 0x00000008, 0x0004001c, 0x0000014e, 0x00000013, 0x0000014d, 0x0005002c,
-    0x00000013, 0x0000014f, 0x0000008f, 0x00000035, 0x0004002b, 0x00000008, 0x00000150, 0xbf800000,
-    0x0005002c, 0x00000013, 0x00000151, 0x00000150, 0x00000035, 0x0005002c, 0x00000013, 0x00000152,
-    0x00000035, 0x0000008f, 0x0005002c, 0x00000013, 0x00000153, 0x00000035, 0x00000150, 0x0004002b,
-    0x00000008, 0x00000154, 0x3f34fdf4, 0x0005002c, 0x00000013, 0x00000155, 0x00000154, 0x00000154,
-    0x0004002b, 0x00000008, 0x00000156, 0xbf34fdf4, 0x0005002c, 0x00000013, 0x00000157, 0x00000156,
-    0x00000154, 0x0005002c, 0x00000013, 0x00000158, 0x00000154, 0x00000156, 0x0005002c, 0x00000013,
-    0x00000159, 0x00000156, 0x00000156, 0x000b002c, 0x0000014e, 0x0000015a, 0x0000014f, 0x00000151,
-    0x00000152, 0x00000153, 0x00000155, 0x00000157, 0x00000158, 0x00000159, 0x00040020, 0x0000015c,
-    0x00000007, 0x0000014e, 0x0004002b, 0x00000008, 0x0000016c, 0x3c75c28f, 0x0004002b, 0x00000008,
-    0x00000173, 0x3ee66666, 0x0004002b, 0x00000008, 0x0000017b, 0x3e800000, 0x0004002b, 0x00000008,
-    0x00000186, 0x3f0ccccd, 0x00040020, 0x0000018f, 0x0000000c, 0x00000092, 0x0004002b, 0x00000047,
-    0x00000196, 0x00000002, 0x0004002b, 0x00000008, 0x000001ac, 0x3e59b3d0, 0x0004002b, 0x00000008,
-    0x000001ad, 0x3f371759, 0x0004002b, 0x00000008, 0x000001ae, 0x3d93dd98, 0x0006002c, 0x00000009,
-    0x000001af, 0x000001ac, 0x000001ad, 0x000001ae, 0x0004002b, 0x00000047, 0x000001b1, 0x00000003,
-    0x0004002b, 0x00000008, 0x000001b5, 0x358637bd, 0x0005002c, 0x00000013, 0x000002b2, 0x00000071,
-    0x00000071, 0x0006002c, 0x00000009, 0x000002b3, 0x00000071, 0x00000071, 0x00000071, 0x0004002b,
-    0x00000008, 0x000002b5, 0x3e000000, 0x00050036, 0x00000002, 0x00000004, 0x00000000, 0x00000003,
-    0x000200f8, 0x00000005, 0x0005003b, 0x0000015c, 0x0000015d, 0x00000007, 0x0000015a, 0x000300f7,
-    0x000001cc, 0x00000000, 0x000300fb, 0x0000003c, 0x000001cd, 0x000200f8, 0x000001cd, 0x0004003d,
-    0x0000006b, 0x000000aa, 0x000000a8, 0x0007004f, 0x000000a9, 0x000000ab, 0x000000aa, 0x000000aa,
-    0x00000000, 0x00000001, 0x0004007c, 0x000000a4, 0x000000ac, 0x000000ab, 0x00050051, 0x00000047,
-    0x000000ae, 0x000000ac, 0x00000000, 0x00050041, 0x000000af, 0x000000b0, 0x00000097, 0x00000052,
-    0x0004003d, 0x00000006, 0x000000b1, 0x000000b0, 0x0004007c, 0x00000047, 0x000000b2, 0x000000b1,
-    0x000500af, 0x0000005f, 0x000000b3, 0x000000ae, 0x000000b2, 0x000400a8, 0x0000005f, 0x000000b4,
-    0x000000b3, 0x000300f7, 0x000000b6, 0x00000000, 0x000400fa, 0x000000b4, 0x000000b5, 0x000000b6,
-    0x000200f8, 0x000000b5, 0x00050051, 0x00000047, 0x000000b8, 0x000000ac, 0x00000001, 0x00050041,
-    0x000000af, 0x000000b9, 0x00000097, 0x00000064, 0x0004003d, 0x00000006, 0x000000ba, 0x000000b9,
-    0x0004007c, 0x00000047, 0x000000bb, 0x000000ba, 0x000500af, 0x0000005f, 0x000000bc, 0x000000b8,
-    0x000000bb, 0x000200f9, 0x000000b6, 0x000200f8, 0x000000b6, 0x000700f5, 0x0000005f, 0x000000bd,
-    0x000000b3, 0x000001cd, 0x000000bc, 0x000000b5, 0x000300f7, 0x000000bf, 0x00000000, 0x000400fa,
-    0x000000bd, 0x000000be, 0x000000bf, 0x000200f8, 0x000000be, 0x000200f9, 0x000001cc, 0x000200f8,
-    0x000000bf, 0x0004003d, 0x000000c2, 0x000000c5, 0x000000c4, 0x00060062, 0x000000c7, 0x000000c8,
-    0x000000c5, 0x000000ac, 0x00002000, 0x00050051, 0x00000006, 0x000000ca, 0x000000c8, 0x00000000,
-    0x000500c7, 0x00000006, 0x000001d6, 0x000000ca, 0x0000001b, 0x00040070, 0x00000008, 0x000001d7,
-    0x000001d6, 0x000500c2, 0x00000006, 0x000001d9, 0x000000ca, 0x0000001f, 0x000500c7, 0x00000006,
-    0x000001da, 0x000001d9, 0x0000001b, 0x00040070, 0x00000008, 0x000001db, 0x000001da, 0x000500c2,
-    0x00000006, 0x000001dd, 0x000000ca, 0x00000024, 0x000500c7, 0x00000006, 0x000001de, 0x000001dd,
-    0x0000001b, 0x00040070, 0x00000008, 0x000001df, 0x000001de, 0x00060050, 0x00000009, 0x000001e0,
-    0x000001d7, 0x000001db, 0x000001df, 0x000500c2, 0x00000006, 0x000001e3, 0x000000ca, 0x0000002b,
-    0x00040070, 0x00000008, 0x000001e4, 0x000001e3, 0x00050083, 0x00000008, 0x000001e5, 0x000001e4,
-    0x0000002e, 0x0006000c, 0x00000008, 0x000001e6, 0x00000001, 0x0000001d, 0x000001e5, 0x0005008e,
-    0x00000009, 0x000001e7, 0x000001e0, 0x000001e6, 0x0004009c, 0x000000cd, 0x000000ce, 0x000001e7,
-    0x0004009a, 0x0000005f, 0x000000cf, 0x000000ce, 0x000400a8, 0x0000005f, 0x000000d0, 0x000000cf,
-    0x000300f7, 0x000000d2, 0x00000000, 0x000400fa, 0x000000d0, 0x000000d1, 0x000000d2, 0x000200f8,
-    0x000000d1, 0x0004009d, 0x000000cd, 0x000000d4, 0x000001e7, 0x0004009a, 0x0000005f, 0x000000d5,
-    0x000000d4, 0x000200f9, 0x000000d2, 0x000200f8, 0x000000d2, 0x000700f5, 0x0000005f, 0x000000d6,
-    0x000000cf, 0x000000bf, 0x000000d5, 0x000000d1, 0x00060050, 0x000000cd, 0x000002b6, 0x000000d6,
-    0x000000d6, 0x000000d6, 0x000600a9, 0x00000009, 0x000002b7, 0x000002b6, 0x00000036, 0x000001e7,
-    0x0007000c, 0x00000009, 0x000000da, 0x00000001, 0x00000028, 0x000002b7, 0x00000036, 0x00050051,
-    0x00000008, 0x000000dc, 0x000000da, 0x00000001, 0x00050051, 0x00000008, 0x000000de, 0x000000da,
-    0x00000000, 0x00050051, 0x00000008, 0x000000e0, 0x000000da, 0x00000002, 0x0007000c, 0x00000008,
-    0x000000e1, 0x00000001, 0x00000025, 0x000000de, 0x000000e0, 0x00050085, 0x00000008, 0x000000e2,
-    0x00000071, 0x000000e1, 0x000500b8, 0x0000005f, 0x000000e3, 0x000000dc, 0x000000e2, 0x000300f7,
-    0x000000e5, 0x00000000, 0x000400fa, 0x000000e3, 0x000000e4, 0x000000e5, 0x000200f8, 0x000000e4,
-    0x0007000c, 0x00000008, 0x000000ea, 0x00000001, 0x00000028, 0x000000de, 0x000000e0, 0x000500ba,
-    0x0000005f, 0x000000ec, 0x000000ea, 0x000000eb, 0x000200f9, 0x000000e5, 0x000200f8, 0x000000e5,
-    0x000700f5, 0x0000005f, 0x000000ed, 0x000000e3, 0x000000d2, 0x000000ec, 0x000000e4, 0x00060050,
-    0x000000cd, 0x000002b8, 0x000000ed, 0x000000ed, 0x000000ed, 0x000600a9, 0x00000009, 0x000002b9,
-    0x000002b8, 0x00000036, 0x000000da, 0x00050051, 0x00000008, 0x000000f1, 0x000002b9, 0x00000002,
-    0x00050051, 0x00000008, 0x000000f4, 0x000002b9, 0x00000001, 0x00050085, 0x00000008, 0x000000f5,
-    0x000000f2, 0x000000f4, 0x000500ba, 0x0000005f, 0x000000f6, 0x000000f1, 0x000000f5, 0x000300f7,
-    0x000000f8, 0x00000000, 0x000400fa, 0x000000f6, 0x000000f7, 0x000000f8, 0x000200f8, 0x000000f7,
-    0x00050051, 0x00000008, 0x000000fc, 0x000002b9, 0x00000000, 0x000500ba, 0x0000005f, 0x000000fd,
-    0x000000f1, 0x000000fc, 0x000200f9, 0x000000f8, 0x000200f8, 0x000000f8, 0x000700f5, 0x0000005f,
-    0x000000fe, 0x000000f6, 0x000000e5, 0x000000fd, 0x000000f7, 0x000300f7, 0x00000100, 0x00000000,
-    0x000400fa, 0x000000fe, 0x000000ff, 0x00000100, 0x000200f8, 0x000000ff, 0x000500ba, 0x0000005f,
-    0x00000103, 0x000000f1, 0x000000eb, 0x000200f9, 0x00000100, 0x000200f8, 0x00000100, 0x000700f5,
-    0x0000005f, 0x00000104, 0x000000fe, 0x000000f8, 0x00000103, 0x000000ff, 0x00060050, 0x000000cd,
-    0x000002ba, 0x00000104, 0x00000104, 0x00000104, 0x000600a9, 0x00000009, 0x000002bb, 0x000002ba,
-    0x00000036, 0x000002b9, 0x00060041, 0x0000010b, 0x0000010c, 0x00000109, 0x00000052, 0x0000010a,
-    0x0004003d, 0x00000008, 0x0000010d, 0x0000010c, 0x000500b8, 0x0000005f, 0x0000010e, 0x0000010d,
-    0x00000071, 0x000300f7, 0x00000110, 0x00000000, 0x000400fa, 0x0000010e, 0x0000010f, 0x00000110,
-    0x000200f8, 0x0000010f, 0x0004003d, 0x000000c2, 0x00000111, 0x000000c4, 0x0008000c, 0x00000009,
-    0x000001ef, 0x00000001, 0x0000002b, 0x000002bb, 0x00000036, 0x00000038, 0x00050051, 0x00000008,
-    0x000001f1, 0x000001ef, 0x00000000, 0x00050051, 0x00000008, 0x000001f3, 0x000001ef, 0x00000001,
-    0x00050051, 0x00000008, 0x000001f5, 0x000001ef, 0x00000002, 0x0007000c, 0x00000008, 0x000001f6,
-    0x00000001, 0x00000028, 0x000001f3, 0x000001f5, 0x0007000c, 0x00000008, 0x000001f7, 0x00000001,
-    0x00000028, 0x000001f1, 0x000001f6, 0x0007000c, 0x00000008, 0x000001f9, 0x00000001, 0x00000028,
-    0x000001f7, 0x0000004b, 0x0006000c, 0x00000008, 0x000001fa, 0x00000001, 0x0000001e, 0x000001f9,
-    0x0006000c, 0x00000008, 0x000001fb, 0x00000001, 0x00000008, 0x000001fa, 0x0004006e, 0x00000047,
-    0x000001fc, 0x000001fb, 0x00050080, 0x00000047, 0x000001fd, 0x000001fc, 0x00000050, 0x0008000c,
-    0x00000047, 0x000001fe, 0x00000001, 0x0000002d, 0x000001fd, 0x00000052, 0x00000053, 0x00050082,
-    0x00000047, 0x00000200, 0x00000056, 0x000001fe, 0x0004006f, 0x00000008, 0x00000201, 0x00000200,
-    0x0006000c, 0x00000008, 0x00000202, 0x00000001, 0x0000001d, 0x00000201, 0x00050085, 0x00000008,
-    0x00000205, 0x000001f7, 0x00000202, 0x000500be, 0x0000005f, 0x00000206, 0x00000205, 0x0000005e,
-    0x000300f7, 0x0000020f, 0x00000000, 0x000400fa, 0x00000206, 0x00000207, 0x0000020f, 0x000200f8,
-    0x00000207, 0x00050080, 0x00000047, 0x00000209, 0x000001fe, 0x00000064, 0x0007000c, 0x00000047,
-    0x0000020a, 0x00000001, 0x00000027, 0x00000209, 0x00000053, 0x00050082, 0x00000047, 0x0000020c,
-    0x00000056, 0x0000020a, 0x0004006f, 0x00000008, 0x0000020d, 0x0000020c, 0x0006000c, 0x00000008,
-    0x0000020e, 0x00000001, 0x0000001d, 0x0000020d, 0x000200f9, 0x0000020f, 0x000200f8, 0x0000020f,
-    0x000700f5, 0x00000047, 0x000002ae, 0x000001fe, 0x0000010f, 0x0000020a, 0x00000207, 0x000700f5,
-    0x00000008, 0x000002ad, 0x00000202, 0x0000010f, 0x0000020e, 0x00000207, 0x0005008e, 0x00000009,
-    0x00000212, 0x000001ef, 0x000002ad, 0x00050081, 0x00000009, 0x00000214, 0x00000212, 0x000002b3,
-    0x0004006d, 0x0000006b, 0x00000215, 0x00000214, 0x0007000c, 0x0000006b, 0x00000216, 0x00000001,
-    0x00000026, 0x00000215, 0x00000075, 0x00050051, 0x00000006, 0x00000218, 0x00000216, 0x00000000,
-    0x00050051, 0x00000006, 0x0000021a, 0x00000216, 0x00000001, 0x000500c4, 0x00000006, 0x0000021b,
-    0x0000021a, 0x0000001f, 0x000500c5, 0x00000006, 0x0000021c, 0x00000218, 0x0000021b, 0x00050051,
-    0x00000006, 0x0000021e, 0x00000216, 0x00000002, 0x000500c4, 0x00000006, 0x0000021f, 0x0000021e,
-    0x00000024, 0x000500c5, 0x00000006, 0x00000220, 0x0000021c, 0x0000021f, 0x0004007c, 0x00000006,
-    0x00000222, 0x000002ae, 0x000500c4, 0x00000006, 0x00000223, 0x00000222, 0x0000002b, 0x000500c5,
-    0x00000006, 0x00000224, 0x00000220, 0x00000223, 0x00070050, 0x000000c7, 0x00000116, 0x00000224,
-    0x0000003c, 0x0000003c, 0x0000003c, 0x00050063, 0x00000111, 0x000000ac, 0x00000116, 0x00002000,
-    0x000200f9, 0x000001cc, 0x000200f8, 0x00000110, 0x00040070, 0x00000008, 0x0000011b, 0x000000b1,
-    0x00050041, 0x000000af, 0x0000011c, 0x00000097, 0x00000064, 0x0004003d, 0x00000006, 0x0000011d,
-    0x0000011c, 0x00040070, 0x00000008, 0x0000011e, 0x0000011d, 0x00050050, 0x00000013, 0x0000011f,
-    0x0000011b, 0x0000011e, 0x00050088, 0x00000013, 0x00000121, 0x00000090, 0x0000011f, 0x0004006f,
-    0x00000013, 0x00000124, 0x000000ac, 0x00050081, 0x00000013, 0x00000126, 0x00000124, 0x000002b2,
-    0x00050085, 0x00000013, 0x00000128, 0x00000126, 0x00000121, 0x00050041, 0x00000099, 0x0000012b,
-    0x00000097, 0x0000012a, 0x0004003d, 0x00000008, 0x0000012c, 0x0000012b, 0x000500ba, 0x0000005f,
-    0x0000012d, 0x0000012c, 0x00000035, 0x000300f7, 0x0000012f, 0x00000000, 0x000400fa, 0x0000012d,
-    0x0000012e, 0x0000012f, 0x000200f8, 0x0000012e, 0x0004003d, 0x00000089, 0x00000228, 0x0000008b,
-    0x0008000c, 0x00000013, 0x0000022a, 0x00000001, 0x0000002b, 0x00000128, 0x0000008e, 0x00000090,
-    0x00070058, 0x00000092, 0x0000022b, 0x00000228, 0x0000022a, 0x00000002, 0x00000035, 0x00050051,
-    0x00000008, 0x0000022c, 0x0000022b, 0x00000000, 0x00050041, 0x00000099, 0x0000022d, 0x00000097,
-    0x00000098, 0x0004003d, 0x00000008, 0x0000022e, 0x0000022d, 0x0007000c, 0x00000008, 0x00000230,
-    0x00000001, 0x00000028, 0x0000022c, 0x0000009d, 0x00050088, 0x00000008, 0x00000231, 0x0000022e,
-    0x00000230, 0x0007000c, 0x00000008, 0x00000232, 0x00000001, 0x00000025, 0x00000231, 0x000000a0,
-    0x000500b8, 0x0000005f, 0x00000136, 0x00000232, 0x00000135, 0x000300f7, 0x00000138, 0x00000000,
-    0x000400fa, 0x00000136, 0x00000137, 0x00000138, 0x000200f8, 0x00000137, 0x0007000c, 0x00000008,
-    0x0000013d, 0x00000001, 0x00000028, 0x00000232, 0x00000071, 0x00050088, 0x00000008, 0x0000013e,
-    0x0000013b, 0x0000013d, 0x0008000c, 0x00000008, 0x00000141, 0x00000001, 0x0000002b, 0x0000013e,
-    0x0000013f, 0x00000140, 0x000200f9, 0x00000143, 0x000200f8, 0x00000143, 0x000700f5, 0x00000008,
-    0x0000029c, 0x00000035, 0x00000137, 0x000002af, 0x00000146, 0x000700f5, 0x00000047, 0x0000029b,
-    0x00000052, 0x00000137, 0x00000183, 0x00000146, 0x000500b1, 0x0000005f, 0x0000014a, 0x0000029b,
-    0x00000149, 0x000400f6, 0x00000145, 0x00000146, 0x00000000, 0x000400fa, 0x0000014a, 0x00000144,
-    0x00000145, 0x000200f8, 0x00000144, 0x00050041, 0x00000014, 0x0000015e, 0x0000015d, 0x0000029b,
-    0x0004003d, 0x00000013, 0x0000015f, 0x0000015e, 0x0005008e, 0x00000013, 0x00000161, 0x0000015f,
-    0x00000141, 0x00050085, 0x00000013, 0x00000163, 0x00000161, 0x00000121, 0x00050081, 0x00000013,
-    0x00000164, 0x00000128, 0x00000163, 0x0004003d, 0x00000089, 0x00000236, 0x0000008b, 0x0008000c,
-    0x00000013, 0x00000238, 0x00000001, 0x0000002b, 0x00000164, 0x0000008e, 0x00000090, 0x00070058,
-    0x00000092, 0x00000239, 0x00000236, 0x00000238, 0x00000002, 0x00000035, 0x00050051, 0x00000008,
-    0x0000023a, 0x00000239, 0x00000000, 0x0007000c, 0x00000008, 0x0000023e, 0x00000001, 0x00000028,
-    0x0000023a, 0x0000009d, 0x00050088, 0x00000008, 0x0000023f, 0x0000022e, 0x0000023e, 0x0007000c,
-    0x00000008, 0x00000240, 0x00000001, 0x00000025, 0x0000023f, 0x000000a0, 0x00050083, 0x00000008,
-    0x0000016a, 0x00000232, 0x00000240, 0x00050085, 0x00000008, 0x0000016e, 0x0000016c, 0x00000232,
-    0x000500ba, 0x0000005f, 0x0000016f, 0x0000016a, 0x0000016e, 0x000300f7, 0x00000171, 0x00000000,
-    0x000400fa, 0x0000016f, 0x00000170, 0x00000171, 0x000200f8, 0x00000170, 0x00050085, 0x00000008,
-    0x00000175, 0x00000173, 0x00000232, 0x000500b8, 0x0000005f, 0x00000176, 0x0000016a, 0x00000175,
-    0x000200f9, 0x00000171, 0x000200f8, 0x00000171, 0x000700f5, 0x0000005f, 0x00000177, 0x0000016f,
-    0x00000144, 0x00000176, 0x00000170, 0x000300f7, 0x00000179, 0x00000000, 0x000400fa, 0x00000177,
-    0x00000178, 0x00000179, 0x000200f8, 0x00000178, 0x00050085, 0x00000008, 0x0000017d, 0x0000017b,
-    0x00000232, 0x00050088, 0x00000008, 0x0000017e, 0x0000016a, 0x0000017d, 0x0008000c, 0x00000008,
-    0x0000017f, 0x00000001, 0x0000002b, 0x0000017e, 0x00000035, 0x0000008f, 0x00050081, 0x00000008,
-    0x00000181, 0x0000029c, 0x0000017f, 0x000200f9, 0x00000179, 0x000200f8, 0x00000179, 0x000700f5,
-    0x00000008, 0x000002af, 0x0000029c, 0x00000171, 0x00000181, 0x00000178, 0x000200f9, 0x00000146,
-    0x000200f8, 0x00000146, 0x00050080, 0x00000047, 0x00000183, 0x0000029b, 0x00000064, 0x000200f9,
-    0x00000143, 0x000200f8, 0x00000145, 0x00050085, 0x00000008, 0x00000187, 0x0000012c, 0x00000186,
-    0x00050085, 0x00000008, 0x0000018a, 0x0000029c, 0x000002b5, 0x00050085, 0x00000008, 0x0000018b,
-    0x00000187, 0x0000018a, 0x00050083, 0x00000008, 0x0000018c, 0x0000008f, 0x0000018b, 0x0008000c,
-    0x00000008, 0x0000018d, 0x00000001, 0x0000002b, 0x0000018c, 0x0000017b, 0x0000008f, 0x000200f9,
-    0x00000138, 0x000200f8, 0x00000138, 0x000700f5, 0x00000008, 0x0000029e, 0x0000008f, 0x0000012e,
-    0x0000018d, 0x00000145, 0x000200f9, 0x0000012f, 0x000200f8, 0x0000012f, 0x000700f5, 0x00000008,
-    0x0000029d, 0x0000008f, 0x00000110, 0x0000029e, 0x00000138, 0x00050041, 0x0000018f, 0x00000190,
-    0x00000109, 0x00000052, 0x0004003d, 0x00000092, 0x00000191, 0x00000190, 0x0008004f, 0x00000009,
-    0x00000192, 0x00000191, 0x00000191, 0x00000000, 0x00000001, 0x00000002, 0x0007000c, 0x00000009,
-    0x00000193, 0x00000001, 0x00000028, 0x00000192, 0x00000036, 0x00050041, 0x00000099, 0x00000197,
-    0x00000097, 0x00000196, 0x0004003d, 0x00000008, 0x00000198, 0x00000197, 0x0005008e, 0x00000009,
-    0x00000199, 0x00000193, 0x00000198, 0x0005008e, 0x00000009, 0x0000019b, 0x00000199, 0x0000029d,
-    0x0004009c, 0x000000cd, 0x0000019d, 0x0000019b, 0x0004009a, 0x0000005f, 0x0000019e, 0x0000019d,
-    0x000400a8, 0x0000005f, 0x0000019f, 0x0000019e, 0x000300f7, 0x000001a1, 0x00000000, 0x000400fa,
-    0x0000019f, 0x000001a0, 0x000001a1, 0x000200f8, 0x000001a0, 0x0004009d, 0x000000cd, 0x000001a3,
-    0x0000019b, 0x0004009a, 0x0000005f, 0x000001a4, 0x000001a3, 0x000200f9, 0x000001a1, 0x000200f8,
-    0x000001a1, 0x000700f5, 0x0000005f, 0x000001a5, 0x0000019e, 0x0000012f, 0x000001a4, 0x000001a0,
-    0x00060050, 0x000000cd, 0x000002bc, 0x000001a5, 0x000001a5, 0x000001a5, 0x000600a9, 0x00000009,
-    0x000002bd, 0x000002bc, 0x00000036, 0x0000019b, 0x0007000c, 0x00000009, 0x000001a9, 0x00000001,
-    0x00000028, 0x000002bd, 0x00000036, 0x00050094, 0x00000008, 0x000001b0, 0x000001a9, 0x000001af,
-    0x00050041, 0x00000099, 0x000001b2, 0x00000097, 0x000001b1, 0x0004003d, 0x00000008, 0x000001b3,
-    0x000001b2, 0x00050085, 0x00000008, 0x000001b4, 0x000001b0, 0x000001b3, 0x0007000c, 0x00000008,
-    0x000001b6, 0x00000001, 0x00000028, 0x000001b4, 0x000001b5, 0x00050094, 0x00000008, 0x000001b9,
-    0x000002bb, 0x000001af, 0x0007000c, 0x00000008, 0x000001bc, 0x00000001, 0x00000028, 0x000001b9,
-    0x000001b5, 0x00050088, 0x00000008, 0x000001bd, 0x000001b6, 0x000001bc, 0x0007000c, 0x00000008,
-    0x000001be, 0x00000001, 0x00000025, 0x0000008f, 0x000001bd, 0x0005008e, 0x00000009, 0x000001c0,
-    0x000002bb, 0x000001be, 0x0007000c, 0x00000009, 0x000001c4, 0x00000001, 0x00000028, 0x000001c0,
-    0x000001a9, 0x0004003d, 0x000000c2, 0x000001c5, 0x000000c4, 0x0008000c, 0x00000009, 0x00000248,
-    0x00000001, 0x0000002b, 0x000001c4, 0x00000036, 0x00000038, 0x00050051, 0x00000008, 0x0000024a,
-    0x00000248, 0x00000000, 0x00050051, 0x00000008, 0x0000024c, 0x00000248, 0x00000001, 0x00050051,
-    0x00000008, 0x0000024e, 0x00000248, 0x00000002, 0x0007000c, 0x00000008, 0x0000024f, 0x00000001,
-    0x00000028, 0x0000024c, 0x0000024e, 0x0007000c, 0x00000008, 0x00000250, 0x00000001, 0x00000028,
-    0x0000024a, 0x0000024f, 0x0007000c, 0x00000008, 0x00000252, 0x00000001, 0x00000028, 0x00000250,
-    0x0000004b, 0x0006000c, 0x00000008, 0x00000253, 0x00000001, 0x0000001e, 0x00000252, 0x0006000c,
-    0x00000008, 0x00000254, 0x00000001, 0x00000008, 0x00000253, 0x0004006e, 0x00000047, 0x00000255,
-    0x00000254, 0x00050080, 0x00000047, 0x00000256, 0x00000255, 0x00000050, 0x0008000c, 0x00000047,
-    0x00000257, 0x00000001, 0x0000002d, 0x00000256, 0x00000052, 0x00000053, 0x00050082, 0x00000047,
-    0x00000259, 0x00000056, 0x00000257, 0x0004006f, 0x00000008, 0x0000025a, 0x00000259, 0x0006000c,
-    0x00000008, 0x0000025b, 0x00000001, 0x0000001d, 0x0000025a, 0x00050085, 0x00000008, 0x0000025e,
-    0x00000250, 0x0000025b, 0x000500be, 0x0000005f, 0x0000025f, 0x0000025e, 0x0000005e, 0x000300f7,
-    0x00000268, 0x00000000, 0x000400fa, 0x0000025f, 0x00000260, 0x00000268, 0x000200f8, 0x00000260,
-    0x00050080, 0x00000047, 0x00000262, 0x00000257, 0x00000064, 0x0007000c, 0x00000047, 0x00000263,
-    0x00000001, 0x00000027, 0x00000262, 0x00000053, 0x00050082, 0x00000047, 0x00000265, 0x00000056,
-    0x00000263, 0x0004006f, 0x00000008, 0x00000266, 0x00000265, 0x0006000c, 0x00000008, 0x00000267,
-    0x00000001, 0x0000001d, 0x00000266, 0x000200f9, 0x00000268, 0x000200f8, 0x00000268, 0x000700f5,
-    0x00000047, 0x000002a9, 0x00000257, 0x000001a1, 0x00000263, 0x00000260, 0x000700f5, 0x00000008,
-    0x000002a8, 0x0000025b, 0x000001a1, 0x00000267, 0x00000260, 0x0005008e, 0x00000009, 0x0000026b,
-    0x00000248, 0x000002a8, 0x00050081, 0x00000009, 0x0000026d, 0x0000026b, 0x000002b3, 0x0004006d,
-    0x0000006b, 0x0000026e, 0x0000026d, 0x0007000c, 0x0000006b, 0x0000026f, 0x00000001, 0x00000026,
-    0x0000026e, 0x00000075, 0x00050051, 0x00000006, 0x00000271, 0x0000026f, 0x00000000, 0x00050051,
-    0x00000006, 0x00000273, 0x0000026f, 0x00000001, 0x000500c4, 0x00000006, 0x00000274, 0x00000273,
-    0x0000001f, 0x000500c5, 0x00000006, 0x00000275, 0x00000271, 0x00000274, 0x00050051, 0x00000006,
-    0x00000277, 0x0000026f, 0x00000002, 0x000500c4, 0x00000006, 0x00000278, 0x00000277, 0x00000024,
-    0x000500c5, 0x00000006, 0x00000279, 0x00000275, 0x00000278, 0x0004007c, 0x00000006, 0x0000027b,
-    0x000002a9, 0x000500c4, 0x00000006, 0x0000027c, 0x0000027b, 0x0000002b, 0x000500c5, 0x00000006,
-    0x0000027d, 0x00000279, 0x0000027c, 0x00070050, 0x000000c7, 0x000001ca, 0x0000027d, 0x0000003c,
-    0x0000003c, 0x0000003c, 0x00050063, 0x000001c5, 0x000000ac, 0x000001ca, 0x00002000, 0x000200f9,
-    0x000001cc, 0x000200f8, 0x000001cc, 0x000100fd, 0x00010038,
-];
-
-const CLAMP_AIR_SPV: &[u32] = &[
-    0x07230203, 0x00010600, 0x0008000b, 0x000000c1, 0x00000000, 0x00020011, 0x00000001, 0x00020011,
-    0x00000037, 0x00020011, 0x00000038, 0x0006000b, 0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e,
-    0x00000000, 0x0003000e, 0x00000000, 0x00000001, 0x0009000f, 0x00000005, 0x00000004, 0x6e69616d,
-    0x00000000, 0x0000000d, 0x00000018, 0x0000003d, 0x0000004b, 0x00060010, 0x00000004, 0x00000011,
-    0x00000008, 0x00000008, 0x00000002, 0x00030003, 0x00000002, 0x000001cc, 0x000a0004, 0x455f4c47,
-    0x735f5458, 0x65646168, 0x6d695f72, 0x5f656761, 0x64616f6c, 0x726f665f, 0x7474616d, 0x00006465,
-    0x00040005, 0x00000004, 0x6e69616d, 0x00000000, 0x00080005, 0x0000000d, 0x475f6c67, 0x61626f6c,
-    0x766e496c, 0x7461636f, 0x496e6f69, 0x00000044, 0x00030005, 0x00000016, 0x00004350, 0x00050006,
-    0x00000016, 0x00000000, 0x74646977, 0x00000068, 0x00050006, 0x00000016, 0x00000001, 0x67696568,
-    0x00007468, 0x00050006, 0x00000016, 0x00000002, 0x74706564, 0x00000068, 0x00060006, 0x00000016,
-    0x00000003, 0x5f726961, 0x746c756d, 0x00000000, 0x00030005, 0x00000018, 0x00006370, 0x00040005,
-    0x0000003b, 0x42616d45, 0x00006675, 0x00040006, 0x0000003b, 0x00000000, 0x00616d65, 0x00040005,
-    0x0000003d, 0x6d655f75, 0x00000061, 0x00040005, 0x0000004b, 0x69615f75, 0x00000072, 0x00040047,
-    0x0000000d, 0x0000000b, 0x0000001c, 0x00030047, 0x00000016, 0x00000002, 0x00050048, 0x00000016,
-    0x00000000, 0x00000023, 0x00000000, 0x00050048, 0x00000016, 0x00000001, 0x00000023, 0x00000004,
-    0x00050048, 0x00000016, 0x00000002, 0x00000023, 0x00000008, 0x00050048, 0x00000016, 0x00000003,
-    0x00000023, 0x0000000c, 0x00030047, 0x0000003b, 0x00000002, 0x00040048, 0x0000003b, 0x00000000,
-    0x00000018, 0x00050048, 0x0000003b, 0x00000000, 0x00000023, 0x00000000, 0x00030047, 0x0000003d,
-    0x00000018, 0x00040047, 0x0000003d, 0x00000021, 0x00000001, 0x00040047, 0x0000003d, 0x00000022,
-    0x00000000, 0x00040047, 0x0000004b, 0x00000021, 0x00000000, 0x00040047, 0x0000004b, 0x00000022,
-    0x00000000, 0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002, 0x00040015, 0x00000006,
-    0x00000020, 0x00000001, 0x00040017, 0x00000007, 0x00000006, 0x00000003, 0x00040015, 0x0000000a,
-    0x00000020, 0x00000000, 0x00040017, 0x0000000b, 0x0000000a, 0x00000003, 0x00040020, 0x0000000c,
-    0x00000001, 0x0000000b, 0x0004003b, 0x0000000c, 0x0000000d, 0x00000001, 0x00020014, 0x00000010,
-    0x0004002b, 0x0000000a, 0x00000011, 0x00000000, 0x00030016, 0x00000015, 0x00000020, 0x0006001e,
-    0x00000016, 0x0000000a, 0x0000000a, 0x0000000a, 0x00000015, 0x00040020, 0x00000017, 0x00000009,
-    0x00000016, 0x0004003b, 0x00000017, 0x00000018, 0x00000009, 0x0004002b, 0x00000006, 0x00000019,
-    0x00000000, 0x00040020, 0x0000001a, 0x00000009, 0x0000000a, 0x0004002b, 0x00000006, 0x00000025,
-    0x00000001, 0x0004002b, 0x00000006, 0x00000031, 0x00000002, 0x00040017, 0x0000003a, 0x00000015,
-    0x00000004, 0x0003001e, 0x0000003b, 0x0000003a, 0x00040020, 0x0000003c, 0x0000000c, 0x0000003b,
-    0x0004003b, 0x0000003c, 0x0000003d, 0x0000000c, 0x0004002b, 0x0000000a, 0x0000003e, 0x00000003,
-    0x00040020, 0x0000003f, 0x0000000c, 0x00000015, 0x0004002b, 0x00000015, 0x00000042, 0x3f000000,
-    0x00090019, 0x00000049, 0x00000015, 0x00000002, 0x00000000, 0x00000000, 0x00000000, 0x00000002,
-    0x00000000, 0x00040020, 0x0000004a, 0x00000000, 0x00000049, 0x0004003b, 0x0000004a, 0x0000004b,
-    0x00000000, 0x00040017, 0x0000004f, 0x00000015, 0x00000003, 0x00040017, 0x00000052, 0x00000010,
-    0x00000003, 0x0004002b, 0x00000015, 0x0000005f, 0x00000000, 0x0006002c, 0x0000004f, 0x00000060,
-    0x0000005f, 0x0000005f, 0x0000005f, 0x00040020, 0x00000073, 0x0000000c, 0x0000003a, 0x0004002b,
-    0x00000006, 0x00000079, 0x00000003, 0x00040020, 0x0000007a, 0x00000009, 0x00000015, 0x0004002b,
-    0x00000015, 0x0000007e, 0x3e59b3d0, 0x0004002b, 0x00000015, 0x0000007f, 0x3f371759, 0x0004002b,
-    0x00000015, 0x00000080, 0x3d93dd98, 0x0006002c, 0x0000004f, 0x00000081, 0x0000007e, 0x0000007f,
-    0x00000080, 0x0004002b, 0x00000015, 0x00000083, 0x358637bd, 0x00050036, 0x00000002, 0x00000004,
-    0x00000000, 0x00000003, 0x000200f8, 0x00000005, 0x000300f7, 0x000000a3, 0x00000000, 0x000300fb,
-    0x00000011, 0x000000a4, 0x000200f8, 0x000000a4, 0x0004003d, 0x0000000b, 0x0000000e, 0x0000000d,
-    0x0004007c, 0x00000007, 0x0000000f, 0x0000000e, 0x00050051, 0x00000006, 0x00000014, 0x0000000f,
-    0x00000000, 0x00050041, 0x0000001a, 0x0000001b, 0x00000018, 0x00000019, 0x0004003d, 0x0000000a,
-    0x0000001c, 0x0000001b, 0x0004007c, 0x00000006, 0x0000001d, 0x0000001c, 0x000500af, 0x00000010,
-    0x0000001e, 0x00000014, 0x0000001d, 0x000400a8, 0x00000010, 0x0000001f, 0x0000001e, 0x000300f7,
-    0x00000021, 0x00000000, 0x000400fa, 0x0000001f, 0x00000020, 0x00000021, 0x000200f8, 0x00000020,
-    0x00050051, 0x00000006, 0x00000024, 0x0000000f, 0x00000001, 0x00050041, 0x0000001a, 0x00000026,
-    0x00000018, 0x00000025, 0x0004003d, 0x0000000a, 0x00000027, 0x00000026, 0x0004007c, 0x00000006,
-    0x00000028, 0x00000027, 0x000500af, 0x00000010, 0x00000029, 0x00000024, 0x00000028, 0x000200f9,
-    0x00000021, 0x000200f8, 0x00000021, 0x000700f5, 0x00000010, 0x0000002a, 0x0000001e, 0x000000a4,
-    0x00000029, 0x00000020, 0x000400a8, 0x00000010, 0x0000002b, 0x0000002a, 0x000300f7, 0x0000002d,
-    0x00000000, 0x000400fa, 0x0000002b, 0x0000002c, 0x0000002d, 0x000200f8, 0x0000002c, 0x00050051,
-    0x00000006, 0x00000030, 0x0000000f, 0x00000002, 0x00050041, 0x0000001a, 0x00000032, 0x00000018,
-    0x00000031, 0x0004003d, 0x0000000a, 0x00000033, 0x00000032, 0x0004007c, 0x00000006, 0x00000034,
-    0x00000033, 0x000500af, 0x00000010, 0x00000035, 0x00000030, 0x00000034, 0x000200f9, 0x0000002d,
-    0x000200f8, 0x0000002d, 0x000700f5, 0x00000010, 0x00000036, 0x0000002a, 0x00000021, 0x00000035,
-    0x0000002c, 0x000300f7, 0x00000038, 0x00000000, 0x000400fa, 0x00000036, 0x00000037, 0x00000038,
-    0x000200f8, 0x00000037, 0x000200f9, 0x000000a3, 0x000200f8, 0x00000038, 0x00060041, 0x0000003f,
-    0x00000040, 0x0000003d, 0x00000019, 0x0000003e, 0x0004003d, 0x00000015, 0x00000041, 0x00000040,
-    0x000500b8, 0x00000010, 0x00000043, 0x00000041, 0x00000042, 0x000300f7, 0x00000045, 0x00000000,
-    0x000400fa, 0x00000043, 0x00000044, 0x00000045, 0x000200f8, 0x00000044, 0x000200f9, 0x000000a3,
-    0x000200f8, 0x00000045, 0x0004003d, 0x00000049, 0x0000004c, 0x0000004b, 0x00050062, 0x0000003a,
-    0x0000004e, 0x0000004c, 0x0000000f, 0x0008004f, 0x0000004f, 0x00000051, 0x0000004e, 0x0000004e,
-    0x00000000, 0x00000001, 0x00000002, 0x0004009c, 0x00000052, 0x00000053, 0x00000051, 0x0004009a,
-    0x00000010, 0x00000054, 0x00000053, 0x000400a8, 0x00000010, 0x00000055, 0x00000054, 0x000300f7,
-    0x00000057, 0x00000000, 0x000400fa, 0x00000055, 0x00000056, 0x00000057, 0x000200f8, 0x00000056,
-    0x0004009d, 0x00000052, 0x0000005a, 0x00000051, 0x0004009a, 0x00000010, 0x0000005b, 0x0000005a,
-    0x000200f9, 0x00000057, 0x000200f8, 0x00000057, 0x000700f5, 0x00000010, 0x0000005c, 0x00000054,
-    0x00000045, 0x0000005b, 0x00000056, 0x000300f7, 0x0000005e, 0x00000000, 0x000400fa, 0x0000005c,
-    0x0000005d, 0x0000005e, 0x000200f8, 0x0000005d, 0x00060052, 0x0000003a, 0x000000ad, 0x0000005f,
-    0x0000004e, 0x00000000, 0x00060052, 0x0000003a, 0x000000af, 0x0000005f, 0x000000ad, 0x00000001,
-    0x00060052, 0x0000003a, 0x000000b1, 0x0000005f, 0x000000af, 0x00000002, 0x000200f9, 0x0000005e,
-    0x000200f8, 0x0000005e, 0x000700f5, 0x0000003a, 0x000000bf, 0x0000004e, 0x00000057, 0x000000b1,
-    0x0000005d, 0x0008004f, 0x0000004f, 0x00000069, 0x000000bf, 0x000000bf, 0x00000000, 0x00000001,
-    0x00000002, 0x0007000c, 0x0000004f, 0x0000006a, 0x00000001, 0x00000028, 0x00000069, 0x00000060,
-    0x00050051, 0x00000015, 0x0000006c, 0x0000006a, 0x00000000, 0x00060052, 0x0000003a, 0x000000b3,
-    0x0000006c, 0x000000bf, 0x00000000, 0x00050051, 0x00000015, 0x0000006e, 0x0000006a, 0x00000001,
-    0x00060052, 0x0000003a, 0x000000b5, 0x0000006e, 0x000000b3, 0x00000001, 0x00050051, 0x00000015,
-    0x00000070, 0x0000006a, 0x00000002, 0x00060052, 0x0000003a, 0x000000b7, 0x00000070, 0x000000b5,
-    0x00000002, 0x00050041, 0x00000073, 0x00000074, 0x0000003d, 0x00000019, 0x0004003d, 0x0000003a,
-    0x00000075, 0x00000074, 0x0008004f, 0x0000004f, 0x00000076, 0x00000075, 0x00000075, 0x00000000,
-    0x00000001, 0x00000002, 0x0007000c, 0x0000004f, 0x00000077, 0x00000001, 0x00000028, 0x00000076,
-    0x00000060, 0x00050041, 0x0000007a, 0x0000007b, 0x00000018, 0x00000079, 0x0004003d, 0x00000015,
-    0x0000007c, 0x0000007b, 0x00050094, 0x00000015, 0x00000082, 0x00000077, 0x00000081, 0x0007000c,
-    0x00000015, 0x00000084, 0x00000001, 0x00000028, 0x00000082, 0x00000083, 0x00050085, 0x00000015,
-    0x00000085, 0x0000007c, 0x00000084, 0x0008004f, 0x0000004f, 0x00000088, 0x000000b7, 0x000000b7,
-    0x00000000, 0x00000001, 0x00000002, 0x00050094, 0x00000015, 0x00000089, 0x00000088, 0x00000081,
-    0x000500ba, 0x00000010, 0x0000008c, 0x00000089, 0x00000085, 0x000500ba, 0x00000010, 0x0000008e,
-    0x00000089, 0x00000083, 0x000500a7, 0x00000010, 0x0000008f, 0x0000008c, 0x0000008e, 0x000300f7,
-    0x00000091, 0x00000000, 0x000400fa, 0x0000008f, 0x00000090, 0x00000091, 0x000200f8, 0x00000090,
-    0x00050088, 0x00000015, 0x00000094, 0x00000085, 0x00000089, 0x0005008e, 0x0000004f, 0x00000097,
-    0x00000088, 0x00000094, 0x00050051, 0x00000015, 0x00000099, 0x00000097, 0x00000000, 0x00060052,
-    0x0000003a, 0x000000b9, 0x00000099, 0x000000b7, 0x00000000, 0x00050051, 0x00000015, 0x0000009b,
-    0x00000097, 0x00000001, 0x00060052, 0x0000003a, 0x000000bb, 0x0000009b, 0x000000b9, 0x00000001,
-    0x00050051, 0x00000015, 0x0000009d, 0x00000097, 0x00000002, 0x00060052, 0x0000003a, 0x000000bd,
-    0x0000009d, 0x000000bb, 0x00000002, 0x000200f9, 0x00000091, 0x000200f8, 0x00000091, 0x000700f5,
-    0x0000003a, 0x000000c0, 0x000000b7, 0x0000005e, 0x000000bd, 0x00000090, 0x0004003d, 0x00000049,
-    0x0000009e, 0x0000004b, 0x00040063, 0x0000009e, 0x0000000f, 0x000000c0, 0x000200f9, 0x000000a3,
-    0x000200f8, 0x000000a3, 0x000100fd, 0x00010038,
-];
-
-const CLAMP_SPECULAR_SPV: &[u32] = &[
-    0x07230203, 0x00010600, 0x0008000b, 0x00000099, 0x00000000, 0x00020011, 0x00000001, 0x00020011,
-    0x00000037, 0x00020011, 0x00000038, 0x0006000b, 0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e,
-    0x00000000, 0x0003000e, 0x00000000, 0x00000001, 0x0009000f, 0x00000005, 0x00000004, 0x6e69616d,
-    0x00000000, 0x0000000c, 0x00000017, 0x00000036, 0x00000053, 0x00060010, 0x00000004, 0x00000011,
-    0x00000008, 0x00000008, 0x00000001, 0x00030003, 0x00000002, 0x000001cc, 0x000a0004, 0x455f4c47,
-    0x735f5458, 0x65646168, 0x6d695f72, 0x5f656761, 0x64616f6c, 0x726f665f, 0x7474616d, 0x00006465,
-    0x00040005, 0x00000004, 0x6e69616d, 0x00000000, 0x00080005, 0x0000000c, 0x475f6c67, 0x61626f6c,
-    0x766e496c, 0x7461636f, 0x496e6f69, 0x00000044, 0x00030005, 0x00000015, 0x00004350, 0x00050006,
-    0x00000015, 0x00000000, 0x74646977, 0x00000068, 0x00050006, 0x00000015, 0x00000001, 0x67696568,
-    0x00007468, 0x00050006, 0x00000015, 0x00000002, 0x6576656c, 0x0000006c, 0x00060006, 0x00000015,
-    0x00000003, 0x5f796b73, 0x7065656b, 0x00000000, 0x00030005, 0x00000017, 0x00006370, 0x00050005,
-    0x00000036, 0x65725f75, 0x63656c66, 0x00646574, 0x00040005, 0x00000051, 0x42616d45, 0x00006675,
-    0x00040006, 0x00000051, 0x00000000, 0x00616d65, 0x00040005, 0x00000053, 0x6d655f75, 0x00000061,
-    0x00040047, 0x0000000c, 0x0000000b, 0x0000001c, 0x00030047, 0x00000015, 0x00000002, 0x00050048,
-    0x00000015, 0x00000000, 0x00000023, 0x00000000, 0x00050048, 0x00000015, 0x00000001, 0x00000023,
-    0x00000004, 0x00050048, 0x00000015, 0x00000002, 0x00000023, 0x00000008, 0x00050048, 0x00000015,
-    0x00000003, 0x00000023, 0x0000000c, 0x00040047, 0x00000036, 0x00000021, 0x00000000, 0x00040047,
-    0x00000036, 0x00000022, 0x00000000, 0x00030047, 0x00000051, 0x00000002, 0x00040048, 0x00000051,
-    0x00000000, 0x00000018, 0x00050048, 0x00000051, 0x00000000, 0x00000023, 0x00000000, 0x00030047,
-    0x00000053, 0x00000018, 0x00040047, 0x00000053, 0x00000021, 0x00000001, 0x00040047, 0x00000053,
-    0x00000022, 0x00000000, 0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002, 0x00040015,
-    0x00000006, 0x00000020, 0x00000000, 0x00040017, 0x00000007, 0x00000006, 0x00000002, 0x00040017,
-    0x0000000a, 0x00000006, 0x00000003, 0x00040020, 0x0000000b, 0x00000001, 0x0000000a, 0x0004003b,
-    0x0000000b, 0x0000000c, 0x00000001, 0x00020014, 0x0000000f, 0x0004002b, 0x00000006, 0x00000010,
-    0x00000000, 0x00030016, 0x00000014, 0x00000020, 0x0006001e, 0x00000015, 0x00000006, 0x00000006,
-    0x00000014, 0x00000014, 0x00040020, 0x00000016, 0x00000009, 0x00000015, 0x0004003b, 0x00000016,
-    0x00000017, 0x00000009, 0x00040015, 0x00000018, 0x00000020, 0x00000001, 0x0004002b, 0x00000018,
-    0x00000019, 0x00000000, 0x00040020, 0x0000001a, 0x00000009, 0x00000006, 0x0004002b, 0x00000018,
-    0x00000024, 0x00000001, 0x00040017, 0x0000002c, 0x00000018, 0x00000002, 0x00040017, 0x00000031,
-    0x00000014, 0x00000004, 0x00090019, 0x00000034, 0x00000014, 0x00000001, 0x00000000, 0x00000000,
-    0x00000000, 0x00000002, 0x00000000, 0x00040020, 0x00000035, 0x00000000, 0x00000034, 0x0004003b,
-    0x00000035, 0x00000036, 0x00000000, 0x00040017, 0x0000003a, 0x00000014, 0x00000003, 0x00040017,
-    0x00000040, 0x0000000f, 0x00000003, 0x0004002b, 0x00000014, 0x0000004c, 0x00000000, 0x0006002c,
-    0x0000003a, 0x0000004d, 0x0000004c, 0x0000004c, 0x0000004c, 0x0003001e, 0x00000051, 0x00000031,
-    0x00040020, 0x00000052, 0x0000000c, 0x00000051, 0x0004003b, 0x00000052, 0x00000053, 0x0000000c,
-    0x00040020, 0x00000054, 0x0000000c, 0x00000031, 0x0004002b, 0x00000018, 0x00000059, 0x00000002,
-    0x00040020, 0x0000005a, 0x00000009, 0x00000014, 0x0004002b, 0x00000014, 0x00000061, 0x3e59b3d0,
-    0x0004002b, 0x00000014, 0x00000062, 0x3f371759, 0x0004002b, 0x00000014, 0x00000063, 0x3d93dd98,
-    0x0006002c, 0x0000003a, 0x00000064, 0x00000061, 0x00000062, 0x00000063, 0x0004002b, 0x00000014,
-    0x00000066, 0x358637bd, 0x0004002b, 0x00000018, 0x00000078, 0x00000003, 0x0004002b, 0x00000014,
-    0x0000007b, 0x3f800000, 0x00050036, 0x00000002, 0x00000004, 0x00000000, 0x00000003, 0x000200f8,
-    0x00000005, 0x000300f7, 0x0000008b, 0x00000000, 0x000300fb, 0x00000010, 0x0000008c, 0x000200f8,
-    0x0000008c, 0x0004003d, 0x0000000a, 0x0000000d, 0x0000000c, 0x0007004f, 0x00000007, 0x0000000e,
-    0x0000000d, 0x0000000d, 0x00000000, 0x00000001, 0x00050051, 0x00000006, 0x00000013, 0x0000000d,
-    0x00000000, 0x00050041, 0x0000001a, 0x0000001b, 0x00000017, 0x00000019, 0x0004003d, 0x00000006,
-    0x0000001c, 0x0000001b, 0x000500ae, 0x0000000f, 0x0000001d, 0x00000013, 0x0000001c, 0x000400a8,
-    0x0000000f, 0x0000001e, 0x0000001d, 0x000300f7, 0x00000020, 0x00000000, 0x000400fa, 0x0000001e,
-    0x0000001f, 0x00000020, 0x000200f8, 0x0000001f, 0x00050051, 0x00000006, 0x00000023, 0x0000000d,
-    0x00000001, 0x00050041, 0x0000001a, 0x00000025, 0x00000017, 0x00000024, 0x0004003d, 0x00000006,
-    0x00000026, 0x00000025, 0x000500ae, 0x0000000f, 0x00000027, 0x00000023, 0x00000026, 0x000200f9,
-    0x00000020, 0x000200f8, 0x00000020, 0x000700f5, 0x0000000f, 0x00000028, 0x0000001d, 0x0000008c,
-    0x00000027, 0x0000001f, 0x000300f7, 0x0000002a, 0x00000000, 0x000400fa, 0x00000028, 0x00000029,
-    0x0000002a, 0x000200f8, 0x00000029, 0x000200f9, 0x0000008b, 0x000200f8, 0x0000002a, 0x0004007c,
-    0x0000002c, 0x00000030, 0x0000000e, 0x0004003d, 0x00000034, 0x00000037, 0x00000036, 0x00050062,
-    0x00000031, 0x00000039, 0x00000037, 0x00000030, 0x0008004f, 0x0000003a, 0x0000003e, 0x00000039,
-    0x00000039, 0x00000000, 0x00000001, 0x00000002, 0x0004009c, 0x00000040, 0x00000041, 0x0000003e,
-    0x0004009a, 0x0000000f, 0x00000042, 0x00000041, 0x000400a8, 0x0000000f, 0x00000043, 0x00000042,
-    0x000300f7, 0x00000045, 0x00000000, 0x000400fa, 0x00000043, 0x00000044, 0x00000045, 0x000200f8,
-    0x00000044, 0x0004009d, 0x00000040, 0x00000047, 0x0000003e, 0x0004009a, 0x0000000f, 0x00000048,
-    0x00000047, 0x000200f9, 0x00000045, 0x000200f8, 0x00000045, 0x000700f5, 0x0000000f, 0x00000049,
-    0x00000042, 0x0000002a, 0x00000048, 0x00000044, 0x00060050, 0x00000040, 0x00000097, 0x00000049,
-    0x00000049, 0x00000049, 0x000600a9, 0x0000003a, 0x00000098, 0x00000097, 0x0000004d, 0x0000003e,
-    0x0007000c, 0x0000003a, 0x0000004f, 0x00000001, 0x00000028, 0x00000098, 0x0000004d, 0x00050041,
-    0x00000054, 0x00000055, 0x00000053, 0x00000019, 0x0004003d, 0x00000031, 0x00000056, 0x00000055,
-    0x0008004f, 0x0000003a, 0x00000057, 0x00000056, 0x00000056, 0x00000000, 0x00000001, 0x00000002,
-    0x0007000c, 0x0000003a, 0x00000058, 0x00000001, 0x00000028, 0x00000057, 0x0000004d, 0x00050041,
-    0x0000005a, 0x0000005b, 0x00000017, 0x00000059, 0x0004003d, 0x00000014, 0x0000005c, 0x0000005b,
-    0x0005008e, 0x0000003a, 0x0000005d, 0x00000058, 0x0000005c, 0x00050094, 0x00000014, 0x00000065,
-    0x0000005d, 0x00000064, 0x0007000c, 0x00000014, 0x00000067, 0x00000001, 0x00000028, 0x00000065,
-    0x00000066, 0x00050094, 0x00000014, 0x0000006a, 0x0000004f, 0x00000064, 0x000500ba, 0x0000000f,
-    0x0000006d, 0x0000006a, 0x00000067, 0x000300f7, 0x0000006f, 0x00000000, 0x000400fa, 0x0000006d,
-    0x0000006e, 0x0000006f, 0x000200f8, 0x0000006e, 0x00050088, 0x00000014, 0x00000072, 0x00000067,
-    0x0000006a, 0x0005008e, 0x0000003a, 0x00000074, 0x0000004f, 0x00000072, 0x000200f9, 0x0000006f,
-    0x000200f8, 0x0000006f, 0x000700f5, 0x0000003a, 0x00000096, 0x0000004f, 0x00000045, 0x00000074,
-    0x0000006e, 0x00050041, 0x0000005a, 0x00000079, 0x00000017, 0x00000078, 0x0004003d, 0x00000014,
-    0x0000007a, 0x00000079, 0x0008000c, 0x00000014, 0x0000007c, 0x00000001, 0x0000002b, 0x0000007a,
-    0x0000004c, 0x0000007b, 0x00060050, 0x0000003a, 0x0000007d, 0x0000007c, 0x0000007c, 0x0000007c,
-    0x0008000c, 0x0000003a, 0x0000007e, 0x00000001, 0x0000002e, 0x0000005d, 0x00000096, 0x0000007d,
-    0x0004003d, 0x00000034, 0x0000007f, 0x00000036, 0x00050051, 0x00000014, 0x00000084, 0x00000039,
-    0x00000003, 0x00050051, 0x00000014, 0x00000085, 0x0000007e, 0x00000000, 0x00050051, 0x00000014,
-    0x00000086, 0x0000007e, 0x00000001, 0x00050051, 0x00000014, 0x00000087, 0x0000007e, 0x00000002,
-    0x00070050, 0x00000031, 0x00000088, 0x00000085, 0x00000086, 0x00000087, 0x00000084, 0x00040063,
-    0x0000007f, 0x00000030, 0x00000088, 0x000200f9, 0x0000008b, 0x000200f8, 0x0000008b, 0x000100fd,
-    0x00010038,
-];
