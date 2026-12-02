@@ -4097,6 +4097,7 @@ impl HostHeap {
                 continue;
             };
             if let Some(kept) = make(&view, self.at(slot)) {
+                crate::vulkan_bridge::on_descriptor_view(slot, self.raw_twin_slot(slot), &view);
                 self.put(slot);
                 self.keep(slot, kept);
                 remade += 1;
@@ -4209,6 +4210,9 @@ impl HostHeap {
                 note_before(index, shown, "neutral");
                 self.quick_is(index, 0);
                 self.made.set(index, 0);
+                if !self.sampler {
+                    crate::vulkan_bridge::on_descriptor_cleared(index, self.raw_twin_slot(index));
+                }
                 let kept = neutral_for(&view, self.at(index));
                 self.put(index);
                 self.clear_twin(index);
@@ -4378,6 +4382,7 @@ impl HostHeap {
             };
             let stale = self.note_buffer(index, Some(&view), true);
             if let Some(kept) = make(&view, self.at(index)) {
+                crate::vulkan_bridge::on_descriptor_view(index, self.raw_twin_slot(index), &view);
                 self.put(index);
                 self.quick_is(index, 0);
                 self.clear_twin(index);
@@ -4448,6 +4453,7 @@ impl HostHeap {
                 }
             }
             if let Some(kept) = make(&view, self.at(f.index)) {
+                crate::vulkan_bridge::on_descriptor_view(f.index, self.raw_twin_slot(f.index), &view);
                 #[cfg(feature = "diagnostics")]
                 note_before(f.index, shown, if f.late.is_some() { "shown after its upload" } else { "flip" });
                 self.put(f.index);
@@ -4578,6 +4584,9 @@ impl HostHeap {
         if key == 0 {
             return;
         }
+        if !self.sampler {
+            crate::vulkan_bridge::on_descriptor_cleared(index, self.raw_twin_slot(index));
+        }
         let kept = match view_at(key as u32, (key >> 32) as u32) {
             Some(view) => neutral_for(&view, self.at(index)),
             None => {
@@ -4602,6 +4611,9 @@ impl HostHeap {
         self.made.set(index, 0);
         if key == 0 {
             return;
+        }
+        if !self.sampler {
+            crate::vulkan_bridge::on_descriptor_cleared(index, self.raw_twin_slot(index));
         }
         let kept = match view_at(key as u32, (key >> 32) as u32) {
             Some(view) => neutral_for(&view, self.at(index)),
@@ -5849,6 +5861,9 @@ impl HostHeap {
                     note_before(index, shown, "neutral, new texture");
                     self.quick_is(index, 0);
                     self.made.set(index, 0);
+                    if !self.sampler {
+                        crate::vulkan_bridge::on_descriptor_cleared(index, self.raw_twin_slot(index));
+                    }
                     let kept = neutral_for(&view, self.at(index));
                     self.put(index);
                     self.clear_twin(index);
@@ -5869,6 +5884,9 @@ impl HostHeap {
             self.quick_is(index, 0);
             self.made.set(index, if later { 0 } else { key });
             let kept = if later {
+                if !self.sampler {
+                    crate::vulkan_bridge::on_descriptor_cleared(index, self.raw_twin_slot(index));
+                }
                 None
             } else {
                 crate::vulkan_bridge::on_descriptor_view(index, self.raw_twin_slot(index), &view);
@@ -6131,6 +6149,80 @@ pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
     let buffer = unsafe { desc.Anonymous.Buffer };
     let address = base.checked_add(buffer.FirstElement.checked_mul(element)?)?;
     Some((address, u64::from(buffer.NumElements) * element))
+}
+
+/// Returns `(dxgi_format, element_bytes)` when `view` is a typed buffer SRV or UAV
+/// (`Buffer<T>` / `RWBuffer<T>`, i.e. `StructureByteStride == 0`, non-raw, `Format != UNKNOWN`),
+/// which Vulkan/SPIR-V (`OpTypeImage ... Buffer`) accesses as `UNIFORM_TEXEL_BUFFER` or
+/// `STORAGE_TEXEL_BUFFER` rather than `STORAGE_BUFFER`.
+pub(crate) fn typed_buffer_format(view: &View) -> Option<(u32, u64)> {
+    match view {
+        View::Shader(_, Some(words)) => {
+            if words[1] != D3D12_SRV_DIMENSION_BUFFER.0 as u32 {
+                return None;
+            }
+            let desc = srv_desc(words);
+            // SAFETY: ViewDimension == D3D12_SRV_DIMENSION_BUFFER.
+            let buf = unsafe { desc.Anonymous.Buffer };
+            if buf.StructureByteStride == 0
+                && (buf.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0) == 0
+                && desc.Format.0 != 0
+            {
+                let elem = crate::resource::element(desc.Format.0 as u32)?.0;
+                return Some((desc.Format.0 as u32, elem));
+            }
+            None
+        }
+        View::Placed(false, resource, words) if resource[0] == 1 => {
+            if words[1] != D3D12_SRV_DIMENSION_BUFFER.0 as u32 {
+                return None;
+            }
+            let desc = srv_desc(words[..10].try_into().ok()?);
+            // SAFETY: ViewDimension == D3D12_SRV_DIMENSION_BUFFER.
+            let buf = unsafe { desc.Anonymous.Buffer };
+            if buf.StructureByteStride == 0
+                && (buf.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0) == 0
+                && desc.Format.0 != 0
+            {
+                let elem = crate::resource::element(desc.Format.0 as u32)?.0;
+                return Some((desc.Format.0 as u32, elem));
+            }
+            None
+        }
+        View::Unordered(_, _, Some(words)) => {
+            if words[1] != D3D12_UAV_DIMENSION_BUFFER.0 as u32 {
+                return None;
+            }
+            let desc = uav_desc(words);
+            // SAFETY: ViewDimension == D3D12_UAV_DIMENSION_BUFFER.
+            let buf = unsafe { desc.Anonymous.Buffer };
+            if buf.StructureByteStride == 0
+                && (buf.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0) == 0
+                && desc.Format.0 != 0
+            {
+                let elem = crate::resource::element(desc.Format.0 as u32)?.0;
+                return Some((desc.Format.0 as u32, elem));
+            }
+            None
+        }
+        View::Placed(true, resource, words) if resource[0] == 1 => {
+            if words[1] != D3D12_UAV_DIMENSION_BUFFER.0 as u32 {
+                return None;
+            }
+            let desc = uav_desc(words[..10].try_into().ok()?);
+            // SAFETY: ViewDimension == D3D12_UAV_DIMENSION_BUFFER.
+            let buf = unsafe { desc.Anonymous.Buffer };
+            if buf.StructureByteStride == 0
+                && (buf.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0) == 0
+                && desc.Format.0 != 0
+            {
+                let elem = crate::resource::element(desc.Format.0 as u32)?.0;
+                return Some((desc.Format.0 as u32, elem));
+            }
+            None
+        }
+        _ => None,
+    }
 }
 
 /// The guest address where a constant buffer or buffer view starts,

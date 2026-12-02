@@ -48,6 +48,7 @@ pub(crate) fn on() -> bool {
 
 /// An upload on its way.
 pub(crate) struct Job {
+    resource: usize,
     staging: Arc<Staging>,
     copy: Arc<HostTexture>,
     asked: std::time::Instant,
@@ -140,7 +141,13 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     if super::no_wait() && super::fill_unlocked() {
         staging.expected.store(if there == u64::MAX { super::mapped_bytes(staging.memory, staging.read) } else { there }, Relaxed);
     }
-    let job = Arc::new(Job { staging, copy, asked: std::time::Instant::now(), then: Mutex::new(Some(Vec::new())) });
+    let job = Arc::new(Job {
+        resource: resource as usize,
+        staging,
+        copy,
+        asked: std::time::Instant::now(),
+        then: Mutex::new(Some(Vec::new())),
+    });
     BYTES.fetch_add(job.staging.read as u64, Relaxed);
     {
         let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
@@ -279,6 +286,10 @@ impl Worker {
             // (A piece handed out without its zeros that the refresh did
             // not detile whole: zeros before the copy reads it.)
             job.staging.zero_if_unwritten();
+            job.staging.upload_to_vulkan(job.resource);
+        }
+        if crate::vulkan_bridge::bypass_d3d12() {
+            return Ok(());
         }
         // SAFETY: this worker's allocator and list, whose last submission has
         // run; the jobs hold what the list names until after the wait.

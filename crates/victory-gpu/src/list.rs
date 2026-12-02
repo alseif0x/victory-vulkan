@@ -1558,6 +1558,7 @@ extern "system" fn copy_texture_region(
         let mut from = src;
         // Both sides are the same subresource of one host texture (set below).
         let mut same = false;
+        let mut src_buf_va: Option<(u64, u64)> = None;
         let _upload; // keeps the source alive while this call records it
         #[cfg(feature = "diagnostics")]
         let mut read = None;
@@ -1568,6 +1569,7 @@ extern "system" fn copy_texture_region(
             let Some(data) = buffer_range(src.resource, src.footprint.offset, bytes) else {
                 return;
             };
+            src_buf_va = Some((data as u64, bytes));
             let buffer = match list.place_source(data as usize, bytes as usize) {
                 // What shaders wrote to it, at this place of the list.
                 Some(buffer) => buffer,
@@ -1692,18 +1694,48 @@ extern "system" fn copy_texture_region(
         }
         const _: () =
             assert!(size_of::<CopyLocation>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
+        if crate::vulkan_bridge::is_active() && dst.kind != FOOTPRINT {
+            let sbox = (!source_box.is_null()).then(|| unsafe { *source_box });
+            if let Some((va, bytes)) = src_buf_va {
+                crate::vulkan_bridge::record_copy_buffer_to_texture(
+                    list.vk_id(),
+                    va,
+                    bytes,
+                    src.footprint.width,
+                    src.footprint.height,
+                    src.footprint.depth.max(1),
+                    src.footprint.row_pitch,
+                    sbox,
+                    dst.resource as usize,
+                    dst.footprint.offset as u32,
+                    [x, y, z],
+                );
+            } else if src.kind != FOOTPRINT {
+                crate::vulkan_bridge::record_copy_texture_region(
+                    list.vk_id(),
+                    src.resource as usize,
+                    src.footprint.offset as u32,
+                    sbox,
+                    dst.resource as usize,
+                    dst.footprint.offset as u32,
+                    [x, y, z],
+                );
+            }
+        }
         // SAFETY: an open list; both locations in the host's layout, naming
         // live resources; the box is the title's (same layout).
-        unsafe {
-            list.list.CopyTextureRegion(
-                (&raw const to_location).cast(),
-                x,
-                y,
-                z,
-                (&raw const from).cast(),
-                host_box,
-            )
-        };
+        if !crate::vulkan_bridge::bypass_d3d12() {
+            unsafe {
+                list.list.CopyTextureRegion(
+                    (&raw const to_location).cast(),
+                    x,
+                    y,
+                    z,
+                    (&raw const from).cast(),
+                    host_box,
+                )
+            };
+        }
         // Views placed over the destination before this copy have resources
         // of their own (`crate::resource::placed_twins`): they get the copy too.
         let dst_levels = crate::resource::texture_memory(dst.resource).map_or(1, |(_, d)| {
@@ -1729,17 +1761,48 @@ extern "system" fn copy_texture_region(
             let mut location = dst;
             location.resource = other.as_raw().cast_const().cast();
             location.footprint.offset = u64::from(level + layer * twin_levels.max(1));
+            if crate::vulkan_bridge::is_active() && dst.kind != FOOTPRINT {
+                let sbox = (!source_box.is_null()).then(|| unsafe { *source_box });
+                let twin_sub = level + layer * twin_levels.max(1);
+                if let Some((va, bytes)) = src_buf_va {
+                    crate::vulkan_bridge::record_copy_buffer_to_texture(
+                        list.vk_id(),
+                        va,
+                        bytes,
+                        src.footprint.width,
+                        src.footprint.height,
+                        src.footprint.depth.max(1),
+                        src.footprint.row_pitch,
+                        sbox,
+                        twin as usize,
+                        twin_sub,
+                        [x, y, z],
+                    );
+                } else if src.kind != FOOTPRINT {
+                    crate::vulkan_bridge::record_copy_texture_region(
+                        list.vk_id(),
+                        src.resource as usize,
+                        src.footprint.offset as u32,
+                        sbox,
+                        twin as usize,
+                        twin_sub,
+                        [x, y, z],
+                    );
+                }
+            }
             // SAFETY: as above; the twin is laid out as the destination.
-            unsafe {
-                list.list.CopyTextureRegion(
-                    (&raw const location).cast(),
-                    x,
-                    y,
-                    z,
-                    (&raw const from).cast(),
-                    host_box,
-                )
-            };
+            if !crate::vulkan_bridge::bypass_d3d12() {
+                unsafe {
+                    list.list.CopyTextureRegion(
+                        (&raw const location).cast(),
+                        x,
+                        y,
+                        z,
+                        (&raw const from).cast(),
+                        host_box,
+                    )
+                };
+            }
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -1782,6 +1845,20 @@ fn read_back(
     // The title's buffer holds every row at its own pitch.
     let bytes = pitch * (rows - 1) + row;
     let data = buffer_range(dst.resource, dst.footprint.offset, bytes).ok_or("a destination outside its buffer")?;
+    if crate::vulkan_bridge::bypass_d3d12() {
+        let sbox = (!source_box.is_null()).then(|| unsafe { *source_box });
+        crate::vulkan_bridge::record_read_back_texture(
+            list.vk_id(),
+            src.resource as usize,
+            src.footprint.offset as u32,
+            sbox,
+            data as usize,
+            row as usize,
+            rows as usize,
+            pitch as usize,
+        );
+        return Ok(());
+    }
     let texture = crate::resource::host_resource(src.resource).ok_or("no host texture")?;
     let buffer = host.read_back(size).ok_or("no read-back buffer")?;
     // As a texture source of any copy: what shaders wrote to a depth twin

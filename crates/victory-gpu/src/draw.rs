@@ -3139,7 +3139,17 @@ impl State {
                     if values.is_empty() {
                         self.vk_user_data.push(0);
                     } else {
+                        let base = self.vk_user_data.len();
                         self.vk_user_data.extend_from_slice(values);
+                        // Vulkan 64-bit BDA root views are byte-exact (no 16-byte D3D12 shadow
+                        // rounding), so `USER_VIEW_BIAS` must be 0 to avoid double-shifting reads.
+                        for u in &t.host.user_data {
+                            if u.root == RootType::Other(victory_shader::emit::USER_VIEW_BIAS)
+                                && let Some(dst) = self.vk_user_data.get_mut(base + u.index as usize)
+                            {
+                                *dst = 0;
+                            }
+                        }
                     }
                 }
                 // SAFETY: an open list; `values` covers the parameter.
@@ -5398,6 +5408,7 @@ impl State {
                 let rds = self.vk_collect_root_vas(p, true);
                 crate::vulkan_bridge::record_dispatch(
                     list.vk_id(),
+                    p.pso.as_raw() as usize,
                     &p.name,
                     rds,
                     self.vk_user_data.clone(),
@@ -5428,10 +5439,13 @@ impl State {
             && ours.as_ref().and_then(|run| run.supersedes) != Some(role)
             && crate::ambient::on(role)
             && ![x, y, z].contains(&0)
-            && self.ambient(list, p, role)
         {
-            self.host_pipeline = 0;
-            self.host_roots[1] = 0;
+            if crate::vulkan_bridge::bypass_d3d12() {
+                self.vk_ambient(list, p, role);
+            } else if self.ambient(list, p, role) {
+                self.host_pipeline = 0;
+                self.host_roots[1] = 0;
+            }
         }
         // The program's pair closes after our ambient replacement passes, so
         // they are charged to the title program that triggers them.
@@ -5724,6 +5738,103 @@ impl State {
 
     /// The stand-in for the indirect light after a dispatch of `p`
     /// (`crate::ambient`). Whether it recorded anything.
+    /// Native Vulkan counterpart of [`Self::ambient`]: extracts the guest texture
+    /// resource pointers for `Role::Radiance`, `Role::Resolve`, and `Role::Air`
+    /// without touching D3D12 heaps, and enqueues the corresponding pure-Rust
+    /// `IndirectLightFilter` compute pass on the Vulkan command list.
+    fn vk_ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) {
+        use crate::ambient::{AIR, DEPTH, LIGHT, RADIANCE, Role};
+        let Some(t) = p.stages.first().map(|s| s.translated()) else {
+            return;
+        };
+        let find_res = |kind: ResourceType, (slot, offset): (u8, u32)| -> Option<usize> {
+            t.used.iter().find(|u| {
+                u.kind == kind
+                    && u.root == RootType::Table
+                    && (u.slot, u.table_offset_dwords) == (slot, offset)
+            })?;
+            let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+                return None;
+            };
+            let view = crate::descriptor::view(table + u64::from(offset) * 4)?;
+            let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+            match view {
+                View::Shader(r, _) | View::Unordered(r, ..) => Some(r),
+                _ => None,
+            }
+        };
+        match role {
+            Role::Radiance => {
+                if let Some(rad_res) = find_res(ResourceType::Uav, RADIANCE) {
+                    crate::vulkan_bridge::record_ambient_radiance(list.vk_id(), rad_res);
+                }
+            }
+            Role::Resolve => {
+                if let Some(light_res) = find_res(ResourceType::Uav, LIGHT) {
+                    let depth_res = find_res(ResourceType::Srv, DEPTH).unwrap_or(0);
+                    let level = std::env::var("VICTORY_AMBIENT")
+                        .ok()
+                        .and_then(|s| s.trim().strip_prefix("constant:").unwrap_or(s.trim()).parse::<f32>().ok())
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .unwrap_or(0.8);
+                    let strength = std::env::var("VICTORY_AMBIENT_SHADE")
+                        .ok()
+                        .and_then(|s| s.split(',').next()?.trim().parse::<f32>().ok())
+                        .filter(|v| v.is_finite() && *v >= 0.0)
+                        .unwrap_or(1.0);
+                    crate::vulkan_bridge::record_ambient_resolve(
+                        list.vk_id(),
+                        light_res,
+                        depth_res,
+                        level,
+                        4.0,
+                        strength,
+                    );
+                }
+            }
+            Role::Air => {
+                let air_mult = std::env::var("VICTORY_AMBIENT_AIR")
+                    .ok()
+                    .and_then(|s| s.trim().parse::<f32>().ok())
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(0.0);
+                if air_mult > 0.0
+                    && let Some(air_res) = find_res(ResourceType::Uav, AIR)
+                {
+                    crate::vulkan_bridge::record_ambient_air(list.vk_id(), air_res, air_mult);
+                }
+            }
+            Role::Miss => {
+                let layer = self.miss_layer(p);
+                let alpha_too = !std::env::var("VICTORY_AMBIENT_SPECULAR_ALPHA")
+                    .is_ok_and(|v| v.trim() == "0");
+                if (layer == crate::ambient::MISS_OPAQUE
+                    || (alpha_too && layer == crate::ambient::MISS_ALPHA))
+                    && let Some(refl_res) = find_res(ResourceType::Uav, crate::ambient::MISS_LIGHT)
+                {
+                    let raw = std::env::var("VICTORY_AMBIENT_SPECULAR").unwrap_or_default();
+                    let mut parts = raw.split(',');
+                    let level = parts
+                        .next()
+                        .and_then(|s| s.trim().parse::<f32>().ok())
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .unwrap_or(1.0);
+                    let sky_keep = parts
+                        .next()
+                        .and_then(|s| s.trim().parse::<f32>().ok())
+                        .filter(|v| v.is_finite() && *v >= 0.0)
+                        .unwrap_or(0.0);
+                    crate::vulkan_bridge::record_ambient_specular(
+                        list.vk_id(),
+                        refl_res,
+                        level,
+                        sky_keep,
+                    );
+                }
+            }
+        }
+    }
+
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
         use crate::ambient::{AIR, DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, MissNote, RADIANCE, Role, Views};
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
@@ -7625,7 +7736,13 @@ impl State {
                     return VkRootSource::ScratchNull;
                 }
                 match roots.get(slot as usize) {
-                    Some(&Root::View(va)) if va >= 0x10000 => VkRootSource::GuestVa(va),
+                    Some(&Root::View(va)) if va >= 0x10000 => {
+                        if class == 2 {
+                            VkRootSource::GuestUav(va)
+                        } else {
+                            VkRootSource::GuestVa(va)
+                        }
+                    }
                     _ => VkRootSource::ScratchNull,
                 }
             })
@@ -7657,6 +7774,7 @@ impl State {
         crate::vulkan_bridge::record_draw(
             list.vk_id(),
             crate::vulkan_bridge::VkDrawRecord {
+                pso_id: p.pso.as_raw() as usize,
                 pso_key: p.name.clone(),
                 is_mesh,
                 targets: self.targets.clone(),
@@ -7665,6 +7783,7 @@ impl State {
                 scissor,
                 blend: self.blend,
                 stencil: self.stencil,
+                depth_bounds: self.depth_bounds,
                 root_sources,
                 user_data: self.vk_user_data.clone(),
                 uav_textures: self.vk_uav_textures.clone(),
@@ -8233,6 +8352,7 @@ impl State {
                             let rds = self.vk_collect_root_vas(p, true);
                             crate::vulkan_bridge::record_dispatch_indirect(
                                 list.vk_id(),
+                                p.pso.as_raw() as usize,
                                 &p.name,
                                 rds,
                                 self.vk_user_data.clone(),
@@ -8322,10 +8442,14 @@ impl State {
             && ours.as_ref().and_then(|run| run.supersedes) != Some(role)
             && crate::ambient::on(role)
         {
-            unsettle_indirect(list);
-            if self.ambient(list, p, role) {
-                self.host_pipeline = 0;
-                self.host_roots[1] = 0;
+            if crate::vulkan_bridge::bypass_d3d12() {
+                self.vk_ambient(list, p, role);
+            } else {
+                unsettle_indirect(list);
+                if self.ambient(list, p, role) {
+                    self.host_pipeline = 0;
+                    self.host_roots[1] = 0;
+                }
             }
         }
         self.finish_depth_writes(list);

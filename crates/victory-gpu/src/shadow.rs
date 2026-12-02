@@ -8990,6 +8990,19 @@ pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
         .map(|(k, e)| (k.0, e.end - k.0))
 }
 
+/// Widest registered title buffer holding `address` (useful when smaller placed
+/// sub-buffers coexist inside a large graphics heap).
+#[cfg(feature = "vulkan")]
+pub(crate) fn widest_extent(address: u64) -> Option<(u64, u64)> {
+    buffers()
+        .range(..=(address, usize::MAX))
+        .rev()
+        .take(256)
+        .filter(|(_, e)| e.end > address)
+        .map(|(k, e)| (k.0, e.end - k.0))
+        .max_by_key(|&(_, len)| len)
+}
+
 /// Title memory `[at, at + len)` is about to show something else or be
 /// given up: what is in place there (`crate::inplace`) is taken out of the
 /// tables, so that the next ask makes a copy or opens the memory anew, and

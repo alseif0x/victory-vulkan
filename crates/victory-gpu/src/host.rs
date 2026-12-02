@@ -9282,7 +9282,7 @@ impl Host {
     }
 
     fn send_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize]) {
-        let apart = split_send();
+        let apart = split_send() && !crate::vulkan_bridge::is_active();
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
             self.submit(&runs, parts, true, apart)
@@ -9747,10 +9747,6 @@ impl Host {
             }
         };
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
-        if crate::vulkan_bridge::is_active() {
-            let ids: Vec<usize> = runs.iter().map(|r| r.vk_id()).collect();
-            crate::vulkan_bridge::on_lists_submitted(&ids);
-        }
         // What goes to the queue from here goes behind what was published
         // (with `VICTORY_SUBMIT_SPLIT` unset nothing ever is, and this
         // returns at once).
@@ -10252,6 +10248,14 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         let sending = crate::timeline::ticks();
+        // Run native Vulkan submission AFTER heap descriptor sync (`begin_sync_heaps`),
+        // deferred texture detiling (`defer_texture` + `defer_host`), and prelude uploads
+        // (`prelude_uploads` -> `PreludeUpload::record`) so all descriptors and streamed
+        // textures for this submission are up to date before Vulkan executes the batch.
+        if crate::vulkan_bridge::is_active() {
+            let ids: Vec<usize> = runs.iter().map(|r| r.vk_id()).collect();
+            crate::vulkan_bridge::on_lists_submitted(&ids);
+        }
         if late {
             *submitted += 1;
             #[cfg(feature = "diagnostics")]

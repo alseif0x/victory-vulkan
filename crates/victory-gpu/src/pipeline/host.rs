@@ -1130,7 +1130,11 @@ impl HostPipeline {
             tracing::info!(?shaders, "host pipeline");
             crate::host::name(&pso, || format!("{shaders:?}"));
             if let Some(cs_t) = stages[0].0.translated() {
-                crate::vulkan_bridge::on_compute_pipeline(&format!("{shaders:?}"), &cs_t.host);
+                crate::vulkan_bridge::on_compute_pipeline(
+                    pso.as_raw() as usize,
+                    &format!("{shaders:?}"),
+                    &cs_t.host,
+                );
             }
             return Some(HostPipeline {
                 compute: true,
@@ -1228,6 +1232,7 @@ impl HostPipeline {
                     .and_then(|(s, _)| s.translated())
                     .map(|t| (&t.host, ps_bytes.as_slice()));
                 crate::vulkan_bridge::on_mesh_pipeline(
+                    pso.as_raw() as usize,
                     &format!("{shaders:?}"),
                     &ms_t.host,
                     &ms_bytes,
@@ -1363,6 +1368,7 @@ impl HostPipeline {
                 .and_then(|(s, _)| s.translated())
                 .map(|t| (&t.host, t.host.dxil.as_slice()));
             crate::vulkan_bridge::on_graphics_pipeline(
+                pso.as_raw() as usize,
                 &format!("{shaders:?}"),
                 &vs_t.host,
                 &vs_t.host.dxil,

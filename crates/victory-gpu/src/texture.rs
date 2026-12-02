@@ -536,6 +536,9 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     if !first && before.is_none() {
         return true;
     }
+    if crate::vulkan_bridge::is_active() {
+        crate::vulkan_bridge::record_copy_resource(list.vk_id(), source as usize, placed as usize);
+    }
     card_writes(list, placed, to, None);
     crate::list::ensure_state(list, placed, COPY_DEST);
     let part = |texture: &ID3D12Resource, index: usize| D3D12_TEXTURE_COPY_LOCATION {
@@ -548,6 +551,19 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     };
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("alias copy of {source:?} into {placed:?}"));
+    if crate::vulkan_bridge::is_active() {
+        for index in 0..through.parts.len() {
+            crate::vulkan_bridge::record_copy_texture_region(
+                list.vk_id(),
+                source as usize,
+                index as u32,
+                None,
+                placed as usize,
+                index as u32,
+                [0, 0, 0],
+            );
+        }
+    }
     let Some(buffer) = &through.buffer else {
         for index in 0..through.parts.len() {
             // SAFETY: an open list and live textures whose formats the
@@ -1061,6 +1077,19 @@ pub(crate) fn seed_pending(list: &HostList, view: This) -> bool {
         Type: kind,
         Anonymous: any,
     };
+    if crate::vulkan_bridge::is_active() {
+        for &(sf, st, _, _) in &parts {
+            crate::vulkan_bridge::record_copy_texture_region(
+                list.vk_id(),
+                source as usize,
+                sf,
+                None,
+                view as usize,
+                st,
+                [0, 0, 0],
+            );
+        }
+    }
     // SAFETY: an open list; live resources in the states set above; the
     // buffer (common, promoted to a copy destination) holds every part.
     unsafe {
@@ -1352,8 +1381,25 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         }
         PLANES[0].fetch_add(1, Relaxed);
         let plane = staging.clone();
+        let vk_res = resource as usize;
+        let vk_rows = staging.rows[0];
         let Some(source) = list.plane_upload(bytes as u64, (at, len), move |dst| {
             fill_plane(&plane.layout, at, len, dst, bytes, pitch);
+            if crate::vulkan_bridge::is_native_vulkan() {
+                crate::vulkan_bridge::on_texture_uploaded(
+                    vk_res,
+                    dst as *const u8,
+                    0,
+                    0,
+                    0,
+                    footprint.Width,
+                    footprint.Height,
+                    footprint.Depth.max(1),
+                    footprint.RowPitch,
+                    vk_rows,
+                    bytes as u64,
+                );
+            }
         }) else {
             once!("no upload buffer for a CPU-written movie plane");
             return;
@@ -1431,11 +1477,16 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     // given here is written whole by it (the rest are copies into no
     // memory, which the card drops).
     let on_demand = if staging.on_demand { crate::resource::host_tiled(resource) } else { None };
+    let vk_res = resource as usize;
     let Some(on_demand) = on_demand else {
         // Once per submission however many of its lists sample the texture.
         list.defer_texture(staging);
-        // Then what the list's copy puts in the host copy is known.
-        list.defer_host(move || noted.note_held());
+        // Then what the list's copy puts in the host copy is known (and detiled into
+        // `noted.data`, so upload to Vulkan right here at submission time).
+        list.defer_host(move || {
+            noted.note_held();
+            noted.upload_to_vulkan(vk_res);
+        });
         return;
     };
     list.defer_texture(staging.clone());
@@ -1447,6 +1498,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         if waiting {
             crate::descriptor::host::levels_waiting(staging.memory as u64);
         }
+        staging.upload_to_vulkan(vk_res);
     });
 }
 
@@ -1635,32 +1687,7 @@ impl PreludeUpload {
             // SAFETY: an open list; both locations name live resources.
             unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
         }
-        if crate::vulkan_bridge::is_native_vulkan() && !self.staging.data.is_null() {
-            // SAFETY: live texture descriptor.
-            let mips = unsafe { texture.GetDesc() }.MipLevels.max(1) as u32;
-            for (i, (fp, &rows)) in self
-                .staging
-                .footprints
-                .iter()
-                .zip(self.staging.rows.iter())
-                .enumerate()
-            {
-                let sub = self.staging.first.saturating_sub(self.staging.level0) + i as u32;
-                let mip_level = sub % mips;
-                let array_layer = sub / mips;
-                crate::vulkan_bridge::on_texture_uploaded(
-                    self.resource as usize,
-                    self.staging.data,
-                    fp.Offset,
-                    mip_level,
-                    array_layer,
-                    fp.Footprint.Width,
-                    fp.Footprint.Height,
-                    fp.Footprint.RowPitch,
-                    rows,
-                );
-            }
-        }
+        self.staging.upload_to_vulkan(self.resource);
     }
 }
 
@@ -1743,31 +1770,6 @@ fn record_upload(
         };
         // SAFETY: an open list; both locations name live resources.
         unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
-    }
-    if crate::vulkan_bridge::is_native_vulkan() && !staging.data.is_null() {
-        // SAFETY: live texture descriptor.
-        let mips = unsafe { texture.GetDesc() }.MipLevels.max(1) as u32;
-        for (i, (fp, &rows)) in staging
-            .footprints
-            .iter()
-            .zip(staging.rows.iter())
-            .enumerate()
-        {
-            let sub = staging.first.saturating_sub(staging.level0) + i as u32;
-            let mip_level = sub % mips;
-            let array_layer = sub / mips;
-            crate::vulkan_bridge::on_texture_uploaded(
-                resource as usize,
-                staging.data,
-                fp.Offset,
-                mip_level,
-                array_layer,
-                fp.Footprint.Width,
-                fp.Footprint.Height,
-                fp.Footprint.RowPitch,
-                rows,
-            );
-        }
     }
     if guarded {
         // SAFETY: an open list; no predicate from here on (the title's lists
@@ -2275,6 +2277,31 @@ impl Staging {
     fn part(&self, i: usize) -> (u32, u32) {
         let mips = self.mips - self.first;
         (self.first + i as u32 % mips, i as u32 / mips)
+    }
+
+    /// Uploads all detiled subresources in `self.data` into the native Vulkan texture
+    /// (`Mode::Vulkan`), handling 2D, 2D-Array/Cubemap, and 3D (`Depth > 1`) textures.
+    pub(super) fn upload_to_vulkan(&self, resource: usize) {
+        if !crate::vulkan_bridge::is_native_vulkan() || self.data.is_null() || self.gpu.is_some() {
+            return;
+        }
+        for (i, (fp, &rows)) in self.footprints.iter().zip(self.rows.iter()).enumerate() {
+            let (mip_level, array_layer) = self.part(i);
+            let max_bytes = self.bytes.saturating_sub(fp.Offset);
+            crate::vulkan_bridge::on_texture_uploaded(
+                resource,
+                self.data,
+                fp.Offset,
+                mip_level,
+                array_layer,
+                fp.Footprint.Width,
+                fp.Footprint.Height,
+                fp.Footprint.Depth.max(1),
+                fp.Footprint.RowPitch,
+                rows,
+                max_bytes,
+            );
+        }
     }
 
     /// The host copy holds what the staging buffer was filled from
