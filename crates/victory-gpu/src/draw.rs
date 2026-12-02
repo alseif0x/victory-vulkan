@@ -5824,17 +5824,31 @@ impl State {
             }
             Role::Resolve => {
                 if let Some(light_res) = find_res(ResourceType::Uav, LIGHT) {
+                    static AMBIENT_LEVEL: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+                    static AMBIENT_SHADE: std::sync::OnceLock<(f32, f32)> = std::sync::OnceLock::new();
+                    let level = *AMBIENT_LEVEL.get_or_init(|| {
+                        std::env::var("VICTORY_AMBIENT")
+                            .ok()
+                            .and_then(|s| s.trim().strip_prefix("constant:").unwrap_or(s.trim()).parse::<f32>().ok())
+                            .filter(|v| v.is_finite() && *v > 0.0)
+                            .unwrap_or(0.8)
+                    });
+                    let (strength, radius) = *AMBIENT_SHADE.get_or_init(|| {
+                        let raw = std::env::var("VICTORY_AMBIENT_SHADE").unwrap_or_default();
+                        let mut it = raw.split(',');
+                        let s = it
+                            .next()
+                            .and_then(|v| v.trim().parse::<f32>().ok())
+                            .filter(|v| v.is_finite() && *v >= 0.0)
+                            .unwrap_or(1.0);
+                        let r = it
+                            .next()
+                            .and_then(|v| v.trim().parse::<f32>().ok())
+                            .filter(|v| v.is_finite() && *v > 0.0)
+                            .unwrap_or(0.6);
+                        (s, r)
+                    });
                     let depth_res = find_depth_res(light_res);
-                    let level = std::env::var("VICTORY_AMBIENT")
-                        .ok()
-                        .and_then(|s| s.trim().strip_prefix("constant:").unwrap_or(s.trim()).parse::<f32>().ok())
-                        .filter(|v| v.is_finite() && *v > 0.0)
-                        .unwrap_or(0.8);
-                    let strength = std::env::var("VICTORY_AMBIENT_SHADE")
-                        .ok()
-                        .and_then(|s| s.split(',').next()?.trim().parse::<f32>().ok())
-                        .filter(|v| v.is_finite() && *v >= 0.0)
-                        .unwrap_or(1.0);
                     crate::vulkan_bridge::record_ambient_resolve(
                         list.vk_id(),
                         light_res,
@@ -5842,15 +5856,19 @@ impl State {
                         level,
                         4.0,
                         strength,
+                        radius,
                     );
                 }
             }
             Role::Air => {
-                let air_mult = std::env::var("VICTORY_AMBIENT_AIR")
-                    .ok()
-                    .and_then(|s| s.trim().parse::<f32>().ok())
-                    .filter(|v| v.is_finite() && *v > 0.0)
-                    .unwrap_or(0.0);
+                static AMBIENT_AIR: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+                let air_mult = *AMBIENT_AIR.get_or_init(|| {
+                    std::env::var("VICTORY_AMBIENT_AIR")
+                        .ok()
+                        .and_then(|s| s.trim().parse::<f32>().ok())
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .unwrap_or(0.0)
+                });
                 if air_mult > 0.0 {
                     let air_res = find_res(ResourceType::Uav, AIR).or_else(|| {
                         t.used
@@ -5869,31 +5887,84 @@ impl State {
                 }
             }
             Role::Miss => {
-                let layer = self.miss_layer(p);
-                let alpha_too = !std::env::var("VICTORY_AMBIENT_SPECULAR_ALPHA")
-                    .is_ok_and(|v| v.trim() == "0");
-                if (layer == crate::ambient::MISS_OPAQUE
-                    || (alpha_too && layer == crate::ambient::MISS_ALPHA))
-                    && let Some(refl_res) = find_res(ResourceType::Uav, crate::ambient::MISS_LIGHT)
-                {
+                static SPEC_CFG: std::sync::OnceLock<(f32, f32, bool)> = std::sync::OnceLock::new();
+                let (level, sky_keep, alpha_too) = *SPEC_CFG.get_or_init(|| {
                     let raw = std::env::var("VICTORY_AMBIENT_SPECULAR").unwrap_or_default();
                     let mut parts = raw.split(',');
                     let level = parts
                         .next()
                         .and_then(|s| s.trim().parse::<f32>().ok())
                         .filter(|v| v.is_finite() && *v > 0.0)
-                        .unwrap_or(1.0);
+                        .unwrap_or(0.0);
                     let sky_keep = parts
                         .next()
                         .and_then(|s| s.trim().parse::<f32>().ok())
                         .filter(|v| v.is_finite() && *v >= 0.0)
                         .unwrap_or(0.0);
-                    crate::vulkan_bridge::record_ambient_specular(
-                        list.vk_id(),
-                        refl_res,
-                        level,
-                        sky_keep,
-                    );
+                    let alpha_too = !std::env::var("VICTORY_AMBIENT_SPECULAR_ALPHA")
+                        .is_ok_and(|v| v.trim() == "0");
+                    (level, sky_keep, alpha_too)
+                });
+                let layer = self.miss_layer(p);
+                if level > 0.0
+                    && (layer == crate::ambient::MISS_OPAQUE
+                        || (alpha_too && layer == crate::ambient::MISS_ALPHA))
+                {
+                    let refl_res = find_res(ResourceType::Uav, crate::ambient::MISS_LIGHT).or_else(|| {
+                        t.used
+                            .iter()
+                            .filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Table)
+                            .find_map(|u| {
+                                let r = find_res(ResourceType::Uav, (u.slot, u.table_offset_dwords))?;
+                                let h = crate::resource::host_resource(r as This)?;
+                                let d = unsafe { h.GetDesc() };
+                                (d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Format.0 == 26)
+                                    .then_some(r)
+                            })
+                    });
+                    if let Some(refl_res) = refl_res {
+                        let refl_dims = crate::resource::host_resource(refl_res as This)
+                            .map(|h| unsafe { h.GetDesc() })
+                            .map(|d| (d.Width, d.Height));
+                        let matches_miss_depth = |r: usize| -> bool {
+                            let Some(h) = crate::resource::host_resource(r as This) else {
+                                return false;
+                            };
+                            let d = unsafe { h.GetDesc() };
+                            let is_depth = matches!(d.Format.0, 19..=21 | 39..=40 | 44..=46);
+                            is_depth
+                                && refl_dims.is_none_or(|(rw, rh)| {
+                                    d.Width.abs_diff(rw * 2) <= 1
+                                        && u64::from(d.Height).abs_diff(u64::from(rh) * 2) <= 1
+                                })
+                        };
+                        let depth_res = if !is_stencil_slot(crate::ambient::MISS_DEPTH)
+                            && let Some(r) = find_res(ResourceType::Srv, crate::ambient::MISS_DEPTH)
+                            && matches_miss_depth(r)
+                        {
+                            r
+                        } else {
+                            t.used
+                                .iter()
+                                .filter(|u| u.kind == ResourceType::Srv && u.root == RootType::Table)
+                                .find_map(|u| {
+                                    let at = (u.slot, u.table_offset_dwords);
+                                    if is_stencil_slot(at) {
+                                        return None;
+                                    }
+                                    let r = find_res(ResourceType::Srv, at)?;
+                                    matches_miss_depth(r).then_some(r)
+                                })
+                                .unwrap_or(0)
+                        };
+                        crate::vulkan_bridge::record_ambient_specular(
+                            list.vk_id(),
+                            refl_res,
+                            depth_res,
+                            level,
+                            sky_keep,
+                        );
+                    }
                 }
             }
         }

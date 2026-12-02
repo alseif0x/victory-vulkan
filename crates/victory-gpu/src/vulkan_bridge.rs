@@ -138,7 +138,6 @@ mod imp {
         has_root_uav: bool,
         uses_raw_memory: bool,
         uses_rt_table: bool,
-        state_summary: String,
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -303,9 +302,9 @@ mod imp {
             light_res: usize,
             depth_res: usize,
             level: f32,
-            #[allow(dead_code)]
             most: f32,
             strength: f32,
+            radius: f32,
         },
         AmbientAir {
             air_res: usize,
@@ -313,6 +312,7 @@ mod imp {
         },
         AmbientSpecular {
             refl_res: usize,
+            depth_res: usize,
             level: f32,
             sky_keep: f32,
         },
@@ -400,7 +400,7 @@ mod imp {
         seen_shaders: Mutex<HashSet<String>>,
         seen_psos: Mutex<HashSet<usize>>,
         /// Live retained `VulkanPipeline` registry ready for `CommandRecorder` execution.
-        pipelines: RwLock<HashMap<usize, CachedPipeline>>,
+        pipelines: RwLock<HashMap<usize, Arc<CachedPipeline>>>,
         /// Per-HostList recorded Vulkan command IR (cleared on reset, flushed on submit).
         cmd_lists: Mutex<HashMap<usize, Vec<VkCmd>>>,
         /// Live zero-copy `VK_EXT_external_memory_host` regions keyed by aligned guest base.
@@ -2694,7 +2694,7 @@ mod imp {
                         if let Ok(mut reg) = st.pipelines.write() {
                             reg.insert(
                                 pso_id,
-                                CachedPipeline {
+                                Arc::new(CachedPipeline {
                                     pso: Arc::new(pso),
                                     color_formats: Vec::new(),
                                     depth_format: vk::Format::UNDEFINED,
@@ -2716,8 +2716,7 @@ mod imp {
                                             .root_descriptors
                                             .iter()
                                             .any(|rd| rd.slot == u32::from(victory_shader::emit::SLOT_RT_TABLE)),
-                                    state_summary: String::new(),
-                                },
+                                }),
                             );
                         }
                     }
@@ -2861,33 +2860,9 @@ mod imp {
                         if let Ok(mut reg) = st.pipelines.write() {
                             let vb_slots: Vec<u32> =
                                 state.vertex_bindings.iter().map(|b| b.binding).collect();
-                            let wmasks: Vec<u32> = state
-                                .blend_attachments
-                                .iter()
-                                .map(|b| b.color_write_mask.as_raw())
-                                .collect();
-                            let state_summary = format!(
-                                "dt={} dw={} op={:?} db={} st={} sf=({:?},{:#x},{:#x},{:?}) sb=({:?},{:#x},{:#x},{:?}) cull={:?} ff={:?} wm={:?}",
-                                state.depth_test_enable,
-                                state.depth_write_enable,
-                                state.depth_compare_op,
-                                state.depth_bounds_test_enable,
-                                state.stencil_test_enable,
-                                state.stencil_front.compare_op,
-                                state.stencil_front.compare_mask,
-                                state.stencil_front.write_mask,
-                                state.stencil_front.pass_op,
-                                state.stencil_back.compare_op,
-                                state.stencil_back.compare_mask,
-                                state.stencil_back.write_mask,
-                                state.stencil_back.pass_op,
-                                state.cull_mode,
-                                state.front_face,
-                                wmasks
-                            );
                             reg.insert(
                                 pso_id,
-                                CachedPipeline {
+                                Arc::new(CachedPipeline {
                                     pso: Arc::new(pso),
                                     color_formats: state.color_formats.clone(),
                                     depth_format: state.depth_format,
@@ -2916,8 +2891,7 @@ mod imp {
                                             .root_descriptors
                                             .iter()
                                             .any(|rd| rd.slot == u32::from(victory_shader::emit::SLOT_RT_TABLE)),
-                                    state_summary,
-                                },
+                                }),
                             );
                         }
                     }
@@ -5242,6 +5216,7 @@ mod imp {
         level: f32,
         most: f32,
         strength: f32,
+        radius: f32,
     ) {
         if !is_active() || light_res == 0 {
             return;
@@ -5254,6 +5229,7 @@ mod imp {
                 level,
                 most,
                 strength,
+                radius,
             },
         );
     }
@@ -5268,6 +5244,7 @@ mod imp {
     pub(crate) fn record_ambient_specular(
         list_id: usize,
         refl_res: usize,
+        depth_res: usize,
         level: f32,
         sky_keep: f32,
     ) {
@@ -5278,6 +5255,7 @@ mod imp {
             list_id,
             VkCmd::AmbientSpecular {
                 refl_res,
+                depth_res,
                 level,
                 sky_keep,
             },
@@ -5562,6 +5540,8 @@ mod imp {
     }
 
     struct ActiveRenderPass {
+        target_ids: Vec<(usize, (u32, u32), vk::Format)>,
+        depth_id: Option<(usize, (u32, u32), vk::Format)>,
         color_keys: Vec<(usize, vk::ImageView)>,
         depth_key: Option<(usize, vk::ImageView)>,
         area: vk::Rect2D,
@@ -5575,6 +5555,26 @@ mod imp {
         last_stencil: Option<u32>,
         last_db: Option<[u32; 2]>,
         last_topo: Option<vk::PrimitiveTopology>,
+    }
+
+    #[inline]
+    fn lookup_cached_pso(
+        st: &BridgeState,
+        last_pso: &mut Option<(usize, Arc<CachedPipeline>)>,
+        pso_id: usize,
+    ) -> Option<Arc<CachedPipeline>> {
+        if let Some((id, cached)) = last_pso.as_ref()
+            && *id == pso_id
+        {
+            return Some(cached.clone());
+        }
+        let found = st
+            .pipelines
+            .read()
+            .ok()
+            .and_then(|r| r.get(&pso_id).cloned())?;
+        *last_pso = Some((pso_id, found.clone()));
+        Some(found)
     }
 
     fn close_active_pass(
@@ -5672,6 +5672,15 @@ mod imp {
         let batch_len = batch.len();
         let mut recorded_gpu_work = false;
         let mut active_pass: Option<ActiveRenderPass> = None;
+        let mut last_pso: Option<(usize, Arc<CachedPipeline>)> = None;
+        let mut bdas: Vec<vk::DeviceAddress> = Vec::with_capacity(8);
+        let mut uav_handles: Vec<(usize, TexHandle)> = Vec::with_capacity(8);
+        let mut depth_uav_syncs: Vec<(usize, TexHandle, DepthUavTwins)> = Vec::with_capacity(4);
+        let mut color_handles: Vec<(usize, TexHandle, vk::ImageView, u32)> = Vec::with_capacity(8);
+        let mut color_keys: Vec<(usize, vk::ImageView)> = Vec::with_capacity(8);
+        let mut color_atts: Vec<ColorAttachment> = Vec::with_capacity(8);
+        let mut bound_vbs: Vec<(u32, vk::Buffer, u64, u64)> = Vec::with_capacity(8);
+        let mut draw_uav_handles: Vec<(usize, TexHandle)> = Vec::with_capacity(4);
 
         for cmd in batch {
             if !matches!(cmd, VkCmd::Draw(_)) {
@@ -6392,41 +6401,36 @@ mod imp {
                     shader_stores,
                     groups,
                 } => {
-                    let full_key = format!("cs:{pso_key}");
-                    let pso_entry = st.pipelines.read().ok().and_then(|r| {
-                        r.get(&pso_id).map(|c| {
-                            (
-                                c.pso.clone(),
-                                c.root_desc_count,
-                                c.has_root_uav,
-                                c.uses_raw_memory,
-                                c.uses_rt_table,
-                            )
-                        })
-                    });
-                    let Some((pso, req_rds, has_root_uav, uses_raw_memory, uses_rt_table)) = pso_entry else {
+                    let Some(cached) = lookup_cached_pso(st, &mut last_pso, pso_id) else {
                         st.skip_disp_pso.fetch_add(1, Ordering::Relaxed);
                         continue;
                     };
+                    let pso = &cached.pso;
+                    let req_rds = cached.root_desc_count;
+                    let has_root_uav = cached.has_root_uav;
+                    let uses_raw_memory = cached.uses_raw_memory;
+                    let uses_rt_table = cached.uses_rt_table;
                     if uses_rt_table || uses_raw_memory {
                         static SKIP_DISP_SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
                         let set = SKIP_DISP_SEEN.get_or_init(|| Mutex::new(HashSet::new()));
                         if let Ok(mut g) = set.lock()
                             && g.len() < 32
-                            && g.insert(full_key.clone())
                         {
-                            tracing::info!(
-                                pso = %full_key,
-                                uses_rt_table,
-                                uses_raw_memory,
-                                ?groups,
-                                "[victory-vulkan] skip_disp_bda: rt/raw_memory"
-                            );
+                            let full_key = format!("cs:{pso_key}");
+                            if g.insert(full_key.clone()) {
+                                tracing::info!(
+                                    pso = %full_key,
+                                    uses_rt_table,
+                                    uses_raw_memory,
+                                    ?groups,
+                                    "[victory-vulkan] skip_disp_bda: rt/raw_memory"
+                                );
+                            }
                         }
                         st.skip_disp_bda.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
-                    let mut bdas = Vec::with_capacity(req_rds);
+                    bdas.clear();
                     let mut all_bdas_ok = root_sources.len() >= req_rds;
                     if all_bdas_ok {
                         for &src in root_sources.iter().take(req_rds) {
@@ -6468,8 +6472,8 @@ mod imp {
                     if (allow_host_writes || safe_image_only)
                         && let (Some(res_heap), Some(samp_heap)) = (&st.desc_heap, &st.samp_heap)
                     {
-                        let mut uav_handles = Vec::with_capacity(uav_textures.len());
-                        let mut depth_uav_syncs: Vec<(usize, TexHandle, DepthUavTwins)> = Vec::new();
+                        uav_handles.clear();
+                        depth_uav_syncs.clear();
                         for &tid in &uav_textures {
                             if let Some(th) = materialize_texture(st, tid, true) {
                                 if th.can_ds
@@ -6580,22 +6584,15 @@ mod imp {
                     shader_stores,
                     args_va,
                 } => {
-                    let full_key = format!("cs:{pso_key}");
-                    let pso_entry = st.pipelines.read().ok().and_then(|r| {
-                        r.get(&pso_id).map(|c| {
-                            (
-                                c.pso.clone(),
-                                c.root_desc_count,
-                                c.has_root_uav,
-                                c.uses_raw_memory,
-                                c.uses_rt_table,
-                            )
-                        })
-                    });
-                    let Some((pso, req_rds, has_root_uav, uses_raw_memory, uses_rt_table)) = pso_entry else {
+                    let Some(cached) = lookup_cached_pso(st, &mut last_pso, pso_id) else {
                         st.skip_disp_pso.fetch_add(1, Ordering::Relaxed);
                         continue;
                     };
+                    let pso = &cached.pso;
+                    let req_rds = cached.root_desc_count;
+                    let has_root_uav = cached.has_root_uav;
+                    let uses_raw_memory = cached.uses_raw_memory;
+                    let uses_rt_table = cached.uses_rt_table;
                     let safe_image_only =
                         !shader_stores && !has_root_uav && !has_buf_uav && !uses_raw_memory;
                     if (!allow_host_writes && !safe_image_only) || uses_rt_table || uses_raw_memory {
@@ -6603,19 +6600,21 @@ mod imp {
                         let set = SKIP_IND_SEEN.get_or_init(|| Mutex::new(HashSet::new()));
                         if let Ok(mut g) = set.lock()
                             && g.len() < 32
-                            && g.insert(format!("ind:{full_key}"))
                         {
-                            tracing::info!(
-                                pso = %full_key,
-                                uses_rt_table,
-                                uses_raw_memory,
-                                "[victory-vulkan] skip_disp_bda (indirect): rt/raw_memory"
-                            );
+                            let full_key = format!("cs:{pso_key}");
+                            if g.insert(format!("ind:{full_key}")) {
+                                tracing::info!(
+                                    pso = %full_key,
+                                    uses_rt_table,
+                                    uses_raw_memory,
+                                    "[victory-vulkan] skip_disp_bda (indirect): rt/raw_memory"
+                                );
+                            }
                         }
                         st.skip_disp_bda.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
-                    let mut bdas = Vec::with_capacity(req_rds);
+                    bdas.clear();
                     let mut all_bdas_ok = root_sources.len() >= req_rds;
                     if all_bdas_ok {
                         for &src in root_sources.iter().take(req_rds) {
@@ -6632,12 +6631,14 @@ mod imp {
                         let set = SKIP_IND_BDA.get_or_init(|| Mutex::new(HashSet::new()));
                         if let Ok(mut g) = set.lock()
                             && g.len() < 16
-                            && g.insert(full_key.clone())
                         {
-                            tracing::info!(
-                                pso = %full_key,
-                                "[victory-vulkan] skip_disp_bda (indirect): root_source unresolved"
-                            );
+                            let full_key = format!("cs:{pso_key}");
+                            if g.insert(full_key.clone()) {
+                                tracing::info!(
+                                    pso = %full_key,
+                                    "[victory-vulkan] skip_disp_bda (indirect): root_source unresolved"
+                                );
+                            }
                         }
                         st.skip_disp_bda.fetch_add(1, Ordering::Relaxed);
                         continue;
@@ -6649,13 +6650,15 @@ mod imp {
                         let set = SKIP_IND_ARG.get_or_init(|| Mutex::new(HashSet::new()));
                         if let Ok(mut g) = set.lock()
                             && g.len() < 16
-                            && g.insert(full_key.clone())
                         {
-                            tracing::info!(
-                                pso = %full_key,
-                                args_va = format_args!("{args_va:#x}"),
-                                "[victory-vulkan] skip_disp_bda (indirect): args_va unresolved"
-                            );
+                            let full_key = format!("cs:{pso_key}");
+                            if g.insert(full_key.clone()) {
+                                tracing::info!(
+                                    pso = %full_key,
+                                    args_va = format_args!("{args_va:#x}"),
+                                    "[victory-vulkan] skip_disp_bda (indirect): args_va unresolved"
+                                );
+                            }
                         }
                         st.skip_disp_bda.fetch_add(1, Ordering::Relaxed);
                         continue;
@@ -6664,8 +6667,8 @@ mod imp {
                     if (allow_host_writes || safe_image_only)
                         && let (Some(res_heap), Some(samp_heap)) = (&st.desc_heap, &st.samp_heap)
                     {
-                        let mut uav_handles = Vec::with_capacity(uav_textures.len());
-                        let mut depth_uav_syncs: Vec<(usize, TexHandle, DepthUavTwins)> = Vec::new();
+                        uav_handles.clear();
+                        depth_uav_syncs.clear();
                         for &tid in &uav_textures {
                             if let Some(th) = materialize_texture(st, tid, true) {
                                 if th.can_ds
@@ -6767,49 +6770,27 @@ mod imp {
                     }
                 }
                 VkCmd::Draw(d) => {
-                    let prefix = if d.is_mesh { "ms" } else { "vs" };
-                    let full_key = format!("{prefix}:{}", d.pso_key);
-                    let cached = st.pipelines.read().ok().and_then(|r| {
-                        r.get(&d.pso_id).map(|c| {
-                            (
-                                c.pso.clone(),
-                                c.color_formats.clone(),
-                                c.depth_format,
-                                c.depth_write,
-                                c.stencil_write,
-                                c.topology_class,
-                                c.vertex_binding_slots.clone(),
-                                c.root_desc_count,
-                                c.has_root_uav,
-                                c.uses_raw_memory,
-                                c.uses_rt_table,
-                                c.state_summary.clone(),
-                            )
-                        })
-                    });
-                    let Some((
-                        pso,
-                        color_fmts,
-                        depth_fmt,
-                        depth_write,
-                        stencil_write,
-                        topology_class,
-                        vb_slots,
-                        req_rds,
-                        has_root_uav,
-                        uses_raw_memory,
-                        uses_rt_table,
-                        _state_summary,
-                    )) = cached
-                    else {
+                    let Some(cached) = lookup_cached_pso(st, &mut last_pso, d.pso_id) else {
                         st.skip_draw_pso.fetch_add(1, Ordering::Relaxed);
                         continue;
                     };
+                    let pso = &cached.pso;
+                    let color_fmts = &cached.color_formats;
+                    let depth_fmt = cached.depth_format;
+                    let depth_write = cached.depth_write;
+                    let stencil_write = cached.stencil_write;
+                    let topology_class = cached.topology_class;
+                    let vb_slots = &cached.vertex_binding_slots;
+                    let req_rds = cached.root_desc_count;
+                    let has_root_uav = cached.has_root_uav;
+                    let uses_raw_memory = cached.uses_raw_memory;
+                    let uses_rt_table = cached.uses_rt_table;
                     if uses_rt_table || uses_raw_memory {
                         static SKIP_RAW_LOG: AtomicU64 = AtomicU64::new(0);
                         if SKIP_RAW_LOG.fetch_add(1, Ordering::Relaxed) < 6 {
+                            let prefix = if d.is_mesh { "ms" } else { "vs" };
                             tracing::info!(
-                                pso = %full_key,
+                                pso = %format_args!("{prefix}:{}", d.pso_key),
                                 uses_rt_table,
                                 uses_raw_memory,
                                 "[victory-vulkan] skip_draw_bda: raw_memory/rt_table"
@@ -6841,74 +6822,100 @@ mod imp {
                         st.skip_draw_rt.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
-                    let mut color_handles = Vec::with_capacity(color_fmts.len());
-                    let mut att_ok = true;
-                    for (i, &tid) in d.targets.iter().take(color_fmts.len()).enumerate() {
-                        let sub = d.target_subs.get(i).copied().unwrap_or((0, 0));
-                        if let Some(th) = materialize_texture(st, tid, true)
-                            && th.can_rt
-                            && let Some(view) = th.view_for_rt_sub(color_fmts[i], sub.0, sub.1)
-                        {
-                            let mip = sub.0.min(th.tex.mip_levels.saturating_sub(1));
-                            color_handles.push((tid, th, view, mip));
-                        } else {
-                            att_ok = false;
-                            break;
-                        }
-                    }
-                    let depth_handle = if want_depth {
-                        if let Some(dh) = materialize_texture(st, d.depth, true)
-                            && dh.can_ds
-                            && dh.tex.format == depth_fmt
-                        {
-                            let ds_view = dh.view_for_ds_sub(d.depth_sub.0, d.depth_sub.1);
-                            let mip = d.depth_sub.0.min(dh.tex.mip_levels.saturating_sub(1));
-                            Some((d.depth, dh, ds_view, mip))
-                        } else {
-                            att_ok = false;
-                            None
-                        }
-                    } else {
-                        None
-                    };
-                    if !att_ok {
-                        static SKIP_RT_LOG: AtomicU64 = AtomicU64::new(0);
-                        if SKIP_RT_LOG.fetch_add(1, Ordering::Relaxed) < 8 {
-                            let d_fmt = (d.depth != 0).then(|| {
-                                st.textures
-                                    .read()
-                                    .ok()
-                                    .and_then(|t| t.get(&d.depth).map(|m| (m.tex.format, m.can_ds)))
-                            });
-                            let d_meta = (d.depth != 0).then(|| {
-                                st.tex_meta.read().ok().and_then(|m| m.get(&d.depth).copied())
-                            });
-                            let rt_info: Vec<_> = d
-                                .targets
-                                .iter()
-                                .take(color_fmts.len())
-                                .map(|tid| {
-                                    st.textures.read().ok().and_then(|t| {
-                                        t.get(tid).map(|m| (m.tex.format, m.can_rt, m.mutable_format))
-                                    })
+                    let has_draw_uavs = !d.uav_textures.is_empty();
+                    let depth_read_only = want_depth && !depth_write && !stencil_write;
+                    // Fast path: when targets, subresources, formats, and depth-write mode match
+                    // the currently open render pass (~89% of draws), skip texture/view lookups.
+                    let fast_reuse_pass = !has_draw_uavs
+                        && active_pass.as_ref().is_some_and(|ap| {
+                            ap.target_ids.len() == color_fmts.len()
+                                && ap.depth_read_only == depth_read_only
+                                && !(ap.wrote_depth && !depth_write)
+                                && ap.target_ids.iter().enumerate().all(|(i, &(tid, sub, fmt))| {
+                                    d.targets[i] == tid
+                                        && d.target_subs.get(i).copied().unwrap_or((0, 0)) == sub
+                                        && color_fmts[i] == fmt
                                 })
-                                .collect();
-                            tracing::info!(
-                                pso = %full_key,
-                                ?color_fmts,
-                                ?rt_info,
-                                ?depth_fmt,
-                                ?d_fmt,
-                                ?d_meta,
-                                "[victory-vulkan] skip_draw_rt detail"
-                            );
+                                && match (want_depth, ap.depth_id) {
+                                    (false, None) => true,
+                                    (true, Some((did, dsub, dfmt))) => {
+                                        d.depth == did && d.depth_sub == dsub && depth_fmt == dfmt
+                                    }
+                                    _ => false,
+                                }
+                        });
+                    color_handles.clear();
+                    let mut depth_handle: Option<(usize, TexHandle, vk::ImageView, u32)> = None;
+                    if !fast_reuse_pass {
+                        let mut att_ok = true;
+                        for (i, &tid) in d.targets.iter().take(color_fmts.len()).enumerate() {
+                            let sub = d.target_subs.get(i).copied().unwrap_or((0, 0));
+                            if let Some(th) = materialize_texture(st, tid, true)
+                                && th.can_rt
+                                && let Some(view) = th.view_for_rt_sub(color_fmts[i], sub.0, sub.1)
+                            {
+                                let mip = sub.0.min(th.tex.mip_levels.saturating_sub(1));
+                                color_handles.push((tid, th, view, mip));
+                            } else {
+                                att_ok = false;
+                                break;
+                            }
                         }
-                        st.skip_draw_rt.fetch_add(1, Ordering::Relaxed);
-                        continue;
+                        depth_handle = if want_depth {
+                            if let Some(dh) = materialize_texture(st, d.depth, true)
+                                && dh.can_ds
+                                && dh.tex.format == depth_fmt
+                            {
+                                let ds_view = dh.view_for_ds_sub(d.depth_sub.0, d.depth_sub.1);
+                                let mip = d.depth_sub.0.min(dh.tex.mip_levels.saturating_sub(1));
+                                Some((d.depth, dh, ds_view, mip))
+                            } else {
+                                att_ok = false;
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        if !att_ok {
+                            static SKIP_RT_LOG: AtomicU64 = AtomicU64::new(0);
+                            if SKIP_RT_LOG.fetch_add(1, Ordering::Relaxed) < 8 {
+                                let prefix = if d.is_mesh { "ms" } else { "vs" };
+                                let d_fmt = (d.depth != 0).then(|| {
+                                    st.textures
+                                        .read()
+                                        .ok()
+                                        .and_then(|t| t.get(&d.depth).map(|m| (m.tex.format, m.can_ds)))
+                                });
+                                let d_meta = (d.depth != 0).then(|| {
+                                    st.tex_meta.read().ok().and_then(|m| m.get(&d.depth).copied())
+                                });
+                                let rt_info: Vec<_> = d
+                                    .targets
+                                    .iter()
+                                    .take(color_fmts.len())
+                                    .map(|tid| {
+                                        st.textures.read().ok().and_then(|t| {
+                                            t.get(tid).map(|m| (m.tex.format, m.can_rt, m.mutable_format))
+                                        })
+                                    })
+                                    .collect();
+                                tracing::info!(
+                                    pso = %format_args!("{prefix}:{}", d.pso_key),
+                                    ?color_fmts,
+                                    ?rt_info,
+                                    ?depth_fmt,
+                                    ?d_fmt,
+                                    ?d_meta,
+                                    "[victory-vulkan] skip_draw_rt detail"
+                                );
+                            }
+                            st.skip_draw_rt.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
                     }
 
                     // Translate all required root BDAs (auto-importing committed host pages on demand).
-                    let mut bdas = Vec::with_capacity(req_rds);
+                    bdas.clear();
                     let mut bdas_ok = d.root_sources.len() >= req_rds;
                     if bdas_ok {
                         for &src in d.root_sources.iter().take(req_rds) {
@@ -6923,6 +6930,7 @@ mod imp {
                     if !bdas_ok {
                         static SKIP_BDA_LOG: AtomicU64 = AtomicU64::new(0);
                         if SKIP_BDA_LOG.fetch_add(1, Ordering::Relaxed) < 6 {
+                            let prefix = if d.is_mesh { "ms" } else { "vs" };
                             let vq = d.root_sources.iter().find_map(|s| match *s {
                                 VkRootSource::GuestVa(va) | VkRootSource::GuestUav(va) => {
                                     use windows_sys::Win32::System::Memory::{
@@ -6941,7 +6949,7 @@ mod imp {
                                 _ => None,
                             });
                             tracing::info!(
-                                pso = %full_key,
+                                pso = %format_args!("{prefix}:{}", d.pso_key),
                                 req_rds,
                                 sources = ?d.root_sources,
                                 ?vq,
@@ -6960,9 +6968,9 @@ mod imp {
 
                     // Translate vertex & index buffers (zero-copy BDA pool first, falling back to
                     // transient staging ring for MEM_MAPPED UI vertex/index buffers).
-                    let mut bound_vbs: Vec<(u32, vk::Buffer, u64, u64)> = Vec::new();
+                    bound_vbs.clear();
                     let mut vb_ok = true;
-                    for &slot in &vb_slots {
+                    for &slot in vb_slots {
                         if let Some(&(_, va, sz, stride)) =
                             d.vertex_vas.iter().find(|&&(s, _, _, _)| s == slot)
                             && let Some((buf, off)) =
@@ -7023,132 +7031,164 @@ mod imp {
                         continue;
                     };
 
-                    let (mut area_w, mut area_h) = (u32::MAX, u32::MAX);
-                    for &(_, ref th, _, mip) in &color_handles {
-                        area_w = area_w.min((th.tex.width >> mip).max(1));
-                        area_h = area_h.min((th.tex.height >> mip).max(1));
-                    }
-                    if let Some((_, ref dh, _, mip)) = depth_handle {
-                        area_w = area_w.min((dh.tex.width >> mip).max(1));
-                        area_h = area_h.min((dh.tex.height >> mip).max(1));
-                    }
-                    if area_w == u32::MAX || area_h == u32::MAX {
-                        if let Some(v) = d.viewport {
-                            area_w = (v[0].max(0.0) + v[2].max(1.0)).ceil().clamp(1.0, 16384.0) as u32;
-                            area_h = (v[1].max(0.0) + v[3].max(1.0)).ceil().clamp(1.0, 16384.0) as u32;
-                        } else if let Some(r) = d.scissor {
-                            area_w = r[2].clamp(1, 16384) as u32;
-                            area_h = r[3].clamp(1, 16384) as u32;
-                        } else {
-                            area_w = 1280;
-                            area_h = 720;
+                    let (area, area_w, area_h) = if fast_reuse_pass {
+                        let a = active_pass.as_ref().unwrap().area;
+                        (a, a.extent.width, a.extent.height)
+                    } else {
+                        let (mut area_w, mut area_h) = (u32::MAX, u32::MAX);
+                        for &(_, ref th, _, mip) in &color_handles {
+                            area_w = area_w.min((th.tex.width >> mip).max(1));
+                            area_h = area_h.min((th.tex.height >> mip).max(1));
                         }
-                    }
-                    if area_w == 0 || area_h == 0 {
-                        continue;
-                    }
-                    let area = vk::Rect2D {
-                        offset: vk::Offset2D { x: 0, y: 0 },
-                        extent: vk::Extent2D {
-                            width: area_w,
-                            height: area_h,
-                        },
+                        if let Some((_, ref dh, _, mip)) = depth_handle {
+                            area_w = area_w.min((dh.tex.width >> mip).max(1));
+                            area_h = area_h.min((dh.tex.height >> mip).max(1));
+                        }
+                        if area_w == u32::MAX || area_h == u32::MAX {
+                            if let Some(v) = d.viewport {
+                                area_w = (v[0].max(0.0) + v[2].max(1.0)).ceil().clamp(1.0, 16384.0) as u32;
+                                area_h = (v[1].max(0.0) + v[3].max(1.0)).ceil().clamp(1.0, 16384.0) as u32;
+                            } else if let Some(r) = d.scissor {
+                                area_w = r[2].clamp(1, 16384) as u32;
+                                area_h = r[3].clamp(1, 16384) as u32;
+                            } else {
+                                area_w = 1280;
+                                area_h = 720;
+                            }
+                        }
+                        if area_w == 0 || area_h == 0 {
+                            continue;
+                        }
+                        (
+                            vk::Rect2D {
+                                offset: vk::Offset2D { x: 0, y: 0 },
+                                extent: vk::Extent2D {
+                                    width: area_w,
+                                    height: area_h,
+                                },
+                            },
+                            area_w,
+                            area_h,
+                        )
                     };
-                    let color_keys: Vec<(usize, vk::ImageView)> = color_handles
-                        .iter()
-                        .map(|&(tid, _, view, _)| (tid, view))
-                        .collect();
-                    let depth_key = depth_handle.as_ref().map(|&(did, _, ds_view, _)| (did, ds_view));
-                    let depth_read_only = depth_handle.is_some() && !depth_write && !stencil_write;
-                    let has_draw_uavs = !d.uav_textures.is_empty();
-                    let can_reuse_pass = !has_draw_uavs
-                        && active_pass.as_ref().is_some_and(|ap| {
-                            ap.area == area
-                                && ap.color_keys == color_keys
-                                && ap.depth_key == depth_key
-                                && ap.depth_read_only == depth_read_only
-                                && !(ap.wrote_depth && !depth_write)
-                        });
-                    let mut draw_uav_handles = Vec::new();
-                    if can_reuse_pass {
+                    draw_uav_handles.clear();
+                    if fast_reuse_pass {
                         st.vk_pass_merges.fetch_add(1, Ordering::Relaxed);
                         if let Some(ap) = active_pass.as_mut() {
                             ap.wrote_depth |= depth_write;
                         }
                     } else {
-                        close_active_pass(&mut rec, layouts, &mut active_pass);
-                        for &tid in &d.uav_textures {
-                            if !color_handles.iter().any(|(c, _, _, _)| *c == tid)
-                                && depth_handle.as_ref().is_none_or(|(did, _, _, _)| *did != tid)
-                                && let Some(th) = materialize_texture(st, tid, false)
-                            {
+                        color_keys.clear();
+                        color_keys.extend(color_handles.iter().map(|&(tid, _, view, _)| (tid, view)));
+                        let depth_key =
+                            depth_handle.as_ref().map(|&(did, _, ds_view, _)| (did, ds_view));
+                        let can_reuse_pass = !has_draw_uavs
+                            && active_pass.as_ref().is_some_and(|ap| {
+                                ap.area == area
+                                    && ap.color_keys == color_keys
+                                    && ap.depth_key == depth_key
+                                    && ap.depth_read_only == depth_read_only
+                                    && !(ap.wrote_depth && !depth_write)
+                            });
+                        if can_reuse_pass {
+                            st.vk_pass_merges.fetch_add(1, Ordering::Relaxed);
+                            if let Some(ap) = active_pass.as_mut() {
+                                ap.wrote_depth |= depth_write;
+                            }
+                        } else {
+                            close_active_pass(&mut rec, layouts, &mut active_pass);
+                            for &tid in &d.uav_textures {
+                                if !color_handles.iter().any(|(c, _, _, _)| *c == tid)
+                                    && depth_handle.as_ref().is_none_or(|(did, _, _, _)| *did != tid)
+                                    && let Some(th) = materialize_texture(st, tid, false)
+                                {
+                                    transition_tex(
+                                        &mut rec,
+                                        layouts,
+                                        tid,
+                                        &th.tex,
+                                        vk::ImageLayout::GENERAL,
+                                    );
+                                    draw_uav_handles.push((tid, th));
+                                }
+                            }
+                            for &(tid, ref th, _, _) in &color_handles {
                                 transition_tex(
                                     &mut rec,
                                     layouts,
                                     tid,
                                     &th.tex,
-                                    vk::ImageLayout::GENERAL,
+                                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
                                 );
-                                draw_uav_handles.push((tid, th));
                             }
-                        }
-                        for &(tid, ref th, _, _) in &color_handles {
-                            transition_tex(
-                                &mut rec,
-                                layouts,
-                                tid,
-                                &th.tex,
-                                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                            if let Some((did, ref dh, _, _)) = depth_handle {
+                                transition_tex(
+                                    &mut rec,
+                                    layouts,
+                                    did,
+                                    &dh.tex,
+                                    if depth_read_only {
+                                        vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                                    } else {
+                                        vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                                    },
+                                );
+                            }
+                            color_atts.clear();
+                            color_atts.extend(
+                                color_handles
+                                    .iter()
+                                    .map(|(_, _, view, _)| ColorAttachment::load(*view)),
                             );
-                        }
-                        if let Some((did, ref dh, _, _)) = depth_handle {
-                            transition_tex(
-                                &mut rec,
-                                layouts,
-                                did,
-                                &dh.tex,
+                            let depth_att = depth_handle.as_ref().map(|(_, dh, ds_view, _)| {
                                 if depth_read_only {
-                                    vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                                    DepthAttachment::load_read_only(*ds_view, dh.has_stencil)
                                 } else {
-                                    vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
-                                },
-                            );
-                        }
-                        let color_atts: Vec<ColorAttachment> = color_handles
-                            .iter()
-                            .map(|(_, _, view, _)| ColorAttachment::load(*view))
-                            .collect();
-                        let depth_att = depth_handle.as_ref().map(|(_, dh, ds_view, _)| {
-                            if depth_read_only {
-                                DepthAttachment::load_read_only(*ds_view, dh.has_stencil)
-                            } else {
-                                DepthAttachment::load(*ds_view, dh.has_stencil)
-                            }
-                        });
-                        // Ensure descriptor buffers are bound OUTSIDE dynamic rendering
-                        // (`VUID-vkCmdBindDescriptorBuffersEXT-renderpass`) before opening the pass.
-                        let _ = rec.bind_descriptor_buffers(res_heap, samp_heap);
-                        rec.begin_rendering(area, &color_atts, depth_att.as_ref());
-                        active_pass = Some(ActiveRenderPass {
-                            color_keys,
-                            depth_key,
-                            area,
-                            wrote_depth: depth_write,
-                            depth_read_only,
-                            color_handles: color_handles
+                                    DepthAttachment::load(*ds_view, dh.has_stencil)
+                                }
+                            });
+                            // Ensure descriptor buffers are bound OUTSIDE dynamic rendering
+                            // (`VUID-vkCmdBindDescriptorBuffersEXT-renderpass`) before opening the pass.
+                            let _ = rec.bind_descriptor_buffers(res_heap, samp_heap);
+                            rec.begin_rendering(area, &color_atts, depth_att.as_ref());
+                            let target_ids: Vec<(usize, (u32, u32), vk::Format)> = d
+                                .targets
                                 .iter()
-                                .map(|(tid, th, _, _)| (*tid, th.clone()))
-                                .collect(),
-                            depth_handle: depth_handle
-                                .as_ref()
-                                .map(|(did, dh, _, _)| (*did, dh.clone())),
-                            last_vp: None,
-                            last_sc: None,
-                            last_blend: None,
-                            last_stencil: None,
-                            last_db: None,
-                            last_topo: None,
-                        });
+                                .take(color_fmts.len())
+                                .enumerate()
+                                .map(|(i, &tid)| {
+                                    (
+                                        tid,
+                                        d.target_subs.get(i).copied().unwrap_or((0, 0)),
+                                        color_fmts[i],
+                                    )
+                                })
+                                .collect();
+                            let depth_id =
+                                want_depth.then_some((d.depth, d.depth_sub, depth_fmt));
+                            active_pass = Some(ActiveRenderPass {
+                                target_ids,
+                                depth_id,
+                                color_keys: color_keys.clone(),
+                                depth_key,
+                                area,
+                                wrote_depth: depth_write,
+                                depth_read_only,
+                                color_handles: color_handles
+                                    .iter()
+                                    .map(|(tid, th, _, _)| (*tid, th.clone()))
+                                    .collect(),
+                                depth_handle: depth_handle
+                                    .as_ref()
+                                    .map(|(did, dh, _, _)| (*did, dh.clone())),
+                                last_vp: None,
+                                last_sc: None,
+                                last_blend: None,
+                                last_stencil: None,
+                                last_db: None,
+                                last_topo: None,
+                            });
+                        }
                     }
                     // Negative Vulkan viewport height flips Y to match D3D12 NDC (+Y up).
                     let vp = if let Some(v) = d.viewport {
@@ -7290,7 +7330,7 @@ mod imp {
                             .push_victory_abi(pso.layout, stages, &bdas, ud)
                             .is_ok()
                     {
-                        for (slot, buf, off, stride) in bound_vbs {
+                        for &(slot, buf, off, stride) in &bound_vbs {
                             rec.bind_vertex_buffers_with_strides(slot, &[buf], &[off], &[stride]);
                         }
                         if let Some((buf, off, ty)) = bound_ib {
@@ -7399,17 +7439,25 @@ mod imp {
                                 }
                             }
                         }
-                        if let Some(&(first_rt, _, _, _)) = color_handles.first() {
+                        if let Some(first_rt) = active_pass
+                            .as_ref()
+                            .and_then(|ap| ap.color_handles.first().map(|(tid, _)| *tid))
+                        {
                             st.last_rendered_rt.store(first_rt, Ordering::Relaxed);
                         }
                         static DRAW_LOGGED: AtomicU64 = AtomicU64::new(0);
                         if DRAW_LOGGED.fetch_add(1, Ordering::Relaxed) < 8 {
-                            let rts: Vec<String> = color_handles
-                                .iter()
-                                .map(|(tid, th, _, _)| {
-                                    format!("{tid:#x}({}x{:?})", th.tex.width, th.tex.format)
+                            let rts: Vec<String> = active_pass
+                                .as_ref()
+                                .map(|ap| {
+                                    ap.color_handles
+                                        .iter()
+                                        .map(|(tid, th)| {
+                                            format!("{tid:#x}({}x{:?})", th.tex.width, th.tex.format)
+                                        })
+                                        .collect()
                                 })
-                                .collect();
+                                .unwrap_or_default();
                             tracing::info!(
                                 pso = %d.pso_key,
                                 ?rts,
@@ -7462,7 +7510,7 @@ mod imp {
                                 &rad_th.tex,
                                 vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                             );
-                            filter.record_radiance_ema(&mut rec, rad_th.tex.view, 0.04, 1.0);
+                            filter.record_radiance_cells(&mut rec, rad_th.tex.view, 0.06, 20.0, true);
                             st.vk_ambient_ok.fetch_add(1, Ordering::Relaxed);
                             recorded_gpu_work = true;
                         }
@@ -7472,8 +7520,9 @@ mod imp {
                     light_res,
                     depth_res,
                     level,
-                    most: _,
+                    most,
                     strength,
+                    radius,
                 } => {
                     if let Some(light_th) = materialize_texture(st, light_res, false)
                         && light_th.can_storage
@@ -7524,18 +7573,19 @@ mod imp {
                                 light_th.view_for_uav(Some(&d))
                             };
                             filter.reset_ema_if_black(0.005);
-                            let eff_level = (level * 0.15).clamp(0.02, 0.15);
-                            let eff_most = (1.8 / eff_level).clamp(4.0, 20.0);
-                            filter.record_resolve_diffuse(
+                            filter.record_resolve_diffuse_ex(
                                 &mut rec,
                                 light_view,
                                 depth_view,
                                 light_th.tex.width,
                                 light_th.tex.height,
-                                eff_level,
-                                eff_most,
+                                level,
+                                most,
                                 strength,
+                                radius,
                                 0.15,
+                                0.577_350_26,
+                                true,
                             );
                             if light_th.can_sample {
                                 transition_tex(
@@ -7583,7 +7633,7 @@ mod imp {
                                 air_th.tex.width,
                                 air_th.tex.height,
                                 air_th.tex.depth,
-                                (air_mult * 0.18).clamp(0.10, 0.35),
+                                air_mult,
                             );
                             if air_th.can_sample {
                                 transition_tex(
@@ -7601,6 +7651,7 @@ mod imp {
                 }
                 VkCmd::AmbientSpecular {
                     refl_res,
+                    depth_res,
                     level,
                     sky_keep,
                 } => {
@@ -7627,14 +7678,38 @@ mod imp {
                                 &refl_th.tex,
                                 vk::ImageLayout::GENERAL,
                             );
+                            let (depth_view, dw, dh) = if depth_res != 0
+                                && let Some(dth) = materialize_texture(st, depth_res, false)
+                                && dth.can_sample
+                            {
+                                transition_tex(
+                                    &mut rec,
+                                    layouts,
+                                    depth_res,
+                                    &dth.tex,
+                                    if is_depth_format(dth.tex.format) {
+                                        vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                                    } else {
+                                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                                    },
+                                );
+                                (Some(dth.tex.view), dth.tex.width, dth.tex.height)
+                            } else {
+                                (None, 0, 0)
+                            };
                             filter.reset_ema_if_black(0.005);
-                            filter.record_clamp_specular(
+                            filter.record_reflect_specular(
                                 &mut rec,
                                 refl_th.tex.view,
+                                depth_view,
                                 refl_th.tex.width,
                                 refl_th.tex.height,
+                                dw,
+                                dh,
                                 level,
                                 sky_keep,
+                                0.15,
+                                0.577_350_26,
                             );
                             if refl_th.can_sample {
                                 transition_tex(
@@ -8397,12 +8472,14 @@ mod imp {
         _level: f32,
         _most: f32,
         _strength: f32,
+        _radius: f32,
     ) {
     }
     pub(crate) fn record_ambient_air(_list_id: usize, _air_res: usize, _air_mult: f32) {}
     pub(crate) fn record_ambient_specular(
         _list_id: usize,
         _refl_res: usize,
+        _depth_res: usize,
         _level: f32,
         _sky_keep: f32,
     ) {
