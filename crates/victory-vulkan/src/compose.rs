@@ -278,6 +278,7 @@ impl PlaneCompositor {
         }
         rec.draw(3, 1, 0, 0);
         rec.end_rendering();
+        rec.invalidate_external_bindings();
     }
 }
 
@@ -681,6 +682,7 @@ impl DepthPlaneBlitter {
         }
         rec.draw(3, 1, 0, 0);
         rec.end_rendering();
+        rec.invalidate_external_bindings();
         Ok(())
     }
 }

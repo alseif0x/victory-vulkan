@@ -62,6 +62,7 @@ pub struct DepthAttachment {
     pub clear_depth: f32,
     pub clear_stencil: u32,
     pub has_stencil: bool,
+    pub read_only: bool,
 }
 
 impl DepthAttachment {
@@ -74,6 +75,7 @@ impl DepthAttachment {
             clear_depth,
             clear_stencil: 0,
             has_stencil,
+            read_only: false,
         }
     }
 
@@ -86,6 +88,20 @@ impl DepthAttachment {
             clear_depth: 1.0,
             clear_stencil: 0,
             has_stencil,
+            read_only: false,
+        }
+    }
+
+    pub fn load_read_only(view: vk::ImageView, has_stencil: bool) -> Self {
+        Self {
+            view,
+            load_op: vk::AttachmentLoadOp::LOAD,
+            stencil_load_op: vk::AttachmentLoadOp::LOAD,
+            store_op: vk::AttachmentStoreOp::NONE,
+            clear_depth: 1.0,
+            clear_stencil: 0,
+            has_stencil,
+            read_only: true,
         }
     }
 }
@@ -161,6 +177,14 @@ impl CommandRing {
         self.fence.wait_host(timeline_value, u64::MAX)
     }
 
+    /// Blocks the host until `timeline_value` has completed on the GPU or `timeout_ns` elapses.
+    pub fn wait_timeout(&self, timeline_value: u64, timeout_ns: u64) -> Result<()> {
+        if timeline_value == 0 {
+            return Ok(());
+        }
+        self.fence.wait_host(timeline_value, timeout_ns)
+    }
+
     /// Reads the latest completed timeline value from the GPU without blocking.
     pub fn completed_value(&self) -> Result<u64> {
         self.fence.current_value()
@@ -207,6 +231,14 @@ impl CommandRing {
             cmd,
             in_render_pass: false,
             submitted: false,
+            bound_res_addr: 0,
+            bound_samp_addr: 0,
+            last_compute_pso: vk::Pipeline::null(),
+            last_graphics_pso: vk::Pipeline::null(),
+            last_compute_desc_layout: vk::PipelineLayout::null(),
+            last_graphics_desc_layout: vk::PipelineLayout::null(),
+            last_compute_embedded_layout: vk::PipelineLayout::null(),
+            last_graphics_embedded_layout: vk::PipelineLayout::null(),
         })
     }
 
@@ -391,6 +423,14 @@ pub struct CommandRecorder<'a> {
     cmd: vk::CommandBuffer,
     in_render_pass: bool,
     submitted: bool,
+    bound_res_addr: u64,
+    bound_samp_addr: u64,
+    last_compute_pso: vk::Pipeline,
+    last_graphics_pso: vk::Pipeline,
+    last_compute_desc_layout: vk::PipelineLayout,
+    last_graphics_desc_layout: vk::PipelineLayout,
+    last_compute_embedded_layout: vk::PipelineLayout,
+    last_graphics_embedded_layout: vk::PipelineLayout,
 }
 
 impl<'a> CommandRecorder<'a> {
@@ -399,7 +439,35 @@ impl<'a> CommandRecorder<'a> {
         self.cmd
     }
 
+    /// Invalidates cached pipeline and descriptor-offset state after an external
+    /// pass binds its own raw pipelines or legacy descriptor sets on `self.raw()`.
+    pub fn invalidate_external_bindings(&mut self) {
+        self.bound_res_addr = 0;
+        self.bound_samp_addr = 0;
+        self.last_compute_pso = vk::Pipeline::null();
+        self.last_graphics_pso = vk::Pipeline::null();
+        self.last_compute_desc_layout = vk::PipelineLayout::null();
+        self.last_graphics_desc_layout = vk::PipelineLayout::null();
+        self.last_compute_embedded_layout = vk::PipelineLayout::null();
+        self.last_graphics_embedded_layout = vk::PipelineLayout::null();
+    }
+
     pub fn bind_pipeline(&mut self, bind_point: vk::PipelineBindPoint, pipeline: vk::Pipeline) {
+        match bind_point {
+            vk::PipelineBindPoint::COMPUTE => {
+                if self.last_compute_pso == pipeline {
+                    return;
+                }
+                self.last_compute_pso = pipeline;
+            }
+            vk::PipelineBindPoint::GRAPHICS => {
+                if self.last_graphics_pso == pipeline {
+                    return;
+                }
+                self.last_graphics_pso = pipeline;
+            }
+            _ => {}
+        }
         unsafe {
             self.ring
                 .dev
@@ -423,11 +491,55 @@ impl<'a> CommandRecorder<'a> {
         layout: vk::PipelineLayout,
         res_heap: &DescriptorBufferHeap,
     ) -> Result<()> {
+        self.bound_res_addr = 0;
+        self.bound_samp_addr = 0;
+        match bind_point {
+            vk::PipelineBindPoint::COMPUTE => {
+                self.last_compute_desc_layout = vk::PipelineLayout::null();
+                self.last_compute_embedded_layout = vk::PipelineLayout::null();
+            }
+            vk::PipelineBindPoint::GRAPHICS => {
+                self.last_graphics_desc_layout = vk::PipelineLayout::null();
+                self.last_graphics_embedded_layout = vk::PipelineLayout::null();
+            }
+            _ => {}
+        }
         unsafe { res_heap.bind(self.cmd, bind_point, layout, 0) }
     }
 
+    /// Pre-binds BOTH Set 0 (`ResourceDescriptorHeap`) and Set 1 (`SamplerDescriptorHeap`)
+    /// descriptor buffers via `vkCmdBindDescriptorBuffersEXT` outside any render pass.
+    ///
+    /// Per `VUID-vkCmdBindDescriptorBuffersEXT-renderpass`, descriptor buffers must only be
+    /// bound outside a render pass; subsequent `bind_descriptor_heaps` calls inside a render
+    /// pass then only issue `vkCmdSetDescriptorBufferOffsetsEXT`.
+    pub fn bind_descriptor_buffers(
+        &mut self,
+        res_heap: &DescriptorBufferHeap,
+        samp_heap: &DescriptorBufferHeap,
+    ) -> Result<()> {
+        if self.in_render_pass {
+            bail!("vkCmdBindDescriptorBuffersEXT must be called outside a render pass");
+        }
+        if self.bound_res_addr != res_heap.device_address
+            || self.bound_samp_addr != samp_heap.device_address
+        {
+            unsafe {
+                DescriptorBufferHeap::bind_descriptor_buffers_pair(self.cmd, res_heap, samp_heap)?;
+            }
+            self.bound_res_addr = res_heap.device_address;
+            self.bound_samp_addr = samp_heap.device_address;
+            self.last_compute_desc_layout = vk::PipelineLayout::null();
+            self.last_graphics_desc_layout = vk::PipelineLayout::null();
+            self.last_compute_embedded_layout = vk::PipelineLayout::null();
+            self.last_graphics_embedded_layout = vk::PipelineLayout::null();
+        }
+        Ok(())
+    }
+
     /// Binds BOTH Set 0 (`ResourceDescriptorHeap`) and Set 1 (`SamplerDescriptorHeap`)
-    /// via `VK_EXT_descriptor_buffer` in a single driver call.
+    /// via `VK_EXT_descriptor_buffer`, skipping redundant `vkCmdBindDescriptorBuffersEXT`
+    /// and `vkCmdSetDescriptorBufferOffsetsEXT` calls within the same command buffer.
     pub fn bind_descriptor_heaps(
         &mut self,
         bind_point: vk::PipelineBindPoint,
@@ -435,21 +547,74 @@ impl<'a> CommandRecorder<'a> {
         res_heap: &DescriptorBufferHeap,
         samp_heap: &DescriptorBufferHeap,
     ) -> Result<()> {
-        unsafe {
-            DescriptorBufferHeap::bind_resource_and_sampler(
-                self.cmd, bind_point, layout, res_heap, samp_heap,
-            )
+        let mut rebound_bufs = false;
+        if self.bound_res_addr != res_heap.device_address
+            || self.bound_samp_addr != samp_heap.device_address
+        {
+            if self.in_render_pass {
+                bail!("bind_descriptor_buffers must be called before begin_rendering");
+            }
+            unsafe {
+                DescriptorBufferHeap::bind_descriptor_buffers_pair(self.cmd, res_heap, samp_heap)?;
+            }
+            self.bound_res_addr = res_heap.device_address;
+            self.bound_samp_addr = samp_heap.device_address;
+            self.last_compute_desc_layout = vk::PipelineLayout::null();
+            self.last_graphics_desc_layout = vk::PipelineLayout::null();
+            self.last_compute_embedded_layout = vk::PipelineLayout::null();
+            self.last_graphics_embedded_layout = vk::PipelineLayout::null();
+            rebound_bufs = true;
         }
+        let (cached, embedded) = match bind_point {
+            vk::PipelineBindPoint::COMPUTE => (
+                &mut self.last_compute_desc_layout,
+                &mut self.last_compute_embedded_layout,
+            ),
+            vk::PipelineBindPoint::GRAPHICS => (
+                &mut self.last_graphics_desc_layout,
+                &mut self.last_graphics_embedded_layout,
+            ),
+            _ => {
+                return unsafe {
+                    DescriptorBufferHeap::set_descriptor_buffer_offsets_pair(
+                        self.cmd, bind_point, layout, res_heap,
+                    )
+                };
+            }
+        };
+        if rebound_bufs || *cached != layout {
+            unsafe {
+                DescriptorBufferHeap::set_descriptor_buffer_offsets_pair(
+                    self.cmd, bind_point, layout, res_heap,
+                )?;
+            }
+            *cached = layout;
+            *embedded = vk::PipelineLayout::null();
+        }
+        Ok(())
     }
 
     /// Binds an `EMBEDDED_IMMUTABLE_SAMPLERS_EXT` descriptor set (e.g. Set 2 static samplers)
-    /// for a pipeline using `VK_EXT_descriptor_buffer`.
+    /// for a pipeline using `VK_EXT_descriptor_buffer`, skipping redundant binds for identical layouts.
     pub fn bind_embedded_samplers(
         &mut self,
         bind_point: vk::PipelineBindPoint,
         layout: vk::PipelineLayout,
         set: u32,
     ) -> Result<()> {
+        if set == 2 {
+            let cached = match bind_point {
+                vk::PipelineBindPoint::COMPUTE => Some(&mut self.last_compute_embedded_layout),
+                vk::PipelineBindPoint::GRAPHICS => Some(&mut self.last_graphics_embedded_layout),
+                _ => None,
+            };
+            if let Some(slot) = cached {
+                if *slot == layout {
+                    return Ok(());
+                }
+                *slot = layout;
+            }
+        }
         let Some(ext_db) = self.ring.dev.ext_descriptor_buffer.as_ref() else {
             bail!("Device does not support VK_EXT_descriptor_buffer");
         };
@@ -539,9 +704,14 @@ impl<'a> CommandRecorder<'a> {
             .collect();
 
         let depth_info = depth.map(|d| {
+            let layout = if d.read_only {
+                vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+            } else {
+                vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+            };
             vk::RenderingAttachmentInfo::default()
                 .image_view(d.view)
-                .image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+                .image_layout(layout)
                 .load_op(d.load_op)
                 .store_op(d.store_op)
                 .clear_value(vk::ClearValue {
@@ -552,9 +722,14 @@ impl<'a> CommandRecorder<'a> {
                 })
         });
         let stencil_info = depth.filter(|d| d.has_stencil).map(|d| {
+            let layout = if d.read_only {
+                vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+            } else {
+                vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+            };
             vk::RenderingAttachmentInfo::default()
                 .image_view(d.view)
-                .image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+                .image_layout(layout)
                 .load_op(d.stencil_load_op)
                 .store_op(d.store_op)
                 .clear_value(vk::ClearValue {
@@ -653,6 +828,15 @@ impl<'a> CommandRecorder<'a> {
                 .dev
                 .device
                 .cmd_set_depth_bounds(self.cmd, min_depth_bounds, max_depth_bounds);
+        }
+    }
+
+    pub fn set_primitive_topology(&mut self, topology: vk::PrimitiveTopology) {
+        unsafe {
+            self.ring
+                .dev
+                .device
+                .cmd_set_primitive_topology(self.cmd, topology);
         }
     }
 

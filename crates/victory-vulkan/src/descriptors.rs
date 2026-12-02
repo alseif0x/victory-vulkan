@@ -233,6 +233,53 @@ impl DescriptorBufferHeap {
         self.write_buffer_desc(slot, vk::DescriptorType::STORAGE_TEXEL_BUFFER, address, range, format)
     }
 
+    /// Writes a `STORAGE_BUFFER` descriptor into `slot` and optionally mirrors the
+    /// identical encoded bytes into `twin_slot` with a single `vkGetDescriptorEXT` call.
+    pub fn write_storage_buffer_pair(
+        &self,
+        slot: u32,
+        twin_slot: Option<u32>,
+        address: vk::DeviceAddress,
+        range: u64,
+    ) -> Result<()> {
+        if slot >= self.slot_count {
+            bail!("Descriptor slot {slot} out of bounds (max {})", self.slot_count);
+        }
+        let ext_db = self
+            .dev
+            .ext_descriptor_buffer
+            .as_ref()
+            .context("VK_EXT_descriptor_buffer unavailable")?;
+        let addr_info = vk::DescriptorAddressInfoEXT::default()
+            .address(address)
+            .range(range)
+            .format(vk::Format::UNDEFINED);
+        let get_info = vk::DescriptorGetInfoEXT::default()
+            .ty(vk::DescriptorType::STORAGE_BUFFER)
+            .data(vk::DescriptorDataEXT {
+                p_storage_buffer: &addr_info,
+            });
+        let desc_len = self.dev.caps.storage_buffer_descriptor_size;
+        self.write_raw_descriptor(ext_db, slot, desc_len, &get_info)?;
+        if let Some(ts) = twin_slot
+            && ts < self.slot_count
+            && ts != slot
+        {
+            let src_off = self.binding_offset as usize + (slot as usize) * self.stride;
+            let dst_off = self.binding_offset as usize + (ts as usize) * self.stride;
+            if dst_off + self.stride <= self.total_bytes as usize {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        self.mapped.add(src_off),
+                        self.mapped.add(dst_off),
+                        self.stride,
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Writes a `SAMPLED_IMAGE` (texture SRV) descriptor directly into `slot`.
     pub fn write_sampled_image(
         &self,
@@ -409,16 +456,13 @@ impl DescriptorBufferHeap {
         Ok(())
     }
 
-    /// Binds BOTH a Set 0 resource descriptor buffer and a Set 1 sampler descriptor buffer
-    /// in a single `vkCmdBindDescriptorBuffersEXT` + `vkCmdSetDescriptorBufferOffsetsEXT` pair.
+    /// Binds the Set 0 resource descriptor buffer and Set 1 sampler descriptor buffer
+    /// to `cmd` via `vkCmdBindDescriptorBuffersEXT` (without setting pipeline offsets).
     ///
     /// # Safety
-    /// `cmd` must be a recording command buffer from the same Vulkan device, and
-    /// `pipeline_layout` must match `res_heap.set_layout` at set 0 and `samp_heap.set_layout` at set 1.
-    pub unsafe fn bind_resource_and_sampler(
+    /// `cmd` must be a recording command buffer from the same Vulkan device.
+    pub unsafe fn bind_descriptor_buffers_pair(
         cmd: vk::CommandBuffer,
-        bind_point: vk::PipelineBindPoint,
-        pipeline_layout: vk::PipelineLayout,
         res_heap: &Self,
         samp_heap: &Self,
     ) -> Result<()> {
@@ -435,10 +479,33 @@ impl DescriptorBufferHeap {
                 .address(samp_heap.device_address)
                 .usage(vk::BufferUsageFlags::SAMPLER_DESCRIPTOR_BUFFER_EXT),
         ];
+        unsafe {
+            ext_db.cmd_bind_descriptor_buffers(cmd, &bindings);
+        }
+        Ok(())
+    }
+
+    /// Sets descriptor buffer offsets `[0, 0]` for sets 0 and 1 on `bind_point` after
+    /// [`Self::bind_descriptor_buffers_pair`] has already bound both buffers on `cmd`.
+    ///
+    /// # Safety
+    /// `cmd` must be a recording command buffer from the same Vulkan device with both
+    /// descriptor buffers already bound at indices 0 and 1, and `pipeline_layout` must
+    /// match `res_heap.set_layout` at set 0 and `samp_heap.set_layout` at set 1.
+    pub unsafe fn set_descriptor_buffer_offsets_pair(
+        cmd: vk::CommandBuffer,
+        bind_point: vk::PipelineBindPoint,
+        pipeline_layout: vk::PipelineLayout,
+        res_heap: &Self,
+    ) -> Result<()> {
+        let ext_db = res_heap
+            .dev
+            .ext_descriptor_buffer
+            .as_ref()
+            .context("VK_EXT_descriptor_buffer unavailable")?;
         let indices = [0u32, 1u32];
         let offsets = [0u64, 0u64];
         unsafe {
-            ext_db.cmd_bind_descriptor_buffers(cmd, &bindings);
             ext_db.cmd_set_descriptor_buffer_offsets(
                 cmd,
                 bind_point,
@@ -449,6 +516,25 @@ impl DescriptorBufferHeap {
             );
         }
         Ok(())
+    }
+
+    /// Binds BOTH a Set 0 resource descriptor buffer and a Set 1 sampler descriptor buffer
+    /// in a single `vkCmdBindDescriptorBuffersEXT` + `vkCmdSetDescriptorBufferOffsetsEXT` pair.
+    ///
+    /// # Safety
+    /// `cmd` must be a recording command buffer from the same Vulkan device, and
+    /// `pipeline_layout` must match `res_heap.set_layout` at set 0 and `samp_heap.set_layout` at set 1.
+    pub unsafe fn bind_resource_and_sampler(
+        cmd: vk::CommandBuffer,
+        bind_point: vk::PipelineBindPoint,
+        pipeline_layout: vk::PipelineLayout,
+        res_heap: &Self,
+        samp_heap: &Self,
+    ) -> Result<()> {
+        unsafe {
+            Self::bind_descriptor_buffers_pair(cmd, res_heap, samp_heap)?;
+            Self::set_descriptor_buffer_offsets_pair(cmd, bind_point, pipeline_layout, res_heap)
+        }
     }
 
     /// Binds this descriptor buffer to `cmd` and sets descriptor set `set_index` offset 0.

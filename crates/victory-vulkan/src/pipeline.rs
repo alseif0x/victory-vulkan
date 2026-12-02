@@ -622,8 +622,11 @@ impl VulkanPipeline {
             vk::DynamicState::STENCIL_REFERENCE,
             vk::DynamicState::DEPTH_BOUNDS,
         ];
-        if !is_mesh && st.dynamic_vertex_stride {
-            dyn_states.push(vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE);
+        if !is_mesh {
+            dyn_states.push(vk::DynamicState::PRIMITIVE_TOPOLOGY);
+            if st.dynamic_vertex_stride {
+                dyn_states.push(vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE);
+            }
         }
         let dynamic_state =
             vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);

@@ -40,6 +40,7 @@ pub struct IndirectLightFilter {
     sampler: vk::Sampler,
     ema_buffer: vk::Buffer,
     ema_memory: vk::DeviceMemory,
+    ema_ptr: *mut f32,
     dummy_depth: VulkanTexture,
     dummy_ready: bool,
     desc_pool: vk::DescriptorPool,
@@ -48,6 +49,10 @@ pub struct IndirectLightFilter {
     air: ComputePass,
     specular: ComputePass,
 }
+
+// SAFETY: `IndirectLightFilter` owns its persistently mapped `ema_ptr` and Vulkan handles,
+// and all mutations occur behind `&mut self` (e.g. a mutex).
+unsafe impl Send for IndirectLightFilter {}
 
 impl IndirectLightFilter {
     /// Creates the filter pipelines, temporal EMA storage buffer, and descriptor rings.
@@ -81,15 +86,15 @@ impl IndirectLightFilter {
             .memory_type_index(mem_type);
         let ema_memory = unsafe { raw.allocate_memory(&alloc_info, None) }
             .context("vkAllocateMemory for IndirectLightFilter EMA")?;
-        unsafe {
+        let ema_ptr = unsafe {
             raw.bind_buffer_memory(ema_buffer, ema_memory, 0)
                 .context("vkBindBufferMemory for IndirectLightFilter EMA")?;
             let ptr = raw
                 .map_memory(ema_memory, 0, 64, vk::MemoryMapFlags::empty())
                 .context("vkMapMemory for IndirectLightFilter EMA")?;
             std::ptr::write_bytes(ptr.cast::<u8>(), 0, 64);
-            raw.unmap_memory(ema_memory);
-        }
+            ptr.cast::<f32>()
+        };
 
         let dummy_depth = VulkanTexture::new(
             device.clone(),
@@ -182,6 +187,7 @@ impl IndirectLightFilter {
             sampler,
             ema_buffer,
             ema_memory,
+            ema_ptr,
             dummy_depth,
             dummy_ready: false,
             desc_pool,
@@ -190,6 +196,38 @@ impl IndirectLightFilter {
             air,
             specular,
         })
+    }
+
+    /// Reads the current `[r, g, b, initialized]` temporal EMA radiance values from coherent host memory.
+    pub fn read_ema(&self) -> [f32; 4] {
+        // SAFETY: `ema_ptr` points to 64 bytes of persistently mapped HOST_COHERENT memory.
+        unsafe {
+            [
+                std::ptr::read_volatile(self.ema_ptr),
+                std::ptr::read_volatile(self.ema_ptr.add(1)),
+                std::ptr::read_volatile(self.ema_ptr.add(2)),
+                std::ptr::read_volatile(self.ema_ptr.add(3)),
+            ]
+        }
+    }
+
+    /// Resets the EMA initialized flag if the tracked scene radiance is effectively black
+    /// (for example, when first sampled during a black fade-in), preventing the diffuse/air
+    /// upper-bound clamp from locking subsequent bright frames near zero.
+    pub fn reset_ema_if_black(&mut self, min_sum: f32) -> bool {
+        let ema = self.read_ema();
+        let sum = ema[0] + ema[1] + ema[2];
+        if ema[3] >= 0.5 && (!sum.is_finite() || sum < min_sum) {
+            // SAFETY: `ema_ptr` is persistently mapped HOST_COHERENT memory; `&mut self` ensures exclusive CPU access.
+            unsafe {
+                std::ptr::write_volatile(self.ema_ptr, 0.0);
+                std::ptr::write_volatile(self.ema_ptr.add(1), 0.0);
+                std::ptr::write_volatile(self.ema_ptr.add(2), 0.0);
+                std::ptr::write_volatile(self.ema_ptr.add(3), 0.0);
+            }
+            return true;
+        }
+        false
     }
 
     /// Samples visible surface radiance (`SHADER_READ_ONLY_OPTIMAL`) into the temporal EMA buffer.
@@ -246,6 +284,7 @@ impl IndirectLightFilter {
             );
             raw.cmd_dispatch(cmd, 1, 1, 1);
         }
+        rec.invalidate_external_bindings();
         rec.memory_barrier(
             vk::PipelineStageFlags2::COMPUTE_SHADER,
             vk::AccessFlags2::SHADER_WRITE,
@@ -302,7 +341,7 @@ impl IndirectLightFilter {
         let depth_info = [vk::DescriptorImageInfo {
             sampler: self.sampler,
             image_view: dview,
-            image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            image_layout: vk::ImageLayout::READ_ONLY_OPTIMAL,
         }];
         let buf_info = [vk::DescriptorBufferInfo {
             buffer: self.ema_buffer,
@@ -356,6 +395,7 @@ impl IndirectLightFilter {
             );
             raw.cmd_dispatch(cmd, width.div_ceil(8), height.div_ceil(8), 1);
         }
+        rec.invalidate_external_bindings();
         rec.memory_barrier(
             vk::PipelineStageFlags2::COMPUTE_SHADER,
             vk::AccessFlags2::SHADER_WRITE,
@@ -423,6 +463,7 @@ impl IndirectLightFilter {
             );
             raw.cmd_dispatch(cmd, width.div_ceil(8), height.div_ceil(8), depth.div_ceil(2));
         }
+        rec.invalidate_external_bindings();
         rec.memory_barrier(
             vk::PipelineStageFlags2::COMPUTE_SHADER,
             vk::AccessFlags2::SHADER_WRITE,
@@ -492,6 +533,7 @@ impl IndirectLightFilter {
             );
             raw.cmd_dispatch(cmd, width.div_ceil(8), height.div_ceil(8), 1);
         }
+        rec.invalidate_external_bindings();
         rec.memory_barrier(
             vk::PipelineStageFlags2::COMPUTE_SHADER,
             vk::AccessFlags2::SHADER_WRITE,
@@ -511,6 +553,7 @@ impl Drop for IndirectLightFilter {
                 raw.destroy_descriptor_set_layout(p.dsl, None);
             }
             raw.destroy_descriptor_pool(self.desc_pool, None);
+            raw.unmap_memory(self.ema_memory);
             raw.destroy_buffer(self.ema_buffer, None);
             raw.free_memory(self.ema_memory, None);
             raw.destroy_sampler(self.sampler, None);

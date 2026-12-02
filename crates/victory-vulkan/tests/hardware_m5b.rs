@@ -355,6 +355,7 @@ fn m5b_multipass_async_command_ring() {
         );
         rec.set_viewport(viewport);
         rec.set_scissor(left_scissor);
+        rec.set_primitive_topology(vk::PrimitiveTopology::TRIANGLE_LIST);
         rec.bind_graphics_pipeline(&vs_pso);
         rec.bind_vertex_buffers(0, &[region.buffer], &[vb_off as u64]);
         rec.bind_index_buffer(region.buffer, ib_off as u64, vk::IndexType::UINT16);
