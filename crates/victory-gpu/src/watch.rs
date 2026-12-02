@@ -217,7 +217,7 @@ pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
 /// a range walked four to six nodes, a cache miss each. A piece is one array
 /// read, and the pages of a copy are in one piece.
 struct Written {
-    pieces: std::collections::HashMap<usize, Box<[u64]>, std::hash::BuildHasherDefault<PageHash>>,
+    pieces: std::collections::HashMap<usize, (u64, Box<[u64]>), std::hash::BuildHasherDefault<PageHash>>,
 }
 
 impl Written {
@@ -233,18 +233,19 @@ impl Written {
     /// The asking that last found `page` written (0: none known).
     #[cfg(test)]
     fn get(&self, page: usize) -> u64 {
-        self.pieces.get(&(page / Self::PAGES)).map_or(0, |piece| piece[page % Self::PAGES])
+        self.pieces.get(&(page / Self::PAGES)).map_or(0, |piece| piece.1[page % Self::PAGES])
     }
 
     /// `page` was found written by asking `now`: the asking that found it
     /// written before (0: none).
     fn note(&mut self, page: usize, now: u64) -> u64 {
         let (piece, at) = (page / Self::PAGES, page % Self::PAGES);
-        let words = self
+        let entry = self
             .pieces
             .entry(piece)
-            .or_insert_with(|| vec![0u64; Self::PAGES].into_boxed_slice());
-        std::mem::replace(&mut words[at], now)
+            .or_insert_with(|| (0, vec![0u64; Self::PAGES].into_boxed_slice()));
+        entry.0 = entry.0.max(now);
+        std::mem::replace(&mut entry.1[at], now)
     }
 
     /// The pages of `[first, last)` written at some time, in page order, into
@@ -256,7 +257,7 @@ impl Written {
             return;
         }
         for piece in first / Self::PAGES..=(last - 1) / Self::PAGES {
-            let Some(words) = self.pieces.get(&piece) else {
+            let Some((_, words)) = self.pieces.get(&piece) else {
                 continue;
             };
             let base = piece * Self::PAGES;
@@ -265,6 +266,31 @@ impl Written {
             for (at, &write) in words[lo..hi].iter().enumerate() {
                 if write != 0 {
                     out.push((base + lo + at, write));
+                }
+            }
+        }
+    }
+
+    /// The page numbers of `[first, last)` written after `since`, in page order,
+    /// skipping entire 32 MiB pieces whose maximum write asking is `<= since`.
+    fn range_since_into(&self, first: usize, last: usize, since: u64, out: &mut Vec<usize>) {
+        out.clear();
+        if first >= last || since == u64::MAX {
+            return;
+        }
+        for piece in first / Self::PAGES..=(last - 1) / Self::PAGES {
+            let Some((max_w, words)) = self.pieces.get(&piece) else {
+                continue;
+            };
+            if since > 0 && *max_w <= since {
+                continue;
+            }
+            let base = piece * Self::PAGES;
+            let lo = first.max(base) - base;
+            let hi = last.min(base + Self::PAGES) - base;
+            for (at, &write) in words[lo..hi].iter().enumerate() {
+                if write > since {
+                    out.push(base + lo + at);
                 }
             }
         }
@@ -1480,6 +1506,132 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         publish(&pages.iter().map(|p| p.0).collect::<Vec<_>>());
     }
     Some(answer)
+}
+
+/// View-memory-first incremental query returning only pages written strictly after `since`:
+/// tries `guard` before `kernel_written` so `MEM_MAPPED` view regions avoid wasted
+/// `GetWriteWatch` IPCs, falling back to `kernel_written` if `guard` returns `None`.
+pub(crate) fn writes_since_view(start: usize, end: usize, since: u64) -> Option<(u64, Vec<usize>)> {
+    if since > 0 && published(start, end) {
+        #[cfg(feature = "diagnostics")]
+        {
+            let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+            tally(2, 1);
+            crate::faultbook::note(crate::faultbook::What::Known, first, last, 0);
+        }
+        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+        let mut pages = Vec::new();
+        journal().written.range_since_into(first, last, since, &mut pages);
+        return if pages.is_empty() {
+            Some((since, pages))
+        } else {
+            Some((next_asking(), pages))
+        };
+    }
+    if soft().is_none() {
+        materialize(start, end.saturating_sub(start));
+    }
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let of = |j: &Journal| -> Vec<usize> {
+        let mut pages = Vec::new();
+        j.written.range_since_into(first, last, since, &mut pages);
+        pages
+    };
+    let ahead = |j: &Journal| ahead_holds(&j.ahead, first, last).then(|| (j.ahead_asked, of(j)));
+    if let Some(known) = ahead(&journal()) {
+        return Some(known);
+    }
+    if owned(first, last) {
+        let j = journal();
+        return Some((next_asking(), of(&j)));
+    }
+    if published(start, end) {
+        #[cfg(feature = "diagnostics")]
+        {
+            tally(2, 1);
+            crate::faultbook::note(crate::faultbook::What::Known, first, last, 0);
+        }
+        let j = journal();
+        return Some((next_asking(), of(&j)));
+    }
+    let _range = Asking::hold(first, last);
+    if let Some(known) = ahead(&journal()) {
+        return Some(known);
+    }
+    let mut guards_asked = false;
+    #[cfg(feature = "diagnostics")]
+    let guarding = std::time::Instant::now();
+    let guard_res = guard(first * PAGE, last * PAGE);
+    #[cfg(feature = "diagnostics")]
+    {
+        use crate::copystat::{C, add};
+        let us = guarding.elapsed().as_micros() as u64;
+        add(C::GuardUs, us);
+        if guard_res.is_some() {
+            add(C::Watches, 1);
+            add(C::WatchUs, us);
+            slow(us);
+        }
+    }
+    let pages = match guard_res {
+        Some(written) => {
+            guards_asked = true;
+            written.into_iter().map(|p| (p, WHOLE)).collect::<Vec<_>>()
+        }
+        None => kernel_written(first, last)?,
+    };
+    if pages.is_empty() {
+        let j = journal();
+        return Some((next_asking(), of(&j)));
+    }
+    let answer = {
+        let mut j = journal_mut();
+        let now = next_asking();
+        for &(page, parts) in &pages {
+            j.note(page, parts, now);
+        }
+        (now, of(&j))
+    };
+    if guards_asked && light() {
+        publish(&pages.iter().map(|p| p.0).collect::<Vec<_>>());
+    }
+    Some(answer)
+}
+
+/// Race-free batch fast-path for checking many `[base, end)` regions at once:
+/// calls `heap_hooks::tell_watch()` ONCE, classifies regions lock-free into published vs
+/// `need_watch`, takes ONE `JOURNAL` read lock for all published regions using strictly each
+/// region's own `last_asking`, and returns `(updated, need_watch_indices)` where `updated`
+/// contains ONLY regions with newly written pages (`(idx, new_asking, pages)`).
+pub(crate) fn scan_published_batch(
+    regions: &[(usize, usize, u64)],
+) -> (Vec<(usize, u64, Vec<usize>)>, Vec<usize>) {
+    crate::heap_hooks::tell_watch();
+    let is_light = light();
+    let mut updated: Vec<(usize, u64, Vec<usize>)> = Vec::new();
+    let mut need_watch: Vec<usize> = Vec::new();
+    let mut pub_indices: Vec<usize> = Vec::new();
+    for (idx, &(base, end, last_asking)) in regions.iter().enumerate() {
+        let (first, last) = (base / BLOCK, end.div_ceil(BLOCK));
+        if is_light && last_asking > 0 && PUBLISHED.all(first, last) && !BESIDE.any(first, last) {
+            pub_indices.push(idx);
+        } else {
+            need_watch.push(idx);
+        }
+    }
+    if !pub_indices.is_empty() {
+        let j = journal();
+        let mut pages = Vec::new();
+        for &idx in &pub_indices {
+            let (base, end, last_asking) = regions[idx];
+            let (first, last) = (base / PAGE, end.div_ceil(PAGE));
+            j.written.range_since_into(first, last, last_asking, &mut pages);
+            if !pages.is_empty() {
+                updated.push((idx, next_asking(), std::mem::take(&mut pages)));
+            }
+        }
+    }
+    (updated, need_watch)
 }
 
 /// Whether nothing in `[start, end)` was written since its pages were copied

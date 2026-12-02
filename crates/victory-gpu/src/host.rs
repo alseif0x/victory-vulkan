@@ -9225,6 +9225,7 @@ impl Host {
         }
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
         let _submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let prep_t0 = Instant::now();
         let heaps_synced = crate::descriptor::begin_sync_heaps();
         let mut batch = Batch::reused();
         for list in runs {
@@ -9274,6 +9275,7 @@ impl Host {
         drop(heaps_synced);
         crate::descriptor::make_waiting();
         let ids: Vec<usize> = runs.iter().map(|r| r.vk_id()).collect();
+        crate::vulkan_bridge::add_submit_prep_us(prep_t0.elapsed().as_micros() as u64);
         crate::vulkan_bridge::on_lists_submitted(&ids);
         for list in runs {
             for &(at, what, bytes) in &list.deferred().writes {

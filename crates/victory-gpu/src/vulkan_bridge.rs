@@ -373,6 +373,194 @@ mod imp {
         stencil_uav_bound: Arc<AtomicBool>,
     }
 
+    struct GpuProfiler {
+        dev: Arc<victory_vulkan::VulkanDevice>,
+        pool: vk::QueryPool,
+        capacity: u32,
+        armed: bool,
+        active: bool,
+        needs_reset: bool,
+        next_q: u32,
+        last_profile_ms: u64,
+        spans: Vec<(u32, u32, &'static str, String)>,
+    }
+
+    impl Drop for GpuProfiler {
+        fn drop(&mut self) {
+            if self.pool != vk::QueryPool::null() {
+                unsafe { self.dev.device.destroy_query_pool(self.pool, None) };
+            }
+        }
+    }
+
+    impl GpuProfiler {
+        fn new_if_enabled(dev: Arc<victory_vulkan::VulkanDevice>) -> Option<Self> {
+            if !std::env::var_os("VICTORY_VK_PROFILE").is_some_and(|v| v == "1") {
+                return None;
+            }
+            const CAP: u32 = 8192;
+            let info = vk::QueryPoolCreateInfo::default()
+                .query_type(vk::QueryType::TIMESTAMP)
+                .query_count(CAP);
+            let pool = unsafe { dev.device.create_query_pool(&info, None) }.ok()?;
+            Some(Self {
+                dev,
+                pool,
+                capacity: CAP,
+                armed: false,
+                active: false,
+                needs_reset: false,
+                next_q: 0,
+                last_profile_ms: 0,
+                spans: Vec::with_capacity(2048),
+            })
+        }
+
+        #[inline]
+        fn arm_if_due(&mut self, in_3d: bool, now_ms: u64) {
+            if in_3d && !self.armed && now_ms.saturating_sub(self.last_profile_ms) >= 5_000 {
+                self.armed = true;
+                self.active = true;
+                self.needs_reset = true;
+                self.next_q = 0;
+                self.spans.clear();
+            }
+        }
+
+        #[inline]
+        fn maybe_reset(&mut self, rec: &mut CommandRecorder<'_>) {
+            if self.active && self.needs_reset {
+                rec.reset_query_pool(self.pool, 0, self.capacity);
+                self.needs_reset = false;
+            }
+        }
+
+        #[inline]
+        fn begin_span(&mut self, rec: &mut CommandRecorder<'_>) -> Option<u32> {
+            if !self.active || self.needs_reset || self.next_q + 2 > self.capacity {
+                return None;
+            }
+            let q = self.next_q;
+            self.next_q += 1;
+            rec.write_timestamp(vk::PipelineStageFlags2::TOP_OF_PIPE, self.pool, q);
+            Some(q)
+        }
+
+        #[inline]
+        fn end_span(
+            &mut self,
+            rec: &mut CommandRecorder<'_>,
+            start_q: Option<u32>,
+            kind: &'static str,
+            label: impl Into<String>,
+        ) {
+            let Some(sq) = start_q else {
+                return;
+            };
+            if !self.active || self.needs_reset || self.next_q >= self.capacity {
+                return;
+            }
+            let q = self.next_q;
+            self.next_q += 1;
+            rec.write_timestamp(vk::PipelineStageFlags2::BOTTOM_OF_PIPE, self.pool, q);
+            self.spans.push((sq, q, kind, label.into()));
+        }
+
+        fn flush_report(&mut self, frame: u64, now_ms: u64) {
+            if !self.active {
+                return;
+            }
+            let count = self.next_q;
+            if count > 0 && !self.spans.is_empty() {
+                let mut raw = vec![0u64; (count as usize) * 2];
+                let res = unsafe {
+                    self.dev.device.get_query_pool_results(
+                        self.pool,
+                        0,
+                        &mut raw,
+                        vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WITH_AVAILABILITY,
+                    )
+                };
+                if matches!(res, Ok(()) | Err(vk::Result::NOT_READY)) {
+                    let tick_ms = (self.dev.caps.timestamp_period_ns as f64) / 1e6;
+                    let mut min_t = u64::MAX;
+                    let mut max_t = 0u64;
+                    let mut gpu_sum_ms = 0.0f64;
+                    let mut by_cat: HashMap<&'static str, (f64, u32)> = HashMap::new();
+                    let mut by_label: HashMap<(&'static str, String), (f64, u32)> = HashMap::new();
+                    for (sq, eq, kind, label) in self.spans.drain(..) {
+                        let s_idx = (sq as usize) * 2;
+                        let e_idx = (eq as usize) * 2;
+                        if let (
+                            Some(&ts0),
+                            Some(&avail0),
+                            Some(&ts1),
+                            Some(&avail1),
+                        ) = (
+                            raw.get(s_idx),
+                            raw.get(s_idx + 1),
+                            raw.get(e_idx),
+                            raw.get(e_idx + 1),
+                        ) && avail0 != 0
+                            && avail1 != 0
+                            && ts0 > 0
+                            && ts1 >= ts0
+                        {
+                            let dur_ms = ((ts1 - ts0) as f64) * tick_ms;
+                            min_t = min_t.min(ts0);
+                            max_t = max_t.max(ts1);
+                            gpu_sum_ms += dur_ms;
+                            let ce = by_cat.entry(kind).or_insert((0.0, 0));
+                            ce.0 += dur_ms;
+                            ce.1 += 1;
+                            let le = by_label.entry((kind, label)).or_insert((0.0, 0));
+                            le.0 += dur_ms;
+                            le.1 += 1;
+                        }
+                    }
+                    let gpu_wall_ms = if min_t < max_t {
+                        ((max_t - min_t) as f64) * tick_ms
+                    } else {
+                        0.0
+                    };
+                    let mut cats: Vec<_> = by_cat.into_iter().collect();
+                    cats.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
+                    let cat_summary: Vec<String> = cats
+                        .into_iter()
+                        .map(|(k, (ms, n))| format!("{k}={ms:.2}ms/{n}"))
+                        .collect();
+                    let mut top: Vec<_> = by_label.into_iter().collect();
+                    top.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
+                    let top15: Vec<String> = top
+                        .into_iter()
+                        .take(15)
+                        .map(|((k, lbl), (ms, n))| {
+                            format!("{k}:{lbl}={ms:.2}ms ({n} calls, avg {:.2}ms)", ms / (n.max(1) as f64))
+                        })
+                        .collect();
+                    tracing::info!(
+                        frame,
+                        queries = count,
+                        gpu_wall_ms = format_args!("{gpu_wall_ms:.2}"),
+                        gpu_sum_ms = format_args!("{gpu_sum_ms:.2}"),
+                        cats = %cat_summary.join(" "),
+                        top15 = %top15.join(" | "),
+                        "[victory-vulkan] GPU PROFILE"
+                    );
+                } else {
+                    self.spans.clear();
+                }
+            } else {
+                self.spans.clear();
+            }
+            self.armed = false;
+            self.active = false;
+            self.needs_reset = false;
+            self.next_q = 0;
+            self.last_profile_ms = now_ms;
+        }
+    }
+
     struct RingState {
         ring: CommandRing,
         tex_layouts: HashMap<usize, vk::ImageLayout>,
@@ -388,6 +576,7 @@ mod imp {
         pending_uploads: Vec<PendingTexUpload>,
         in_flight_upload_texs: Vec<(u64, Arc<VulkanTexture>)>,
         dirty_gpu_write: bool,
+        profiler: Option<GpuProfiler>,
     }
 
     struct BridgeState {
@@ -508,8 +697,21 @@ mod imp {
         vk_upload_flushes: AtomicU64,
         vk_present_us: AtomicU64,
         vk_wait_us: AtomicU64,
+        vk_wait_present_us: AtomicU64,
+        vk_wait_readback_us: AtomicU64,
+        vk_wait_upload_us: AtomicU64,
         vk_barriers_emitted: AtomicU64,
         vk_barriers_saved: AtomicU64,
+        vk_img_barriers_emitted: AtomicU64,
+        vk_preimport_us: AtomicU64,
+        vk_submit_prep_us: AtomicU64,
+        vk_watch_sync_us: AtomicU64,
+        vk_wsync_regions: AtomicU64,
+        vk_wsync_need_watch: AtomicU64,
+        vk_wsync_unwatched: AtomicU64,
+        vk_wsync_pages: AtomicU64,
+        vk_wsync_copy_us: AtomicU64,
+        vk_readback_waits: AtomicU64,
         last_report_frame: AtomicU64,
         last_report_ms: AtomicU64,
         last_cache_save_ms: AtomicU64,
@@ -636,6 +838,7 @@ mod imp {
                                 pending_uploads: Vec::with_capacity(64),
                                 in_flight_upload_texs: Vec::with_capacity(64),
                                 dirty_gpu_write: false,
+                                profiler: GpuProfiler::new_if_enabled(backend.device.clone()),
                             },
                         );
                         // Synthetic victory-shader tables (zeroed HOST_VISIBLE | BDA):
@@ -843,8 +1046,21 @@ mod imp {
                             vk_upload_flushes: AtomicU64::new(0),
                             vk_present_us: AtomicU64::new(0),
                             vk_wait_us: AtomicU64::new(0),
+                            vk_wait_present_us: AtomicU64::new(0),
+                            vk_wait_readback_us: AtomicU64::new(0),
+                            vk_wait_upload_us: AtomicU64::new(0),
                             vk_barriers_emitted: AtomicU64::new(0),
                             vk_barriers_saved: AtomicU64::new(0),
+                            vk_img_barriers_emitted: AtomicU64::new(0),
+                            vk_preimport_us: AtomicU64::new(0),
+                            vk_submit_prep_us: AtomicU64::new(0),
+                            vk_watch_sync_us: AtomicU64::new(0),
+                            vk_wsync_regions: AtomicU64::new(0),
+                            vk_wsync_need_watch: AtomicU64::new(0),
+                            vk_wsync_unwatched: AtomicU64::new(0),
+                            vk_wsync_pages: AtomicU64::new(0),
+                            vk_wsync_copy_us: AtomicU64::new(0),
+                            vk_readback_waits: AtomicU64::new(0),
                             last_report_frame: AtomicU64::new(0),
                             last_report_ms: AtomicU64::new(0),
                             last_cache_save_ms: AtomicU64::new(0),
@@ -1124,89 +1340,207 @@ mod imp {
     }
 
     /// Synchronizes all `watch`-tracked `mapped_slab` regions with exact 64 KiB CPU-written pages
-    /// reported by `crate::watch::writes`. Must only be called with ZERO BridgeState locks held.
+    /// reported by `crate::watch::scan_published_batch` / `writes_since`. Must only be called
+    /// with ZERO BridgeState locks held.
     fn sync_mapped_shadows_from_watch(st: &BridgeState) {
+        if st.mapped_shadow_bytes.load(Ordering::Relaxed) == 0 {
+            return;
+        }
         let Some(slab) = st.mapped_slab.as_ref() else {
             return;
         };
-        let snapshot: Vec<(usize, usize, usize, bool, u64)> = match st.mapped_shadows.read() {
-            Ok(map) => map
-                .iter()
-                .map(|(&base, &(cap, slab_off, dirty, asking))| (base, cap, slab_off, dirty, asking))
-                .collect(),
+        let ws_t0 = Instant::now();
+        let mut dirty_list: Vec<(usize, usize, usize, u64)> = Vec::new();
+        let mut clean_list: Vec<(usize, usize, usize, u64)> = Vec::new();
+        let mut unwatched_cnt = 0u64;
+        match st.mapped_shadows.read() {
+            Ok(map) => {
+                for (&base, &(cap, slab_off, dirty, asking)) in map.iter() {
+                    if dirty {
+                        dirty_list.push((base, cap, slab_off, asking));
+                    } else if asking == u64::MAX {
+                        unwatched_cnt += 1;
+                    } else {
+                        clean_list.push((base, cap, slab_off, asking));
+                    }
+                }
+            }
             Err(_) => return,
-        };
-        if snapshot.is_empty() {
+        }
+        let total_regs = (dirty_list.len() + clean_list.len()) as u64;
+        if total_regs == 0 && unwatched_cnt == 0 {
             return;
         }
+        st.vk_wsync_regions.fetch_add(total_regs, Ordering::Relaxed);
+        st.vk_wsync_unwatched
+            .fetch_add(unwatched_cnt, Ordering::Relaxed);
         let mut updated_pages = 0u64;
-        for (base, cap, slab_off, dirty, last_asking) in snapshot {
+        let mut gpu_clear_pages: Vec<usize> = Vec::new();
+        let mut dirty_updates: Vec<(usize, usize, u64)> = Vec::new();
+        for &(base, cap, slab_off, last_asking) in &dirty_list {
             let end = base.saturating_add(cap);
-            if dirty {
-                let new_asking = crate::watch::writes(base, end, true)
-                    .map(|(a, _)| a)
-                    .unwrap_or(last_asking);
-                let gw = st.gpu_written_mapped.read().ok();
-                let mut p = base;
-                while p < end {
-                    let next_pg_end = ((p >> 16) + 1) << 16;
-                    let chunk_hi = end.min(next_pg_end);
-                    let is_gpu = gw.as_ref().is_some_and(|s| s.contains(&(p >> 16)));
-                    if !is_gpu {
-                        let dst_off = slab_off + (p - base);
-                        let nbytes = chunk_hi - p;
-                        if dst_off + nbytes <= slab.capacity {
-                            unsafe {
-                                safe_copy_committed(p, slab.mapped.add(dst_off), nbytes);
-                            }
+            let new_asking = crate::watch::writes(base, end, true)
+                .map(|(a, _)| a)
+                .unwrap_or(last_asking);
+            let gw = st.gpu_written_mapped.read().ok();
+            let mut p = base;
+            while p < end {
+                let next_pg_end = ((p >> 16) + 1) << 16;
+                let chunk_hi = end.min(next_pg_end);
+                let is_gpu = gw.as_ref().is_some_and(|s| s.contains(&(p >> 16)));
+                if !is_gpu {
+                    let dst_off = slab_off + (p - base);
+                    let nbytes = chunk_hi - p;
+                    if dst_off + nbytes <= slab.capacity {
+                        unsafe {
+                            safe_copy_committed(p, slab.mapped.add(dst_off), nbytes);
                         }
                     }
-                    p = chunk_hi;
                 }
-                if let Ok(mut map) = st.mapped_shadows.write()
-                    && let Some(entry) = map.get_mut(&base)
-                    && entry.1 == slab_off
-                {
-                    entry.2 = false;
-                    if new_asking > entry.3 {
-                        entry.3 = new_asking;
-                    }
+                p = chunk_hi;
+            }
+            dirty_updates.push((base, slab_off, new_asking));
+        }
+
+        let mut copy_us = 0u64;
+        let mut vq_cache: (usize, usize, bool) = (0, 0, false);
+        let mut copy_pages = |base: usize, end: usize, slab_off: usize, pages: &[usize]| {
+            use windows_sys::Win32::System::Memory::{
+                MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+                PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, VirtualQuery,
+            };
+            const READABLE: u32 =
+                PAGE_READONLY | PAGE_READWRITE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE;
+            let cp_t0 = Instant::now();
+            let mut i = 0usize;
+            while i < pages.len() {
+                let first_pg = pages[i];
+                let mut last_pg = first_pg;
+                while i + 1 < pages.len() && pages[i + 1] == last_pg + 1 {
+                    i += 1;
+                    last_pg = pages[i];
                 }
-            } else if let Some((new_asking, pages)) = crate::watch::writes(base, end, true) {
-                let mut cpu_written_pgs: Vec<usize> = Vec::new();
-                for (pg, pg_asking) in pages {
-                    if last_asking == 0 || pg_asking > last_asking {
-                        let p_lo = (pg * crate::watch::PAGE).max(base);
-                        let p_hi = ((pg + 1) * crate::watch::PAGE).min(end);
-                        if p_hi > p_lo {
-                            let dst_off = slab_off + (p_lo - base);
-                            let nbytes = p_hi - p_lo;
-                            if dst_off + nbytes <= slab.capacity {
-                                unsafe {
-                                    safe_copy_committed(p_lo, slab.mapped.add(dst_off), nbytes);
+                let run_lo = (first_pg * crate::watch::PAGE).max(base);
+                let run_hi = ((last_pg + 1) * crate::watch::PAGE).min(end);
+                if run_hi > run_lo {
+                    let dst_off = slab_off + (run_lo - base);
+                    let nbytes = run_hi - run_lo;
+                    if dst_off + nbytes <= slab.capacity {
+                        let mut cur = run_lo;
+                        while cur < run_hi {
+                            if cur < vq_cache.0 || cur >= vq_cache.1 {
+                                let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+                                let q = unsafe {
+                                    VirtualQuery(
+                                        cur as *const c_void,
+                                        &mut info,
+                                        std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+                                    )
+                                };
+                                if q == 0 || info.RegionSize == 0 {
+                                    break;
                                 }
-                                updated_pages += 1;
-                                cpu_written_pgs.push(pg);
+                                let m_base = info.BaseAddress as usize;
+                                let m_end = m_base.saturating_add(info.RegionSize);
+                                let ok = info.State == MEM_COMMIT
+                                    && (info.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0
+                                    && (info.Protect & READABLE) != 0;
+                                vq_cache = (m_base, m_end, ok);
                             }
+                            let step = vq_cache.1.saturating_sub(cur).min(run_hi - cur);
+                            if step == 0 {
+                                break;
+                            }
+                            if vq_cache.2 {
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(
+                                        cur as *const u8,
+                                        slab.mapped.add(dst_off + (cur - run_lo)),
+                                        step,
+                                    );
+                                }
+                            }
+                            cur += step;
                         }
+                        updated_pages += (last_pg - first_pg + 1) as u64;
                     }
                 }
-                if !cpu_written_pgs.is_empty()
-                    && let Ok(mut gw) = st.gpu_written_mapped.write()
-                {
-                    for pg in cpu_written_pgs {
-                        gw.remove(&pg);
-                    }
+                i += 1;
+            }
+            copy_us += cp_t0.elapsed().as_micros() as u64;
+            gpu_clear_pages.extend_from_slice(pages);
+        };
+
+        let mut asking_updates: Vec<(usize, usize, u64)> = Vec::new();
+        if !clean_list.is_empty() {
+            let query: Vec<(usize, usize, u64)> = clean_list
+                .iter()
+                .map(|&(base, cap, _, last_asking)| (base, base.saturating_add(cap), last_asking))
+                .collect();
+            let (updated, need_watch) = crate::watch::scan_published_batch(&query);
+            st.vk_wsync_need_watch
+                .fetch_add(need_watch.len() as u64, Ordering::Relaxed);
+            for (idx, new_asking, pages) in updated {
+                let (base, cap, slab_off, last_asking) = clean_list[idx];
+                copy_pages(base, base.saturating_add(cap), slab_off, &pages);
+                if new_asking > last_asking {
+                    asking_updates.push((base, slab_off, new_asking));
                 }
-                if let Ok(mut map) = st.mapped_shadows.write()
-                    && let Some(entry) = map.get_mut(&base)
-                    && entry.1 == slab_off
-                    && new_asking > entry.3
+            }
+            for idx in need_watch {
+                let (base, cap, slab_off, last_asking) = clean_list[idx];
+                let end = base.saturating_add(cap);
+                if let Some((new_asking, pages)) =
+                    crate::watch::writes_since_view(base, end, last_asking)
                 {
-                    entry.3 = new_asking;
+                    if !pages.is_empty() {
+                        copy_pages(base, end, slab_off, &pages);
+                    }
+                    if new_asking > last_asking {
+                        asking_updates.push((base, slab_off, new_asking));
+                    }
+                } else {
+                    asking_updates.push((base, slab_off, u64::MAX));
                 }
             }
         }
+
+        if !gpu_clear_pages.is_empty()
+            && let Ok(mut gw) = st.gpu_written_mapped.write()
+        {
+            for pg in &gpu_clear_pages {
+                gw.remove(pg);
+            }
+        }
+        if (!dirty_updates.is_empty() || !asking_updates.is_empty())
+            && let Ok(mut map) = st.mapped_shadows.write()
+        {
+            for (base, slab_off, new_asking) in dirty_updates {
+                if let Some(entry) = map.get_mut(&base)
+                    && entry.1 == slab_off
+                {
+                    entry.2 = false;
+                    if new_asking > entry.3 && entry.3 != u64::MAX {
+                        entry.3 = new_asking;
+                    }
+                }
+            }
+            for (base, slab_off, new_asking) in asking_updates {
+                if let Some(entry) = map.get_mut(&base)
+                    && entry.1 == slab_off
+                {
+                    if new_asking == u64::MAX || new_asking > entry.3 {
+                        entry.3 = new_asking;
+                    }
+                }
+            }
+        }
+
+        st.vk_watch_sync_us
+            .fetch_add(ws_t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+        st.vk_wsync_pages
+            .fetch_add(updated_pages, Ordering::Relaxed);
+        st.vk_wsync_copy_us.fetch_add(copy_us, Ordering::Relaxed);
         if updated_pages > 0 {
             static WATCH_SYNC_LOG: AtomicU64 = AtomicU64::new(0);
             if WATCH_SYNC_LOG.fetch_add(1, Ordering::Relaxed) < 8 {
@@ -1232,9 +1566,9 @@ mod imp {
             && let Some((&base, &(cap, slab_off, _, watch_asking))) = map.range(..=va).next_back()
             && va < base.saturating_add(cap)
         {
-            // Entries with `watch_asking > 0` are synchronized at 64 KiB page precision by
-            // `sync_mapped_shadows_from_watch`, so skip redundant blind copies here.
-            if watch_asking == 0 {
+            // Entries with `watch_asking > 0` (except `u64::MAX` unwatched sentinel) are
+            // synchronized at 64 KiB page precision by `sync_mapped_shadows_from_watch`.
+            if watch_asking == 0 || watch_asking == u64::MAX {
                 targets.push((base, cap, slab_off));
             }
         }
@@ -1283,15 +1617,20 @@ mod imp {
     /// `st.cmd_ring` nor `st.regions` is held (avoiding AB-BA deadlock with `watch`/`xmem`
     /// calling `title_memory_freeing -> on_host_memory_freeing`).
     fn ensure_host_range_imported(st: &BridgeState, va: usize, len: usize) {
-        ensure_host_range_imported_ex(st, va, len, false);
+        let _ = ensure_host_range_imported_ex(st, va, len, false);
     }
 
-    fn ensure_host_range_imported_ex(st: &BridgeState, va: usize, len: usize, allow_watch: bool) {
+    fn ensure_host_range_imported_ex(
+        st: &BridgeState,
+        va: usize,
+        len: usize,
+        allow_watch: bool,
+    ) -> bool {
         if va < 0x10000 || len == 0 {
-            return;
+            return false;
         }
         if st.backend.translate_gpu_address(va, len).is_some() {
-            return;
+            return true;
         }
         // Check if `va..va+len` is already backed by `mapped_slab`; if clean, return immediately,
         // otherwise fall through to materialize and refresh it IN PLACE (zero slab churn).
@@ -1301,14 +1640,14 @@ mod imp {
                 && end <= base.saturating_add(cap)
                 && !dirty
             {
-                return;
+                return false;
             }
             if let Ok(wide) = st.wide_shadows.read()
                 && wide
                     .iter()
                     .any(|&(base, cap, _, dirty)| va >= base && end <= base.saturating_add(cap) && !dirty)
             {
-                return;
+                return false;
             }
         }
         use windows_sys::Win32::System::Memory::{
@@ -1370,7 +1709,7 @@ mod imp {
                     "[victory-vulkan] VirtualQuery rejected on-demand host import"
                 );
             }
-            return;
+            return false;
         }
         let first_type = info.Type;
         let align = (st.backend.device.caps.min_imported_host_pointer_alignment as usize).max(4096);
@@ -1576,7 +1915,7 @@ mod imp {
             (at, target_end)
         };
         if target_end < req_end || target_end <= at {
-            return;
+            return false;
         }
 
         // Helper that caches `[req_lo, req_hi)` into permanent `mapped_slab` (handling both
@@ -1807,7 +2146,7 @@ mod imp {
 
         if needs_slab {
             cache_in_slab(at, target_end, whole_ext.is_some());
-            return;
+            return false;
         }
         let _ = saw_ro_mapped;
 
@@ -1815,10 +2154,10 @@ mod imp {
         if map.len() >= 8192 {
             drop(map);
             cache_in_slab(at, target_end, false);
-            return;
+            return false;
         }
         if st.backend.translate_gpu_address(va, len).is_some() {
-            return;
+            return true;
         }
         // Clip against any adjacent imported region so there is never an overlap;
         // if a wider view genuinely overlaps an already-imported region, promote to `mapped_slab`.
@@ -1846,13 +2185,13 @@ mod imp {
                 }
                 drop(map);
                 cache_in_slab(va & !(align - 1), req_end_aligned, false);
-                return;
+                return false;
             }
         }
         lo = lo.next_multiple_of(align);
         hi &= !(align - 1);
         if lo > va || hi < req_end || hi <= lo {
-            return;
+            return false;
         }
         let final_bytes = hi - lo;
         let live = st.mem_bytes_live.load(Ordering::Relaxed);
@@ -1866,7 +2205,7 @@ mod imp {
                     "[victory-vulkan] host memory import rejected by max_host_bytes cap"
                 );
             }
-            return;
+            return false;
         }
         let t0 = Instant::now();
         // SAFETY: `VirtualQuery` just verified `[lo, lo + final_bytes)` is committed private/image RAM,
@@ -1881,6 +2220,9 @@ mod imp {
             st.mem_bytes_total
                 .fetch_add(final_bytes as u64, Ordering::Relaxed);
             map.insert(lo, (final_bytes, region));
+            true
+        } else {
+            false
         }
     }
 
@@ -1896,7 +2238,7 @@ mod imp {
         if let Some(bda) = lookup_mapped_shadow_bda(st, va, len) {
             return Some((bda, true));
         }
-        ensure_host_range_imported_ex(st, va, len, allow_watch);
+        let _ = ensure_host_range_imported_ex(st, va, len, allow_watch);
         if let Some(bda) = st.backend.translate_gpu_address(va, len) {
             return Some((bda, false));
         }
@@ -1927,20 +2269,18 @@ mod imp {
     /// `watch`/`xmem` -> `title_memory_freeing` -> `on_host_memory_freeing`.
     fn preimport_batch_host_ranges(st: &BridgeState, batch: &[VkCmd]) {
         sync_mapped_shadows_from_watch(st);
-        let import_roots = |roots: &[VkRootSource]| {
-            for &src in roots {
-                match src {
-                    VkRootSource::GuestVa(va) => {
-                        let req = root_va_req_len(va);
-                        ensure_host_range_imported_ex(st, va as usize, req, true);
-                        refresh_mapped_shadow(st, va as usize, req.min(65_536));
-                    }
-                    VkRootSource::GuestUav(va) => {
-                        let req = root_va_req_len(va);
-                        ensure_host_range_imported_ex(st, va as usize, req, true);
-                        mark_mapped_gpu_written(st, va as usize, req.min(1 << 20));
-                    }
-                    _ => {}
+        let has_slab = st.mapped_shadow_bytes.load(Ordering::Relaxed) > 0;
+        let mut seen: HashSet<(usize, usize, bool)> = HashSet::with_capacity(64);
+        let mut seen_root: HashSet<(u64, bool)> = HashSet::with_capacity(64);
+        let mut ensure_range = |va: usize, req: usize, is_write: bool, sync_cap: usize| {
+            if !seen.insert((va, req, is_write)) {
+                return;
+            }
+            if !ensure_host_range_imported_ex(st, va, req, true) && has_slab {
+                if is_write {
+                    mark_mapped_gpu_written(st, va, sync_cap);
+                } else {
+                    refresh_mapped_shadow(st, va, sync_cap);
                 }
             }
         };
@@ -1952,38 +2292,83 @@ mod imp {
                     size,
                 } => {
                     let len = (*size as usize).max(16);
-                    ensure_host_range_imported_ex(st, *src_va as usize, len, true);
-                    refresh_mapped_shadow(st, *src_va as usize, len);
-                    ensure_host_range_imported_ex(st, *dst_va as usize, len, true);
-                    mark_mapped_gpu_written(st, *dst_va as usize, len);
+                    ensure_range(*src_va as usize, len, false, len);
+                    ensure_range(*dst_va as usize, len, true, len);
                 }
                 VkCmd::CopyBufferToTexture {
                     src_va, src_bytes, ..
                 } => {
                     let len = (*src_bytes as usize).max(16);
-                    ensure_host_range_imported_ex(st, *src_va as usize, len, true);
-                    refresh_mapped_shadow(st, *src_va as usize, len);
+                    ensure_range(*src_va as usize, len, false, len);
                 }
-                VkCmd::Dispatch { root_sources, .. } => import_roots(root_sources),
+                VkCmd::Dispatch { root_sources, .. } => {
+                    for &src in root_sources {
+                        match src {
+                            VkRootSource::GuestVa(va) => {
+                                if seen_root.insert((va, false)) {
+                                    let req = root_va_req_len(va);
+                                    ensure_range(va as usize, req, false, req.min(65_536));
+                                }
+                            }
+                            VkRootSource::GuestUav(va) => {
+                                if seen_root.insert((va, true)) {
+                                    let req = root_va_req_len(va);
+                                    ensure_range(va as usize, req, true, req.min(1 << 20));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 VkCmd::DispatchIndirect {
                     root_sources,
                     args_va,
                     ..
                 } => {
-                    import_roots(root_sources);
-                    ensure_host_range_imported_ex(st, *args_va as usize, 12, true);
+                    for &src in root_sources {
+                        match src {
+                            VkRootSource::GuestVa(va) => {
+                                if seen_root.insert((va, false)) {
+                                    let req = root_va_req_len(va);
+                                    ensure_range(va as usize, req, false, req.min(65_536));
+                                }
+                            }
+                            VkRootSource::GuestUav(va) => {
+                                if seen_root.insert((va, true)) {
+                                    let req = root_va_req_len(va);
+                                    ensure_range(va as usize, req, true, req.min(1 << 20));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    ensure_range(*args_va as usize, 12, false, 12);
                 }
                 VkCmd::Draw(d) => {
-                    import_roots(&d.root_sources);
+                    for &src in &d.root_sources {
+                        match src {
+                            VkRootSource::GuestVa(va) => {
+                                if seen_root.insert((va, false)) {
+                                    let req = root_va_req_len(va);
+                                    ensure_range(va as usize, req, false, req.min(65_536));
+                                }
+                            }
+                            VkRootSource::GuestUav(va) => {
+                                if seen_root.insert((va, true)) {
+                                    let req = root_va_req_len(va);
+                                    ensure_range(va as usize, req, true, req.min(1 << 20));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                     for &(_, va, sz, _) in &d.vertex_vas {
                         let req = sz.max(16) as usize;
-                        ensure_host_range_imported_ex(st, va as usize, req, true);
-                        refresh_mapped_shadow(st, va as usize, req);
+                        ensure_range(va as usize, req, false, req);
                     }
                     if let Some((va, sz, _)) = d.index_va {
                         let req = sz.max(4) as usize;
-                        ensure_host_range_imported_ex(st, va as usize, req, true);
-                        refresh_mapped_shadow(st, va as usize, req);
+                        ensure_range(va as usize, req, false, req);
                     }
                     match d.kind {
                         VkDrawKind::Indirect {
@@ -2007,9 +2392,9 @@ mod imp {
                             let req = (stride as usize)
                                 .saturating_mul(max_count.max(1) as usize)
                                 .max(16);
-                            ensure_host_range_imported_ex(st, args_va as usize, req, true);
+                            ensure_range(args_va as usize, req, false, req);
                             if let Some(cva) = count_va {
-                                ensure_host_range_imported_ex(st, cva as usize, 4, true);
+                                ensure_range(cva as usize, 4, false, 4);
                             }
                         }
                         _ => {}
@@ -2279,8 +2664,9 @@ mod imp {
                     let wt0 = Instant::now();
                     match rec.submit_and_wait_timeout(20_000_000_000) {
                         Ok(seq) => {
-                            st.vk_wait_us
-                                .fetch_add(wt0.elapsed().as_micros() as u64, Ordering::Relaxed);
+                            let us = wt0.elapsed().as_micros() as u64;
+                            st.vk_wait_us.fetch_add(us, Ordering::Relaxed);
+                            st.vk_wait_upload_us.fetch_add(us, Ordering::Relaxed);
                             st.last_submit_seq.store(seq, Ordering::Relaxed);
                             st.cmd_submits_ok.fetch_add(1, Ordering::Relaxed);
                         }
@@ -2307,8 +2693,9 @@ mod imp {
         } else if rs.staging_cursor > 0 {
             let wt0 = Instant::now();
             let _ = rs.ring.wait_idle();
-            st.vk_wait_us
-                .fetch_add(wt0.elapsed().as_micros() as u64, Ordering::Relaxed);
+            let us = wt0.elapsed().as_micros() as u64;
+            st.vk_wait_us.fetch_add(us, Ordering::Relaxed);
+            st.vk_wait_upload_us.fetch_add(us, Ordering::Relaxed);
             rs.in_flight_upload_texs.clear();
         }
         static PIPELINED: OnceLock<bool> = OnceLock::new();
@@ -2495,6 +2882,12 @@ mod imp {
 
     pub(crate) fn init() {
         let _ = get();
+    }
+
+    pub(crate) fn add_submit_prep_us(us: u64) {
+        if let Some(st) = get() {
+            st.vk_submit_prep_us.fetch_add(us, Ordering::Relaxed);
+        }
     }
 
     pub(crate) fn is_active() -> bool {
@@ -3429,6 +3822,9 @@ mod imp {
             for (&r_at, entry) in smap.iter_mut() {
                 if r_at < end && at < r_at.saturating_add(entry.0) {
                     entry.2 = true;
+                    if entry.3 == u64::MAX {
+                        entry.3 = 0;
+                    }
                 }
             }
             let mut wide = st.wide_shadows.write().unwrap_or_else(|e| e.into_inner());
@@ -5628,6 +6024,14 @@ mod imp {
         }
         let (src_stage, src_access) = match old_layout {
             vk::ImageLayout::UNDEFINED => (vk::PipelineStageFlags2::TOP_OF_PIPE, vk::AccessFlags2::NONE),
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL => (
+                vk::PipelineStageFlags2::ALL_GRAPHICS | vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::NONE,
+            ),
+            vk::ImageLayout::GENERAL => (
+                vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::ALL_GRAPHICS,
+                vk::AccessFlags2::SHADER_STORAGE_WRITE,
+            ),
             vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL => (
                 vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
                 vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
@@ -5642,7 +6046,7 @@ mod imp {
                     | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS
                     | vk::PipelineStageFlags2::ALL_GRAPHICS
                     | vk::PipelineStageFlags2::COMPUTE_SHADER,
-                vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ | vk::AccessFlags2::SHADER_READ,
+                vk::AccessFlags2::NONE,
             ),
             vk::ImageLayout::TRANSFER_SRC_OPTIMAL => (
                 vk::PipelineStageFlags2::TRANSFER,
@@ -5687,6 +6091,12 @@ mod imp {
                 vk::PipelineStageFlags2::ALL_GRAPHICS | vk::PipelineStageFlags2::COMPUTE_SHADER,
                 vk::AccessFlags2::SHADER_READ,
             ),
+            vk::ImageLayout::GENERAL => (
+                vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::ALL_GRAPHICS,
+                vk::AccessFlags2::SHADER_STORAGE_READ
+                    | vk::AccessFlags2::SHADER_STORAGE_WRITE
+                    | vk::AccessFlags2::SHADER_SAMPLED_READ,
+            ),
             _ => (
                 vk::PipelineStageFlags2::ALL_COMMANDS,
                 vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
@@ -5703,6 +6113,9 @@ mod imp {
             dst_access,
         );
         layouts.insert(res_id, new_layout);
+        if let Some(st) = get() {
+            st.vk_img_barriers_emitted.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     fn fit_user_data<'a>(
@@ -5742,7 +6155,10 @@ mod imp {
         }
         // Pre-materialize & import all guest host ranges BEFORE taking `st.cmd_ring` lock
         // (avoids AB-BA deadlock with `watch`/`xmem` -> `title_memory_freeing`).
+        let preimp_t0 = Instant::now();
         preimport_batch_host_ranges(st, &batch);
+        st.vk_preimport_us
+            .fetch_add(preimp_t0.elapsed().as_micros() as u64, Ordering::Relaxed);
         // While D3D12 co-executes commands on shared live guest RAM, never double-execute
         // guest-RAM-mutating dispatches/buffer-copies from Vulkan unless Vulkan owns execution
         // (`VICTORY_VK_BYPASS_D3D12=1`) or `VICTORY_VK_EXEC_COMPUTE=1` is explicitly set.
@@ -5873,6 +6289,9 @@ mod imp {
         last_stencil: Option<u32>,
         last_db: Option<[u32; 2]>,
         last_topo: Option<vk::PrimitiveTopology>,
+        prof_start_q: Option<u32>,
+        prof_label: String,
+        prof_draws: u32,
     }
 
     #[inline]
@@ -5918,11 +6337,20 @@ mod imp {
         active: &mut Option<ActiveRenderPass>,
         dirty_gpu_write: &mut bool,
         st: &BridgeState,
+        profiler: Option<&mut GpuProfiler>,
     ) {
         let Some(ap) = active.take() else {
             return;
         };
         rec.end_rendering();
+        if let (Some(p), Some(sq)) = (profiler, ap.prof_start_q) {
+            let lbl = if ap.prof_draws > 1 {
+                format!("{}+{}", ap.prof_label, ap.prof_draws - 1)
+            } else {
+                ap.prof_label
+            };
+            p.end_span(rec, Some(sq), "render_pass", lbl);
+        }
         for (tid, th) in &ap.color_handles {
             if th.can_sample {
                 transition_tex(
@@ -6013,6 +6441,10 @@ mod imp {
         let staging_buf = rs.staging.as_ref().map(|s| s.buffer);
         let pending_uploads = &mut rs.pending_uploads;
         let dirty_gpu_write = &mut rs.dirty_gpu_write;
+        let mut profiler = rs.profiler.as_mut();
+        if let Some(p) = profiler.as_deref_mut() {
+            p.maybe_reset(&mut rec);
+        }
         let vb_staging = rs.vb_staging.as_ref();
         let vb_cursor = &mut rs.vb_cursor;
         let vb_half = rs.vb_half;
@@ -6022,15 +6454,22 @@ mod imp {
         let mut pending_readbacks: Vec<(usize, usize, usize, usize, usize, usize)> = Vec::new();
         let mut batch_upload_texs: Vec<Arc<VulkanTexture>> = Vec::new();
         let batch_len = batch.len();
-        let mut recorded_gpu_work = if let Some(sbuf) = staging_buf {
-            record_pending_uploads(
+        let mut recorded_gpu_work = if !pending_uploads.is_empty()
+            && let Some(sbuf) = staging_buf
+        {
+            let up_sq = profiler.as_deref_mut().and_then(|p| p.begin_span(&mut rec));
+            let ok = record_pending_uploads(
                 st,
                 &mut rec,
                 layouts,
                 sbuf,
                 pending_uploads,
                 &mut batch_upload_texs,
-            )
+            );
+            if ok && let Some(p) = profiler.as_deref_mut() {
+                p.end_span(&mut rec, up_sq, "uploads", "batch_uploads");
+            }
+            ok
         } else {
             false
         };
@@ -6048,6 +6487,31 @@ mod imp {
         let mut color_atts: Vec<ColorAttachment> = Vec::with_capacity(8);
         let mut bound_vbs: Vec<(u32, vk::Buffer, u64, u64)> = Vec::with_capacity(8);
         let mut draw_uav_handles: Vec<(usize, TexHandle)> = Vec::with_capacity(4);
+        let mut dirty_uav_reads: Vec<(usize, TexHandle)> = Vec::with_capacity(8);
+        let flush_uav_reads = |rec: &mut CommandRecorder<'_>,
+                               layouts: &mut HashMap<usize, vk::ImageLayout>,
+                               dirty: &mut Vec<(usize, TexHandle)>,
+                               keep: &[usize]| {
+            if dirty.is_empty() {
+                return;
+            }
+            dirty.retain(|(tid, th)| {
+                if keep.contains(tid) {
+                    true
+                } else {
+                    if th.can_sample {
+                        transition_tex(
+                            rec,
+                            layouts,
+                            *tid,
+                            &th.tex,
+                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        );
+                    }
+                    false
+                }
+            });
+        };
         let mut n_draw = 0u32;
         let mut n_mesh = 0u32;
         let mut n_disp = 0u32;
@@ -6098,7 +6562,17 @@ mod imp {
 
         for cmd in batch {
             if !matches!(cmd, VkCmd::Draw(_)) {
-                close_active_pass(&mut rec, layouts, &mut active_pass, dirty_gpu_write, st);
+                close_active_pass(
+                    &mut rec,
+                    layouts,
+                    &mut active_pass,
+                    dirty_gpu_write,
+                    st,
+                    profiler.as_deref_mut(),
+                );
+            }
+            if !matches!(cmd, VkCmd::Dispatch { .. } | VkCmd::DispatchIndirect { .. }) {
+                flush_uav_reads(&mut rec, layouts, &mut dirty_uav_reads, &[]);
             }
             if !matches!(
                 cmd,
@@ -6122,6 +6596,7 @@ mod imp {
                         let mip_h = (th.tex.height >> mip).max(1);
                         let areas = clear_rects_to_areas(&rects, mip_w, mip_h);
                         if !areas.is_empty() {
+                            let csq = profiler.as_deref_mut().and_then(|p| p.begin_span(&mut rec));
                             transition_tex(
                                 &mut rec,
                                 layouts,
@@ -6146,6 +6621,9 @@ mod imp {
                                     vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                                 );
                             }
+                            if let Some(p) = profiler.as_deref_mut() {
+                                p.end_span(&mut rec, csq, "clear", "ClearColor");
+                            }
                             st.last_rendered_rt.store(res_id, Ordering::Relaxed);
                             st.vk_clears_ok.fetch_add(1, Ordering::Relaxed);
                             recorded_gpu_work = true;
@@ -6160,6 +6638,7 @@ mod imp {
                     if let Some(th) = materialize_texture(st, res_id, false)
                         && !is_depth_format(th.tex.format)
                     {
+                        let csq = profiler.as_deref_mut().and_then(|p| p.begin_span(&mut rec));
                         transition_tex(
                             &mut rec,
                             layouts,
@@ -6187,6 +6666,9 @@ mod imp {
                                 vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                             );
                         }
+                        if let Some(p) = profiler.as_deref_mut() {
+                            p.end_span(&mut rec, csq, "clear", "ClearUavUint");
+                        }
                         st.vk_clears_ok.fetch_add(1, Ordering::Relaxed);
                         recorded_gpu_work = true;
                     }
@@ -6199,6 +6681,7 @@ mod imp {
                     if let Some(th) = materialize_texture(st, res_id, false)
                         && !is_depth_format(th.tex.format)
                     {
+                        let csq = profiler.as_deref_mut().and_then(|p| p.begin_span(&mut rec));
                         transition_tex(
                             &mut rec,
                             layouts,
@@ -6226,6 +6709,9 @@ mod imp {
                                 vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                             );
                         }
+                        if let Some(p) = profiler.as_deref_mut() {
+                            p.end_span(&mut rec, csq, "clear", "ClearUavFloat");
+                        }
                         st.vk_clears_ok.fetch_add(1, Ordering::Relaxed);
                         recorded_gpu_work = true;
                     }
@@ -6248,6 +6734,7 @@ mod imp {
                         let mip_h = (th.tex.height >> mip).max(1);
                         let areas = clear_rects_to_areas(&rects, mip_w, mip_h);
                         if !areas.is_empty() {
+                            let csq = profiler.as_deref_mut().and_then(|p| p.begin_span(&mut rec));
                             transition_tex(
                                 &mut rec,
                                 layouts,
@@ -6371,6 +6858,9 @@ mod imp {
                                     );
                                 }
                             }
+                            if let Some(p) = profiler.as_deref_mut() {
+                                p.end_span(&mut rec, csq, "clear", "ClearDepth");
+                            }
                             st.vk_clears_ok.fetch_add(1, Ordering::Relaxed);
                             recorded_gpu_work = true;
                         }
@@ -6389,6 +6879,7 @@ mod imp {
                                 && format_compat_class(src.tex.format)
                                     == format_compat_class(dst.tex.format)))
                     {
+                        let csq = profiler.as_deref_mut().and_then(|p| p.begin_span(&mut rec));
                         transition_tex(
                             &mut rec,
                             layouts,
@@ -6464,6 +6955,9 @@ mod imp {
                                 vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                             );
                         }
+                        if let Some(p) = profiler.as_deref_mut() {
+                            p.end_span(&mut rec, csq, "copy", "CopyResource");
+                        }
                         st.vk_copies_ok.fetch_add(1, Ordering::Relaxed);
                         recorded_gpu_work = true;
                     }
@@ -6520,6 +7014,7 @@ mod imp {
                             let ch = bh.min(sh.saturating_sub(sy)).min(dh.saturating_sub(dst_xyz[1]));
                             let cd = bd.min(sd.saturating_sub(sz)).min(dd.saturating_sub(dst_xyz[2]));
                             if cw > 0 && ch > 0 && cd > 0 {
+                                let csq = profiler.as_deref_mut().and_then(|p| p.begin_span(&mut rec));
                                 transition_tex(
                                     &mut rec,
                                     layouts,
@@ -6589,6 +7084,9 @@ mod imp {
                                         vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                                     );
                                 }
+                                if let Some(p) = profiler.as_deref_mut() {
+                                    p.end_span(&mut rec, csq, "copy", "CopyTextureRegion");
+                                }
                                 st.vk_copies_ok.fetch_add(1, Ordering::Relaxed);
                                 recorded_gpu_work = true;
                             }
@@ -6639,6 +7137,7 @@ mod imp {
                                 let box_off = u64::from(sz) * slice_bytes
                                     + u64::from(sy / block) * u64::from(row_pitch)
                                     + u64::from(sx / block) * u64::from(bpe);
+                                let csq = profiler.as_deref_mut().and_then(|p| p.begin_span(&mut rec));
                                 transition_tex(
                                     &mut rec,
                                     layouts,
@@ -6685,6 +7184,9 @@ mod imp {
                                         &dst.tex,
                                         vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                                     );
+                                }
+                                if let Some(p) = profiler.as_deref_mut() {
+                                    p.end_span(&mut rec, csq, "copy", "CopyBufferToTexture");
                                 }
                                 st.vk_copies_ok.fetch_add(1, Ordering::Relaxed);
                                 recorded_gpu_work = true;
@@ -6800,6 +7302,7 @@ mod imp {
                             translate_buffer_or_import(st, dst_va as usize, size as usize),
                         )
                     {
+                        let csq = profiler.as_deref_mut().and_then(|p| p.begin_span(&mut rec));
                         rec.copy_buffer(sb, so, db, doff, size);
                         rec.memory_barrier(
                             vk::PipelineStageFlags2::TRANSFER,
@@ -6807,6 +7310,9 @@ mod imp {
                             vk::PipelineStageFlags2::ALL_COMMANDS,
                             vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
                         );
+                        if let Some(p) = profiler.as_deref_mut() {
+                            p.end_span(&mut rec, csq, "copy", "CopyBuffer");
+                        }
                         st.vk_copies_ok.fetch_add(1, Ordering::Relaxed);
                         recorded_gpu_work = true;
                     }
@@ -6910,6 +7416,7 @@ mod imp {
                     if (allow_host_writes || safe_image_only)
                         && let (Some(res_heap), Some(samp_heap)) = (&st.desc_heap, &st.samp_heap)
                     {
+                        flush_uav_reads(&mut rec, layouts, &mut dirty_uav_reads, &uav_textures);
                         uav_handles.clear();
                         depth_uav_syncs.clear();
                         for &tid in &uav_textures {
@@ -6982,6 +7489,7 @@ mod imp {
                                 )
                                 .is_ok()
                         {
+                            let dsq = profiler.as_deref_mut().and_then(|p| p.begin_span(&mut rec));
                             rec.dispatch(groups[0], groups[1], groups[2]);
                             if barrier_per_dispatch {
                                 rec.memory_barrier(
@@ -7006,18 +7514,15 @@ mod imp {
                                     stencil_scratch,
                                 );
                             }
+                            if let Some(p) = profiler.as_deref_mut() {
+                                p.end_span(&mut rec, dsq, "dispatch", pso_key.clone());
+                            }
                             st.vk_dispatches_exec.fetch_add(1, Ordering::Relaxed);
                             recorded_gpu_work = true;
                         }
-                        for (tid, th) in &uav_handles {
-                            if th.can_sample {
-                                transition_tex(
-                                    &mut rec,
-                                    layouts,
-                                    *tid,
-                                    &th.tex,
-                                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                                );
+                        for (tid, th) in uav_handles.drain(..) {
+                            if th.can_sample && !dirty_uav_reads.iter().any(|(id, _)| *id == tid) {
+                                dirty_uav_reads.push((tid, th));
                             }
                         }
                     }
@@ -7135,6 +7640,7 @@ mod imp {
                     if (allow_host_writes || safe_image_only)
                         && let (Some(res_heap), Some(samp_heap)) = (&st.desc_heap, &st.samp_heap)
                     {
+                        flush_uav_reads(&mut rec, layouts, &mut dirty_uav_reads, &uav_textures);
                         uav_handles.clear();
                         depth_uav_syncs.clear();
                         for &tid in &uav_textures {
@@ -7207,6 +7713,7 @@ mod imp {
                                 )
                                 .is_ok()
                         {
+                            let dsq = profiler.as_deref_mut().and_then(|p| p.begin_span(&mut rec));
                             rec.dispatch_indirect(arg_buf, arg_off);
                             if barrier_per_dispatch {
                                 rec.memory_barrier(
@@ -7231,18 +7738,15 @@ mod imp {
                                     stencil_scratch,
                                 );
                             }
+                            if let Some(p) = profiler.as_deref_mut() {
+                                p.end_span(&mut rec, dsq, "dispatch", pso_key.clone());
+                            }
                             st.vk_dispatches_exec.fetch_add(1, Ordering::Relaxed);
                             recorded_gpu_work = true;
                         }
-                        for (tid, th) in &uav_handles {
-                            if th.can_sample {
-                                transition_tex(
-                                    &mut rec,
-                                    layouts,
-                                    *tid,
-                                    &th.tex,
-                                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                                );
+                        for (tid, th) in uav_handles.drain(..) {
+                            if th.can_sample && !dirty_uav_reads.iter().any(|(id, _)| *id == tid) {
+                                dirty_uav_reads.push((tid, th));
                             }
                         }
                     }
@@ -7556,6 +8060,7 @@ mod imp {
                         st.vk_pass_merges.fetch_add(1, Ordering::Relaxed);
                         if let Some(ap) = active_pass.as_mut() {
                             ap.wrote_depth |= depth_write;
+                            ap.prof_draws += 1;
                         }
                     } else {
                         color_keys.clear();
@@ -7574,9 +8079,17 @@ mod imp {
                             st.vk_pass_merges.fetch_add(1, Ordering::Relaxed);
                             if let Some(ap) = active_pass.as_mut() {
                                 ap.wrote_depth |= depth_write;
+                                ap.prof_draws += 1;
                             }
                         } else {
-                            close_active_pass(&mut rec, layouts, &mut active_pass, dirty_gpu_write, st);
+                            close_active_pass(
+                                &mut rec,
+                                layouts,
+                                &mut active_pass,
+                                dirty_gpu_write,
+                                st,
+                                profiler.as_deref_mut(),
+                            );
                             flush_dirty_compute(&mut rec, dirty_gpu_write, st);
                             for &tid in &d.uav_textures {
                                 if !color_handles.iter().any(|(c, _, _, _)| *c == tid)
@@ -7631,6 +8144,7 @@ mod imp {
                             // Ensure descriptor buffers are bound OUTSIDE dynamic rendering
                             // (`VUID-vkCmdBindDescriptorBuffersEXT-renderpass`) before opening the pass.
                             let _ = rec.bind_descriptor_buffers(res_heap, samp_heap);
+                            let rp_sq = profiler.as_deref_mut().and_then(|p| p.begin_span(&mut rec));
                             rec.begin_rendering(area, &color_atts, depth_att.as_ref());
                             let target_ids: Vec<(usize, (u32, u32), vk::Format)> = d
                                 .targets
@@ -7668,6 +8182,9 @@ mod imp {
                                 last_stencil: None,
                                 last_db: None,
                                 last_topo: None,
+                                prof_start_q: rp_sq,
+                                prof_label: d.pso_key.clone(),
+                                prof_draws: 1,
                             });
                         }
                     }
@@ -7953,7 +8470,14 @@ mod imp {
                     // writes are visible and transition back to SHADER_READ_ONLY_OPTIMAL; otherwise
                     // keep `active_pass` open to coalesce consecutive draws sharing the same targets.
                     if has_draw_uavs {
-                        close_active_pass(&mut rec, layouts, &mut active_pass, dirty_gpu_write, st);
+                        close_active_pass(
+                            &mut rec,
+                            layouts,
+                            &mut active_pass,
+                            dirty_gpu_write,
+                            st,
+                            profiler.as_deref_mut(),
+                        );
                         for (tid, th) in &draw_uav_handles {
                             if th.can_sample {
                                 transition_tex(
@@ -8008,7 +8532,11 @@ mod imp {
                             let once = *AMBIENT_ONCE.get_or_init(|| {
                                 std::env::var_os("VICTORY_AMBIENT_ONCE").is_some_and(|v| v == "1")
                             });
+                            let asq = profiler.as_deref_mut().and_then(|p| p.begin_span(&mut rec));
                             filter.record_radiance_cells(&mut rec, rad_th.tex.view, 0.04, 20.0, once);
+                            if let Some(p) = profiler.as_deref_mut() {
+                                p.end_span(&mut rec, asq, "ambient", "AmbientRadiance");
+                            }
                             st.vk_ambient_ok.fetch_add(1, Ordering::Relaxed);
                             recorded_gpu_work = true;
                         }
@@ -8109,6 +8637,7 @@ mod imp {
                                 std::env::var_os("VICTORY_AMBIENT_ONCE").is_some_and(|v| v == "1")
                             });
                             filter.reset_ema_if_black(0.005);
+                            let asq = profiler.as_deref_mut().and_then(|p| p.begin_span(&mut rec));
                             filter.record_resolve_diffuse_ex(
                                 &mut rec,
                                 light_view,
@@ -8123,6 +8652,9 @@ mod imp {
                                 0.45,
                                 once,
                             );
+                            if let Some(p) = profiler.as_deref_mut() {
+                                p.end_span(&mut rec, asq, "ambient", "AmbientResolve");
+                            }
                             if light_th.can_sample {
                                 transition_tex(
                                     &mut rec,
@@ -8178,6 +8710,7 @@ mod imp {
                                 vk::ImageLayout::GENERAL,
                             );
                             filter.reset_ema_if_black(0.005);
+                            let asq = profiler.as_deref_mut().and_then(|p| p.begin_span(&mut rec));
                             filter.record_clamp_air(
                                 &mut rec,
                                 air_th.tex.view,
@@ -8186,6 +8719,9 @@ mod imp {
                                 air_th.tex.depth,
                                 air_mult,
                             );
+                            if let Some(p) = profiler.as_deref_mut() {
+                                p.end_span(&mut rec, asq, "ambient", "AmbientAir");
+                            }
                             if air_th.can_sample {
                                 transition_tex(
                                     &mut rec,
@@ -8274,6 +8810,7 @@ mod imp {
                                 );
                             });
                             filter.reset_ema_if_black(0.005);
+                            let asq = profiler.as_deref_mut().and_then(|p| p.begin_span(&mut rec));
                             filter.record_reflect_specular(
                                 &mut rec,
                                 refl_th.tex.view,
@@ -8287,6 +8824,9 @@ mod imp {
                                 0.1,
                                 0.45,
                             );
+                            if let Some(p) = profiler.as_deref_mut() {
+                                p.end_span(&mut rec, asq, "ambient", "AmbientSpecular");
+                            }
                             if refl_th.can_sample {
                                 transition_tex(
                                     &mut rec,
@@ -8305,7 +8845,15 @@ mod imp {
             }
         }
 
-        close_active_pass(&mut rec, layouts, &mut active_pass, dirty_gpu_write, st);
+        close_active_pass(
+            &mut rec,
+            layouts,
+            &mut active_pass,
+            dirty_gpu_write,
+            st,
+            profiler.as_deref_mut(),
+        );
+        flush_uav_reads(&mut rec, layouts, &mut dirty_uav_reads, &[]);
         st.vk_rec_us
             .fetch_add(rec_t0.elapsed().as_micros() as u64, Ordering::Relaxed);
 
@@ -8320,6 +8868,10 @@ mod imp {
             let sub_us = sub_t0.elapsed().as_micros() as u64;
             if need_wait {
                 st.vk_wait_us.fetch_add(sub_us, Ordering::Relaxed);
+                if !pending_readbacks.is_empty() {
+                    st.vk_wait_readback_us.fetch_add(sub_us, Ordering::Relaxed);
+                    st.vk_readback_waits.fetch_add(1, Ordering::Relaxed);
+                }
             } else {
                 st.vk_submit_us.fetch_add(sub_us, Ordering::Relaxed);
             }
@@ -8506,9 +9058,15 @@ mod imp {
         let Ok(mut rec) = rs.ring.begin() else {
             return false;
         };
+        if let Some(p) = rs.profiler.as_mut() {
+            p.maybe_reset(&mut rec);
+        }
         let mut pres_upload_texs: Vec<Arc<VulkanTexture>> = Vec::new();
-        if let Some(sbuf) = rs.staging.as_ref().map(|s| s.buffer) {
-            record_pending_uploads(
+        if !rs.pending_uploads.is_empty()
+            && let Some(sbuf) = rs.staging.as_ref().map(|s| s.buffer)
+        {
+            let up_sq = rs.profiler.as_mut().and_then(|p| p.begin_span(&mut rec));
+            let uploaded_any = record_pending_uploads(
                 st,
                 &mut rec,
                 &mut rs.tex_layouts,
@@ -8516,6 +9074,9 @@ mod imp {
                 &mut rs.pending_uploads,
                 &mut pres_upload_texs,
             );
+            if uploaded_any && let Some(p) = rs.profiler.as_mut() {
+                p.end_span(&mut rec, up_sq, "uploads", "present_uploads");
+            }
         }
         flush_dirty_compute(&mut rec, &mut rs.dirty_gpu_write, st);
         let sc_sub = vk::ImageSubresourceRange::default()
@@ -8554,6 +9115,7 @@ mod imp {
                 vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
                 vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
             );
+            let comp_sq = rs.profiler.as_mut().and_then(|p| p.begin_span(&mut rec));
             comp.compose(
                 &mut rec,
                 acq.view,
@@ -8563,6 +9125,9 @@ mod imp {
                 over_tex.as_ref().map(|t| t.view),
                 over_rect,
             );
+            if let Some(p) = rs.profiler.as_mut() {
+                p.end_span(&mut rec, comp_sq, "present", "compose");
+            }
             rec.image_barrier(
                 acq.image,
                 sc_sub,
@@ -8648,6 +9213,7 @@ mod imp {
                             let wait_res = rs.ring.wait_timeout(wait_target, 20_000_000_000);
                             let wait_us = wt0.elapsed().as_micros() as u64;
                             st.vk_wait_us.fetch_add(wait_us, Ordering::Relaxed);
+                            st.vk_wait_present_us.fetch_add(wait_us, Ordering::Relaxed);
                             if let Err(e) = wait_res {
                                 tracing::warn!(
                                     frame,
@@ -8668,6 +9234,14 @@ mod imp {
                                         "[victory-vulkan] slow present GPU wait"
                                     );
                                 }
+                            }
+                        }
+                        if let Some(p) = rs.profiler.as_mut() {
+                            let now_ms = crate::host::now_ms();
+                            if p.active {
+                                p.flush_report(frame, now_ms);
+                            } else {
+                                p.arm_if_due(in_3d, now_ms);
                             }
                         }
                         if single_frame {
@@ -8813,8 +9387,21 @@ mod imp {
         let up_flushes = st.vk_upload_flushes.swap(0, Ordering::Relaxed);
         let pres_ms = st.vk_present_us.swap(0, Ordering::Relaxed) as f64 / 1000.0;
         let wait_ms = st.vk_wait_us.swap(0, Ordering::Relaxed) as f64 / 1000.0;
+        let wait_pres_ms = st.vk_wait_present_us.swap(0, Ordering::Relaxed) as f64 / 1000.0;
+        let wait_rb_ms = st.vk_wait_readback_us.swap(0, Ordering::Relaxed) as f64 / 1000.0;
+        let wait_up_ms = st.vk_wait_upload_us.swap(0, Ordering::Relaxed) as f64 / 1000.0;
         let bar_emit = st.vk_barriers_emitted.swap(0, Ordering::Relaxed);
         let bar_save = st.vk_barriers_saved.swap(0, Ordering::Relaxed);
+        let img_bar = st.vk_img_barriers_emitted.swap(0, Ordering::Relaxed);
+        let preimp_ms = st.vk_preimport_us.swap(0, Ordering::Relaxed) as f64 / 1000.0;
+        let prep_ms = st.vk_submit_prep_us.swap(0, Ordering::Relaxed) as f64 / 1000.0;
+        let ws_ms = st.vk_watch_sync_us.swap(0, Ordering::Relaxed) as f64 / 1000.0;
+        let ws_reg = st.vk_wsync_regions.swap(0, Ordering::Relaxed);
+        let ws_nw = st.vk_wsync_need_watch.swap(0, Ordering::Relaxed);
+        let ws_unw = st.vk_wsync_unwatched.swap(0, Ordering::Relaxed);
+        let ws_pg = st.vk_wsync_pages.swap(0, Ordering::Relaxed);
+        let ws_cp_ms = st.vk_wsync_copy_us.swap(0, Ordering::Relaxed) as f64 / 1000.0;
+        let rb_waits = st.vk_readback_waits.swap(0, Ordering::Relaxed);
         let f_win = frame.saturating_sub(prev_frame).max(1) as f64;
         let tot_f = if last > 0 && frame > prev_frame {
             dt_ms as f64 / f_win
@@ -8826,6 +9413,13 @@ mod imp {
         let up_f = up_ms / f_win;
         let pres_f = pres_ms / f_win;
         let wait_f = wait_ms / f_win;
+        let wait_pres_f = wait_pres_ms / f_win;
+        let wait_rb_f = wait_rb_ms / f_win;
+        let wait_up_f = wait_up_ms / f_win;
+        let prep_f = prep_ms / f_win;
+        let preimp_f = preimp_ms / f_win;
+        let ws_f = ws_ms / f_win;
+        let ws_cp_f = ws_cp_ms / f_win;
         let other_f = (tot_f - rec_f - sub_f - up_f - pres_f - wait_f).max(0.0);
         let skip_disp_pso = st.skip_disp_pso.load(Ordering::Relaxed);
         let skip_disp_bda = st.skip_disp_bda.load(Ordering::Relaxed);
@@ -8880,8 +9474,12 @@ mod imp {
             rec_ms = format_args!("{rec_ms:.1}"),
             wait_ms = format_args!("{wait_ms:.1}"),
             ms_f = %format!("tot={tot_f:.1},rec={rec_f:.1},sub={sub_f:.1},up={up_f:.1},pres={pres_f:.1},wait={wait_f:.1},other={other_f:.1}"),
+            wait_split = %format!("pres={wait_pres_f:.1},rb={wait_rb_f:.1}({rb_waits}),up={wait_up_f:.1}"),
+            cpu_split = %format!("prep={prep_f:.1},preimp={preimp_f:.1},wsync={ws_f:.1}"),
+            wsync_st = %format!("reg={ws_reg},nw={ws_nw},unw={ws_unw},pg={ws_pg},cp={ws_cp_f:.1}"),
             up_flushes,
             vk_bar = %format!("emit={bar_emit},save={bar_save}"),
+            img_bar,
             skip_draw = %format!("pso={skip_draw_pso},rt={skip_draw_rt},bda={skip_draw_bda},vb={skip_draw_vb}"),
             skip_disp = %format!("pso={skip_disp_pso},bda={skip_disp_bda}"),
             hwnd_surface,
@@ -9189,10 +9787,11 @@ mod imp {
         false
     }
     pub(crate) fn on_frame_presented(_frame: u64) {}
+    pub(crate) fn add_submit_prep_us(_us: u64) {}
 }
 
 pub(crate) use imp::{
-    VkDrawKind, VkDrawRecord, VkRootSource, bypass_d3d12, init, is_active,
+    VkDrawKind, VkDrawRecord, VkRootSource, add_submit_prep_us, bypass_d3d12, init, is_active,
     is_native_vulkan,
     on_compute_pipeline, on_constant_view, on_descriptor_cleared, on_descriptor_view,
     on_frame_presented, on_graphics_pipeline,
