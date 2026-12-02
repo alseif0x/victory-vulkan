@@ -1086,6 +1086,9 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     {
         if count > 0 {
             with_state(this, |_, state| state.synced());
+            if crate::vulkan_bridge::is_active() {
+                crate::vulkan_bridge::record_barrier(list.vk_id());
+            }
         }
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
@@ -3628,6 +3631,9 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
     let Some(list) = host_list(this) else {
         return;
     };
+    if crate::vulkan_bridge::is_active() {
+        crate::vulkan_bridge::record_barrier(list.vk_id());
+    }
     // SAFETY: caller passes `count` valid `CompactBarrier` records from the thin tape or stack.
     let slice = unsafe { std::slice::from_raw_parts(items, count) };
     let enhanced = crate::host::host().is_some_and(crate::host::place::enhanced_barriers);
@@ -3856,6 +3862,9 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
             with_state(this, |_, state| state.synced());
             if !crate::host::place::narrow_groups() && !group_waits(writes) {
                 return;
+            }
+            if crate::vulkan_bridge::is_active() {
+                crate::vulkan_bridge::record_barrier(list.vk_id());
             }
             title_wait(this, true);
             if wait_needed(this) {

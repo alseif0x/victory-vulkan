@@ -1384,12 +1384,12 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         let vk_res = resource as usize;
         let vk_rows = staging.rows[0];
         let Some(source) = list.plane_upload(bytes as u64, (at, len), move |dst| {
-            fill_plane(&plane.layout, at, len, dst, bytes, pitch);
-            if crate::vulkan_bridge::is_native_vulkan() {
-                crate::vulkan_bridge::on_texture_uploaded(
+            if crate::vulkan_bridge::is_native_vulkan() && crate::vulkan_bridge::bypass_d3d12() {
+                // D3D12 skips CopyTextureRegion in native Vulkan bypass mode: stream straight
+                // into Vulkan's async staging ring without reading back from D3D12's uncached
+                // Write-Combined upload heap (`dst`).
+                crate::vulkan_bridge::on_texture_uploaded_with(
                     vk_res,
-                    dst as *const u8,
-                    0,
                     0,
                     0,
                     footprint.Width,
@@ -1397,8 +1397,32 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
                     footprint.Depth.max(1),
                     footprint.RowPitch,
                     vk_rows,
-                    bytes as u64,
+                    |vk_dst, vk_bytes| {
+                        let n = bytes.min(vk_bytes);
+                        fill_plane(&plane.layout, at, len, vk_dst as usize, n, pitch);
+                        if n < vk_bytes {
+                            // SAFETY: `vk_dst` holds `vk_bytes` writable staging bytes.
+                            unsafe { std::ptr::write_bytes(vk_dst.add(n), 0, vk_bytes - n) };
+                        }
+                    },
                 );
+            } else {
+                fill_plane(&plane.layout, at, len, dst, bytes, pitch);
+                if crate::vulkan_bridge::is_native_vulkan() {
+                    crate::vulkan_bridge::on_texture_uploaded(
+                        vk_res,
+                        dst as *const u8,
+                        0,
+                        0,
+                        0,
+                        footprint.Width,
+                        footprint.Height,
+                        footprint.Depth.max(1),
+                        footprint.RowPitch,
+                        vk_rows,
+                        bytes as u64,
+                    );
+                }
             }
         }) else {
             once!("no upload buffer for a CPU-written movie plane");
