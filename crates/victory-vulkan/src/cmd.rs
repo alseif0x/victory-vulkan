@@ -766,6 +766,32 @@ impl<'a> CommandRecorder<'a> {
         }
     }
 
+    /// Resets timestamp queries outside any render pass before recording timestamps.
+    pub fn reset_query_pool(&mut self, pool: vk::QueryPool, first_query: u32, query_count: u32) {
+        debug_assert!(!self.in_render_pass);
+        unsafe {
+            self.ring
+                .dev
+                .device
+                .cmd_reset_query_pool(self.cmd, pool, first_query, query_count);
+        }
+    }
+
+    /// Writes a Vulkan synchronization2 GPU timestamp into `pool[query]`.
+    pub fn write_timestamp(
+        &mut self,
+        stage: vk::PipelineStageFlags2,
+        pool: vk::QueryPool,
+        query: u32,
+    ) {
+        unsafe {
+            self.ring
+                .dev
+                .device
+                .cmd_write_timestamp2(self.cmd, stage, pool, query);
+        }
+    }
+
     pub fn set_viewport(&mut self, viewport: vk::Viewport) {
         unsafe {
             self.ring
