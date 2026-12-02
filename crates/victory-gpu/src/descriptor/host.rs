@@ -5251,6 +5251,9 @@ impl HostHeap {
         if let Some(written) = self.written.get(to as usize) {
             written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
         }
+        if vk_bypass_buf_views() {
+            return;
+        }
         let Some(host) = host() else { return };
         // SAFETY: a slot of our heap, and one of this thread's heap.
         unsafe { host.device.CopyDescriptorsSimple(1, self.cpu(to), from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
@@ -6489,6 +6492,13 @@ fn twin_window(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw: bo
     Some((from / 4, dwords, (start - from) as u32))
 }
 
+#[inline]
+fn vk_bypass_buf_views() -> bool {
+    static KEEP_D3D12_VIEWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::vulkan_bridge::bypass_d3d12()
+        && !*KEEP_D3D12_VIEWS.get_or_init(|| crate::switch::on("VICTORY_VK_D3D12_VIEWS"))
+}
+
 fn buffer_srv(
     address: u64,
     len: u64,
@@ -6496,6 +6506,9 @@ fn buffer_srv(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) -> Option<Kept> {
+    if vk_bypass_buf_views() {
+        return Some(None);
+    }
     let mut shadow = crate::shadow::find(address, len)?;
     let mut offset = shadow.offset(address);
     let unit = element_size(&desc);
@@ -6673,6 +6686,9 @@ fn buffer_uav(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) -> Option<Kept> {
+    if vk_bypass_buf_views() {
+        return Some(None);
+    }
     let (shadow, offset) = uav_home(address, len, &mut desc)?;
     // SAFETY: a live buffer.
     let flags = unsafe { shadow.buffer.GetDesc() }.Flags;
@@ -7009,6 +7025,9 @@ fn make_twinned(
     let device = &host.device;
     match view {
         &View::Constant(address, size) => {
+            if vk_bypass_buf_views() {
+                return Some(None);
+            }
             let shadow = crate::shadow::find(address, u64::from(size))?;
             let gpu = shadow.gpu(address);
             if let Some(twin) = twin.filter(|_| crate::port_cbv::on()) {

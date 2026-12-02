@@ -9206,11 +9206,104 @@ impl Host {
         }
     }
 
+    fn vk_bypass_submit(&self) -> bool {
+        static KEEP_D3D12: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        crate::vulkan_bridge::bypass_d3d12()
+            && !*KEEP_D3D12.get_or_init(|| crate::switch::on("VICTORY_VK_D3D12_SUBMIT"))
+    }
+
+    /// Native Vulkan-only submission fast path (`VICTORY_VK_BYPASS_D3D12=1`):
+    /// runs only descriptor heap sync, deferred texture detiling/uploads, CPU-side
+    /// guest copies/callbacks, native Vulkan command execution, and `WriteBufferImmediate`
+    /// guest memory writes — skipping all D3D12 shadow refreshes, CPU snapshots,
+    /// card hash-compare passes, copy-backs, and `ID3D12CommandQueue::ExecuteCommandLists`.
+    fn submit_vulkan_bypass(&self, runs: &[&HostList]) {
+        if coming_at_submit() {
+            for list in runs {
+                list.take_coming();
+            }
+        }
+        let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+        let _submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let heaps_synced = crate::descriptor::begin_sync_heaps();
+        let mut batch = Batch::reused();
+        for list in runs {
+            for step in &list.deferred().copies {
+                match step {
+                    &Step::Copy(dst, src, len) => {
+                        if !batch.due.is_empty() {
+                            batch.refresh_textures();
+                        }
+                        copy_mapped(dst as *mut u8, src as *const u8, len, true);
+                        crate::watch::wrote(dst, len);
+                    }
+                    Step::Run(work) | Step::Host(work, _) => {
+                        if !batch.due.is_empty() {
+                            batch.refresh_textures();
+                        }
+                        work();
+                    }
+                    Step::Texture(staging) => {
+                        if batch.texture_due(staging) {
+                            batch.due.push(staging.clone());
+                            if !wide_textures() {
+                                batch.refresh_textures();
+                            }
+                        }
+                    }
+                    Step::Plane(_, fill) => {
+                        fill();
+                    }
+                    Step::Placed(p) => {
+                        if !batch.due.is_empty() {
+                            batch.refresh_textures();
+                        }
+                        let _ = p.prepare(true, false);
+                    }
+                    Step::Fill(..)
+                    | Step::Refresh(..)
+                    | Step::RefreshSet(_)
+                    | Step::GpuWrite(..) => {}
+                }
+            }
+            for (upload, _) in list.prelude_uploads(&mut batch) {
+                upload.upload_to_vulkan();
+            }
+        }
+        batch.refresh_textures();
+        drop(heaps_synced);
+        crate::descriptor::make_waiting();
+        let ids: Vec<usize> = runs.iter().map(|r| r.vk_id()).collect();
+        crate::vulkan_bridge::on_lists_submitted(&ids);
+        for list in runs {
+            for &(at, what, bytes) in &list.deferred().writes {
+                what.write(at as *mut u8, bytes);
+            }
+        }
+        batch.give_back();
+        FINISHED.store(this_submission, Ordering::Release);
+        drop(_submitted);
+        static LAST_SWEEP_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let now = coarse_ms();
+        let last = LAST_SWEEP_MS.load(Ordering::Relaxed);
+        if now.saturating_sub(last) >= 1500
+            && LAST_SWEEP_MS
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            sweep();
+        }
+    }
+
     /// Runs closed lists and waits for them, and with [`late`] for
     /// everything sent to the card before them, which is settled first.
     pub(crate) fn execute(&self, runs: &[&HostList]) {
         // Behind what the title's queues were given before it.
         crate::queue::before_sync();
+        if self.vk_bypass_submit() {
+            self.submit_vulkan_bypass(runs);
+            return;
+        }
         let _ = self.submit(runs, &[], false, false);
     }
 
@@ -9219,6 +9312,10 @@ impl Host {
     /// when invoked from `VICTORY_THIN=1` worker threads. Settles in-flight
     /// GPU work and waits for the upload list's fence before returning.
     pub(crate) fn execute_sync_internal(&self, list: &HostList) {
+        if self.vk_bypass_submit() {
+            self.submit_vulkan_bypass(&[list]);
+            return;
+        }
         let _ = self.submit(&[list], &[], false, false);
     }
 
@@ -9259,6 +9356,12 @@ impl Host {
     /// at each place of `order` in `parts` ([`joins`]).
     pub(crate) fn execute_parts(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize]) {
         if order.is_empty() {
+            crate::list::recycle(lists, &order);
+            return;
+        }
+        if self.vk_bypass_submit() {
+            let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
+            self.submit_vulkan_bypass(&runs);
             crate::list::recycle(lists, &order);
             return;
         }
@@ -16206,20 +16309,31 @@ impl Host {
         height: u32,
         frame: u64,
     ) -> bool {
-        static NATIVE_HWND: OnceLock<Option<isize>> = OnceLock::new();
-        let Some(hwnd_raw) = *NATIVE_HWND.get_or_init(|| {
-            make_window(width.max(64), height.max(64))
-                .ok()
-                .map(|h| h.0 as isize)
+        static NATIVE_HWND: OnceLock<Option<(isize, bool)>> = OnceLock::new();
+        let Some((hwnd_raw, own_window)) = *NATIVE_HWND.get_or_init(|| {
+            if let Some((hwnd, how)) = title_window() {
+                tracing::info!(
+                    hwnd = format_args!("{:#x}", hwnd.0 as usize),
+                    how = ?how,
+                    "[victory-vulkan] native VulkanSwapchain targeting title window"
+                );
+                Some((hwnd.0 as isize, false))
+            } else {
+                make_window(width.max(64), height.max(64))
+                    .ok()
+                    .map(|h| (h.0 as isize, true))
+            }
         }) else {
             return false;
         };
-        let mut msg = MSG::default();
-        // SAFETY: pumping messages for the window owned by this thread.
-        unsafe {
-            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+        if own_window {
+            let mut msg = MSG::default();
+            // SAFETY: pumping messages for the window owned by this thread.
+            unsafe {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
             }
         }
         crate::vulkan_bridge::present_native_frame(

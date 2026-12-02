@@ -1713,6 +1713,13 @@ impl PreludeUpload {
         }
         self.staging.upload_to_vulkan(self.resource);
     }
+
+    /// Uploads the refreshed staging buffer straight into Vulkan without
+    /// recording a D3D12 prelude `CopyTextureRegion`.
+    pub(crate) fn upload_to_vulkan(&self) {
+        self.staging.zero_if_unwritten();
+        self.staging.upload_to_vulkan(self.resource);
+    }
 }
 
 fn record_upload(

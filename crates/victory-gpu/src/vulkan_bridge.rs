@@ -582,7 +582,7 @@ mod imp {
                         let max_mb: u64 = std::env::var("VICTORY_VK_MAX_MEM_MB")
                             .ok()
                             .and_then(|s| s.trim().parse().ok())
-                            .unwrap_or(4096);
+                            .unwrap_or(6144);
                         let max_tex_mb: u64 = std::env::var("VICTORY_VK_MAX_TEX_MB")
                             .ok()
                             .and_then(|s| s.trim().parse().ok())
@@ -1379,16 +1379,95 @@ mod imp {
         // registered `shadow::widest_extent` ONCE as a single contiguous `mapped_slab` slice so
         // every pointer anywhere inside that heap maps to the exact same BDA (zero aliasing,
         // zero `wide_shadows` explosion, and exact 64 KiB CPU-write sync via `watch::writes`).
+        // For `MEM_PRIVATE` buffers, walk the contiguous committed `MEM_PRIVATE` span inside
+        // `info.AllocationBase` so sub-allocations sharing 4 KiB pages import as ONE contiguous
+        // zero-copy `HostMemoryPool` region without 8 MiB splits or overlap demotions.
         let whole_ext = if allow_watch && first_type == MEM_MAPPED {
             crate::shadow::widest_extent(va as u64).and_then(|(s_start, s_len)| {
                 let s_lo = (s_start as usize) & !(align - 1);
-                let s_hi = (s_start.saturating_add(s_len) as usize).next_multiple_of(align);
+                let s_hi = usize::try_from(s_start.saturating_add(s_len))
+                    .ok()
+                    .and_then(|end| end.checked_next_multiple_of(align))?;
                 let span = s_hi.saturating_sub(s_lo);
-                if s_lo <= va && s_hi >= req_end && span > 0 && span <= (256 << 20) {
-                    Some((s_lo, s_hi))
-                } else {
-                    None
+                (s_lo >= 0x10000
+                    && s_lo <= va
+                    && s_hi >= req_end
+                    && span > 0
+                    && span <= (256 << 20))
+                    .then_some((s_lo, s_hi))
+            })
+        } else if first_type == MEM_PRIVATE {
+            const MAX_PRIV_REGION: usize = 1024 << 20;
+            const TILE: usize = 128 << 20;
+            let alloc_base = info.AllocationBase;
+            let mut lo = info.BaseAddress as usize;
+            let mut hi = lo.saturating_add(info.RegionSize);
+            let mut steps = 0usize;
+            while lo > (alloc_base as usize) && lo > 0x10000 && steps < 4096 {
+                steps += 1;
+                let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+                let q = unsafe {
+                    VirtualQuery(
+                        (lo - 1) as *const c_void,
+                        &mut m,
+                        std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+                    )
+                };
+                if q == 0
+                    || m.AllocationBase != alloc_base
+                    || m.State != MEM_COMMIT
+                    || m.Type != MEM_PRIVATE
+                    || (m.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0
+                    || (m.Protect & READABLE) == 0
+                    || m.RegionSize == 0
+                {
+                    break;
                 }
+                let pbase = m.BaseAddress as usize;
+                if pbase >= lo || hi.saturating_sub(pbase) > MAX_PRIV_REGION {
+                    break;
+                }
+                lo = pbase;
+            }
+            let mut steps = 0usize;
+            while hi.saturating_sub(lo) < MAX_PRIV_REGION && steps < 4096 {
+                steps += 1;
+                let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+                let q = unsafe {
+                    VirtualQuery(
+                        hi as *const c_void,
+                        &mut m,
+                        std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+                    )
+                };
+                if q == 0
+                    || m.AllocationBase != alloc_base
+                    || m.State != MEM_COMMIT
+                    || m.Type != MEM_PRIVATE
+                    || (m.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0
+                    || (m.Protect & READABLE) == 0
+                    || m.RegionSize == 0
+                {
+                    break;
+                }
+                let mend = (m.BaseAddress as usize).saturating_add(m.RegionSize);
+                if mend <= hi || (mend.saturating_sub(lo) > MAX_PRIV_REGION && hi >= req_end) {
+                    break;
+                }
+                hi = mend;
+            }
+            if hi.saturating_sub(lo) > MAX_PRIV_REGION {
+                lo = (va & !(TILE - 1)).max(lo);
+                hi = req_end.checked_next_multiple_of(TILE).unwrap_or(hi).min(hi);
+            }
+            lo.checked_next_multiple_of(align).and_then(|lo| {
+                let hi = hi & !(align - 1);
+                (lo >= 0x10000
+                    && lo <= va
+                    && hi >= req_end
+                    && hi > lo
+                    && (hi - lo) <= MAX_PRIV_REGION)
+                    .then_some((lo, hi))
             })
         } else {
             None
@@ -1476,7 +1555,7 @@ mod imp {
                 reg_end = (next_info.BaseAddress as usize).saturating_add(next_info.RegionSize);
             }
         }
-        let needs_slab = first_type == MEM_MAPPED || req_end > reg_end;
+        let needs_slab = first_type == MEM_MAPPED || (whole_ext.is_none() && req_end > reg_end);
         let req_end_aligned = req_end.next_multiple_of(align);
         let (at, target_end) = if let Some((s_lo, s_hi)) = whole_ext {
             (s_lo, s_hi)
@@ -1754,6 +1833,17 @@ mod imp {
                 hi = r_at;
             }
             if r_at < req_end && r_end > va {
+                static OVERLAP_WARN: AtomicU64 = AtomicU64::new(0);
+                if first_type == MEM_PRIVATE && OVERLAP_WARN.fetch_add(1, Ordering::Relaxed) < 12 {
+                    tracing::warn!(
+                        va = format_args!("{va:#x}"),
+                        len,
+                        r_at = format_args!("{r_at:#x}"),
+                        r_len,
+                        first_type = format_args!("{first_type:#x}"),
+                        "[victory-vulkan] MEM_PRIVATE overlap promoted to mapped_slab"
+                    );
+                }
                 drop(map);
                 cache_in_slab(va & !(align - 1), req_end_aligned, false);
                 return;
@@ -1767,6 +1857,15 @@ mod imp {
         let final_bytes = hi - lo;
         let live = st.mem_bytes_live.load(Ordering::Relaxed);
         if live.saturating_add(final_bytes as u64) > st.max_host_bytes {
+            static CAP_WARN: AtomicU64 = AtomicU64::new(0);
+            if CAP_WARN.fetch_add(1, Ordering::Relaxed) < 4 {
+                tracing::warn!(
+                    live_mb = live >> 20,
+                    final_bytes,
+                    max_mb = st.max_host_bytes >> 20,
+                    "[victory-vulkan] host memory import rejected by max_host_bytes cap"
+                );
+            }
             return;
         }
         let t0 = Instant::now();
@@ -5949,6 +6048,53 @@ mod imp {
         let mut color_atts: Vec<ColorAttachment> = Vec::with_capacity(8);
         let mut bound_vbs: Vec<(u32, vk::Buffer, u64, u64)> = Vec::with_capacity(8);
         let mut draw_uav_handles: Vec<(usize, TexHandle)> = Vec::with_capacity(4);
+        let mut n_draw = 0u32;
+        let mut n_mesh = 0u32;
+        let mut n_disp = 0u32;
+        let mut n_disp_ind = 0u32;
+        let mut n_copy = 0u32;
+        let mut n_ambient = 0u32;
+        for cmd in &batch {
+            match cmd {
+                VkCmd::Draw(d) if d.is_mesh => n_mesh += 1,
+                VkCmd::Draw(_) => n_draw += 1,
+                VkCmd::Dispatch { .. } => n_disp += 1,
+                VkCmd::DispatchIndirect { .. } => n_disp_ind += 1,
+                VkCmd::CopyResource { .. }
+                | VkCmd::CopyTextureRegion { .. }
+                | VkCmd::CopyBufferToTexture { .. }
+                | VkCmd::CopyBuffer { .. } => n_copy += 1,
+                VkCmd::AmbientRadiance { .. }
+                | VkCmd::AmbientResolve { .. }
+                | VkCmd::AmbientAir { .. }
+                | VkCmd::AmbientSpecular { .. } => n_ambient += 1,
+                _ => {}
+            }
+        }
+        let mut tail_keys: Vec<String> = Vec::with_capacity(8);
+        for cmd in batch.iter().rev() {
+            if tail_keys.len() >= 8 {
+                break;
+            }
+            let label = match cmd {
+                VkCmd::Draw(d) => Some(if d.is_mesh {
+                    format!("mesh:{}", d.pso_key)
+                } else {
+                    format!("draw:{}", d.pso_key)
+                }),
+                VkCmd::Dispatch { pso_key, .. } => Some(format!("disp:{pso_key}")),
+                VkCmd::DispatchIndirect { pso_key, .. } => Some(format!("disp_ind:{pso_key}")),
+                VkCmd::AmbientRadiance { .. } => Some("AmbientRadiance".to_owned()),
+                VkCmd::AmbientResolve { .. } => Some("AmbientResolve".to_owned()),
+                VkCmd::AmbientAir { .. } => Some("AmbientAir".to_owned()),
+                VkCmd::AmbientSpecular { .. } => Some("AmbientSpecular".to_owned()),
+                _ => None,
+            };
+            if let Some(s) = label {
+                tail_keys.push(s);
+            }
+        }
+        tail_keys.reverse();
 
         for cmd in batch {
             if !matches!(cmd, VkCmd::Draw(_)) {
@@ -8215,6 +8361,13 @@ mod imp {
                         tracing::warn!(
                             error = %format!("{e:#}"),
                             batch_len,
+                            n_draw,
+                            n_mesh,
+                            n_disp,
+                            n_disp_ind,
+                            n_copy,
+                            n_ambient,
+                            tail = ?tail_keys,
                             completed = ?rs.ring.completed_value(),
                             "[victory-vulkan] CommandRecorder::submit failed"
                         );

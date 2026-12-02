@@ -1850,6 +1850,56 @@ fn set(roots: &mut Vec<Root>, slot: u32, root: Root) -> bool {
 const CONSTANTS: usize = 0;
 const OTHERS: usize = 1;
 
+/// Vulkan bypass equivalent of [`heap_buffer_pass`]: mirrors bindless buffer
+/// views into Vulkan descriptors and metadata without allocating D3D12 shadow
+/// buffers or returning refresh spans.
+fn vk_heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::host::HostHeap, frame: u64) {
+    let slots = {
+        let mut kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = host.buffer_changes();
+        let all = kept.passes == 0 || (kept.passes % HEAP_ROUND == 0 && !heap_spread());
+        let slots = if all {
+            host.buffer_slots()
+        } else if heap_spread() {
+            let (part, parts) = ((kept.passes % HEAP_ROUND) as u32, HEAP_ROUND as u32);
+            let mut slots = host.buffer_slots_of(part, parts);
+            slots.extend(changed);
+            slots
+        } else {
+            changed
+        };
+        kept.passes += 1;
+        slots
+    };
+    if slots.is_empty() {
+        return;
+    }
+    /// The title's heap, for the threads that look.
+    struct Shared<'a>(&'a crate::descriptor::Heap);
+    // SAFETY: a heap is free-threaded (its methods are called by any thread of
+    // the title's), and it lives until all of them have looked.
+    unsafe impl Sync for Shared<'_> {}
+    impl Shared<'_> {
+        fn handle(&self, index: u32) -> Option<u64> {
+            self.0.handle(index)
+        }
+    }
+    let heap = Shared(heap);
+    const AT_A_TIME: usize = 256;
+    let parts: Vec<&[u32]> = slots.chunks(AT_A_TIME).collect();
+    crate::land::each_view(false, parts.len(), &|n| {
+        let mut batch = crate::descriptor::host::QueueFlusher::new(host);
+        for &index in parts[n] {
+            if host.copied_tabled(index, frame) {
+                continue;
+            }
+            if let Some(handle) = heap.handle(index) {
+                let _ = batch.mirror_for_pass(index, handle);
+            }
+        }
+    });
+}
+
 /// The pass over the buffer views of `heap` that shaders pick by index
 /// ([`State::heap_buffers`]): their host slots are made, and the host copies
 /// they show are to be refreshed.
@@ -2773,6 +2823,9 @@ impl State {
         if !self.bind(list, p, false) {
             return false;
         }
+        if vk_bypass_draw() {
+            return true;
+        }
         let l = &list.list;
         // Vertex buffers the input layout reads.
         let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
@@ -2923,9 +2976,23 @@ impl State {
             once!("a dispatch without a view heap that needs one gets the title's");
             self.heaps[0] = heap;
         }
+        let vk_bypass = vk_bypass_draw();
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them, with both a view heap and a sampler heap bound.
         if !self.host_heaps_set || self.host_heaps != self.heaps {
+            if vk_bypass {
+                // Ensure both view and sampler HostHeaps are instantiated so
+                // `begin_sync_heaps()` mirrors all dynamic samplers and views
+                // into Vulkan's `DescriptorBufferHeap`, without calling D3D12.
+                for &h in &self.heaps {
+                    if h != 0 {
+                        let _ = crate::descriptor::heap(h as This).host();
+                    }
+                }
+                self.host_heaps = self.heaps;
+                self.host_heaps_set = true;
+                self.host_roots = [0; 2];
+            } else {
             let mut view_heap: Option<ID3D12DescriptorHeap> = None;
             let mut sampler_heap: Option<ID3D12DescriptorHeap> = None;
             // Where the title's slots end in the sampler heap bound, for the
@@ -2979,6 +3046,7 @@ impl State {
             self.host_heaps = self.heaps;
             self.host_heaps_set = true;
             self.host_roots = [0; 2];
+            }
         }
         // The depth target a draw only tests, for the views of it that the
         // draw's shaders read (`readable`).
@@ -2994,37 +3062,39 @@ impl State {
         // kind (`crate::mesh_rest`); one the rest pipeline took the place of
         // is bound again, with its root signature (and the topology, which a
         // rest draw sets).
-        if !p.mesh {
-            list.leave_mesh();
-        }
-        self.rested(list);
-        let root = p.root.as_raw() as usize;
-        if self.host_roots[usize::from(compute)] != root {
-            #[cfg(test)]
-            {
-                self.root_binds[usize::from(compute)] += 1;
+        if !vk_bypass {
+            if !p.mesh {
+                list.leave_mesh();
             }
-            // SAFETY: an open list and a live root signature.
-            unsafe {
-                if compute {
-                    l.SetComputeRootSignature(&p.root);
-                } else {
-                    l.SetGraphicsRootSignature(&p.root);
+            self.rested(list);
+            let root = p.root.as_raw() as usize;
+            if self.host_roots[usize::from(compute)] != root {
+                #[cfg(test)]
+                {
+                    self.root_binds[usize::from(compute)] += 1;
                 }
+                // SAFETY: an open list and a live root signature.
+                unsafe {
+                    if compute {
+                        l.SetComputeRootSignature(&p.root);
+                    } else {
+                        l.SetGraphicsRootSignature(&p.root);
+                    }
+                }
+                self.host_roots[usize::from(compute)] = root;
             }
-            self.host_roots[usize::from(compute)] = root;
-        }
-        // By host object: a title pipeline released and another made at its
-        // address is another host pipeline (the list keeps the old one).
-        if self.host_pipeline != p.pso.as_raw() as usize {
-            // SAFETY: an open list and a live pipeline.
-            unsafe { l.SetPipelineState(&p.pso) };
-            self.host_pipeline = p.pso.as_raw() as usize;
-            if p.mesh {
-                list.mesh_bound();
+            // By host object: a title pipeline released and another made at its
+            // address is another host pipeline (the list keeps the old one).
+            if self.host_pipeline != p.pso.as_raw() as usize {
+                // SAFETY: an open list and a live pipeline.
+                unsafe { l.SetPipelineState(&p.pso) };
+                self.host_pipeline = p.pso.as_raw() as usize;
+                if p.mesh {
+                    list.mesh_bound();
+                }
+                // The title may release the pipeline before it submits the list.
+                list.bind_pipeline(&p.name, &p.pso, &p.root);
             }
-            // The title may release the pipeline before it submits the list.
-            list.bind_pipeline(&p.name, &p.pso, &p.root);
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::stage("bind.heaps_root_pso", &mut mark);
@@ -3046,7 +3116,7 @@ impl State {
                 once!("a draw whose descriptor table found no free slots is dropped");
                 return false;
             }
-            if !self.sampler_table(list, stage, compute) {
+            if !vk_bypass && !self.sampler_table(list, stage, compute) {
                 return false;
             }
             // A program of ours' entry (`VICTORY_OURS=1`; with it unset this is one load and
@@ -3065,7 +3135,7 @@ impl State {
             let writes = (t.stores || !write_skip())
                 && !crate::pipeline::builder_quarantined(self.pipeline as This);
             // Title memory by address: what the shader finds it by.
-            let memory = if t.host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY) {
+            let memory = if !vk_bypass && t.host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY) {
                 // Only through a store by address: what it stores through
                 // views is declared with them.
                 let use_ = if crate::pipeline::is_builder(self.pipeline as This) || writes && t.stores_by_address {
@@ -3088,7 +3158,7 @@ impl State {
             // slot table and the bound view heap's run of the slots' views,
             // or the table of no slots, with which they walk as the
             // console's. (The root view is never left unset.)
-            let walks = if t.host.root_srvs.contains(&victory_shader::emit::SLOT_RT_TABLE) {
+            let walks = if !vk_bypass && t.host.root_srvs.contains(&victory_shader::emit::SLOT_RT_TABLE) {
                 let heap = self
                     .heaps
                     .iter()
@@ -3163,17 +3233,25 @@ impl State {
                         }
                     }
                 }
-                // SAFETY: an open list; `values` covers the parameter.
-                unsafe {
-                    if compute {
-                        l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
-                    } else {
-                        l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                if !vk_bypass {
+                    // SAFETY: an open list; `values` covers the parameter.
+                    unsafe {
+                        if compute {
+                            l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                        } else {
+                            l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                        }
                     }
                 }
             } else if crate::vulkan_bridge::is_active() {
                 // Keep per-stage `user_data` aligned with `build_graphics_pso`'s `.max(1)` slot.
                 self.vk_user_data.push(0);
+            }
+            if vk_bypass {
+                if stage.root_srvs.iter().any(|b| b.slot == victory_shader::emit::SLOT_STRIDES) {
+                    self.vk_heap_buffers(list);
+                }
+                continue;
             }
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &RootViewBinding { slot, param, biased } in views {
@@ -3749,6 +3827,30 @@ impl State {
         HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         crate::cores::log::note(crate::cores::log::HEAP, started.elapsed().as_micros() as u64);
         Some(gpu)
+    }
+
+    /// Vulkan bypass equivalent of [`State::heap_buffers`]: runs the bindless
+    /// buffer descriptor pass and texture sweep once per frame without D3D12
+    /// list retention or shadow buffer refreshes.
+    fn vk_heap_buffers(&self, list: &HostList) {
+        let Some(heap) = self
+            .heaps
+            .iter()
+            .filter(|&&h| h != 0)
+            .map(|&h| crate::descriptor::heap(h as This))
+            .find(|h| !h.samplers())
+        else {
+            return;
+        };
+        let Some(host) = heap.host() else {
+            return;
+        };
+        let frame = crate::frame::current();
+        if host.buffer_frame.swap(frame, Ordering::Relaxed) == frame {
+            return;
+        }
+        vk_heap_buffer_pass(heap, host, frame);
+        let _ = self.heap_textures(list, heap, host, None);
     }
 
     /// The GPU address of the bound view heap's stride/kind table without
@@ -9263,6 +9365,16 @@ impl RecordHash {
     }
 }
 
+#[inline]
+fn vk_bypass_draw() -> bool {
+    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::vulkan_bridge::bypass_d3d12()
+        && !*KEEP.get_or_init(|| {
+            crate::switch::on("VICTORY_VK_D3D12_SUBMIT")
+                || crate::switch::on("VICTORY_VK_D3D12_DRAW")
+        })
+}
+
 fn readable(list: &HostList, kind: ResourceType, view: &View) {
     #[cfg(feature = "diagnostics")]
     let mut mark = crate::copystat::stage_mark();
@@ -9284,9 +9396,12 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             }
         });
     }
+    let vk_bypass = vk_bypass_draw();
     // Buffer views read title memory: their range is copied at submission;
     // what shaders write through unordered access goes back to it after.
-    if let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(view) {
+    if !vk_bypass
+        && let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(view)
+    {
         shadow.refresh(list, address, len);
         if kind == ResourceType::Uav {
             // A shader that cannot store to buffers leaves the range as
@@ -9327,6 +9442,9 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             }
             #[cfg(feature = "diagnostics")]
             crate::copystat::stage("rd.texture", &mut mark);
+            if vk_bypass {
+                return;
+            }
             // A depth texture shaders also write: what they wrote, first.
             list.twin_use(*resource as This, false, false);
             // The depth target the draw only tests is read in both ways at
@@ -9369,6 +9487,9 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             }
         }
         (View::Unordered(resource, _, _), ResourceType::Uav) => {
+            if vk_bypass {
+                return;
+            }
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(*resource as This);
             // the compute-written textures of the pass being logged (VICTORY_RR_TARGETS), kept ungated for the release build
