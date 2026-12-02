@@ -660,7 +660,11 @@ pub(crate) struct State {
     index: IndexView,
     /// Bound render target and depth resources, for their host states.
     targets: Vec<usize>,
+    /// `(mip_slice, first_layer)` for each bound render target (parallel to `targets`).
+    target_subs: Vec<(u32, u32)>,
     depth: usize,
+    /// `(mip_slice, first_layer)` for the bound depth target.
+    depth_sub: (u32, u32),
     /// The host state the bound depth view needs ([`depth_state`]).
     depth_state: u32,
     /// The title's primitive topology (the host's may differ).
@@ -2077,7 +2081,9 @@ impl State {
         self.vertex = Default::default();
         self.index = IndexView::default();
         self.targets.clear();
+        self.target_subs.clear();
         self.depth = 0;
+        self.depth_sub = (0, 0);
         self.depth_state = 0;
         self.topology = 0;
         self.topology_set = false;
@@ -2283,6 +2289,7 @@ impl State {
         std::mem::swap(&mut self.targets, &mut self.targets_before);
         let depth_before = self.depth;
         self.targets.clear();
+        self.target_subs.clear();
         let mut views = Vec::with_capacity(handles.len());
         let mut keys = Vec::with_capacity(handles.len());
         for &h in handles {
@@ -2309,18 +2316,22 @@ impl State {
                 }
                 continue;
             };
+            let rtv_desc = record.desc();
             self.targets.push(record.resource as usize);
+            self.target_subs.push(rtv_subresource(rtv_desc.as_ref()));
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
-            views.push((Some(texture), record.desc()));
+            views.push((Some(texture), rtv_desc));
             keys.push((texture.as_raw() as usize, record.key()));
         }
         self.depth = 0;
+        self.depth_sub = (0, 0);
         self.depth_state = DEPTH_WRITE;
         let dsv = crate::descriptor::dsv_record(depth).and_then(|record| {
             let texture = crate::resource::host_resource(record.resource)?;
             let desc = record.depth_desc();
             self.depth = record.resource as usize;
+            self.depth_sub = dsv_subresource(desc.as_ref());
             self.depth_state = depth_state(texture, desc.as_ref());
             if crate::resource::depth_and_unordered(record.resource) {
                 crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
@@ -5763,6 +5774,48 @@ impl State {
                 _ => None,
             }
         };
+        let is_stencil_slot = |(slot, offset): (u8, u32)| -> bool {
+            let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+                return false;
+            };
+            let Some(view) = crate::descriptor::view(table + u64::from(offset) * 4) else {
+                return false;
+            };
+            let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+            match view {
+                View::Shader(_, Some(d)) => {
+                    matches!(crate::resource::pc_format(d[0]), 22 | 47) || (d[1] == 4 && d[6] == 1)
+                }
+                _ => false,
+            }
+        };
+        let find_depth_res = |light_res: usize| -> usize {
+            if !is_stencil_slot(DEPTH)
+                && let Some(r) = find_res(ResourceType::Srv, DEPTH)
+            {
+                return r;
+            }
+            let want_size = crate::resource::host_resource(light_res as This)
+                .map(|h| unsafe { h.GetDesc() })
+                .map(|d| (d.Width, d.Height));
+            for u in t.used.iter().filter(|u| u.kind == ResourceType::Srv && u.root == RootType::Table) {
+                let at = (u.slot, u.table_offset_dwords);
+                if is_stencil_slot(at) {
+                    continue;
+                }
+                let Some(r) = find_res(ResourceType::Srv, at) else {
+                    continue;
+                };
+                if let Some(h) = crate::resource::host_resource(r as This) {
+                    let d = unsafe { h.GetDesc() };
+                    let is_depth = matches!(d.Format.0, 19..=21 | 39..=40 | 44..=46);
+                    if is_depth && want_size.is_none_or(|(w, h)| d.Width == w && d.Height == h) {
+                        return r;
+                    }
+                }
+            }
+            0
+        };
         match role {
             Role::Radiance => {
                 if let Some(rad_res) = find_res(ResourceType::Uav, RADIANCE) {
@@ -5771,7 +5824,7 @@ impl State {
             }
             Role::Resolve => {
                 if let Some(light_res) = find_res(ResourceType::Uav, LIGHT) {
-                    let depth_res = find_res(ResourceType::Srv, DEPTH).unwrap_or(0);
+                    let depth_res = find_depth_res(light_res);
                     let level = std::env::var("VICTORY_AMBIENT")
                         .ok()
                         .and_then(|s| s.trim().strip_prefix("constant:").unwrap_or(s.trim()).parse::<f32>().ok())
@@ -5798,10 +5851,21 @@ impl State {
                     .and_then(|s| s.trim().parse::<f32>().ok())
                     .filter(|v| v.is_finite() && *v > 0.0)
                     .unwrap_or(0.0);
-                if air_mult > 0.0
-                    && let Some(air_res) = find_res(ResourceType::Uav, AIR)
-                {
-                    crate::vulkan_bridge::record_ambient_air(list.vk_id(), air_res, air_mult);
+                if air_mult > 0.0 {
+                    let air_res = find_res(ResourceType::Uav, AIR).or_else(|| {
+                        t.used
+                            .iter()
+                            .filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Table)
+                            .find_map(|u| {
+                                let r = find_res(ResourceType::Uav, (u.slot, u.table_offset_dwords))?;
+                                let h = crate::resource::host_resource(r as This)?;
+                                let d = unsafe { h.GetDesc() };
+                                (d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D).then_some(r)
+                            })
+                    });
+                    if let Some(air_res) = air_res {
+                        crate::vulkan_bridge::record_ambient_air(list.vk_id(), air_res, air_mult);
+                    }
                 }
             }
             Role::Miss => {
@@ -7750,7 +7814,11 @@ impl State {
     }
 
     fn vk_record_draw(&self, list: &HostList, is_mesh: bool, kind: crate::vulkan_bridge::VkDrawKind) {
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let masked = self
+            .pixel_mask()
+            .filter(|_| sample_mask_on())
+            .and_then(|_| crate::pipeline::host_pipeline_masked(self.pipeline as This));
+        let Some(p) = masked.or_else(|| crate::pipeline::host_pipeline(self.pipeline as This)) else {
             return;
         };
         let root_sources = self.vk_collect_root_vas(p, false);
@@ -7777,8 +7845,11 @@ impl State {
                 pso_id: p.pso.as_raw() as usize,
                 pso_key: p.name.clone(),
                 is_mesh,
+                topology: self.topology,
                 targets: self.targets.clone(),
+                target_subs: self.target_subs.clone(),
                 depth: self.depth,
+                depth_sub: self.depth_sub,
                 viewport,
                 scissor,
                 blend: self.blend,
@@ -9427,6 +9498,58 @@ fn rtv_bounds(texture: &ID3D12Resource, desc: Option<&D3D12_RENDER_TARGET_VIEW_D
         (r.Height >> mip).max(1).min(i32::MAX as u32) as i32
     };
     Some((w, h))
+}
+
+/// `(mip_slice, first_layer)` of a render target view description.
+pub(crate) fn rtv_subresource(desc: Option<&D3D12_RENDER_TARGET_VIEW_DESC>) -> (u32, u32) {
+    match desc {
+        // SAFETY: each arm reads the union variant matching `d.ViewDimension`.
+        Some(d) => unsafe {
+            match d.ViewDimension {
+                D3D12_RTV_DIMENSION_TEXTURE1D => (d.Anonymous.Texture1D.MipSlice, 0),
+                D3D12_RTV_DIMENSION_TEXTURE1DARRAY => (
+                    d.Anonymous.Texture1DArray.MipSlice,
+                    d.Anonymous.Texture1DArray.FirstArraySlice,
+                ),
+                D3D12_RTV_DIMENSION_TEXTURE2D => (d.Anonymous.Texture2D.MipSlice, 0),
+                D3D12_RTV_DIMENSION_TEXTURE2DARRAY => (
+                    d.Anonymous.Texture2DArray.MipSlice,
+                    d.Anonymous.Texture2DArray.FirstArraySlice,
+                ),
+                D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY => (0, d.Anonymous.Texture2DMSArray.FirstArraySlice),
+                D3D12_RTV_DIMENSION_TEXTURE3D => (
+                    d.Anonymous.Texture3D.MipSlice,
+                    d.Anonymous.Texture3D.FirstWSlice,
+                ),
+                _ => (0, 0),
+            }
+        },
+        None => (0, 0),
+    }
+}
+
+/// `(mip_slice, first_layer)` of a depth-stencil view description.
+pub(crate) fn dsv_subresource(desc: Option<&D3D12_DEPTH_STENCIL_VIEW_DESC>) -> (u32, u32) {
+    match desc {
+        // SAFETY: each arm reads the union variant matching `d.ViewDimension`.
+        Some(d) => unsafe {
+            match d.ViewDimension {
+                D3D12_DSV_DIMENSION_TEXTURE1D => (d.Anonymous.Texture1D.MipSlice, 0),
+                D3D12_DSV_DIMENSION_TEXTURE1DARRAY => (
+                    d.Anonymous.Texture1DArray.MipSlice,
+                    d.Anonymous.Texture1DArray.FirstArraySlice,
+                ),
+                D3D12_DSV_DIMENSION_TEXTURE2D => (d.Anonymous.Texture2D.MipSlice, 0),
+                D3D12_DSV_DIMENSION_TEXTURE2DARRAY => (
+                    d.Anonymous.Texture2DArray.MipSlice,
+                    d.Anonymous.Texture2DArray.FirstArraySlice,
+                ),
+                D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY => (0, d.Anonymous.Texture2DMSArray.FirstArraySlice),
+                _ => (0, 0),
+            }
+        },
+        None => (0, 0),
+    }
 }
 
 /// Effective `(width, height)` of a bound depth-stencil view at its mip slice.

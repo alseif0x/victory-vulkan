@@ -2040,7 +2040,9 @@ extern "system" fn clear_rtv(
             unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
         });
         const RENDER_TARGET: u32 = 0x4;
-        let rtv = host.rtv(Some(texture), record.desc().as_ref());
+        let rtv_desc = record.desc();
+        let rtv_sub = crate::draw::rtv_subresource(rtv_desc.as_ref());
+        let rtv = host.rtv(Some(texture), rtv_desc.as_ref());
         // SAFETY: an open list, a fresh view of a live texture.
         unsafe {
             if let Some((_, before)) = list.transition(record.resource, RENDER_TARGET) {
@@ -2053,10 +2055,15 @@ extern "system" fn clear_rtv(
             }
             list.record_discards();
             list.list.ClearRenderTargetView(rtv, color, rects);
+            let vk_rects: Vec<[i32; 4]> = rects
+                .map(|rs| rs.iter().map(|r| [r.left, r.top, r.right, r.bottom]).collect())
+                .unwrap_or_default();
             crate::vulkan_bridge::record_clear_color(
                 list.vk_id(),
                 record.resource as usize,
+                rtv_sub,
                 *color,
+                vk_rects,
             );
         }
     }
@@ -2104,19 +2111,26 @@ extern "system" fn clear_dsv(
         if crate::resource::depth_and_unordered(record.resource) {
             crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        let dsv = host.dsv(texture, record.depth_desc().as_ref());
+        let dsv_desc = record.depth_desc();
+        let dsv_sub = crate::draw::dsv_subresource(dsv_desc.as_ref());
+        let dsv = host.dsv(texture, dsv_desc.as_ref());
         // SAFETY: an open list, a fresh view of a live texture.
         unsafe {
             list.list
                 .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
         };
+        let vk_rects: Vec<[i32; 4]> = rects
+            .map(|rs| rs.iter().map(|r| [r.left, r.top, r.right, r.bottom]).collect())
+            .unwrap_or_default();
         crate::vulkan_bridge::record_clear_depth(
             list.vk_id(),
             record.resource as usize,
+            dsv_sub,
             depth,
             u32::from(stencil),
             (flags & 1) != 0,
             (flags & 2) != 0,
+            vk_rects,
         );
     }
     #[cfg(not(windows))]
@@ -2318,6 +2332,7 @@ fn clear_uav_on_host(
     };
     let offset = (v.next % ClearViews::SLOTS) * v.step;
     v.next = v.next.wrapping_add(1);
+    let raw_desc = desc;
     let desc = desc.map(|d| crate::descriptor::host::uav_desc(&d));
     let desc = desc.as_ref().map(std::ptr::from_ref);
     // SAFETY: an open list, a live texture in the unordered access state,
@@ -2341,12 +2356,22 @@ fn clear_uav_on_host(
             ClearValues::Uint(values) => {
                 list.list
                     .ClearUnorderedAccessViewUint(gpu, cpu, &texture, &values, rects);
-                crate::vulkan_bridge::record_clear_uav_uint(list.vk_id(), resource as usize, values);
+                crate::vulkan_bridge::record_clear_uav_uint(
+                    list.vk_id(),
+                    resource as usize,
+                    raw_desc,
+                    values,
+                );
             }
             ClearValues::Float(values) => {
                 list.list
                     .ClearUnorderedAccessViewFloat(gpu, cpu, &texture, &values, rects);
-                crate::vulkan_bridge::record_clear_uav_float(list.vk_id(), resource as usize, values);
+                crate::vulkan_bridge::record_clear_uav_float(
+                    list.vk_id(),
+                    resource as usize,
+                    raw_desc,
+                    values,
+                );
             }
         }
     }

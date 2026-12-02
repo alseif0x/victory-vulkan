@@ -130,6 +130,9 @@ mod imp {
         pso: Arc<VulkanPipeline>,
         color_formats: Vec<vk::Format>,
         depth_format: vk::Format,
+        depth_write: bool,
+        stencil_write: bool,
+        topology_class: u8, // 1=point, 2=line, 3=triangle
         vertex_binding_slots: Vec<u32>,
         root_desc_count: usize,
         has_root_uav: bool,
@@ -190,8 +193,11 @@ mod imp {
         pub(crate) pso_id: usize,
         pub(crate) pso_key: String,
         pub(crate) is_mesh: bool,
+        pub(crate) topology: u32,
         pub(crate) targets: Vec<usize>,
+        pub(crate) target_subs: Vec<(u32, u32)>,
         pub(crate) depth: usize,
+        pub(crate) depth_sub: (u32, u32),
         pub(crate) viewport: Option<[f32; 6]>,
         pub(crate) scissor: Option<[i32; 4]>,
         pub(crate) blend: Option<[f32; 4]>,
@@ -208,22 +214,28 @@ mod imp {
     enum VkCmd {
         ClearColor {
             res_id: usize,
+            sub: (u32, u32),
             color: [f32; 4],
+            rects: Vec<[i32; 4]>,
         },
         ClearUavUint {
             res_id: usize,
+            desc: Option<[u32; 10]>,
             values: [u32; 4],
         },
         ClearUavFloat {
             res_id: usize,
+            desc: Option<[u32; 10]>,
             values: [f32; 4],
         },
         ClearDepth {
             res_id: usize,
+            sub: (u32, u32),
             depth: f32,
             stencil: u32,
             clear_depth: bool,
             clear_stencil: bool,
+            rects: Vec<[i32; 4]>,
         },
         CopyResource {
             src_res: usize,
@@ -291,6 +303,7 @@ mod imp {
             light_res: usize,
             depth_res: usize,
             level: f32,
+            #[allow(dead_code)]
             most: f32,
             strength: f32,
         },
@@ -379,6 +392,7 @@ mod imp {
         max_tex_bytes: u64,
         exec_shadow_compute: bool,
         bypass_d3d12: bool,
+        sync_every_batch: bool,
         skip_3d_compute: bool,
         skip_3d_draw: bool,
         skip_3d_all: bool,
@@ -465,8 +479,14 @@ mod imp {
         skip_draw_vb: AtomicU64,
         skip_disp_pso: AtomicU64,
         skip_disp_bda: AtomicU64,
+        vk_pass_merges: AtomicU64,
+        vk_ambient_ok: AtomicU64,
+        vk_rec_us: AtomicU64,
+        vk_wait_us: AtomicU64,
+        last_report_frame: AtomicU64,
         last_report_ms: AtomicU64,
         last_cache_save_ms: AtomicU64,
+        last_saved_pso_count: AtomicU64,
     }
 
     static BRIDGE: OnceLock<Option<BridgeState>> = OnceLock::new();
@@ -573,7 +593,7 @@ mod imp {
                         } else {
                             None
                         };
-                        let cmd_ring = CommandRing::with_slots(backend.device.clone(), 16).ok().map(
+                        let cmd_ring = CommandRing::with_slots(backend.device.clone(), 32).ok().map(
                             |ring| RingState {
                                 ring,
                                 tex_layouts: HashMap::new(),
@@ -595,7 +615,7 @@ mod imp {
                         );
                         let aux_scratch = create_mapped_bda_buffer(backend.device.clone(), 1 << 20);
                         let cbv_ring = create_mapped_bda_buffer(backend.device.clone(), 256 << 20);
-                        let mapped_slab = create_mapped_bda_buffer(backend.device.clone(), 2048 << 20);
+                        let mapped_slab = create_mapped_bda_buffer(backend.device.clone(), 2560 << 20);
                         tracing::info!(
                             mode = ?m,
                             gpu = %c.device_name,
@@ -687,6 +707,9 @@ mod imp {
                                 && std::env::var("VICTORY_VK_BYPASS_D3D12")
                                     .ok()
                                     .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
+                            sync_every_batch: std::env::var("VICTORY_VK_SYNC_EVERY_BATCH")
+                                .ok()
+                                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
                             skip_3d_compute: std::env::var("VICTORY_VK_SKIP_3D_COMPUTE")
                                 .ok()
                                 .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
@@ -765,8 +788,14 @@ mod imp {
                             skip_draw_vb: AtomicU64::new(0),
                             skip_disp_pso: AtomicU64::new(0),
                             skip_disp_bda: AtomicU64::new(0),
+                            vk_pass_merges: AtomicU64::new(0),
+                            vk_ambient_ok: AtomicU64::new(0),
+                            vk_rec_us: AtomicU64::new(0),
+                            vk_wait_us: AtomicU64::new(0),
+                            last_report_frame: AtomicU64::new(0),
                             last_report_ms: AtomicU64::new(0),
                             last_cache_save_ms: AtomicU64::new(0),
+                            last_saved_pso_count: AtomicU64::new(0),
                         })
                     }
                     Err(e) => {
@@ -881,8 +910,13 @@ mod imp {
                 return None;
             }
         };
-        // SAFETY: persistently mapped buffer of size `capacity`.
-        unsafe { std::ptr::write_bytes(mapped, 0, capacity) };
+        // Zero-initialize small auxiliary tables (`aux_strides`, `aux_memory_dir`, `aux_scratch`).
+        // Large bump rings (`cbv_ring`, `mapped_slab`) zero/overwrite every allocated slice on
+        // demand, avoiding eagerly faulting ~1.8 GiB of physical RAM at startup.
+        if capacity <= (64 << 20) {
+            // SAFETY: persistently mapped buffer of size `capacity`.
+            unsafe { std::ptr::write_bytes(mapped, 0, capacity) };
+        }
         let bda_info = vk::BufferDeviceAddressInfo::default().buffer(buffer);
         let bda = unsafe { dev.device.get_buffer_device_address(&bda_info) };
         Some(MappedBdaBuffer {
@@ -1698,21 +1732,32 @@ mod imp {
         }
     }
 
+    fn translate_bda_or_import_kind(
+        st: &BridgeState,
+        va: usize,
+        len: usize,
+        allow_watch: bool,
+    ) -> Option<(vk::DeviceAddress, bool)> {
+        if let Some(bda) = st.backend.translate_gpu_address(va, len) {
+            return Some((bda, false));
+        }
+        if let Some(bda) = lookup_mapped_shadow_bda(st, va, len) {
+            return Some((bda, true));
+        }
+        ensure_host_range_imported_ex(st, va, len, allow_watch);
+        if let Some(bda) = st.backend.translate_gpu_address(va, len) {
+            return Some((bda, false));
+        }
+        lookup_mapped_shadow_bda(st, va, len).map(|bda| (bda, true))
+    }
+
     fn translate_bda_or_import_ex(
         st: &BridgeState,
         va: usize,
         len: usize,
         allow_watch: bool,
     ) -> Option<vk::DeviceAddress> {
-        if let Some(bda) = st.backend.translate_gpu_address(va, len)
-            .or_else(|| lookup_mapped_shadow_bda(st, va, len))
-        {
-            return Some(bda);
-        }
-        ensure_host_range_imported_ex(st, va, len, allow_watch);
-        st.backend
-            .translate_gpu_address(va, len)
-            .or_else(|| lookup_mapped_shadow_bda(st, va, len))
+        translate_bda_or_import_kind(st, va, len, allow_watch).map(|(bda, _)| bda)
     }
 
     fn translate_bda_or_import(st: &BridgeState, va: usize, len: usize) -> Option<vk::DeviceAddress> {
@@ -2141,7 +2186,7 @@ mod imp {
             &tex,
             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
         );
-        match rec.submit_and_wait_timeout(2_500_000_000) {
+        match rec.submit_and_wait_timeout(20_000_000_000) {
             Ok(_) => {
                 st.tex_uploads_ok.fetch_add(1, Ordering::Relaxed);
             }
@@ -2653,6 +2698,9 @@ mod imp {
                                     pso: Arc::new(pso),
                                     color_formats: Vec::new(),
                                     depth_format: vk::Format::UNDEFINED,
+                                    depth_write: false,
+                                    stencil_write: false,
+                                    topology_class: 3,
                                     vertex_binding_slots: Vec::new(),
                                     root_desc_count: spec.root_descriptors.len(),
                                     has_root_uav: spec
@@ -2843,6 +2891,16 @@ mod imp {
                                     pso: Arc::new(pso),
                                     color_formats: state.color_formats.clone(),
                                     depth_format: state.depth_format,
+                                    depth_write: state.depth_write_enable,
+                                    stencil_write: state.stencil_test_enable
+                                        && (state.stencil_front.write_mask != 0
+                                            || state.stencil_back.write_mask != 0),
+                                    topology_class: match state.topology {
+                                        vk::PrimitiveTopology::POINT_LIST => 1,
+                                        vk::PrimitiveTopology::LINE_LIST
+                                        | vk::PrimitiveTopology::LINE_STRIP => 2,
+                                        _ => 3,
+                                    },
                                     vertex_binding_slots: vb_slots,
                                     root_desc_count: first_spec.root_descriptors.len(),
                                     has_root_uav: first_spec
@@ -3488,6 +3546,7 @@ mod imp {
             let components = if key.swizzle == 0 {
                 vk::ComponentMapping::default()
             } else {
+                let sw = key.swizzle & 0x0fff;
                 let map_ch = |code: u32| match code & 7 {
                     0 => vk::ComponentSwizzle::R,
                     1 => vk::ComponentSwizzle::G,
@@ -3498,10 +3557,10 @@ mod imp {
                     _ => vk::ComponentSwizzle::IDENTITY,
                 };
                 vk::ComponentMapping {
-                    r: map_ch(key.swizzle),
-                    g: map_ch(key.swizzle >> 3),
-                    b: map_ch(key.swizzle >> 6),
-                    a: map_ch(key.swizzle >> 9),
+                    r: map_ch(sw),
+                    g: map_ch(sw >> 3),
+                    b: map_ch(sw >> 6),
+                    a: map_ch(sw >> 9),
                 }
             };
             let v = self
@@ -3512,9 +3571,19 @@ mod imp {
             Some(v)
         }
 
-        /// Returns an attachment-compatible single-mip `VkImageView` for `target_fmt`
-        /// (`VK_KHR_dynamic_rendering` requires `levelCount == 1`).
-        fn view_for_rt(&self, target_fmt: vk::Format) -> Option<vk::ImageView> {
+        /// Returns an attachment-compatible single-mip/single-slice `VkImageView` for
+        /// `target_fmt` at `(base_mip, base_layer)` (`VK_KHR_dynamic_rendering` requires
+        /// `levelCount == 1`).
+        fn view_for_rt_sub(
+            &self,
+            target_fmt: vk::Format,
+            base_mip: u32,
+            base_layer: u32,
+        ) -> Option<vk::ImageView> {
+            let max_mips = self.tex.mip_levels.max(1);
+            let max_layers = self.tex.array_layers.max(1);
+            let bm = base_mip.min(max_mips - 1);
+            let bl = base_layer.min(max_layers - 1);
             let view_type = if matches!(self.tex.kind, TextureKind::Tex1D | TextureKind::Tex1DArray)
             {
                 vk::ImageViewType::TYPE_1D
@@ -3525,13 +3594,40 @@ mod imp {
                 view_type,
                 format: target_fmt,
                 aspect: vk::ImageAspectFlags::COLOR.as_raw(),
-                base_mip: 0,
+                base_mip: bm,
                 mip_count: 1,
-                base_layer: 0,
+                base_layer: bl,
                 layer_count: 1,
                 swizzle: 0,
             };
             self.get_or_create_view(key)
+        }
+
+        /// Returns a depth-stencil attachment `VkImageView` at `(base_mip, base_layer)`.
+        fn view_for_ds_sub(&self, base_mip: u32, base_layer: u32) -> vk::ImageView {
+            let max_mips = self.tex.mip_levels.max(1);
+            let max_layers = self.tex.array_layers.max(1);
+            let bm = base_mip.min(max_mips - 1);
+            let bl = base_layer.min(max_layers - 1);
+            if bm == 0 && bl == 0 {
+                return self.tex.ds_view;
+            }
+            let aspect = if self.has_stencil {
+                vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL
+            } else {
+                vk::ImageAspectFlags::DEPTH
+            };
+            let key = ViewKey {
+                view_type: vk::ImageViewType::TYPE_2D,
+                format: self.tex.format,
+                aspect: aspect.as_raw(),
+                base_mip: bm,
+                mip_count: 1,
+                base_layer: bl,
+                layer_count: 1,
+                swizzle: 0,
+            };
+            self.get_or_create_view(key).unwrap_or(self.tex.ds_view)
         }
 
         /// Returns an SRV `VkImageView` matching a D3D12 `D3D12_SHADER_RESOURCE_VIEW_DESC`
@@ -3667,8 +3763,27 @@ mod imp {
                 }
                 _ => (self.default_view_type(), 0, max_mips, 0, max_layers),
             };
-            let swizzle = if d[2] != 0 && (d[2] & 0x0fff) != 0x0688 {
-                d[2] & 0x0fff
+            // D3D12 `X32_TYPELESS_G8X24_UINT` (22) and `X24_TYPELESS_G8_UINT` (47) (and
+            // default-format plane-1 stencil SRVs) deliver the 8-bit stencil value in channel
+            // G (1) with R (0) unused, whereas Vulkan `VK_IMAGE_ASPECT_STENCIL_BIT` delivers
+            // stencil in channel R (0) and 0 in G (1). Remap D3D12 `G -> R` and `R -> ZERO`
+            // before applying `Shader4ComponentMapping` so both default `.g` reads and
+            // swizzled `G->R` reads observe the real stencil byte instead of 0.
+            let swizzle = if stencil_srv && matches!(raw_fmt, 0 | 19..=22 | 44..=47) {
+                let raw_map = if d[2] != 0 { d[2] & 0x0fff } else { 0x0688 };
+                let mut remapped = 0u32;
+                for ch in 0..4u32 {
+                    let src = (raw_map >> (ch * 3)) & 7;
+                    let mapped = match src {
+                        1 => 0, // D3D12 G (stencil) -> Vulkan R (stencil)
+                        0 => 4, // D3D12 R (X24/X32) -> ZERO
+                        other => other,
+                    };
+                    remapped |= mapped << (ch * 3);
+                }
+                remapped | 0x1000
+            } else if d[2] != 0 && (d[2] & 0x0fff) != 0x0688 {
+                (d[2] & 0x0fff) | 0x1000
             } else {
                 0
             };
@@ -4257,14 +4372,16 @@ mod imp {
                         &st_twin.tex,
                         vk::ImageLayout::GENERAL,
                     );
-                    transition_tex(
-                        rec,
-                        layouts,
-                        *tid,
-                        &depth_th.tex,
-                        vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                    );
                 }
+            }
+            if depth_th.can_sample {
+                transition_tex(
+                    rec,
+                    layouts,
+                    *tid,
+                    &depth_th.tex,
+                    vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                );
             }
         }
     }
@@ -4356,78 +4473,86 @@ mod imp {
         if va < 0x10000 || aligned as usize > ring.capacity / 2 {
             return None;
         }
-        use windows_sys::Win32::System::Memory::{
-            MEM_COMMIT, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ,
-            PAGE_EXECUTE_READWRITE, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
-            VirtualQuery,
-        };
-        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        let mut queried = unsafe {
-            VirtualQuery(
-                va as *const c_void,
-                &mut info,
-                std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
-            )
-        };
-        if allow_watch
-            && queried != 0
-            && (info.State == MEM_RESERVE || (info.Protect & PAGE_NOACCESS) != 0)
-            && crate::watch::materialize(va, copy_len)
-        {
-            queried = unsafe {
+        // Fast path: if `[va, va + copy_len)` already lies inside a live zero-copy imported
+        // host memory region, it is already VirtualQuery-validated committed readable memory
+        // (and `on_host_memory_freeing` removes it before decommit), saving thousands of
+        // kernel `VirtualQuery` syscalls per frame.
+        let avail = if st.backend.translate_gpu_address(va, copy_len).is_some() {
+            copy_len
+        } else {
+            use windows_sys::Win32::System::Memory::{
+                MEM_COMMIT, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ,
+                PAGE_EXECUTE_READWRITE, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
+                VirtualQuery,
+            };
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            let mut queried = unsafe {
                 VirtualQuery(
                     va as *const c_void,
                     &mut info,
                     std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
                 )
             };
-        }
-        const READABLE: u32 =
-            PAGE_READONLY | PAGE_READWRITE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE;
-        if queried == 0
-            || info.State != MEM_COMMIT
-            || (info.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0
-            || (info.Protect & READABLE) == 0
-        {
-            return None;
-        }
-        let mut reg_end = (info.BaseAddress as usize).saturating_add(info.RegionSize);
-        let want_end = va.saturating_add(copy_len);
-        let mut steps = 0usize;
-        while reg_end < want_end && steps < 128 {
-            steps += 1;
-            let mut ni: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-            let mut nq = unsafe {
-                VirtualQuery(
-                    reg_end as *const c_void,
-                    &mut ni,
-                    std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
-                )
-            };
             if allow_watch
-                && nq != 0
-                && (ni.State == MEM_RESERVE || (ni.Protect & PAGE_NOACCESS) != 0)
-                && crate::watch::materialize(reg_end, want_end.saturating_sub(reg_end))
+                && queried != 0
+                && (info.State == MEM_RESERVE || (info.Protect & PAGE_NOACCESS) != 0)
+                && crate::watch::materialize(va, copy_len)
             {
-                nq = unsafe {
+                queried = unsafe {
+                    VirtualQuery(
+                        va as *const c_void,
+                        &mut info,
+                        std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+                    )
+                };
+            }
+            const READABLE: u32 =
+                PAGE_READONLY | PAGE_READWRITE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE;
+            if queried == 0
+                || info.State != MEM_COMMIT
+                || (info.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0
+                || (info.Protect & READABLE) == 0
+            {
+                return None;
+            }
+            let mut reg_end = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+            let want_end = va.saturating_add(copy_len);
+            let mut steps = 0usize;
+            while reg_end < want_end && steps < 128 {
+                steps += 1;
+                let mut ni: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+                let mut nq = unsafe {
                     VirtualQuery(
                         reg_end as *const c_void,
                         &mut ni,
                         std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
                     )
                 };
+                if allow_watch
+                    && nq != 0
+                    && (ni.State == MEM_RESERVE || (ni.Protect & PAGE_NOACCESS) != 0)
+                    && crate::watch::materialize(reg_end, want_end.saturating_sub(reg_end))
+                {
+                    nq = unsafe {
+                        VirtualQuery(
+                            reg_end as *const c_void,
+                            &mut ni,
+                            std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+                        )
+                    };
+                }
+                if nq == 0
+                    || ni.State != MEM_COMMIT
+                    || (ni.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0
+                    || (ni.Protect & READABLE) == 0
+                    || ni.RegionSize == 0
+                {
+                    break;
+                }
+                reg_end = (ni.BaseAddress as usize).saturating_add(ni.RegionSize);
             }
-            if nq == 0
-                || ni.State != MEM_COMMIT
-                || (ni.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0
-                || (ni.Protect & READABLE) == 0
-                || ni.RegionSize == 0
-            {
-                break;
-            }
-            reg_end = (ni.BaseAddress as usize).saturating_add(ni.RegionSize);
-        }
-        let avail = reg_end.saturating_sub(va).min(copy_len);
+            reg_end.saturating_sub(va).min(copy_len)
+        };
         if avail == 0 {
             return None;
         }
@@ -4486,16 +4611,16 @@ mod imp {
             return;
         };
         let aligned_len = (len as u64).next_multiple_of(256);
-        let mut wrote = false;
-        if slot < heap.slot_count && heap.write_storage_buffer(slot, bda, aligned_len).is_ok() {
-            wrote = true;
-        }
-        if let Some(rs) = raw_slot
+        let wrote = if slot < heap.slot_count {
+            heap.write_storage_buffer_pair(slot, raw_slot, bda, aligned_len)
+                .is_ok()
+        } else if let Some(rs) = raw_slot
             && rs < heap.slot_count
-            && heap.write_storage_buffer(rs, bda, aligned_len).is_ok()
         {
-            wrote = true;
-        }
+            heap.write_storage_buffer(rs, bda, aligned_len).is_ok()
+        } else {
+            false
+        };
         if wrote {
             st.cbv_writes_ok.fetch_add(1, Ordering::Relaxed);
         }
@@ -4576,11 +4701,15 @@ mod imp {
                 }
                 if let Some((addr, len)) = crate::descriptor::host::buffer_range(view) {
                     let bytes = (len as usize).max(16);
-                    if let Some(bda) = translate_bda_or_import_ex(st, addr as usize, bytes, true) {
-                        if *is_uav {
-                            mark_mapped_gpu_written(st, addr as usize, bytes);
-                        } else {
-                            refresh_mapped_shadow(st, addr as usize, bytes);
+                    if let Some((bda, is_mapped)) =
+                        translate_bda_or_import_kind(st, addr as usize, bytes, true)
+                    {
+                        if is_mapped {
+                            if *is_uav {
+                                mark_mapped_gpu_written(st, addr as usize, bytes);
+                            } else {
+                                refresh_mapped_shadow(st, addr as usize, bytes);
+                            }
                         }
                         if write_buffer_slot(heap, slot, raw_slot, *is_uav, view, bda, bytes as u64) {
                             if *is_uav {
@@ -4604,8 +4733,12 @@ mod imp {
                 });
                 if let Some((addr, len)) = buf_span {
                     let bytes = (len as usize).max(16);
-                    if let Some(bda) = translate_bda_or_import_ex(st, addr as usize, bytes, true) {
-                        refresh_mapped_shadow(st, addr as usize, bytes);
+                    if let Some((bda, is_mapped)) =
+                        translate_bda_or_import_kind(st, addr as usize, bytes, true)
+                    {
+                        if is_mapped {
+                            refresh_mapped_shadow(st, addr as usize, bytes);
+                        }
                         if write_buffer_slot(heap, slot, raw_slot, false, view, bda, bytes as u64) {
                             st.buf_srv_writes_ok.fetch_add(1, Ordering::Relaxed);
                         }
@@ -4651,11 +4784,16 @@ mod imp {
                         };
                         let eff_desc = if use_adj { Some(&adj) } else { desc.as_ref() };
                         let img_view = th.view_for_srv(eff_desc);
+                        let srv_layout = if is_depth_format(th.tex.format) {
+                            vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                        } else {
+                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                        };
                         if heap
                             .write_sampled_image(
                                 slot,
                                 img_view,
-                                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                                srv_layout,
                             )
                             .is_ok()
                         {
@@ -4683,8 +4821,12 @@ mod imp {
                 });
                 if let Some((addr, len)) = buf_span {
                     let bytes = (len as usize).max(16);
-                    if let Some(bda) = translate_bda_or_import_ex(st, addr as usize, bytes, true) {
-                        mark_mapped_gpu_written(st, addr as usize, bytes);
+                    if let Some((bda, is_mapped)) =
+                        translate_bda_or_import_kind(st, addr as usize, bytes, true)
+                    {
+                        if is_mapped {
+                            mark_mapped_gpu_written(st, addr as usize, bytes);
+                        }
                         if write_buffer_slot(heap, slot, raw_slot, true, view, bda, bytes as u64) {
                             st.buf_uav_writes_ok.fetch_add(1, Ordering::Relaxed);
                         }
@@ -4818,13 +4960,13 @@ mod imp {
             } else {
                 let _ = heap.write_null(slot);
             }
-        } else if heap.write_storage_buffer(slot, bda, bytes).is_ok() {
+            if let Some(rs) = raw_slot
+                && rs < heap.slot_count
+            {
+                let _ = heap.write_storage_buffer(rs, bda, bytes);
+            }
+        } else if heap.write_storage_buffer_pair(slot, raw_slot, bda, bytes).is_ok() {
             ok = true;
-        }
-        if let Some(rs) = raw_slot
-            && rs < heap.slot_count
-        {
-            let _ = heap.write_storage_buffer(rs, bda, bytes);
         }
         ok
     }
@@ -4838,34 +4980,61 @@ mod imp {
         lists.entry(list_id).or_default().push(cmd);
     }
 
-    pub(crate) fn record_clear_color(list_id: usize, res_id: usize, color: [f32; 4]) {
+    pub(crate) fn record_clear_color(
+        list_id: usize,
+        res_id: usize,
+        sub: (u32, u32),
+        color: [f32; 4],
+        rects: Vec<[i32; 4]>,
+    ) {
         if !is_active() || res_id == 0 {
             return;
         }
-        push_cmd(list_id, VkCmd::ClearColor { res_id, color });
+        push_cmd(
+            list_id,
+            VkCmd::ClearColor {
+                res_id,
+                sub,
+                color,
+                rects,
+            },
+        );
     }
 
-    pub(crate) fn record_clear_uav_uint(list_id: usize, res_id: usize, values: [u32; 4]) {
+    pub(crate) fn record_clear_uav_uint(
+        list_id: usize,
+        res_id: usize,
+        desc: Option<[u32; 10]>,
+        values: [u32; 4],
+    ) {
         if !is_active() || res_id == 0 {
             return;
         }
-        push_cmd(list_id, VkCmd::ClearUavUint { res_id, values });
+        push_cmd(list_id, VkCmd::ClearUavUint { res_id, desc, values });
     }
 
-    pub(crate) fn record_clear_uav_float(list_id: usize, res_id: usize, values: [f32; 4]) {
+    pub(crate) fn record_clear_uav_float(
+        list_id: usize,
+        res_id: usize,
+        desc: Option<[u32; 10]>,
+        values: [f32; 4],
+    ) {
         if !is_active() || res_id == 0 {
             return;
         }
-        push_cmd(list_id, VkCmd::ClearUavFloat { res_id, values });
+        push_cmd(list_id, VkCmd::ClearUavFloat { res_id, desc, values });
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_clear_depth(
         list_id: usize,
         res_id: usize,
+        sub: (u32, u32),
         depth: f32,
         stencil: u32,
         clear_depth: bool,
         clear_stencil: bool,
+        rects: Vec<[i32; 4]>,
     ) {
         if !is_active() || res_id == 0 {
             return;
@@ -4874,10 +5043,12 @@ mod imp {
             list_id,
             VkCmd::ClearDepth {
                 res_id,
+                sub,
                 depth,
                 stencil,
                 clear_depth,
                 clear_stencil,
+                rects,
             },
         );
     }
@@ -5145,6 +5316,13 @@ mod imp {
         tex: &VulkanTexture,
         new_layout: vk::ImageLayout,
     ) {
+        let new_layout = if new_layout == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+            && is_depth_format(tex.format)
+        {
+            vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+        } else {
+            new_layout
+        };
         let old_layout = layouts
             .get(&res_id)
             .copied()
@@ -5162,6 +5340,13 @@ mod imp {
                 vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
                     | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
                 vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
+            ),
+            vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL => (
+                vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                    | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS
+                    | vk::PipelineStageFlags2::ALL_GRAPHICS
+                    | vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ | vk::AccessFlags2::SHADER_READ,
             ),
             vk::ImageLayout::TRANSFER_SRC_OPTIMAL => (
                 vk::PipelineStageFlags2::TRANSFER,
@@ -5186,6 +5371,13 @@ mod imp {
                     | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
                 vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
                     | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
+            ),
+            vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL => (
+                vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                    | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS
+                    | vk::PipelineStageFlags2::ALL_GRAPHICS
+                    | vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ | vk::AccessFlags2::SHADER_READ,
             ),
             vk::ImageLayout::TRANSFER_SRC_OPTIMAL => (
                 vk::PipelineStageFlags2::TRANSFER,
@@ -5287,10 +5479,169 @@ mod imp {
         } else {
             batch
         };
-        // Synchronize 3D batches at `ExecuteCommandLists` boundaries on the timeline semaphore so
-        // subsequent CPU writes to `cbv_ring`, `mapped_slab`, and `DescriptorBufferHeap` cannot
-        // race with in-flight GPU reads, without splitting batches into slow per-32-cmd stalls.
-        let _ = execute_batch_chunk(st, rs, allow_host_writes, batch, in_3d);
+        // Submit 3D intra-frame batches asynchronously on the 32-slot `CommandRing` (waiting only
+        // on `ReadBackTexture` and once per frame after `present_native_frame`), unless
+        // `VICTORY_VK_SYNC_EVERY_BATCH=1` is explicitly requested for debugging.
+        let sync_wait = in_3d && st.sync_every_batch;
+        let _ = execute_batch_chunk(st, rs, allow_host_writes, batch, sync_wait);
+    }
+
+    /// Decodes a D3D12 subresource index into `(mip, array_layer, aspect)` including
+    /// planar depth-stencil resources (`plane 0 = DEPTH`, `plane 1 = STENCIL`).
+    fn decode_d3d12_subresource(
+        sub: u32,
+        mips: u32,
+        layers: u32,
+        is_depth: bool,
+        has_stencil: bool,
+    ) -> Option<(u32, u32, vk::ImageAspectFlags)> {
+        let mips = mips.max(1);
+        let layers = layers.max(1);
+        if has_stencil {
+            let plane_stride = mips.saturating_mul(layers).max(1);
+            let plane = sub / plane_stride;
+            if plane >= 2 {
+                return None;
+            }
+            let rem = sub % plane_stride;
+            let mip = rem % mips;
+            let layer = rem / mips;
+            let aspect = if plane == 1 {
+                vk::ImageAspectFlags::STENCIL
+            } else {
+                vk::ImageAspectFlags::DEPTH
+            };
+            Some((mip, layer, aspect))
+        } else {
+            let mip = sub % mips;
+            let layer = sub / mips;
+            if layer >= layers {
+                return None;
+            }
+            let aspect = if is_depth {
+                vk::ImageAspectFlags::DEPTH
+            } else {
+                vk::ImageAspectFlags::COLOR
+            };
+            Some((mip, layer, aspect))
+        }
+    }
+
+    fn uav_clear_subresource(
+        th: &TexHandle,
+        desc: Option<&[u32; 10]>,
+    ) -> vk::ImageSubresourceRange {
+        let max_mips = th.tex.mip_levels.max(1);
+        let max_layers = th.tex.array_layers.max(1);
+        let (base_mip, mip_count, base_layer, layer_count) = if let Some(d) = desc {
+            match d[1] {
+                // D3D12_UAV_DIMENSION_TEXTURE1D (2), TEXTURE2D (4), TEXTURE3D (8)
+                2 | 4 | 8 => (d[2].min(max_mips - 1), 1, 0, 1),
+                // D3D12_UAV_DIMENSION_TEXTURE1DARRAY (3), TEXTURE2DARRAY (5)
+                3 | 5 => {
+                    let bm = d[2].min(max_mips - 1);
+                    let bl = d[3].min(max_layers - 1);
+                    let lc = if d[4] == u32::MAX || d[4] == 0 {
+                        max_layers - bl
+                    } else {
+                        d[4].min(max_layers - bl).max(1)
+                    };
+                    (bm, 1, bl, lc)
+                }
+                _ => (0, max_mips, 0, max_layers),
+            }
+        } else {
+            (0, 1, 0, max_layers)
+        };
+        vk::ImageSubresourceRange::default()
+            .aspect_mask(vk::ImageAspectFlags::COLOR)
+            .base_mip_level(base_mip)
+            .level_count(mip_count)
+            .base_array_layer(base_layer)
+            .layer_count(layer_count)
+    }
+
+    struct ActiveRenderPass {
+        color_keys: Vec<(usize, vk::ImageView)>,
+        depth_key: Option<(usize, vk::ImageView)>,
+        area: vk::Rect2D,
+        wrote_depth: bool,
+        depth_read_only: bool,
+        color_handles: Vec<(usize, TexHandle)>,
+        depth_handle: Option<(usize, TexHandle)>,
+        last_vp: Option<[u32; 6]>,
+        last_sc: Option<[i32; 4]>,
+        last_blend: Option<[u32; 4]>,
+        last_stencil: Option<u32>,
+        last_db: Option<[u32; 2]>,
+        last_topo: Option<vk::PrimitiveTopology>,
+    }
+
+    fn close_active_pass(
+        rec: &mut CommandRecorder<'_>,
+        layouts: &mut HashMap<usize, vk::ImageLayout>,
+        active: &mut Option<ActiveRenderPass>,
+    ) {
+        let Some(ap) = active.take() else {
+            return;
+        };
+        rec.end_rendering();
+        for (tid, th) in &ap.color_handles {
+            if th.can_sample {
+                transition_tex(
+                    rec,
+                    layouts,
+                    *tid,
+                    &th.tex,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                );
+            }
+        }
+        if let Some((did, ref dh)) = ap.depth_handle
+            && dh.can_sample
+        {
+            transition_tex(
+                rec,
+                layouts,
+                did,
+                &dh.tex,
+                vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+            );
+        }
+    }
+
+    fn clear_rects_to_areas(
+        rects: &[[i32; 4]],
+        mip_w: u32,
+        mip_h: u32,
+    ) -> Vec<vk::Rect2D> {
+        if rects.is_empty() {
+            return vec![vk::Rect2D {
+                offset: vk::Offset2D { x: 0, y: 0 },
+                extent: vk::Extent2D {
+                    width: mip_w,
+                    height: mip_h,
+                },
+            }];
+        }
+        rects
+            .iter()
+            .filter_map(|r| {
+                let x0 = r[0].clamp(0, mip_w as i32);
+                let y0 = r[1].clamp(0, mip_h as i32);
+                let x1 = r[2].clamp(x0, mip_w as i32);
+                let y1 = r[3].clamp(y0, mip_h as i32);
+                let w = (x1 - x0) as u32;
+                let h = (y1 - y0) as u32;
+                (w > 0 && h > 0).then_some(vk::Rect2D {
+                    offset: vk::Offset2D { x: x0, y: y0 },
+                    extent: vk::Extent2D {
+                        width: w,
+                        height: h,
+                    },
+                })
+            })
+            .collect()
     }
 
     fn execute_batch_chunk(
@@ -5300,6 +5651,7 @@ mod imp {
         batch: Vec<VkCmd>,
         sync_wait: bool,
     ) -> (bool, bool) {
+        let rec_t0 = Instant::now();
         let mut rec = match rs.ring.begin() {
             Ok(r) => r,
             Err(e) => {
@@ -5319,48 +5671,63 @@ mod imp {
         let mut pending_readbacks: Vec<(usize, usize, usize, usize, usize, usize)> = Vec::new();
         let batch_len = batch.len();
         let mut recorded_gpu_work = false;
+        let mut active_pass: Option<ActiveRenderPass> = None;
 
         for cmd in batch {
+            if !matches!(cmd, VkCmd::Draw(_)) {
+                close_active_pass(&mut rec, layouts, &mut active_pass);
+            }
             match cmd {
-                VkCmd::ClearColor { res_id, color } => {
+                VkCmd::ClearColor {
+                    res_id,
+                    sub,
+                    color,
+                    rects,
+                } => {
                     if let Some(th) = materialize_texture(st, res_id, true)
                         && th.can_rt
+                        && let Some(rt_view) = th.view_for_rt_sub(th.tex.format, sub.0, sub.1)
                     {
-                        transition_tex(
-                            &mut rec,
-                            layouts,
-                            res_id,
-                            &th.tex,
-                            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                        );
-                        let area = vk::Rect2D {
-                            offset: vk::Offset2D { x: 0, y: 0 },
-                            extent: vk::Extent2D {
-                                width: th.tex.width,
-                                height: th.tex.height,
-                            },
-                        };
-                        rec.begin_rendering(
-                            area,
-                            &[ColorAttachment::clear(th.tex.view, color)],
-                            None,
-                        );
-                        rec.end_rendering();
-                        if th.can_sample {
+                        let mip = sub.0.min(th.tex.mip_levels.saturating_sub(1));
+                        let mip_w = (th.tex.width >> mip).max(1);
+                        let mip_h = (th.tex.height >> mip).max(1);
+                        let areas = clear_rects_to_areas(&rects, mip_w, mip_h);
+                        if !areas.is_empty() {
                             transition_tex(
                                 &mut rec,
                                 layouts,
                                 res_id,
                                 &th.tex,
-                                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
                             );
+                            for area in areas {
+                                rec.begin_rendering(
+                                    area,
+                                    &[ColorAttachment::clear(rt_view, color)],
+                                    None,
+                                );
+                                rec.end_rendering();
+                            }
+                            if th.can_sample {
+                                transition_tex(
+                                    &mut rec,
+                                    layouts,
+                                    res_id,
+                                    &th.tex,
+                                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                                );
+                            }
+                            st.last_rendered_rt.store(res_id, Ordering::Relaxed);
+                            st.vk_clears_ok.fetch_add(1, Ordering::Relaxed);
+                            recorded_gpu_work = true;
                         }
-                        st.last_rendered_rt.store(res_id, Ordering::Relaxed);
-                        st.vk_clears_ok.fetch_add(1, Ordering::Relaxed);
-                        recorded_gpu_work = true;
                     }
                 }
-                VkCmd::ClearUavUint { res_id, values } => {
+                VkCmd::ClearUavUint {
+                    res_id,
+                    desc,
+                    values,
+                } => {
                     if let Some(th) = materialize_texture(st, res_id, false)
                         && !is_depth_format(th.tex.format)
                     {
@@ -5371,10 +5738,7 @@ mod imp {
                             &th.tex,
                             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                         );
-                        let sub = vk::ImageSubresourceRange::default()
-                            .aspect_mask(vk::ImageAspectFlags::COLOR)
-                            .level_count(th.tex.mip_levels)
-                            .layer_count(th.tex.array_layers);
+                        let sub = uav_clear_subresource(&th, desc.as_ref());
                         let clear_val = vk::ClearColorValue { uint32: values };
                         unsafe {
                             st.backend.device.device.cmd_clear_color_image(
@@ -5398,7 +5762,11 @@ mod imp {
                         recorded_gpu_work = true;
                     }
                 }
-                VkCmd::ClearUavFloat { res_id, values } => {
+                VkCmd::ClearUavFloat {
+                    res_id,
+                    desc,
+                    values,
+                } => {
                     if let Some(th) = materialize_texture(st, res_id, false)
                         && !is_depth_format(th.tex.format)
                     {
@@ -5409,10 +5777,7 @@ mod imp {
                             &th.tex,
                             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                         );
-                        let sub = vk::ImageSubresourceRange::default()
-                            .aspect_mask(vk::ImageAspectFlags::COLOR)
-                            .level_count(th.tex.mip_levels)
-                            .layer_count(th.tex.array_layers);
+                        let sub = uav_clear_subresource(&th, desc.as_ref());
                         let clear_val = vk::ClearColorValue { float32: values };
                         unsafe {
                             st.backend.device.device.cmd_clear_color_image(
@@ -5438,126 +5803,148 @@ mod imp {
                 }
                 VkCmd::ClearDepth {
                     res_id,
+                    sub,
                     depth,
                     stencil,
                     clear_depth,
                     clear_stencil,
+                    rects,
                 } => {
                     if let Some(th) = materialize_texture(st, res_id, true)
                         && th.can_ds
                         && (clear_depth || clear_stencil)
                     {
-                        transition_tex(
-                            &mut rec,
-                            layouts,
-                            res_id,
-                            &th.tex,
-                            vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                        );
-                        let area = vk::Rect2D {
-                            offset: vk::Offset2D { x: 0, y: 0 },
-                            extent: vk::Extent2D {
-                                width: th.tex.width,
-                                height: th.tex.height,
-                            },
-                        };
-                        let att = DepthAttachment {
-                            view: th.tex.ds_view,
-                            load_op: if clear_depth {
-                                vk::AttachmentLoadOp::CLEAR
-                            } else {
-                                vk::AttachmentLoadOp::LOAD
-                            },
-                            stencil_load_op: if clear_stencil {
-                                vk::AttachmentLoadOp::CLEAR
-                            } else {
-                                vk::AttachmentLoadOp::LOAD
-                            },
-                            store_op: vk::AttachmentStoreOp::STORE,
-                            clear_depth: depth,
-                            clear_stencil: stencil,
-                            has_stencil: th.has_stencil && clear_stencil,
-                        };
-                        rec.begin_rendering(area, &[], Some(&att));
-                        rec.end_rendering();
-                        if let Some(twins) = st
-                            .depth_twins
-                            .read()
-                            .ok()
-                            .and_then(|m| m.get(&res_id).cloned())
-                        {
-                            let raw = &st.backend.device.device;
-                            if clear_depth {
-                                let dkey = res_id | 1;
+                        let mip = sub.0.min(th.tex.mip_levels.saturating_sub(1));
+                        let mip_w = (th.tex.width >> mip).max(1);
+                        let mip_h = (th.tex.height >> mip).max(1);
+                        let areas = clear_rects_to_areas(&rects, mip_w, mip_h);
+                        if !areas.is_empty() {
+                            transition_tex(
+                                &mut rec,
+                                layouts,
+                                res_id,
+                                &th.tex,
+                                vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                            );
+                            let ds_view = th.view_for_ds_sub(sub.0, sub.1);
+                            let att = DepthAttachment {
+                                view: ds_view,
+                                load_op: if clear_depth {
+                                    vk::AttachmentLoadOp::CLEAR
+                                } else {
+                                    vk::AttachmentLoadOp::LOAD
+                                },
+                                stencil_load_op: if clear_stencil {
+                                    vk::AttachmentLoadOp::CLEAR
+                                } else {
+                                    vk::AttachmentLoadOp::LOAD
+                                },
+                                store_op: vk::AttachmentStoreOp::STORE,
+                                clear_depth: depth,
+                                clear_stencil: stencil,
+                                has_stencil: th.has_stencil && clear_stencil,
+                                read_only: false,
+                            };
+                            for area in areas {
+                                rec.begin_rendering(area, &[], Some(&att));
+                                rec.end_rendering();
+                            }
+                            if th.can_sample {
                                 transition_tex(
                                     &mut rec,
                                     layouts,
-                                    dkey,
-                                    &twins.depth_twin.tex,
-                                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                                );
-                                let sub = vk::ImageSubresourceRange::default()
-                                    .aspect_mask(vk::ImageAspectFlags::COLOR)
-                                    .level_count(twins.depth_twin.tex.mip_levels)
-                                    .layer_count(twins.depth_twin.tex.array_layers);
-                                let cv = vk::ClearColorValue {
-                                    float32: [depth, 0.0, 0.0, 0.0],
-                                };
-                                unsafe {
-                                    raw.cmd_clear_color_image(
-                                        rec.raw(),
-                                        twins.depth_twin.tex.image,
-                                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                                        &cv,
-                                        &[sub],
-                                    );
-                                }
-                                transition_tex(
-                                    &mut rec,
-                                    layouts,
-                                    dkey,
-                                    &twins.depth_twin.tex,
-                                    vk::ImageLayout::GENERAL,
+                                    res_id,
+                                    &th.tex,
+                                    vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
                                 );
                             }
-                            if clear_stencil
-                                && let Some(st_twin) = &twins.stencil_twin
+                            if let Some(twins) = st
+                                .depth_twins
+                                .read()
+                                .ok()
+                                .and_then(|m| m.get(&res_id).cloned())
                             {
-                                let skey = res_id | 2;
-                                transition_tex(
-                                    &mut rec,
-                                    layouts,
-                                    skey,
-                                    &st_twin.tex,
-                                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                                );
-                                let sub = vk::ImageSubresourceRange::default()
-                                    .aspect_mask(vk::ImageAspectFlags::COLOR)
-                                    .level_count(st_twin.tex.mip_levels)
-                                    .layer_count(st_twin.tex.array_layers);
-                                let cv = vk::ClearColorValue {
-                                    uint32: [stencil, 0, 0, 0],
-                                };
-                                unsafe {
-                                    raw.cmd_clear_color_image(
-                                        rec.raw(),
-                                        st_twin.tex.image,
+                                let raw = &st.backend.device.device;
+                                if clear_depth {
+                                    let dkey = res_id | 1;
+                                    transition_tex(
+                                        &mut rec,
+                                        layouts,
+                                        dkey,
+                                        &twins.depth_twin.tex,
                                         vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                                        &cv,
-                                        &[sub],
+                                    );
+                                    let sub_range = vk::ImageSubresourceRange::default()
+                                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                                        .base_mip_level(mip)
+                                        .level_count(1)
+                                        .base_array_layer(
+                                            sub.1.min(twins.depth_twin.tex.array_layers.saturating_sub(1)),
+                                        )
+                                        .layer_count(1);
+                                    let cv = vk::ClearColorValue {
+                                        float32: [depth, 0.0, 0.0, 0.0],
+                                    };
+                                    unsafe {
+                                        raw.cmd_clear_color_image(
+                                            rec.raw(),
+                                            twins.depth_twin.tex.image,
+                                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                                            &cv,
+                                            &[sub_range],
+                                        );
+                                    }
+                                    transition_tex(
+                                        &mut rec,
+                                        layouts,
+                                        dkey,
+                                        &twins.depth_twin.tex,
+                                        vk::ImageLayout::GENERAL,
                                     );
                                 }
-                                transition_tex(
-                                    &mut rec,
-                                    layouts,
-                                    skey,
-                                    &st_twin.tex,
-                                    vk::ImageLayout::GENERAL,
-                                );
+                                if clear_stencil
+                                    && let Some(st_twin) = &twins.stencil_twin
+                                {
+                                    let skey = res_id | 2;
+                                    transition_tex(
+                                        &mut rec,
+                                        layouts,
+                                        skey,
+                                        &st_twin.tex,
+                                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                                    );
+                                    let sub_range = vk::ImageSubresourceRange::default()
+                                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                                        .base_mip_level(mip)
+                                        .level_count(1)
+                                        .base_array_layer(
+                                            sub.1.min(st_twin.tex.array_layers.saturating_sub(1)),
+                                        )
+                                        .layer_count(1);
+                                    let cv = vk::ClearColorValue {
+                                        uint32: [stencil, 0, 0, 0],
+                                    };
+                                    unsafe {
+                                        raw.cmd_clear_color_image(
+                                            rec.raw(),
+                                            st_twin.tex.image,
+                                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                                            &cv,
+                                            &[sub_range],
+                                        );
+                                    }
+                                    transition_tex(
+                                        &mut rec,
+                                        layouts,
+                                        skey,
+                                        &st_twin.tex,
+                                        vk::ImageLayout::GENERAL,
+                                    );
+                                }
                             }
+                            st.vk_clears_ok.fetch_add(1, Ordering::Relaxed);
+                            recorded_gpu_work = true;
                         }
-                        st.vk_clears_ok.fetch_add(1, Ordering::Relaxed);
-                        recorded_gpu_work = true;
                     }
                 }
                 VkCmd::CopyResource { src_res, dst_res } => {
@@ -5588,7 +5975,11 @@ mod imp {
                             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                         );
                         let aspect = if is_depth_format(src.tex.format) {
-                            vk::ImageAspectFlags::DEPTH
+                            if src.has_stencil && dst.has_stencil {
+                                vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL
+                            } else {
+                                vk::ImageAspectFlags::DEPTH
+                            }
                         } else {
                             vk::ImageAspectFlags::COLOR
                         };
@@ -5662,14 +6053,27 @@ mod imp {
                     ) && is_depth_format(src.tex.format) == is_depth_format(dst.tex.format)
                         && format_block_dim(src.tex.format) == format_block_dim(dst.tex.format)
                     {
-                        let s_mips = src.tex.mip_levels.max(1);
-                        let d_mips = dst.tex.mip_levels.max(1);
-                        let (s_mip, s_layer) = (src_sub % s_mips, src_sub / s_mips);
-                        let (d_mip, d_layer) = (dst_sub % d_mips, dst_sub / d_mips);
-                        if s_mip < s_mips
-                            && d_mip < d_mips
-                            && s_layer < src.tex.array_layers.max(1)
-                            && d_layer < dst.tex.array_layers.max(1)
+                        let s_is_depth = is_depth_format(src.tex.format);
+                        let d_is_depth = is_depth_format(dst.tex.format);
+                        if let (
+                            Some((s_mip, s_layer, s_aspect)),
+                            Some((d_mip, d_layer, d_aspect)),
+                        ) = (
+                            decode_d3d12_subresource(
+                                src_sub,
+                                src.tex.mip_levels,
+                                src.tex.array_layers,
+                                s_is_depth,
+                                src.has_stencil,
+                            ),
+                            decode_d3d12_subresource(
+                                dst_sub,
+                                dst.tex.mip_levels,
+                                dst.tex.array_layers,
+                                d_is_depth,
+                                dst.has_stencil,
+                            ),
+                        ) && s_aspect == d_aspect
                         {
                             let sw = (src.tex.width >> s_mip).max(1);
                             let sh = (src.tex.height >> s_mip).max(1);
@@ -5701,15 +6105,10 @@ mod imp {
                                     &dst.tex,
                                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                                 );
-                                let aspect = if is_depth_format(src.tex.format) {
-                                    vk::ImageAspectFlags::DEPTH
-                                } else {
-                                    vk::ImageAspectFlags::COLOR
-                                };
                                 let region = vk::ImageCopy::default()
                                     .src_subresource(
                                         vk::ImageSubresourceLayers::default()
-                                            .aspect_mask(aspect)
+                                            .aspect_mask(s_aspect)
                                             .mip_level(s_mip)
                                             .base_array_layer(s_layer)
                                             .layer_count(1),
@@ -5721,7 +6120,7 @@ mod imp {
                                     })
                                     .dst_subresource(
                                         vk::ImageSubresourceLayers::default()
-                                            .aspect_mask(aspect)
+                                            .aspect_mask(d_aspect)
                                             .mip_level(d_mip)
                                             .base_array_layer(d_layer)
                                             .layer_count(1),
@@ -5876,9 +6275,14 @@ mod imp {
                     if let Some((rb_buf, _rb_ptr, rb_cap)) = rb_buf_info
                         && let Some(src) = materialize_texture(st, src_res, true)
                     {
-                        let s_mips = src.tex.mip_levels.max(1);
-                        let (s_mip, s_layer) = (src_sub % s_mips, src_sub / s_mips);
-                        if s_mip < s_mips && s_layer < src.tex.array_layers.max(1) {
+                        let s_is_depth = is_depth_format(src.tex.format);
+                        if let Some((s_mip, s_layer, aspect)) = decode_d3d12_subresource(
+                            src_sub,
+                            src.tex.mip_levels,
+                            src.tex.array_layers,
+                            s_is_depth,
+                            src.has_stencil,
+                        ) {
                             let sw = (src.tex.width >> s_mip).max(1);
                             let sh = (src.tex.height >> s_mip).max(1);
                             let (sx, sy, sz, bw, bh) = match src_box {
@@ -5903,11 +6307,6 @@ mod imp {
                                     &src.tex,
                                     vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                                 );
-                                let aspect = if is_depth_format(src.tex.format) {
-                                    vk::ImageAspectFlags::DEPTH
-                                } else {
-                                    vk::ImageAspectFlags::COLOR
-                                };
                                 let region = vk::BufferImageCopy::default()
                                     .buffer_offset(aligned_off as u64)
                                     .buffer_row_length(0)
@@ -6143,8 +6542,8 @@ mod imp {
                         {
                             rec.dispatch(groups[0], groups[1], groups[2]);
                             rec.memory_barrier(
-                                vk::PipelineStageFlags2::COMPUTE_SHADER,
-                                vk::AccessFlags2::SHADER_WRITE,
+                                vk::PipelineStageFlags2::ALL_COMMANDS,
+                                vk::AccessFlags2::MEMORY_WRITE,
                                 vk::PipelineStageFlags2::ALL_COMMANDS,
                                 vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
                             );
@@ -6181,7 +6580,7 @@ mod imp {
                     shader_stores,
                     args_va,
                 } => {
-                    let _full_key = format!("cs:{pso_key}");
+                    let full_key = format!("cs:{pso_key}");
                     let pso_entry = st.pipelines.read().ok().and_then(|r| {
                         r.get(&pso_id).map(|c| {
                             (
@@ -6200,6 +6599,19 @@ mod imp {
                     let safe_image_only =
                         !shader_stores && !has_root_uav && !has_buf_uav && !uses_raw_memory;
                     if (!allow_host_writes && !safe_image_only) || uses_rt_table || uses_raw_memory {
+                        static SKIP_IND_SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+                        let set = SKIP_IND_SEEN.get_or_init(|| Mutex::new(HashSet::new()));
+                        if let Ok(mut g) = set.lock()
+                            && g.len() < 32
+                            && g.insert(format!("ind:{full_key}"))
+                        {
+                            tracing::info!(
+                                pso = %full_key,
+                                uses_rt_table,
+                                uses_raw_memory,
+                                "[victory-vulkan] skip_disp_bda (indirect): rt/raw_memory"
+                            );
+                        }
                         st.skip_disp_bda.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
@@ -6216,12 +6628,35 @@ mod imp {
                         }
                     }
                     if !all_bdas_ok {
+                        static SKIP_IND_BDA: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+                        let set = SKIP_IND_BDA.get_or_init(|| Mutex::new(HashSet::new()));
+                        if let Ok(mut g) = set.lock()
+                            && g.len() < 16
+                            && g.insert(full_key.clone())
+                        {
+                            tracing::info!(
+                                pso = %full_key,
+                                "[victory-vulkan] skip_disp_bda (indirect): root_source unresolved"
+                            );
+                        }
                         st.skip_disp_bda.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
                     let Some((arg_buf, arg_off)) =
                         translate_buffer_or_import(st, args_va as usize, 12)
                     else {
+                        static SKIP_IND_ARG: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+                        let set = SKIP_IND_ARG.get_or_init(|| Mutex::new(HashSet::new()));
+                        if let Ok(mut g) = set.lock()
+                            && g.len() < 16
+                            && g.insert(full_key.clone())
+                        {
+                            tracing::info!(
+                                pso = %full_key,
+                                args_va = format_args!("{args_va:#x}"),
+                                "[victory-vulkan] skip_disp_bda (indirect): args_va unresolved"
+                            );
+                        }
                         st.skip_disp_bda.fetch_add(1, Ordering::Relaxed);
                         continue;
                     };
@@ -6303,8 +6738,8 @@ mod imp {
                         {
                             rec.dispatch_indirect(arg_buf, arg_off);
                             rec.memory_barrier(
-                                vk::PipelineStageFlags2::COMPUTE_SHADER,
-                                vk::AccessFlags2::SHADER_WRITE,
+                                vk::PipelineStageFlags2::ALL_COMMANDS,
+                                vk::AccessFlags2::MEMORY_WRITE,
                                 vk::PipelineStageFlags2::ALL_COMMANDS,
                                 vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
                             );
@@ -6340,6 +6775,9 @@ mod imp {
                                 c.pso.clone(),
                                 c.color_formats.clone(),
                                 c.depth_format,
+                                c.depth_write,
+                                c.stencil_write,
+                                c.topology_class,
                                 c.vertex_binding_slots.clone(),
                                 c.root_desc_count,
                                 c.has_root_uav,
@@ -6353,6 +6791,9 @@ mod imp {
                         pso,
                         color_fmts,
                         depth_fmt,
+                        depth_write,
+                        stencil_write,
+                        topology_class,
                         vb_slots,
                         req_rds,
                         has_root_uav,
@@ -6403,11 +6844,13 @@ mod imp {
                     let mut color_handles = Vec::with_capacity(color_fmts.len());
                     let mut att_ok = true;
                     for (i, &tid) in d.targets.iter().take(color_fmts.len()).enumerate() {
+                        let sub = d.target_subs.get(i).copied().unwrap_or((0, 0));
                         if let Some(th) = materialize_texture(st, tid, true)
                             && th.can_rt
-                            && let Some(view) = th.view_for_rt(color_fmts[i])
+                            && let Some(view) = th.view_for_rt_sub(color_fmts[i], sub.0, sub.1)
                         {
-                            color_handles.push((tid, th, view));
+                            let mip = sub.0.min(th.tex.mip_levels.saturating_sub(1));
+                            color_handles.push((tid, th, view, mip));
                         } else {
                             att_ok = false;
                             break;
@@ -6418,7 +6861,9 @@ mod imp {
                             && dh.can_ds
                             && dh.tex.format == depth_fmt
                         {
-                            Some((d.depth, dh))
+                            let ds_view = dh.view_for_ds_sub(d.depth_sub.0, d.depth_sub.1);
+                            let mip = d.depth_sub.0.min(dh.tex.mip_levels.saturating_sub(1));
+                            Some((d.depth, dh, ds_view, mip))
                         } else {
                             att_ok = false;
                             None
@@ -6578,45 +7023,14 @@ mod imp {
                         continue;
                     };
 
-                    // Transition all color + depth attachments to optimal attachment layouts.
-                    let mut draw_uav_handles = Vec::new();
-                    for &tid in &d.uav_textures {
-                        if !color_handles.iter().any(|(c, _, _)| *c == tid)
-                            && depth_handle.as_ref().is_none_or(|(did, _)| *did != tid)
-                            && let Some(th) = materialize_texture(st, tid, false)
-                        {
-                            transition_tex(
-                                &mut rec,
-                                layouts,
-                                tid,
-                                &th.tex,
-                                vk::ImageLayout::GENERAL,
-                            );
-                            draw_uav_handles.push((tid, th));
-                        }
-                    }
                     let (mut area_w, mut area_h) = (u32::MAX, u32::MAX);
-                    for &(tid, ref th, _) in &color_handles {
-                        transition_tex(
-                            &mut rec,
-                            layouts,
-                            tid,
-                            &th.tex,
-                            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                        );
-                        area_w = area_w.min(th.tex.width);
-                        area_h = area_h.min(th.tex.height);
+                    for &(_, ref th, _, mip) in &color_handles {
+                        area_w = area_w.min((th.tex.width >> mip).max(1));
+                        area_h = area_h.min((th.tex.height >> mip).max(1));
                     }
-                    if let Some((did, ref dh)) = depth_handle {
-                        transition_tex(
-                            &mut rec,
-                            layouts,
-                            did,
-                            &dh.tex,
-                            vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                        );
-                        area_w = area_w.min(dh.tex.width);
-                        area_h = area_h.min(dh.tex.height);
+                    if let Some((_, ref dh, _, mip)) = depth_handle {
+                        area_w = area_w.min((dh.tex.width >> mip).max(1));
+                        area_h = area_h.min((dh.tex.height >> mip).max(1));
                     }
                     if area_w == u32::MAX || area_h == u32::MAX {
                         if let Some(v) = d.viewport {
@@ -6640,15 +7054,102 @@ mod imp {
                             height: area_h,
                         },
                     };
-                    let color_atts: Vec<ColorAttachment> = color_handles
+                    let color_keys: Vec<(usize, vk::ImageView)> = color_handles
                         .iter()
-                        .map(|(_, _, view)| ColorAttachment::load(*view))
+                        .map(|&(tid, _, view, _)| (tid, view))
                         .collect();
-                    let depth_att = depth_handle
-                        .as_ref()
-                        .map(|(_, dh)| DepthAttachment::load(dh.tex.ds_view, dh.has_stencil));
-
-                    rec.begin_rendering(area, &color_atts, depth_att.as_ref());
+                    let depth_key = depth_handle.as_ref().map(|&(did, _, ds_view, _)| (did, ds_view));
+                    let depth_read_only = depth_handle.is_some() && !depth_write && !stencil_write;
+                    let has_draw_uavs = !d.uav_textures.is_empty();
+                    let can_reuse_pass = !has_draw_uavs
+                        && active_pass.as_ref().is_some_and(|ap| {
+                            ap.area == area
+                                && ap.color_keys == color_keys
+                                && ap.depth_key == depth_key
+                                && ap.depth_read_only == depth_read_only
+                                && !(ap.wrote_depth && !depth_write)
+                        });
+                    let mut draw_uav_handles = Vec::new();
+                    if can_reuse_pass {
+                        st.vk_pass_merges.fetch_add(1, Ordering::Relaxed);
+                        if let Some(ap) = active_pass.as_mut() {
+                            ap.wrote_depth |= depth_write;
+                        }
+                    } else {
+                        close_active_pass(&mut rec, layouts, &mut active_pass);
+                        for &tid in &d.uav_textures {
+                            if !color_handles.iter().any(|(c, _, _, _)| *c == tid)
+                                && depth_handle.as_ref().is_none_or(|(did, _, _, _)| *did != tid)
+                                && let Some(th) = materialize_texture(st, tid, false)
+                            {
+                                transition_tex(
+                                    &mut rec,
+                                    layouts,
+                                    tid,
+                                    &th.tex,
+                                    vk::ImageLayout::GENERAL,
+                                );
+                                draw_uav_handles.push((tid, th));
+                            }
+                        }
+                        for &(tid, ref th, _, _) in &color_handles {
+                            transition_tex(
+                                &mut rec,
+                                layouts,
+                                tid,
+                                &th.tex,
+                                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                            );
+                        }
+                        if let Some((did, ref dh, _, _)) = depth_handle {
+                            transition_tex(
+                                &mut rec,
+                                layouts,
+                                did,
+                                &dh.tex,
+                                if depth_read_only {
+                                    vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                                } else {
+                                    vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                                },
+                            );
+                        }
+                        let color_atts: Vec<ColorAttachment> = color_handles
+                            .iter()
+                            .map(|(_, _, view, _)| ColorAttachment::load(*view))
+                            .collect();
+                        let depth_att = depth_handle.as_ref().map(|(_, dh, ds_view, _)| {
+                            if depth_read_only {
+                                DepthAttachment::load_read_only(*ds_view, dh.has_stencil)
+                            } else {
+                                DepthAttachment::load(*ds_view, dh.has_stencil)
+                            }
+                        });
+                        // Ensure descriptor buffers are bound OUTSIDE dynamic rendering
+                        // (`VUID-vkCmdBindDescriptorBuffersEXT-renderpass`) before opening the pass.
+                        let _ = rec.bind_descriptor_buffers(res_heap, samp_heap);
+                        rec.begin_rendering(area, &color_atts, depth_att.as_ref());
+                        active_pass = Some(ActiveRenderPass {
+                            color_keys,
+                            depth_key,
+                            area,
+                            wrote_depth: depth_write,
+                            depth_read_only,
+                            color_handles: color_handles
+                                .iter()
+                                .map(|(tid, th, _, _)| (*tid, th.clone()))
+                                .collect(),
+                            depth_handle: depth_handle
+                                .as_ref()
+                                .map(|(did, dh, _, _)| (*did, dh.clone())),
+                            last_vp: None,
+                            last_sc: None,
+                            last_blend: None,
+                            last_stencil: None,
+                            last_db: None,
+                            last_topo: None,
+                        });
+                    }
                     // Negative Vulkan viewport height flips Y to match D3D12 NDC (+Y up).
                     let vp = if let Some(v) = d.viewport {
                         let w = v[2].max(1.0);
@@ -6686,13 +7187,86 @@ mod imp {
                     } else {
                         area
                     };
-                    rec.set_viewport(vp);
-                    rec.set_scissor(sc);
-                    rec.set_blend_constants(d.blend.unwrap_or([0.0; 4]));
-                    rec.set_stencil_reference(d.stencil.unwrap_or(0));
+                    let vp_key = [
+                        vp.x.to_bits(),
+                        vp.y.to_bits(),
+                        vp.width.to_bits(),
+                        vp.height.to_bits(),
+                        vp.min_depth.to_bits(),
+                        vp.max_depth.to_bits(),
+                    ];
+                    let sc_key = [
+                        sc.offset.x,
+                        sc.offset.y,
+                        sc.extent.width as i32,
+                        sc.extent.height as i32,
+                    ];
+                    let blend = d.blend.unwrap_or([0.0; 4]);
+                    let blend_key = [
+                        blend[0].to_bits(),
+                        blend[1].to_bits(),
+                        blend[2].to_bits(),
+                        blend[3].to_bits(),
+                    ];
+                    let stencil_ref = d.stencil.unwrap_or(0);
                     let db = d.depth_bounds.unwrap_or([0.0, 1.0]);
-                    rec.set_depth_bounds(db[0].clamp(0.0, 1.0), db[1].clamp(0.0, 1.0));
+                    let db_clamped = [db[0].clamp(0.0, 1.0), db[1].clamp(0.0, 1.0)];
+                    let db_key = [db_clamped[0].to_bits(), db_clamped[1].to_bits()];
+                    let ap = active_pass.as_mut();
+                    if ap.as_ref().is_none_or(|p| p.last_vp != Some(vp_key)) {
+                        rec.set_viewport(vp);
+                        if let Some(p) = active_pass.as_mut() {
+                            p.last_vp = Some(vp_key);
+                        }
+                    }
+                    if active_pass.as_ref().is_none_or(|p| p.last_sc != Some(sc_key)) {
+                        rec.set_scissor(sc);
+                        if let Some(p) = active_pass.as_mut() {
+                            p.last_sc = Some(sc_key);
+                        }
+                    }
+                    if active_pass.as_ref().is_none_or(|p| p.last_blend != Some(blend_key)) {
+                        rec.set_blend_constants(blend);
+                        if let Some(p) = active_pass.as_mut() {
+                            p.last_blend = Some(blend_key);
+                        }
+                    }
+                    if active_pass.as_ref().is_none_or(|p| p.last_stencil != Some(stencil_ref)) {
+                        rec.set_stencil_reference(stencil_ref);
+                        if let Some(p) = active_pass.as_mut() {
+                            p.last_stencil = Some(stencil_ref);
+                        }
+                    }
+                    if active_pass.as_ref().is_none_or(|p| p.last_db != Some(db_key)) {
+                        rec.set_depth_bounds(db_clamped[0], db_clamped[1]);
+                        if let Some(p) = active_pass.as_mut() {
+                            p.last_db = Some(db_key);
+                        }
+                    }
                     rec.bind_graphics_pipeline(&pso);
+                    if d.is_mesh {
+                        if let Some(p) = active_pass.as_mut() {
+                            p.last_topo = None;
+                        }
+                    } else {
+                        let vk_topo = match topology_class {
+                            1 => vk::PrimitiveTopology::POINT_LIST,
+                            2 => match d.topology {
+                                3 => vk::PrimitiveTopology::LINE_STRIP,
+                                _ => vk::PrimitiveTopology::LINE_LIST,
+                            },
+                            _ => match d.topology {
+                                5 => vk::PrimitiveTopology::TRIANGLE_STRIP,
+                                _ => vk::PrimitiveTopology::TRIANGLE_LIST,
+                            },
+                        };
+                        if active_pass.as_ref().is_none_or(|p| p.last_topo != Some(vk_topo)) {
+                            rec.set_primitive_topology(vk_topo);
+                            if let Some(p) = active_pass.as_mut() {
+                                p.last_topo = Some(vk_topo);
+                            }
+                        }
+                    }
                     let stages = pso.push_constant_stages;
                     let mut ud_pad = [0u32; 64];
                     let ud = fit_user_data(&pso, bdas.len(), &d.user_data, &mut ud_pad);
@@ -6825,14 +7399,14 @@ mod imp {
                                 }
                             }
                         }
-                        if let Some(&(first_rt, _, _)) = color_handles.first() {
+                        if let Some(&(first_rt, _, _, _)) = color_handles.first() {
                             st.last_rendered_rt.store(first_rt, Ordering::Relaxed);
                         }
                         static DRAW_LOGGED: AtomicU64 = AtomicU64::new(0);
                         if DRAW_LOGGED.fetch_add(1, Ordering::Relaxed) < 8 {
                             let rts: Vec<String> = color_handles
                                 .iter()
-                                .map(|(tid, th, _)| {
+                                .map(|(tid, th, _, _)| {
                                     format!("{tid:#x}({}x{:?})", th.tex.width, th.tex.format)
                                 })
                                 .collect();
@@ -6846,40 +7420,21 @@ mod imp {
                             );
                         }
                     }
-                    rec.end_rendering();
-                    // Transition sampleable color attachments and UAV textures back to
-                    // SHADER_READ_ONLY_OPTIMAL so subsequent bindless passes sample cleanly.
-                    for &(tid, ref th, _) in &color_handles {
-                        if th.can_sample {
-                            transition_tex(
-                                &mut rec,
-                                layouts,
-                                tid,
-                                &th.tex,
-                                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                            );
-                        }
-                    }
-                    if let Some((did, ref dh)) = depth_handle
-                        && dh.can_sample
-                    {
-                        transition_tex(
-                            &mut rec,
-                            layouts,
-                            did,
-                            &dh.tex,
-                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                        );
-                    }
-                    for (tid, th) in &draw_uav_handles {
-                        if th.can_sample {
-                            transition_tex(
-                                &mut rec,
-                                layouts,
-                                *tid,
-                                &th.tex,
-                                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                            );
+                    // If this draw wrote UAV textures, close the render pass immediately so UAV
+                    // writes are visible and transition back to SHADER_READ_ONLY_OPTIMAL; otherwise
+                    // keep `active_pass` open to coalesce consecutive draws sharing the same targets.
+                    if has_draw_uavs {
+                        close_active_pass(&mut rec, layouts, &mut active_pass);
+                        for (tid, th) in &draw_uav_handles {
+                            if th.can_sample {
+                                transition_tex(
+                                    &mut rec,
+                                    layouts,
+                                    *tid,
+                                    &th.tex,
+                                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                                );
+                            }
                         }
                     }
                 }
@@ -6907,7 +7462,8 @@ mod imp {
                                 &rad_th.tex,
                                 vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                             );
-                            filter.record_radiance_ema(&mut rec, rad_th.tex.view, 0.04, 20.0);
+                            filter.record_radiance_ema(&mut rec, rad_th.tex.view, 0.04, 1.0);
+                            st.vk_ambient_ok.fetch_add(1, Ordering::Relaxed);
                             recorded_gpu_work = true;
                         }
                     }
@@ -6916,7 +7472,7 @@ mod imp {
                     light_res,
                     depth_res,
                     level,
-                    most,
+                    most: _,
                     strength,
                 } => {
                     if let Some(light_th) = materialize_texture(st, light_res, false)
@@ -6951,7 +7507,11 @@ mod imp {
                                     layouts,
                                     depth_res,
                                     &dth.tex,
-                                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                                    if is_depth_format(dth.tex.format) {
+                                        vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                                    } else {
+                                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                                    },
                                 );
                                 Some(dth.tex.view)
                             } else {
@@ -6963,14 +7523,17 @@ mod imp {
                                 let d = [42u32, 4, 0, 0, 0, 0, 0, 0, 0, 0];
                                 light_th.view_for_uav(Some(&d))
                             };
+                            filter.reset_ema_if_black(0.005);
+                            let eff_level = (level * 0.15).clamp(0.02, 0.15);
+                            let eff_most = (1.8 / eff_level).clamp(4.0, 20.0);
                             filter.record_resolve_diffuse(
                                 &mut rec,
                                 light_view,
                                 depth_view,
                                 light_th.tex.width,
                                 light_th.tex.height,
-                                level,
-                                most,
+                                eff_level,
+                                eff_most,
                                 strength,
                                 0.15,
                             );
@@ -6983,6 +7546,7 @@ mod imp {
                                     vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                                 );
                             }
+                            st.vk_ambient_ok.fetch_add(1, Ordering::Relaxed);
                             recorded_gpu_work = true;
                         }
                     }
@@ -7012,13 +7576,14 @@ mod imp {
                                 &air_th.tex,
                                 vk::ImageLayout::GENERAL,
                             );
+                            filter.reset_ema_if_black(0.005);
                             filter.record_clamp_air(
                                 &mut rec,
                                 air_th.tex.view,
                                 air_th.tex.width,
                                 air_th.tex.height,
                                 air_th.tex.depth,
-                                air_mult,
+                                (air_mult * 0.18).clamp(0.10, 0.35),
                             );
                             if air_th.can_sample {
                                 transition_tex(
@@ -7029,6 +7594,7 @@ mod imp {
                                     vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                                 );
                             }
+                            st.vk_ambient_ok.fetch_add(1, Ordering::Relaxed);
                             recorded_gpu_work = true;
                         }
                     }
@@ -7061,6 +7627,7 @@ mod imp {
                                 &refl_th.tex,
                                 vk::ImageLayout::GENERAL,
                             );
+                            filter.reset_ema_if_black(0.005);
                             filter.record_clamp_specular(
                                 &mut rec,
                                 refl_th.tex.view,
@@ -7078,6 +7645,7 @@ mod imp {
                                     vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                                 );
                             }
+                            st.vk_ambient_ok.fetch_add(1, Ordering::Relaxed);
                             recorded_gpu_work = true;
                         }
                     }
@@ -7085,13 +7653,22 @@ mod imp {
             }
         }
 
+        close_active_pass(&mut rec, layouts, &mut active_pass);
+        st.vk_rec_us
+            .fetch_add(rec_t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+
         if recorded_gpu_work {
             let need_wait = sync_wait || !pending_readbacks.is_empty();
+            let wait_t0 = Instant::now();
             let res = if need_wait {
                 rec.submit_and_wait_timeout(20_000_000_000)
             } else {
                 rec.submit()
             };
+            if need_wait {
+                st.vk_wait_us
+                    .fetch_add(wait_t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+            }
             match res {
                 Ok(seq) => {
                     st.last_submit_seq.store(seq, Ordering::Relaxed);
@@ -7348,23 +7925,46 @@ mod imp {
             );
         }
 
-        if rec
-            .submit_with_semaphores(
-                Some((
-                    acq.image_available,
-                    vk::PipelineStageFlags2::TRANSFER
-                        | vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                )),
-                Some((acq.render_finished, vk::PipelineStageFlags2::ALL_COMMANDS)),
-            )
-            .is_ok()
-        {
+        if let Ok(present_seq) = rec.submit_with_semaphores(
+            Some((
+                acq.image_available,
+                vk::PipelineStageFlags2::TRANSFER
+                    | vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+            )),
+            Some((acq.render_finished, vk::PipelineStageFlags2::ALL_COMMANDS)),
+        ) {
+            st.last_submit_seq.store(present_seq, Ordering::Relaxed);
             st.cmd_submits_ok.fetch_add(1, Ordering::Relaxed);
             match sc.present(acq.image_index, acq.render_finished) {
                 Ok(suboptimal) => {
                     st.vk_presents_ok.fetch_add(1, Ordering::Relaxed);
                     if suboptimal {
                         let _ = sc.recreate(width.max(64), height.max(64));
+                    }
+                    // Synchronize once per 3D frame after queueing `vkQueuePresentKHR` so all
+                    // asynchronously submitted intra-frame batches finish on the GPU before the
+                    // next frame recycles `DescriptorBufferHeap`, `cbv_ring`, or `mapped_slab`.
+                    if in_3d && !st.sync_every_batch {
+                        let wt0 = Instant::now();
+                        let wait_res = rs.ring.wait_timeout(present_seq, 20_000_000_000);
+                        let wait_us = wt0.elapsed().as_micros() as u64;
+                        st.vk_wait_us.fetch_add(wait_us, Ordering::Relaxed);
+                        if let Err(e) = wait_res {
+                            tracing::warn!(
+                                frame,
+                                present_seq,
+                                wait_ms = wait_us / 1000,
+                                error = %format!("{e:#}"),
+                                "[victory-vulkan] present wait_timeout failed"
+                            );
+                        } else if wait_us > 2_000_000 {
+                            tracing::warn!(
+                                frame,
+                                present_seq,
+                                wait_ms = wait_us / 1000,
+                                "[victory-vulkan] slow present GPU wait"
+                            );
+                        }
                     }
                     drop(ring_guard);
                     drop(sc_guard);
@@ -7387,15 +7987,20 @@ mod imp {
         };
         let now = crate::host::now_ms();
 
-        // Periodically persist driver VkPipelineCache every 30 s.
+        // Periodically persist driver VkPipelineCache every 30 s ONLY when new PSOs were built.
+        let p_now = st.pso_compute_ok.load(Ordering::Relaxed)
+            + st.pso_mesh_ok.load(Ordering::Relaxed)
+            + st.pso_graphics_ok.load(Ordering::Relaxed);
         let last_save = st.last_cache_save_ms.load(Ordering::Relaxed);
-        if now >= last_save + 30_000
+        if p_now > st.last_saved_pso_count.load(Ordering::Relaxed)
+            && now >= last_save + 30_000
             && st
                 .last_cache_save_ms
                 .compare_exchange(last_save, now, Ordering::Relaxed, Ordering::Relaxed)
                 .is_ok()
             && let (Some(dir), Some(cache)) = (&st.cache_dir, &st.pipeline_cache)
         {
+            st.last_saved_pso_count.store(p_now, Ordering::Relaxed);
             let _ = cache.save_to_file(&dir.join("vk-pipeline-cache.bin"));
         }
 
@@ -7458,6 +8063,23 @@ mod imp {
         let skip_draw_rt = st.skip_draw_rt.load(Ordering::Relaxed);
         let skip_draw_bda = st.skip_draw_bda.load(Ordering::Relaxed);
         let skip_draw_vb = st.skip_draw_vb.load(Ordering::Relaxed);
+        let prev_frame = st.last_report_frame.swap(frame, Ordering::Relaxed);
+        let dt_ms = now.saturating_sub(last).max(1);
+        let fps = if last > 0 && frame > prev_frame {
+            ((frame - prev_frame) as f64) * 1000.0 / (dt_ms as f64)
+        } else {
+            0.0
+        };
+        let pass_merges = st.vk_pass_merges.load(Ordering::Relaxed);
+        let vk_ambient = st.vk_ambient_ok.load(Ordering::Relaxed);
+        let ema = st
+            .ambient_filter
+            .try_lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|f| f.read_ema()))
+            .unwrap_or([0.0; 4]);
+        let rec_ms = st.vk_rec_us.swap(0, Ordering::Relaxed) as f64 / 1000.0;
+        let wait_ms = st.vk_wait_us.swap(0, Ordering::Relaxed) as f64 / 1000.0;
         let skip_disp_pso = st.skip_disp_pso.load(Ordering::Relaxed);
         let skip_disp_bda = st.skip_disp_bda.load(Ordering::Relaxed);
         let vram = st.backend.device.vram.stats();
@@ -7465,6 +8087,7 @@ mod imp {
         let unique_samplers = st.sampler_cache.lock().map_or(0, |c| c.len());
         tracing::info!(
             frame,
+            fps = format_args!("{fps:.1}"),
             mode = ?mode(),
             shaders_ok = s_ok,
             shaders_err = s_err,
@@ -7501,9 +8124,14 @@ mod imp {
             vk_copies,
             vk_draws,
             vk_mesh,
+            pass_merges,
+            vk_ambient,
+            ema = %format!("{:.3},{:.3},{:.3},{:.0}", ema[0], ema[1], ema[2], ema[3]),
             vk_disp_ready,
             vk_disp_exec,
             vk_presents,
+            rec_ms = format_args!("{rec_ms:.1}"),
+            wait_ms = format_args!("{wait_ms:.1}"),
             skip_draw = %format!("pso={skip_draw_pso},rt={skip_draw_rt},bda={skip_draw_bda},vb={skip_draw_vb}"),
             skip_disp = %format!("pso={skip_disp_pso},bda={skip_disp_bda}"),
             hwnd_surface,
@@ -7572,8 +8200,11 @@ mod imp {
         pub(crate) pso_id: usize,
         pub(crate) pso_key: String,
         pub(crate) is_mesh: bool,
+        pub(crate) topology: u32,
         pub(crate) targets: Vec<usize>,
+        pub(crate) target_subs: Vec<(u32, u32)>,
         pub(crate) depth: usize,
+        pub(crate) depth_sub: (u32, u32),
         pub(crate) viewport: Option<[f32; 6]>,
         pub(crate) scissor: Option<[i32; 4]>,
         pub(crate) blend: Option<[f32; 4]>,
@@ -7658,16 +8289,38 @@ mod imp {
     pub(crate) fn on_view_address_written(_index: u32, _address: u64) {}
     pub(crate) fn on_host_memory_placed(_start: u64, _len: u64) {}
     pub(crate) fn on_host_memory_freeing(_at: usize, _len: usize) {}
-    pub(crate) fn record_clear_color(_list_id: usize, _res_id: usize, _color: [f32; 4]) {}
-    pub(crate) fn record_clear_uav_uint(_list_id: usize, _res_id: usize, _values: [u32; 4]) {}
-    pub(crate) fn record_clear_uav_float(_list_id: usize, _res_id: usize, _values: [f32; 4]) {}
+    pub(crate) fn record_clear_color(
+        _list_id: usize,
+        _res_id: usize,
+        _sub: (u32, u32),
+        _color: [f32; 4],
+        _rects: Vec<[i32; 4]>,
+    ) {
+    }
+    pub(crate) fn record_clear_uav_uint(
+        _list_id: usize,
+        _res_id: usize,
+        _desc: Option<[u32; 10]>,
+        _values: [u32; 4],
+    ) {
+    }
+    pub(crate) fn record_clear_uav_float(
+        _list_id: usize,
+        _res_id: usize,
+        _desc: Option<[u32; 10]>,
+        _values: [f32; 4],
+    ) {
+    }
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_clear_depth(
         _list_id: usize,
         _res_id: usize,
+        _sub: (u32, u32),
         _depth: f32,
         _stencil: u32,
         _clear_depth: bool,
         _clear_stencil: bool,
+        _rects: Vec<[i32; 4]>,
     ) {
     }
     pub(crate) fn record_copy_resource(_list_id: usize, _src_res: usize, _dst_res: usize) {}
