@@ -492,6 +492,9 @@ fn twin_texture(
 ) -> Option<std::sync::Arc<Twin>> {
     use std::sync::atomic::Ordering::Relaxed;
     use windows::Win32::Graphics::Direct3D12::*;
+    if vk_bypass_d3d12_tex() {
+        return None;
+    }
     const DEPTH_AND_UNORDERED: u32 = 6;
     const UNORDERED: u32 = 4;
     const UNORDERED_ACCESS: u32 = 0x8;
@@ -1892,6 +1895,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         // view of it starts below level 0. Every other texture, and this
         // one if the card will not have it so, is made as before.
         const TEXTURE_2D: u32 = 3;
+        let vk_hollow = vk_bypass_d3d12_tex();
         let mut tiled = None;
         let mut texture = None;
         let shape_fits = fills(&r.desc)
@@ -1899,7 +1903,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             && r.desc.depth_or_array_size == 1
             && r.desc.mip_levels > 1
             && r.desc.sample_count <= 1;
-        if shape_fits && r.host.placed.load(Relaxed) && crate::tiles::wanted() {
+        if !vk_hollow && shape_fits && r.host.placed.load(Relaxed) && crate::tiles::wanted() {
             let bytes = footprint(&r.desc).map_or(0, |f| f.size);
             let start = r.data() as u64;
             // What the upload can read: a console layout, no XOR mode
@@ -1910,7 +1914,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 && (!crate::texture::committed(r.data().cast_const(), bytes as usize)
                     || crate::descriptor::host::next_start(start, start.saturating_add(bytes)).is_some()
                     || crate::descriptor::host::first_viewed(start).is_some_and(|first| first > 0));
-            let reserved = if partly { host_texture_as(&r.desc, r.host.state, clear, true, None).map(|(t, _)| t) } else { None };
+            let reserved = if partly { host_texture_as(&r.desc, r.host.state, clear, true, None).map(|(t, _, _)| t) } else { None };
             let cut = reserved
                 .as_ref()
                 .zip(crate::host::host())
@@ -1933,12 +1937,12 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 base = base_level(&r.desc, first);
             }
         }
-        let alias = (!fills(&r.desc)).then(|| (r.data() as usize, footprint(&r.desc).map_or(0, |f| f.size)));
-        let (texture, aliased_rt) = match texture {
-            Some(texture) => (Some(texture), None),
+        let alias = (!vk_hollow && !fills(&r.desc)).then(|| (r.data() as usize, footprint(&r.desc).map_or(0, |f| f.size)));
+        let (texture, aliased_rt, is_vk_hollow) = match texture {
+            Some(texture) => (Some(texture), None, false),
             None => match host_texture_as(&r.desc.levels_from(base), r.host.state, clear, false, alias) {
-                Some((t, aliased_rt)) => (Some(t), aliased_rt),
-                None => (None, None),
+                Some((t, aliased_rt, is_vk_hollow)) => (Some(t), aliased_rt, is_vk_hollow),
+                None => (None, None, false),
             },
         };
         let Some(texture) = texture else {
@@ -1947,10 +1951,11 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         };
         r.host.twin_tried.store(false, Relaxed);
         let state = crate::host::legal_state(&texture, crate::host::texture_state(r.host.state));
-        let mut host = match (tiled, aliased_rt) {
-            (Some(tiled), _) => HostTexture::new_tiled(texture, state, tiled),
-            (None, Some(fp)) => HostTexture::new_aliased_rt(texture, state, fp),
-            (None, None) => HostTexture::new(texture, state),
+        let mut host = match (is_vk_hollow, tiled, aliased_rt) {
+            (true, _, _) => HostTexture::new_vk_hollow(texture, state),
+            (false, Some(tiled), _) => HostTexture::new_tiled(texture, state, tiled),
+            (false, None, Some(fp)) => HostTexture::new_aliased_rt(texture, state, fp),
+            (false, None, None) => HostTexture::new(texture, state),
         };
         host.base = base;
         host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
@@ -2944,6 +2949,9 @@ pub(crate) fn let_go_idle() {
         for (_, made) in gone {
             crate::host::retire(made);
         }
+    }
+    if vk_bypass_d3d12_tex() {
+        return;
     }
     let memory = crate::host::host().and_then(|h| h.video_memory());
     static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -4077,6 +4085,29 @@ impl HostTexture {
         }
     }
 
+    /// A zero-VRAM hollow reserved D3D12 handle used under `Mode::Vulkan` bypass
+    /// so Vulkan owns 100% of texture VRAM while D3D12 metadata queries remain valid.
+    fn new_vk_hollow(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> HostTexture {
+        use std::sync::atomic::Ordering::Relaxed;
+        // SAFETY: a live texture.
+        let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
+        HOST_TEXTURES[0].fetch_add(1, Relaxed);
+        HostTexture {
+            texture,
+            state: std::sync::atomic::AtomicU32::new(state),
+            bytes: 0,
+            filled: false,
+            tiled: None,
+            base: 0,
+            serial: SERIAL.fetch_add(1, Relaxed) + 1,
+            grown: Default::default(),
+            holds: Default::default(),
+            ahead: crate::texture::ahead::fresh(),
+            flags,
+            aliased_rt: None,
+        }
+    }
+
     /// A physical-page aliased transient render target/depth/UAV texture
     /// (`crate::alias_rt`): physical heap bytes are tracked in `alias_rt`, so
     /// individual aliases are counted as 0 bytes in `HOST_TEXTURES[1]`.
@@ -4217,7 +4248,15 @@ fn host_texture(
     state: u32,
     clear: *const c_void,
 ) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
-    host_texture_as(desc, state, clear, false, None).map(|(t, _)| t)
+    host_texture_as(desc, state, clear, false, None).map(|(t, _, _)| t)
+}
+
+#[cfg(windows)]
+#[inline]
+fn vk_bypass_d3d12_tex() -> bool {
+    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::vulkan_bridge::bypass_d3d12()
+        && !*KEEP.get_or_init(|| crate::switch::on("VICTORY_VK_D3D12_TEX"))
 }
 
 /// [`host_texture`]; `reserved`: without memory of its own, to be given
@@ -4229,7 +4268,7 @@ fn host_texture_as(
     clear: *const c_void,
     reserved: bool,
     alias: Option<(usize, u64)>,
-) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Option<crate::alias_rt::AliasFootprint>)> {
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Option<crate::alias_rt::AliasFootprint>, bool)> {
     use windows::Win32::Graphics::Direct3D12::*;
     const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
     if desc.dimension == BUFFER {
@@ -4283,6 +4322,49 @@ fn host_texture_as(
         Type: D3D12_HEAP_TYPE_DEFAULT,
         ..Default::default()
     };
+    if !reserved && vk_bypass_d3d12_tex() && d.dimension != 2 /* TEXTURE1D */ {
+        let mut rd = d;
+        rd.layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE.0 as u32;
+        let init_state = D3D12_RESOURCE_STATES(
+            crate::host::legal_for(rd.flags, crate::host::texture_state(state)) as i32,
+        );
+        let mut hollow: Option<ID3D12Resource> = None;
+        // SAFETY: `rd` matches D3D12_RESOURCE_DESC layout; clear_value matches D3D12_CLEAR_VALUE.
+        let mut made = unsafe {
+            host.device.CreateReservedResource(
+                (&raw const rd).cast(),
+                init_state,
+                clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
+                &mut hollow,
+            )
+        };
+        if made.is_err() && clear_value.is_some() {
+            hollow = None;
+            // SAFETY: same without clear value.
+            made = unsafe {
+                host.device.CreateReservedResource(
+                    (&raw const rd).cast(),
+                    init_state,
+                    None,
+                    &mut hollow,
+                )
+            };
+        }
+        if made.is_ok()
+            && let Some(t) = hollow
+        {
+            crate::host::name(&t, || {
+                format!("texture {}x{} f{} flags {:#x} (vk hollow)", rd.width, rd.height, rd.format, rd.flags)
+            });
+            return Some((t, None, true));
+        }
+        if let Err(e) = made {
+            static FALLBACK_LOG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if FALLBACK_LOG.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                tracing::info!(error = %e, desc = ?rd, "[victory-vulkan] hollow CreateReservedResource fallback to committed");
+            }
+        }
+    }
     // A texture the title fills, whose every subresource is uploaded before
     // anything reads it: cut from a block (what the piece held before shows
     // in no texel). A reserved texture must stay whole so `tiles` can map it.
@@ -4303,7 +4385,7 @@ fn host_texture_as(
         crate::host::name(&t, || {
             format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
         });
-        return Some((t, None));
+        return Some((t, None, false));
     }
     // Physical-page transient RT/DS/UAV aliasing (`crate::alias_rt`): mirror
     // the title's XMemMapPhysicalPages aliasing onto shared Tier-2 heap tiles.
@@ -4325,7 +4407,7 @@ fn host_texture_as(
             crate::host::name(&t, || {
                 format!("aliased RT {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
             });
-            return Some((t, Some(fp)));
+            return Some((t, Some(fp), false));
         }
     }
     let mut texture: Option<ID3D12Resource> = None;
@@ -4389,7 +4471,7 @@ fn host_texture_as(
             crate::host::hot(&host.device, t);
         }
     }
-    texture.map(|t| (t, None))
+    texture.map(|t| (t, None, false))
 }
 
 /// The host copy of title texture `this` if it is made and was made

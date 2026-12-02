@@ -7060,6 +7060,9 @@ fn make_twinned(
         View::Shader(resource, desc) => {
             let resource = *resource as crate::object::This;
             if let Some(copy) = crate::resource::host_copy(resource) {
+                if vk_bypass_buf_views() {
+                    return Some(Some(copy.texture.clone()));
+                }
                 let texture = &copy.texture;
                 // The title's views of textures with a stencil plane, as it
                 // describes them (format, dimension, component mapping, a
@@ -7147,6 +7150,9 @@ fn make_twinned(
                     _ => None,
                 };
             };
+            if vk_bypass_buf_views() {
+                return Some(Some(texture.clone()));
+            }
             // The first such views of depth textures are logged as the
             // title describes them (format, dimension, then mip, slices and
             // plane): they say which planes shaders write, and as what.
