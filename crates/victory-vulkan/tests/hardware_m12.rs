@@ -113,16 +113,37 @@ fn m12_spatial_indirect_light_filter_and_clamps() {
         vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
     )
     .expect("depth_tex");
-    let light_tex = VulkanTexture::new_2d(
+    let light_tex = VulkanTexture::new(
         dev.clone(),
-        lw,
-        lh,
-        vk::Format::R32_UINT,
-        vk::ImageUsageFlags::STORAGE
-            | vk::ImageUsageFlags::TRANSFER_DST
-            | vk::ImageUsageFlags::TRANSFER_SRC,
+        &TextureDesc {
+            kind: TextureKind::Tex2D,
+            width: lw,
+            height: lh,
+            depth: 1,
+            mip_levels: 1,
+            array_layers: 1,
+            format: vk::Format::R32_UINT,
+            usage: vk::ImageUsageFlags::SAMPLED
+                | vk::ImageUsageFlags::STORAGE
+                | vk::ImageUsageFlags::TRANSFER_DST
+                | vk::ImageUsageFlags::TRANSFER_SRC,
+            samples: vk::SampleCountFlags::TYPE_1,
+            mutable_format: true,
+        },
     )
     .expect("light_tex");
+    let e5b9g9r9_view = light_tex
+        .create_subresource_view(
+            vk::ImageViewType::TYPE_2D,
+            vk::Format::E5B9G9R9_UFLOAT_PACK32,
+            vk::ImageAspectFlags::COLOR,
+            vk::ImageSubresourceRange::default()
+                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                .level_count(1)
+                .layer_count(1),
+        )
+        .expect("E5B9G9R9_UFLOAT_PACK32 SRV alias over R32_UINT STORAGE image must succeed");
+    unsafe { dev.device.destroy_image_view(e5b9g9r9_view, None) };
     let air_tex = VulkanTexture::new(
         dev.clone(),
         &TextureDesc {

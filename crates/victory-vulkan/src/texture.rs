@@ -68,6 +68,7 @@ pub struct VulkanTexture {
     /// `VK_KHR_dynamic_rendering`; equals `view` for ordinary single-mip images.
     pub ds_view: vk::ImageView,
     pub format: vk::Format,
+    pub usage: vk::ImageUsageFlags,
     pub kind: TextureKind,
     pub width: u32,
     pub height: u32,
@@ -122,7 +123,7 @@ impl VulkanTexture {
             flags |= vk::ImageCreateFlags::CUBE_COMPATIBLE;
         }
         if desc.mutable_format {
-            flags |= vk::ImageCreateFlags::MUTABLE_FORMAT;
+            flags |= vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE;
         }
 
         let img_info = vk::ImageCreateInfo::default()
@@ -250,6 +251,7 @@ impl VulkanTexture {
             view,
             ds_view,
             format: desc.format,
+            usage: desc.usage,
             kind: desc.kind,
             width: desc.width.max(1),
             height: desc.height.max(1),
@@ -299,12 +301,47 @@ impl VulkanTexture {
     ) -> Result<vk::ImageView> {
         let mut range = subresource;
         range.aspect_mask = aspect;
-        let info = vk::ImageViewCreateInfo::default()
+        let mut usage_override = None;
+        if format != self.format {
+            let feat = unsafe {
+                self.dev
+                    .instance
+                    .get_physical_device_format_properties(self.dev.physical_device, format)
+            }
+            .optimal_tiling_features;
+            let mut allowed = vk::ImageUsageFlags::empty();
+            if feat.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE) {
+                allowed |= vk::ImageUsageFlags::SAMPLED;
+            }
+            if feat.contains(vk::FormatFeatureFlags::STORAGE_IMAGE) {
+                allowed |= vk::ImageUsageFlags::STORAGE;
+            }
+            if feat.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT) {
+                allowed |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
+            }
+            if feat.contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT) {
+                allowed |= vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
+            }
+            if feat.contains(vk::FormatFeatureFlags::TRANSFER_SRC) {
+                allowed |= vk::ImageUsageFlags::TRANSFER_SRC;
+            }
+            if feat.contains(vk::FormatFeatureFlags::TRANSFER_DST) {
+                allowed |= vk::ImageUsageFlags::TRANSFER_DST;
+            }
+            let masked = self.usage & allowed;
+            if !masked.is_empty() && masked != self.usage {
+                usage_override = Some(vk::ImageViewUsageCreateInfo::default().usage(masked));
+            }
+        }
+        let mut info = vk::ImageViewCreateInfo::default()
             .image(self.image)
             .view_type(view_type)
             .format(format)
             .components(components)
             .subresource_range(range);
+        if let Some(ref mut u) = usage_override {
+            info = info.push_next(u);
+        }
         unsafe {
             self.dev
                 .device

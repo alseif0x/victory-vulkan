@@ -373,7 +373,7 @@ impl IndirectLightFilter {
     }
 
     /// Samples visible surface radiance (`SHADER_READ_ONLY_OPTIMAL`) into the 64x36 spatial
-    /// cell grid and updates the guarded global temporal EMA with single-bounce weighting enabled.
+    /// cell grid and updates the guarded global temporal EMA.
     pub fn record_radiance_ema(
         &mut self,
         rec: &mut CommandRecorder<'_>,
@@ -381,7 +381,7 @@ impl IndirectLightFilter {
         follow: f32,
         max_sample: f32,
     ) {
-        self.record_radiance_cells(rec, rad_view, follow, max_sample, true);
+        self.record_radiance_cells(rec, rad_view, follow, max_sample, false);
     }
 
     /// Samples visible surface radiance (`SHADER_READ_ONLY_OPTIMAL`) into the 64x36 spatial
@@ -534,7 +534,7 @@ impl IndirectLightFilter {
             DEFAULT_RADIUS,
             near_plane,
             DEFAULT_TAN_Y,
-            true,
+            false,
         );
     }
 
