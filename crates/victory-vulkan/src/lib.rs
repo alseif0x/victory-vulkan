@@ -4,6 +4,7 @@
 //! native x86-64 Linux (`libvulkan.so.1`) and can also be loaded via
 //! `vulkan-1.dll` / `winevulkan.so` during staged migration away from Wine.
 
+pub mod ambient;
 pub mod backend;
 pub mod cmd;
 pub mod compose;
@@ -18,10 +19,11 @@ pub mod sync;
 pub mod texture;
 pub mod vram;
 
+pub use ambient::IndirectLightFilter;
 pub use ash::vk;
 pub use backend::{BackendKind, GpuBackend, VulkanBackend};
 pub use cmd::{ColorAttachment, CommandRecorder, CommandRing, DepthAttachment, MeshDrawParams};
-pub use compose::PlaneCompositor;
+pub use compose::{DepthPlaneBlitter, PlaneCompositor};
 pub use descriptors::DescriptorBufferHeap;
 pub use device::{DeviceCapabilities, VulkanDevice};
 pub use formats::{dxgi_to_vk_format, has_stencil_aspect, is_depth_format};
@@ -32,7 +34,7 @@ pub use pipeline::{
 };
 pub use shader::{
     CompileOptions, CompiledSpirv, DxilConverter, MeshPipelineDesc, ResourceClass, ShaderStage,
-    VictoryAbiSpec, VictoryRootDescriptor,
+    VictoryAbiSpec, VictoryRootDescriptor, rewrite_ssbo_descriptor_indices,
 };
 pub use swapchain::{AcquiredImage, SurfaceProbe, VulkanSwapchain};
 pub use sync::TimelineFence;

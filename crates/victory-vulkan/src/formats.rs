@@ -96,6 +96,8 @@ pub fn dxgi_to_vk_format(dxgi: u32) -> Option<vk::Format> {
         99 => F::BC7_SRGB_BLOCK,
         // 16-bit B4G4R4A4
         115 => F::B4G4R4A4_UNORM_PACK16,
+        // Console 16-bit depth-stencil aliases (promoted to D24_UNORM_S8_UINT on desktop GPUs)
+        118..=120 => F::D24_UNORM_S8_UINT,
         _ => return None,
     })
 }

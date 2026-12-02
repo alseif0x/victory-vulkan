@@ -87,6 +87,7 @@ pub struct StaticSamplerDesc {
     pub min_lod: f32,
     pub max_lod: f32,
     pub border_color: vk::BorderColor,
+    pub reduction_mode: vk::SamplerReductionMode,
 }
 
 impl Default for StaticSamplerDesc {
@@ -106,6 +107,7 @@ impl Default for StaticSamplerDesc {
             min_lod: 0.0,
             max_lod: vk::LOD_CLAMP_NONE,
             border_color: vk::BorderColor::FLOAT_TRANSPARENT_BLACK,
+            reduction_mode: vk::SamplerReductionMode::WEIGHTED_AVERAGE,
         }
     }
 }
@@ -232,7 +234,9 @@ fn create_static_sampler_set(
     }
     let mut samplers = Vec::with_capacity(descs.len());
     for d in descs {
-        let info = vk::SamplerCreateInfo::default()
+        let mut red_info = vk::SamplerReductionModeCreateInfo::default()
+            .reduction_mode(d.reduction_mode);
+        let mut info = vk::SamplerCreateInfo::default()
             .mag_filter(d.mag_filter)
             .min_filter(d.min_filter)
             .mipmap_mode(d.mipmap_mode)
@@ -247,6 +251,9 @@ fn create_static_sampler_set(
             .min_lod(d.min_lod)
             .max_lod(d.max_lod)
             .border_color(d.border_color);
+        if d.reduction_mode != vk::SamplerReductionMode::WEIGHTED_AVERAGE {
+            info = info.push_next(&mut red_info);
+        }
         match unsafe { dev.device.create_sampler(&info, None) } {
             Ok(s) => samplers.push(s),
             Err(e) => {
@@ -590,6 +597,8 @@ impl VulkanPipeline {
             .depth_write_enable(st.depth_write_enable)
             .depth_compare_op(st.depth_compare_op)
             .depth_bounds_test_enable(st.depth_bounds_test_enable)
+            .min_depth_bounds(0.0)
+            .max_depth_bounds(1.0)
             .stencil_test_enable(st.stencil_test_enable)
             .front(st.stencil_front)
             .back(st.stencil_back);
@@ -611,6 +620,7 @@ impl VulkanPipeline {
             vk::DynamicState::SCISSOR,
             vk::DynamicState::BLEND_CONSTANTS,
             vk::DynamicState::STENCIL_REFERENCE,
+            vk::DynamicState::DEPTH_BOUNDS,
         ];
         if !is_mesh && st.dynamic_vertex_stride {
             dyn_states.push(vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE);

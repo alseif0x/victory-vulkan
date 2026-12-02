@@ -384,14 +384,28 @@ impl DescriptorBufferHeap {
         get_info: &vk::DescriptorGetInfoEXT<'_>,
     ) -> Result<()> {
         let byte_off = self.binding_offset as usize + (slot as usize) * self.stride;
-        if byte_off + desc_len > self.total_bytes as usize {
+        if byte_off + self.stride > self.total_bytes as usize || desc_len > self.stride {
             bail!(
-                "Descriptor write overflows buffer ({byte_off}+{desc_len} > {})",
+                "Descriptor write overflows buffer ({byte_off}+{} > {}, desc_len={desc_len})",
+                self.stride,
                 self.total_bytes
             );
         }
-        let dst = unsafe { std::slice::from_raw_parts_mut(self.mapped.add(byte_off), desc_len) };
-        unsafe { ext_db.get_descriptor(get_info, dst) };
+        if self.stride <= 64 {
+            let mut tmp = [0u8; 64];
+            unsafe { ext_db.get_descriptor(get_info, &mut tmp[..desc_len]) };
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    tmp.as_ptr(),
+                    self.mapped.add(byte_off),
+                    self.stride,
+                );
+            }
+        } else {
+            let dst = unsafe { std::slice::from_raw_parts_mut(self.mapped.add(byte_off), self.stride) };
+            dst[desc_len..].fill(0);
+            unsafe { ext_db.get_descriptor(get_info, &mut dst[..desc_len]) };
+        }
         Ok(())
     }
 

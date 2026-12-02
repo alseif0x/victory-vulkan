@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail};
 use ash::vk;
 
 use crate::device::VulkanDevice;
-use crate::formats::is_depth_format;
+use crate::formats::{has_stencil_aspect, is_depth_format};
 use crate::memory::HostImportRegion;
 use crate::sync::TimelineFence;
 use crate::vram::VramAllocation;
@@ -15,6 +15,8 @@ use crate::vram::VramAllocation;
 /// Dimensionality / view layout of a `VulkanTexture`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextureKind {
+    Tex1D,
+    Tex1DArray,
     Tex2D,
     Tex2DArray,
     Cube,
@@ -62,6 +64,9 @@ pub struct VulkanTexture {
     pub memory_offset: u64,
     alloc: VramAllocation,
     pub view: vk::ImageView,
+    /// Depth/stencil attachment view (`DEPTH | STENCIL`, mip 0, layer 0) for
+    /// `VK_KHR_dynamic_rendering`; equals `view` for ordinary single-mip images.
+    pub ds_view: vk::ImageView,
     pub format: vk::Format,
     pub kind: TextureKind,
     pub width: u32,
@@ -76,24 +81,19 @@ impl VulkanTexture {
     /// 3D, or Depth/Stencil) together with a default full-range `VkImageView`.
     pub fn new(dev: Arc<VulkanDevice>, desc: &TextureDesc) -> Result<Self> {
         let image_type = match desc.kind {
+            TextureKind::Tex1D | TextureKind::Tex1DArray => vk::ImageType::TYPE_1D,
             TextureKind::Tex3D => vk::ImageType::TYPE_3D,
             _ => vk::ImageType::TYPE_2D,
         };
         let view_type = match desc.kind {
+            TextureKind::Tex1D => vk::ImageViewType::TYPE_1D,
+            TextureKind::Tex1DArray => vk::ImageViewType::TYPE_1D_ARRAY,
             TextureKind::Tex2D => vk::ImageViewType::TYPE_2D,
             TextureKind::Tex2DArray => vk::ImageViewType::TYPE_2D_ARRAY,
             TextureKind::Cube => vk::ImageViewType::CUBE,
             TextureKind::CubeArray => vk::ImageViewType::CUBE_ARRAY,
             TextureKind::Tex3D => vk::ImageViewType::TYPE_3D,
         };
-        let mut flags = vk::ImageCreateFlags::empty();
-        if matches!(desc.kind, TextureKind::Cube | TextureKind::CubeArray) {
-            flags |= vk::ImageCreateFlags::CUBE_COMPATIBLE;
-        }
-        if desc.mutable_format {
-            flags |= vk::ImageCreateFlags::MUTABLE_FORMAT;
-        }
-
         let mip_levels = desc.mip_levels.max(1);
         let array_layers = match desc.kind {
             TextureKind::Cube => desc.array_layers.max(6),
@@ -101,11 +101,29 @@ impl VulkanTexture {
             TextureKind::Tex3D => 1,
             _ => desc.array_layers.max(1),
         };
+        let height = if matches!(desc.kind, TextureKind::Tex1D | TextureKind::Tex1DArray) {
+            1
+        } else {
+            desc.height.max(1)
+        };
         let depth = if desc.kind == TextureKind::Tex3D {
             desc.depth.max(1)
         } else {
             1
         };
+
+        let mut flags = vk::ImageCreateFlags::empty();
+        if matches!(desc.kind, TextureKind::Cube | TextureKind::CubeArray)
+            || (desc.kind == TextureKind::Tex2DArray
+                && array_layers >= 6
+                && desc.width == desc.height
+                && desc.samples == vk::SampleCountFlags::TYPE_1)
+        {
+            flags |= vk::ImageCreateFlags::CUBE_COMPATIBLE;
+        }
+        if desc.mutable_format {
+            flags |= vk::ImageCreateFlags::MUTABLE_FORMAT;
+        }
 
         let img_info = vk::ImageCreateInfo::default()
             .flags(flags)
@@ -113,7 +131,7 @@ impl VulkanTexture {
             .format(desc.format)
             .extent(vk::Extent3D {
                 width: desc.width.max(1),
-                height: desc.height.max(1),
+                height,
                 depth,
             })
             .mip_levels(mip_levels)
@@ -189,6 +207,40 @@ impl VulkanTexture {
             }
         };
 
+        let ds_view = if is_depth_format(desc.format)
+            && (has_stencil_aspect(desc.format) || mip_levels > 1 || array_layers > 1)
+        {
+            let ds_aspect = if has_stencil_aspect(desc.format) {
+                vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL
+            } else {
+                vk::ImageAspectFlags::DEPTH
+            };
+            let ds_view_info = vk::ImageViewCreateInfo::default()
+                .image(image)
+                .view_type(vk::ImageViewType::TYPE_2D)
+                .format(desc.format)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: ds_aspect,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                });
+            match unsafe { dev.device.create_image_view(&ds_view_info, None) } {
+                Ok(v) => v,
+                Err(e) => {
+                    unsafe {
+                        dev.device.destroy_image_view(view, None);
+                        dev.device.destroy_image(image, None);
+                    }
+                    dev.vram.free(&dev.device, alloc);
+                    return Err(e).context("vkCreateImageView(ds_view) failed");
+                }
+            }
+        } else {
+            view
+        };
+
         Ok(Self {
             dev,
             image,
@@ -196,6 +248,7 @@ impl VulkanTexture {
             memory_offset: alloc.offset,
             alloc,
             view,
+            ds_view,
             format: desc.format,
             kind: desc.kind,
             width: desc.width.max(1),
@@ -227,12 +280,30 @@ impl VulkanTexture {
         aspect: vk::ImageAspectFlags,
         subresource: vk::ImageSubresourceRange,
     ) -> Result<vk::ImageView> {
+        self.create_subresource_view_swizzled(
+            view_type,
+            format,
+            aspect,
+            subresource,
+            vk::ComponentMapping::default(),
+        )
+    }
+
+    pub fn create_subresource_view_swizzled(
+        &self,
+        view_type: vk::ImageViewType,
+        format: vk::Format,
+        aspect: vk::ImageAspectFlags,
+        subresource: vk::ImageSubresourceRange,
+        components: vk::ComponentMapping,
+    ) -> Result<vk::ImageView> {
         let mut range = subresource;
         range.aspect_mask = aspect;
         let info = vk::ImageViewCreateInfo::default()
             .image(self.image)
             .view_type(view_type)
             .format(format)
+            .components(components)
             .subresource_range(range);
         unsafe {
             self.dev
@@ -459,6 +530,9 @@ impl VulkanTexture {
 impl Drop for VulkanTexture {
     fn drop(&mut self) {
         unsafe {
+            if self.ds_view != self.view {
+                self.dev.device.destroy_image_view(self.ds_view, None);
+            }
             self.dev.device.destroy_image_view(self.view, None);
             self.dev.device.destroy_image(self.image, None);
         }

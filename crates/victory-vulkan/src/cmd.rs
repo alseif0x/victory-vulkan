@@ -57,6 +57,7 @@ impl ColorAttachment {
 pub struct DepthAttachment {
     pub view: vk::ImageView,
     pub load_op: vk::AttachmentLoadOp,
+    pub stencil_load_op: vk::AttachmentLoadOp,
     pub store_op: vk::AttachmentStoreOp,
     pub clear_depth: f32,
     pub clear_stencil: u32,
@@ -68,6 +69,7 @@ impl DepthAttachment {
         Self {
             view,
             load_op: vk::AttachmentLoadOp::CLEAR,
+            stencil_load_op: vk::AttachmentLoadOp::CLEAR,
             store_op: vk::AttachmentStoreOp::STORE,
             clear_depth,
             clear_stencil: 0,
@@ -79,6 +81,7 @@ impl DepthAttachment {
         Self {
             view,
             load_op: vk::AttachmentLoadOp::LOAD,
+            stencil_load_op: vk::AttachmentLoadOp::LOAD,
             store_op: vk::AttachmentStoreOp::STORE,
             clear_depth: 1.0,
             clear_stencil: 0,
@@ -548,6 +551,19 @@ impl<'a> CommandRecorder<'a> {
                     },
                 })
         });
+        let stencil_info = depth.filter(|d| d.has_stencil).map(|d| {
+            vk::RenderingAttachmentInfo::default()
+                .image_view(d.view)
+                .image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+                .load_op(d.stencil_load_op)
+                .store_op(d.store_op)
+                .clear_value(vk::ClearValue {
+                    depth_stencil: vk::ClearDepthStencilValue {
+                        depth: d.clear_depth,
+                        stencil: d.clear_stencil,
+                    },
+                })
+        });
 
         let mut info = vk::RenderingInfo::default()
             .render_area(area)
@@ -555,9 +571,9 @@ impl<'a> CommandRecorder<'a> {
             .color_attachments(&vk_colors);
         if let Some(ref d_info) = depth_info {
             info = info.depth_attachment(d_info);
-            if depth.is_some_and(|d| d.has_stencil) {
-                info = info.stencil_attachment(d_info);
-            }
+        }
+        if let Some(ref s_info) = stencil_info {
+            info = info.stencil_attachment(s_info);
         }
         unsafe {
             self.ring.dev.device.cmd_begin_rendering(self.cmd, &info);
@@ -628,6 +644,15 @@ impl<'a> CommandRecorder<'a> {
                 vk::StencilFaceFlags::FRONT_AND_BACK,
                 reference,
             );
+        }
+    }
+
+    pub fn set_depth_bounds(&mut self, min_depth_bounds: f32, max_depth_bounds: f32) {
+        unsafe {
+            self.ring
+                .dev
+                .device
+                .cmd_set_depth_bounds(self.cmd, min_depth_bounds, max_depth_bounds);
         }
     }
 
@@ -1087,6 +1112,13 @@ impl<'a> CommandRecorder<'a> {
     pub fn submit_and_wait(mut self) -> Result<u64> {
         let val = self.submit_inner(None, None)?;
         self.ring.fence.wait_host(val, u64::MAX)?;
+        Ok(val)
+    }
+
+    /// Finishes recording, submits, and waits up to `timeout_ns` nanoseconds for completion.
+    pub fn submit_and_wait_timeout(mut self, timeout_ns: u64) -> Result<u64> {
+        let val = self.submit_inner(None, None)?;
+        self.ring.fence.wait_host(val, timeout_ns)?;
         Ok(val)
     }
 }

@@ -999,8 +999,13 @@ impl DxilConverter {
         }
 
         let word_count = compiled.size / 4;
-        let words =
-            unsafe { std::slice::from_raw_parts(compiled.data.cast::<u32>(), word_count) }.to_vec();
+        let raw_words =
+            unsafe { std::slice::from_raw_parts(compiled.data.cast::<u32>(), word_count) };
+        let words = if matches!(stage, ShaderStage::Compute | ShaderStage::Mesh) {
+            super::sanitize_divergent_barriers(raw_words).0
+        } else {
+            raw_words.to_vec()
+        };
 
         let mut ep_ptr: *const c_char = ptr::null();
         let entry_point = if unsafe {
@@ -1323,4 +1328,463 @@ pub fn create_mesh_graphics_pipeline(
         dev.device.destroy_shader_module(mesh_mod, None);
     }
     Ok((layout, pipeline))
+}
+
+/// Downgrades any `OpControlBarrier` that may be executed by a divergent subset of
+/// subgroups into an `OpMemoryBarrier` preserving the exact memory scope and
+/// semantics while eliminating workgroup execution-barrier deadlocks on GPUs where
+/// diverged or exited subgroups do not satisfy `BAR.SYNC`.
+///
+/// Specifically, an `OpControlBarrier` is downgraded whenever it appears:
+/// - inside any active structured selection (`OpSelectionMerge` .. merge `OpLabel`),
+/// - inside any active structured loop (`OpLoopMerge` .. merge `OpLabel`), or
+/// - after an earlier `OpReturn` / `OpReturnValue` in the same function (early-exit
+///   subgroup divergence that persists past the selection's merge block).
+///
+/// Unconditional top-level barriers before any early return (e.g. Wave64-on-Wave32
+/// lane-ID setup barriers at the start of `main`) are preserved untouched.
+pub fn sanitize_divergent_barriers(words: &[u32]) -> (Vec<u32>, usize) {
+    const OP_FUNCTION_END: u32 = 56;
+    const OP_CONTROL_BARRIER: u32 = 224;
+    const OP_MEMORY_BARRIER: u32 = 225;
+    const OP_LOOP_MERGE: u32 = 246;
+    const OP_SELECTION_MERGE: u32 = 247;
+    const OP_LABEL: u32 = 248;
+    const OP_RETURN: u32 = 253;
+    const OP_RETURN_VALUE: u32 = 254;
+
+    if words.len() < 5 {
+        return (words.to_vec(), 0);
+    }
+    let mut out = Vec::with_capacity(words.len());
+    out.extend_from_slice(&words[..5]);
+    let mut active_merges: Vec<u32> = Vec::new();
+    let mut seen_return = false;
+    let mut downgraded = 0usize;
+    let mut i = 5usize;
+
+    while i < words.len() {
+        let w0 = words[i];
+        let op = w0 & 0xFFFF;
+        let wc = (w0 >> 16) as usize;
+        if wc == 0 || i + wc > words.len() {
+            out.extend_from_slice(&words[i..]);
+            break;
+        }
+        let inst = &words[i..i + wc];
+        i += wc;
+        match op {
+            OP_LABEL if wc >= 2 => {
+                let id = inst[1];
+                active_merges.retain(|&m| m != id);
+                out.extend_from_slice(inst);
+            }
+            OP_SELECTION_MERGE | OP_LOOP_MERGE if wc >= 2 => {
+                let merge_id = inst[1];
+                if !active_merges.contains(&merge_id) {
+                    active_merges.push(merge_id);
+                }
+                out.extend_from_slice(inst);
+            }
+            OP_RETURN | OP_RETURN_VALUE => {
+                seen_return = true;
+                out.extend_from_slice(inst);
+            }
+            OP_FUNCTION_END => {
+                active_merges.clear();
+                seen_return = false;
+                out.extend_from_slice(inst);
+            }
+            OP_CONTROL_BARRIER if wc == 4 && (!active_merges.is_empty() || seen_return) => {
+                out.push((3 << 16) | OP_MEMORY_BARRIER);
+                out.push(inst[2]);
+                out.push(inst[3]);
+                downgraded += 1;
+            }
+            _ => out.extend_from_slice(inst),
+        }
+    }
+    (out, downgraded)
+}
+
+/// Rewrites descriptor array indices on every `DescriptorSet 0, Binding 0`
+/// `StorageBuffer` runtime-array `OpVariable` (`SSBO` / bindless `CBV`) so they
+/// index into the upper raw-twin half `[raw_twin_base .. 2 * raw_twin_base - 1]`
+/// (`(idx & (raw_twin_base - 1)) | raw_twin_base`).
+///
+/// In a `VK_DESCRIPTOR_TYPE_MUTABLE_EXT` bindless descriptor buffer where
+/// typed `Buffer<T>`/`RWBuffer<T>` descriptors (`UNIFORM_TEXEL_BUFFER` /
+/// `STORAGE_TEXEL_BUFFER`) occupy `[0 .. raw_twin_base - 1]` and raw
+/// `STORAGE_BUFFER` twins of every buffer/CBV occupy
+/// `[raw_twin_base .. 2 * raw_twin_base - 1]`, redirecting all `StorageBuffer`
+/// accesses to the twin half eliminates hardware descriptor-type collisions when
+/// different shaders view the same slot as both typed and raw buffers.
+///
+/// `raw_twin_base` must be a non-zero power of two. Returns the number of
+/// `OpAccessChain` instructions rewritten.
+pub fn rewrite_ssbo_descriptor_indices(words: &mut Vec<u32>, raw_twin_base: u32) -> usize {
+    use std::collections::{HashMap, HashSet};
+
+    const SPIRV_MAGIC: u32 = 0x0723_0203;
+    const OP_TYPE_INT: u32 = 21;
+    const OP_TYPE_RUNTIME_ARRAY: u32 = 29;
+    const OP_TYPE_POINTER: u32 = 32;
+    const OP_CONSTANT: u32 = 43;
+    const OP_FUNCTION: u32 = 54;
+    const OP_VARIABLE: u32 = 59;
+    const OP_ACCESS_CHAIN: u32 = 65;
+    const OP_IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
+    const OP_DECORATE: u32 = 71;
+    const OP_BITWISE_OR: u32 = 197;
+    const OP_BITWISE_AND: u32 = 199;
+    const STORAGE_CLASS_STORAGE_BUFFER: u32 = 12;
+    const DEC_BINDING: u32 = 33;
+    const DEC_DESCRIPTOR_SET: u32 = 34;
+    const DEC_NON_UNIFORM: u32 = 5300;
+
+    if words.len() < 5
+        || words[0] != SPIRV_MAGIC
+        || raw_twin_base == 0
+        || !raw_twin_base.is_power_of_two()
+    {
+        return 0;
+    }
+
+    let mut int32_types: HashSet<u32> = HashSet::new();
+    let mut u32_ty: Option<u32> = None;
+    let mut runtime_arrays: HashSet<u32> = HashSet::new();
+    let mut ssbo_rt_ptrs: HashSet<u32> = HashSet::new();
+    let mut desc_set: HashMap<u32, u32> = HashMap::new();
+    let mut binding: HashMap<u32, u32> = HashMap::new();
+    let mut non_uniform: HashSet<u32> = HashSet::new();
+    let mut target_vars: HashSet<u32> = HashSet::new();
+    let mut id_int_ty: HashMap<u32, u32> = HashMap::new();
+
+    let mut first_type_offset: Option<usize> = None;
+    let mut first_func_offset: Option<usize> = None;
+    let mut i = 5usize;
+    while i < words.len() {
+        let w0 = words[i];
+        let op = w0 & 0xFFFF;
+        let wc = (w0 >> 16) as usize;
+        if wc == 0 || i + wc > words.len() {
+            return 0;
+        }
+        let inst = &words[i..i + wc];
+        match op {
+            OP_DECORATE if wc >= 3 => {
+                let target = inst[1];
+                match inst[2] {
+                    DEC_DESCRIPTOR_SET if wc >= 4 => {
+                        desc_set.insert(target, inst[3]);
+                    }
+                    DEC_BINDING if wc >= 4 => {
+                        binding.insert(target, inst[3]);
+                    }
+                    DEC_NON_UNIFORM => {
+                        non_uniform.insert(target);
+                    }
+                    _ => {}
+                }
+            }
+            OP_TYPE_INT if wc >= 4 => {
+                first_type_offset.get_or_insert(i);
+                if inst[2] == 32 {
+                    int32_types.insert(inst[1]);
+                    if inst[3] == 0 {
+                        u32_ty = Some(inst[1]);
+                    }
+                }
+            }
+            19..=39 => {
+                first_type_offset.get_or_insert(i);
+                if op == OP_TYPE_RUNTIME_ARRAY && wc >= 3 {
+                    runtime_arrays.insert(inst[1]);
+                } else if op == OP_TYPE_POINTER
+                    && wc >= 4
+                    && inst[2] == STORAGE_CLASS_STORAGE_BUFFER
+                    && runtime_arrays.contains(&inst[3])
+                {
+                    ssbo_rt_ptrs.insert(inst[1]);
+                }
+            }
+            OP_VARIABLE if wc >= 4 => {
+                if inst[3] == STORAGE_CLASS_STORAGE_BUFFER
+                    && ssbo_rt_ptrs.contains(&inst[1])
+                    && desc_set.get(&inst[2]) == Some(&0)
+                    && binding.get(&inst[2]) == Some(&0)
+                {
+                    target_vars.insert(inst[2]);
+                }
+            }
+            OP_FUNCTION => {
+                first_func_offset.get_or_insert(i);
+            }
+            _ => {
+                if wc >= 3
+                    && int32_types.contains(&inst[1])
+                    && !matches!(
+                        op,
+                        0..=11 | 13..=40 | 54 | 56 | 59 | 62 | 71..=76 | 246..=255
+                    )
+                {
+                    id_int_ty.insert(inst[2], inst[1]);
+                }
+            }
+        }
+        i += wc;
+    }
+
+    if target_vars.is_empty() {
+        return 0;
+    }
+    let Some(default_u32_ty) = u32_ty.or_else(|| int32_types.iter().copied().next()) else {
+        return 0;
+    };
+    let (Some(dec_insert_at), Some(const_insert_at)) = (first_type_offset, first_func_offset)
+    else {
+        return 0;
+    };
+
+    // Pass 2: discover which 32-bit integer types are used as base indices.
+    let mut used_idx_tys: HashSet<u32> = HashSet::new();
+    let mut rewrite_count = 0usize;
+    let mut i = const_insert_at;
+    while i < words.len() {
+        let w0 = words[i];
+        let op = w0 & 0xFFFF;
+        let wc = (w0 >> 16) as usize;
+        if wc == 0 || i + wc > words.len() {
+            return 0;
+        }
+        if matches!(op, OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN)
+            && wc >= 5
+            && target_vars.contains(&words[i + 3])
+        {
+            let idx_ty = id_int_ty
+                .get(&words[i + 4])
+                .copied()
+                .unwrap_or(default_u32_ty);
+            used_idx_tys.insert(idx_ty);
+            rewrite_count += 1;
+        }
+        i += wc;
+    }
+    if rewrite_count == 0 {
+        return 0;
+    }
+
+    let mut next_id = words[3];
+    let mut alloc_id = || -> u32 {
+        let id = next_id;
+        next_id += 1;
+        id
+    };
+
+    let mask_val = raw_twin_base - 1;
+    let mut ty_consts: HashMap<u32, (u32, u32)> = HashMap::new();
+    let mut const_words: Vec<u32> = Vec::new();
+    let mut sorted_tys: Vec<u32> = used_idx_tys.into_iter().collect();
+    sorted_tys.sort_unstable();
+    for ty in sorted_tys {
+        let c_mask = alloc_id();
+        let c_base = alloc_id();
+        ty_consts.insert(ty, (c_mask, c_base));
+        const_words.extend_from_slice(&[(4 << 16) | OP_CONSTANT, ty, c_mask, mask_val]);
+        const_words.extend_from_slice(&[(4 << 16) | OP_CONSTANT, ty, c_base, raw_twin_base]);
+    }
+
+    // Pass 3: build rewritten function bodies and collect any NonUniform decorations.
+    let mut func_words: Vec<u32> =
+        Vec::with_capacity(words.len() - const_insert_at + rewrite_count * 10);
+    let mut extra_decs: Vec<u32> = Vec::new();
+    let mut i = const_insert_at;
+    while i < words.len() {
+        let w0 = words[i];
+        let op = w0 & 0xFFFF;
+        let wc = (w0 >> 16) as usize;
+        let inst = &words[i..i + wc];
+        i += wc;
+        if matches!(op, OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN)
+            && wc >= 5
+            && target_vars.contains(&inst[3])
+        {
+            let idx0 = inst[4];
+            let idx_ty = id_int_ty.get(&idx0).copied().unwrap_or(default_u32_ty);
+            let (c_mask, c_base) = ty_consts[&idx_ty];
+            let masked_id = alloc_id();
+            let twin_id = alloc_id();
+            if non_uniform.contains(&idx0) || non_uniform.contains(&inst[2]) {
+                extra_decs.extend_from_slice(&[(3 << 16) | OP_DECORATE, masked_id, DEC_NON_UNIFORM]);
+                extra_decs.extend_from_slice(&[(3 << 16) | OP_DECORATE, twin_id, DEC_NON_UNIFORM]);
+            }
+            func_words.extend_from_slice(&[
+                (5 << 16) | OP_BITWISE_AND,
+                idx_ty,
+                masked_id,
+                idx0,
+                c_mask,
+            ]);
+            func_words.extend_from_slice(&[
+                (5 << 16) | OP_BITWISE_OR,
+                idx_ty,
+                twin_id,
+                masked_id,
+                c_base,
+            ]);
+            func_words.extend_from_slice(&inst[..4]);
+            func_words.push(twin_id);
+            func_words.extend_from_slice(&inst[5..]);
+        } else {
+            func_words.extend_from_slice(inst);
+        }
+    }
+
+    let mut out = Vec::with_capacity(
+        words.len() + extra_decs.len() + const_words.len() + rewrite_count * 10,
+    );
+    out.extend_from_slice(&words[..dec_insert_at]);
+    out.extend_from_slice(&extra_decs);
+    out.extend_from_slice(&words[dec_insert_at..const_insert_at]);
+    out.extend_from_slice(&const_words);
+    out.extend_from_slice(&func_words);
+    out[3] = next_id;
+    *words = out;
+    rewrite_count
+}
+
+#[cfg(test)]
+mod barrier_tests {
+    use super::{rewrite_ssbo_descriptor_indices, sanitize_divergent_barriers};
+
+    #[test]
+    fn rewrites_set0_binding0_ssbo_runtime_array_access_chain() {
+        let mut words: Vec<u32> = vec![
+            0x0723_0203,
+            0x0001_0600,
+            0,
+            20,
+            0,
+            // Decorations on %10 (DescriptorSet 0, Binding 0)
+            (4 << 16) | 71,
+            10,
+            34,
+            0,
+            (4 << 16) | 71,
+            10,
+            33,
+            0,
+            // %2 = OpTypeInt 32 0
+            (4 << 16) | 21,
+            2,
+            32,
+            0,
+            // %3 = OpTypeStruct %2
+            (3 << 16) | 30,
+            3,
+            2,
+            // %4 = OpTypeRuntimeArray %3
+            (3 << 16) | 29,
+            4,
+            3,
+            // %5 = OpTypePointer StorageBuffer %4
+            (4 << 16) | 32,
+            5,
+            12,
+            4,
+            // %6 = OpTypePointer StorageBuffer %3
+            (4 << 16) | 32,
+            6,
+            12,
+            3,
+            // %10 = OpVariable %5 StorageBuffer
+            (4 << 16) | 59,
+            5,
+            10,
+            12,
+            // %11 = OpConstant %2 42
+            (4 << 16) | 43,
+            2,
+            11,
+            42,
+            // Function with OpAccessChain %6 %12 %10 %11
+            (5 << 16) | 54,
+            1,
+            15,
+            0,
+            1,
+            (5 << 16) | 65,
+            6,
+            12,
+            10,
+            11,
+            (1 << 16) | 56,
+        ];
+        let rewritten = rewrite_ssbo_descriptor_indices(&mut words, 1 << 20);
+        assert_eq!(rewritten, 1);
+        assert_eq!(words[3], 24);
+        assert!(words.windows(4).any(|w| w == [(4 << 16) | 43, 2, 20, (1 << 20) - 1]));
+        assert!(words.windows(4).any(|w| w == [(4 << 16) | 43, 2, 21, 1 << 20]));
+        assert!(words.windows(5).any(|w| w == [(5 << 16) | 65, 6, 12, 10, 23]));
+    }
+
+    #[test]
+    fn preserves_top_level_and_downgrades_divergent_control_barrier() {
+        // Minimal synthetic SPIR-V word stream covering all four cases:
+        // 1. Top-level ControlBarrier before any merge/return -> preserved
+        // 2. ControlBarrier inside OpSelectionMerge(%99) -> downgraded
+        // 3. ControlBarrier inside OpLoopMerge(%98, %97) -> downgraded
+        // 4. Top-level ControlBarrier after an early OpReturn -> downgraded
+        let words: Vec<u32> = vec![
+            0x0723_0203,
+            0x0001_0600,
+            0,
+            100,
+            0,
+            // 1. Top-level barrier (preserved)
+            (4 << 16) | 224,
+            2,
+            2,
+            264,
+            // 2. Selection-divergent barrier (downgraded)
+            (3 << 16) | 247,
+            99,
+            0,
+            (4 << 16) | 224,
+            2,
+            2,
+            2376,
+            (2 << 16) | 248,
+            99,
+            // 3. Loop-divergent barrier (downgraded)
+            (4 << 16) | 246,
+            98,
+            97,
+            0,
+            (4 << 16) | 224,
+            2,
+            2,
+            264,
+            (2 << 16) | 248,
+            98,
+            // 4. Early OpReturn followed by top-level barrier (downgraded)
+            (1 << 16) | 253,
+            (4 << 16) | 224,
+            2,
+            2,
+            264,
+            (1 << 16) | 56,
+        ];
+        let (out, downgraded) = sanitize_divergent_barriers(&words);
+        assert_eq!(downgraded, 3);
+        assert_eq!(out.len(), words.len() - 3);
+        // First barrier remains OpControlBarrier (224).
+        assert_eq!(out[5], (4 << 16) | 224);
+        // Second barrier (inside selection) became OpMemoryBarrier (225) with (2, 2376).
+        assert_eq!(&out[12..15], &[(3 << 16) | 225, 2, 2376]);
+        // Third barrier (inside loop) became OpMemoryBarrier (225) with (2, 264).
+        assert_eq!(&out[21..24], &[(3 << 16) | 225, 2, 264]);
+        // Fourth barrier (after early OpReturn) became OpMemoryBarrier (225) with (2, 264).
+        assert_eq!(&out[27..30], &[(3 << 16) | 225, 2, 264]);
+    }
 }

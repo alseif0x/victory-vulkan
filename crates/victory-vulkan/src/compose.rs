@@ -4,12 +4,13 @@
 //! optional base scene plane directly onto a dynamic-rendering color attachment
 //! (typically a swapchain image), with bilinear resampling and NaN-safe clamping.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use ash::vk;
 
-use crate::cmd::{ColorAttachment, CommandRecorder};
+use crate::cmd::{ColorAttachment, CommandRecorder, DepthAttachment};
 use crate::device::VulkanDevice;
 
 const RING_SETS: usize = 6;
@@ -450,4 +451,282 @@ const COMPOSE_FS_SPV: &[u32] = &[
     0x00000016, 0x00000001, 0x0000002b, 0x00000014, 0x00000012, 0x00000015, 0x0003003e, 0x0000000f,
     0x00000016, 0x000200f9, 0x00000011, 0x000200f8, 0x00000011, 0x0004003d, 0x00000006, 0x00000017,
     0x0000000f, 0x000200fe, 0x00000017, 0x00010038,
+];
+
+const DEPTH_BLIT_RING_SETS: usize = 32;
+
+/// Reusable Vulkan 1.3 dynamic-rendering blitter that copies a colour-format
+/// depth-UAV twin (`R16_UNORM` or `R32_SFLOAT`) into a depth or depth-stencil
+/// attachment (`D16_UNORM`, `D24_UNORM_S8_UINT`, `D32_SFLOAT`, `D32_SFLOAT_S8_UINT`)
+/// via `gl_FragDepth`, leaving any stencil plane intact.
+pub struct DepthPlaneBlitter {
+    device: Arc<VulkanDevice>,
+    sampler: vk::Sampler,
+    set_layout: vk::DescriptorSetLayout,
+    desc_pool: vk::DescriptorPool,
+    sets: Vec<vk::DescriptorSet>,
+    layout: vk::PipelineLayout,
+    pipelines: HashMap<(vk::Format, bool), vk::Pipeline>,
+    cursor: usize,
+}
+
+impl DepthPlaneBlitter {
+    /// Creates a new depth-plane blitter on `device`.
+    pub fn new(device: Arc<VulkanDevice>) -> Result<Self> {
+        let raw = &device.device;
+        let sampler_info = vk::SamplerCreateInfo::default()
+            .mag_filter(vk::Filter::NEAREST)
+            .min_filter(vk::Filter::NEAREST)
+            .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+            .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .max_lod(0.0);
+        let sampler = unsafe { raw.create_sampler(&sampler_info, None) }
+            .context("vkCreateSampler for DepthPlaneBlitter")?;
+
+        let bindings = [vk::DescriptorSetLayoutBinding::default()
+            .binding(0)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT)];
+        let dsl_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
+        let set_layout = unsafe { raw.create_descriptor_set_layout(&dsl_info, None) }
+            .context("vkCreateDescriptorSetLayout for DepthPlaneBlitter")?;
+
+        let pool_sizes = [vk::DescriptorPoolSize {
+            ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+            descriptor_count: DEPTH_BLIT_RING_SETS as u32,
+        }];
+        let pool_info = vk::DescriptorPoolCreateInfo::default()
+            .max_sets(DEPTH_BLIT_RING_SETS as u32)
+            .pool_sizes(&pool_sizes);
+        let desc_pool = unsafe { raw.create_descriptor_pool(&pool_info, None) }
+            .context("vkCreateDescriptorPool for DepthPlaneBlitter")?;
+
+        let layouts = vec![set_layout; DEPTH_BLIT_RING_SETS];
+        let alloc_info = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(desc_pool)
+            .set_layouts(&layouts);
+        let sets = unsafe { raw.allocate_descriptor_sets(&alloc_info) }
+            .context("vkAllocateDescriptorSets for DepthPlaneBlitter")?;
+
+        let set_layouts = [set_layout];
+        let pl_info = vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts);
+        let layout = unsafe { raw.create_pipeline_layout(&pl_info, None) }
+            .context("vkCreatePipelineLayout for DepthPlaneBlitter")?;
+
+        Ok(Self {
+            device,
+            sampler,
+            set_layout,
+            desc_pool,
+            sets,
+            layout,
+            pipelines: HashMap::new(),
+            cursor: 0,
+        })
+    }
+
+    fn get_or_create_pipeline(
+        &mut self,
+        depth_format: vk::Format,
+        has_stencil: bool,
+    ) -> Result<vk::Pipeline> {
+        let key = (depth_format, has_stencil);
+        if let Some(&p) = self.pipelines.get(&key) {
+            return Ok(p);
+        }
+        let raw = &self.device.device;
+        let vs_mod = unsafe {
+            raw.create_shader_module(
+                &vk::ShaderModuleCreateInfo::default().code(COMPOSE_VS_SPV),
+                None,
+            )
+        }
+        .context("vkCreateShaderModule (depth blit VS)")?;
+        let fs_mod = unsafe {
+            raw.create_shader_module(
+                &vk::ShaderModuleCreateInfo::default().code(DEPTH_BLIT_FS_SPV),
+                None,
+            )
+        }
+        .context("vkCreateShaderModule (depth blit FS)")?;
+
+        let entry = c"main";
+        let stages = [
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::VERTEX)
+                .module(vs_mod)
+                .name(entry),
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .module(fs_mod)
+                .name(entry),
+        ];
+        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+        let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+            .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+        let viewport_state = vk::PipelineViewportStateCreateInfo::default()
+            .viewport_count(1)
+            .scissor_count(1);
+        let rasterizer = vk::PipelineRasterizationStateCreateInfo::default()
+            .polygon_mode(vk::PolygonMode::FILL)
+            .cull_mode(vk::CullModeFlags::NONE)
+            .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+            .line_width(1.0);
+        let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
+            .depth_test_enable(true)
+            .depth_write_enable(true)
+            .depth_compare_op(vk::CompareOp::ALWAYS)
+            .stencil_test_enable(false);
+        let color_blend = vk::PipelineColorBlendStateCreateInfo::default();
+        let dyn_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+        let dynamic_state =
+            vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
+        let mut rendering = vk::PipelineRenderingCreateInfo::default()
+            .depth_attachment_format(depth_format)
+            .stencil_attachment_format(if has_stencil {
+                depth_format
+            } else {
+                vk::Format::UNDEFINED
+            });
+
+        let gp_info = vk::GraphicsPipelineCreateInfo::default()
+            .stages(&stages)
+            .vertex_input_state(&vertex_input)
+            .input_assembly_state(&input_assembly)
+            .viewport_state(&viewport_state)
+            .rasterization_state(&rasterizer)
+            .multisample_state(&multisample)
+            .depth_stencil_state(&depth_stencil)
+            .color_blend_state(&color_blend)
+            .dynamic_state(&dynamic_state)
+            .layout(self.layout)
+            .push_next(&mut rendering);
+
+        let result = unsafe {
+            raw.create_graphics_pipelines(vk::PipelineCache::null(), &[gp_info], None)
+        };
+        unsafe {
+            raw.destroy_shader_module(vs_mod, None);
+            raw.destroy_shader_module(fs_mod, None);
+        }
+        let pipeline = result
+            .map_err(|(_, e)| anyhow::anyhow!("vkCreateGraphicsPipelines (DepthPlaneBlitter): {e}"))?
+            [0];
+        self.pipelines.insert(key, pipeline);
+        Ok(pipeline)
+    }
+
+    /// Blits `src_view` (must be in `SHADER_READ_ONLY_OPTIMAL`) into `dst_ds_view`
+    /// (must be in `DEPTH_STENCIL_ATTACHMENT_OPTIMAL`) via `gl_FragDepth`, leaving
+    /// any stencil plane intact.
+    pub fn record_blit_depth(
+        &mut self,
+        rec: &mut CommandRecorder<'_>,
+        src_view: vk::ImageView,
+        dst_ds_view: vk::ImageView,
+        dst_format: vk::Format,
+        dst_has_stencil: bool,
+        extent: vk::Extent2D,
+    ) -> Result<()> {
+        let pipeline = self.get_or_create_pipeline(dst_format, dst_has_stencil)?;
+        let set = self.sets[self.cursor];
+        self.cursor = (self.cursor + 1) % self.sets.len();
+
+        let src_info = [vk::DescriptorImageInfo {
+            sampler: self.sampler,
+            image_view: src_view,
+            image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        }];
+        let writes = [vk::WriteDescriptorSet::default()
+            .dst_set(set)
+            .dst_binding(0)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .image_info(&src_info)];
+        unsafe {
+            self.device.device.update_descriptor_sets(&writes, &[]);
+        }
+
+        let area = vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 0 },
+            extent,
+        };
+        let depth_att = DepthAttachment::load(dst_ds_view, dst_has_stencil);
+        rec.begin_rendering(area, &[], Some(&depth_att));
+        rec.set_viewport(vk::Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: extent.width as f32,
+            height: extent.height as f32,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        });
+        rec.set_scissor(area);
+        let raw = &self.device.device;
+        let cmd = rec.raw();
+        unsafe {
+            raw.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
+            raw.cmd_bind_descriptor_sets(
+                cmd,
+                vk::PipelineBindPoint::GRAPHICS,
+                self.layout,
+                0,
+                &[set],
+                &[],
+            );
+        }
+        rec.draw(3, 1, 0, 0);
+        rec.end_rendering();
+        Ok(())
+    }
+}
+
+impl Drop for DepthPlaneBlitter {
+    fn drop(&mut self) {
+        let raw = &self.device.device;
+        unsafe {
+            for (_, p) in self.pipelines.drain() {
+                raw.destroy_pipeline(p, None);
+            }
+            raw.destroy_pipeline_layout(self.layout, None);
+            raw.destroy_descriptor_pool(self.desc_pool, None);
+            raw.destroy_descriptor_set_layout(self.set_layout, None);
+            raw.destroy_sampler(self.sampler, None);
+        }
+    }
+}
+
+// Vulkan 1.3 fragment shader: gl_FragDepth = texelFetch(u_src, ivec2(gl_FragCoord.xy), 0).r
+const DEPTH_BLIT_FS_SPV: &[u32] = &[
+    0x07230203, 0x00010600, 0x00070000, 0x0000001c, 0x00000000, 0x00020011,
+    0x00000001, 0x0003000e, 0x00000000, 0x00000001, 0x0008000f, 0x00000004,
+    0x00000001, 0x6e69616d, 0x00000000, 0x00000002, 0x00000003, 0x00000004,
+    0x00030010, 0x00000001, 0x00000007, 0x00030010, 0x00000001, 0x0000000c,
+    0x00040047, 0x00000002, 0x0000000b, 0x0000000f, 0x00040047, 0x00000003,
+    0x0000000b, 0x00000016, 0x00040047, 0x00000004, 0x00000022, 0x00000000,
+    0x00040047, 0x00000004, 0x00000021, 0x00000000, 0x00020013, 0x00000005,
+    0x00030021, 0x00000006, 0x00000005, 0x00030016, 0x00000007, 0x00000020,
+    0x00040015, 0x00000008, 0x00000020, 0x00000001, 0x00040017, 0x00000009,
+    0x00000007, 0x00000004, 0x00040017, 0x0000000a, 0x00000008, 0x00000002,
+    0x0004002b, 0x00000008, 0x0000000b, 0x00000000, 0x00090019, 0x0000000c,
+    0x00000007, 0x00000001, 0x00000000, 0x00000000, 0x00000000, 0x00000001,
+    0x00000000, 0x0003001b, 0x0000000d, 0x0000000c, 0x00040020, 0x0000000e,
+    0x00000000, 0x0000000d, 0x00040020, 0x0000000f, 0x00000001, 0x00000009,
+    0x00040020, 0x00000010, 0x00000003, 0x00000007, 0x0004003b, 0x0000000e,
+    0x00000004, 0x00000000, 0x0004003b, 0x0000000f, 0x00000002, 0x00000001,
+    0x0004003b, 0x00000010, 0x00000003, 0x00000003, 0x00050036, 0x00000005,
+    0x00000001, 0x00000000, 0x00000006, 0x000200f8, 0x00000011, 0x0004003d,
+    0x00000009, 0x00000012, 0x00000002, 0x00050051, 0x00000007, 0x00000013,
+    0x00000012, 0x00000000, 0x00050051, 0x00000007, 0x00000014, 0x00000012,
+    0x00000001, 0x0004006e, 0x00000008, 0x00000015, 0x00000013, 0x0004006e,
+    0x00000008, 0x00000016, 0x00000014, 0x00050050, 0x0000000a, 0x00000017,
+    0x00000015, 0x00000016, 0x0004003d, 0x0000000d, 0x00000018, 0x00000004,
+    0x00040064, 0x0000000c, 0x00000019, 0x00000018, 0x0007005f, 0x00000009,
+    0x0000001a, 0x00000019, 0x00000017, 0x00000002, 0x0000000b, 0x00050051,
+    0x00000007, 0x0000001b, 0x0000001a, 0x00000000, 0x0003003e, 0x00000003,
+    0x0000001b, 0x000100fd, 0x00010038,
 ];
