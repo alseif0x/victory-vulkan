@@ -790,6 +790,229 @@ mod imp {
         }
     }
 
+    #[derive(Clone, Default)]
+    struct BreadcrumbEntry {
+        id: u32,
+        frame: u64,
+        kind: &'static str,
+        pso: String,
+        detail: String,
+        args_va: u64,
+        count_va: u64,
+        draw_count: u32,
+    }
+
+    /// Lightweight GPU execution breadcrumb tracker (`VICTORY_VK_BREADCRUMBS=1`):
+    /// emits `cmd_fill_buffer` writes to host-coherent `buf[0]` (started) and `buf[4]`
+    /// (finished) around every GPU command / render pass so `dump_on_hang` reveals the
+    /// exact command, PSO hash, and indirect buffer contents on `DEVICE_LOST` / `Xid 109`.
+    struct GpuBreadcrumbs {
+        dev: Arc<victory_vulkan::VulkanDevice>,
+        buf: MappedBdaBuffer,
+        ring: Vec<BreadcrumbEntry>,
+        next_id: u32,
+        per_draw: bool,
+        dumped: bool,
+    }
+
+    impl GpuBreadcrumbs {
+        const CAP: usize = 4096;
+
+        fn new_if_enabled(dev: Arc<victory_vulkan::VulkanDevice>) -> Option<Self> {
+            let per_draw = match std::env::var("VICTORY_VK_BREADCRUMBS").ok().as_deref() {
+                Some("1") => false,
+                Some("2") => true,
+                _ => return None,
+            };
+            let buf = create_mapped_bda_buffer(dev.clone(), 4096)?;
+            unsafe {
+                std::ptr::write_bytes(buf.mapped, 0, 64);
+            }
+            tracing::info!(
+                per_draw,
+                "[victory-vulkan] GPU breadcrumbs enabled (VICTORY_VK_BREADCRUMBS={})",
+                if per_draw { 2 } else { 1 }
+            );
+            Some(Self {
+                dev,
+                buf,
+                ring: vec![BreadcrumbEntry::default(); Self::CAP],
+                next_id: 1,
+                per_draw,
+                dumped: false,
+            })
+        }
+
+        fn begin(
+            &mut self,
+            rec: &mut CommandRecorder<'_>,
+            frame: u64,
+            kind: &'static str,
+            pso: String,
+            detail: String,
+            args_va: u64,
+            count_va: u64,
+        ) -> u32 {
+            let mut id = self.next_id;
+            if id == 0 {
+                id = 1;
+            }
+            self.next_id = id.wrapping_add(1).max(1);
+            let slot = &mut self.ring[(id as usize) & (Self::CAP - 1)];
+            *slot = BreadcrumbEntry {
+                id,
+                frame,
+                kind,
+                pso,
+                detail,
+                args_va,
+                count_va,
+                draw_count: 0,
+            };
+            unsafe {
+                self.dev
+                    .device
+                    .cmd_fill_buffer(rec.raw(), self.buf.buffer, 0, 4, id);
+            }
+            rec.memory_barrier(
+                vk::PipelineStageFlags2::TRANSFER,
+                vk::AccessFlags2::TRANSFER_WRITE,
+                vk::PipelineStageFlags2::ALL_COMMANDS | vk::PipelineStageFlags2::HOST,
+                vk::AccessFlags2::MEMORY_READ
+                    | vk::AccessFlags2::MEMORY_WRITE
+                    | vk::AccessFlags2::HOST_READ,
+            );
+            id
+        }
+
+        fn append_pass_draw(
+            &mut self,
+            id: u32,
+            pso: &str,
+            draw_desc: &str,
+            args_va: u64,
+            count_va: u64,
+        ) {
+            let e = &mut self.ring[(id as usize) & (Self::CAP - 1)];
+            if e.id != id {
+                return;
+            }
+            e.draw_count = e.draw_count.saturating_add(1);
+            if args_va != 0 {
+                e.args_va = args_va;
+            }
+            if count_va != 0 {
+                e.count_va = count_va;
+            }
+            if e.draw_count <= 16 {
+                e.detail.push_str(" | ");
+                e.detail.push_str(pso);
+                e.detail.push(' ');
+                e.detail.push_str(draw_desc);
+            }
+        }
+
+        fn end(&mut self, rec: &mut CommandRecorder<'_>, id: u32) {
+            rec.memory_barrier(
+                vk::PipelineStageFlags2::ALL_COMMANDS,
+                vk::AccessFlags2::MEMORY_WRITE,
+                vk::PipelineStageFlags2::TRANSFER,
+                vk::AccessFlags2::TRANSFER_WRITE,
+            );
+            unsafe {
+                self.dev
+                    .device
+                    .cmd_fill_buffer(rec.raw(), self.buf.buffer, 4, 4, id);
+            }
+            rec.memory_barrier(
+                vk::PipelineStageFlags2::TRANSFER,
+                vk::AccessFlags2::TRANSFER_WRITE,
+                vk::PipelineStageFlags2::HOST,
+                vk::AccessFlags2::HOST_READ,
+            );
+        }
+
+        fn read_va_words(st: &BridgeState, va: u64) -> String {
+            if va < 0x10000 {
+                return "-".to_string();
+            }
+            let mut host = [0u32; 4];
+            unsafe {
+                safe_copy_committed(va as usize, host.as_mut_ptr() as *mut u8, 16);
+            }
+            let slab_str = if let Some((slab_idx, off)) =
+                lookup_mapped_shadow_loc(st, va as usize, 16)
+                && let Ok(slabs) = st.mapped_slabs.read()
+                && let Some(slab) = slabs.get(slab_idx)
+                && off + 16 <= slab.capacity
+            {
+                let mut sl = [0u32; 4];
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        slab.mapped.add(off),
+                        sl.as_mut_ptr() as *mut u8,
+                        16,
+                    );
+                }
+                format!(" slab={sl:?}")
+            } else {
+                String::new()
+            };
+            format!("host={host:?}{slab_str}")
+        }
+
+        fn dump_on_hang(&mut self, st: &BridgeState, reason: &str) {
+            if self.dumped {
+                return;
+            }
+            self.dumped = true;
+            let started_id = unsafe { std::ptr::read_volatile(self.buf.mapped as *const u32) };
+            let finished_id =
+                unsafe { std::ptr::read_volatile(self.buf.mapped.add(4) as *const u32) };
+            let last_rec = self.next_id.saturating_sub(1);
+            tracing::warn!(
+                reason,
+                started_id,
+                finished_id,
+                last_rec,
+                "[victory-vulkan] GPU BREADCRUMB HANG DUMP"
+            );
+            let lo = started_id.saturating_sub(3).max(1);
+            let hi = started_id.saturating_add(3).min(last_rec);
+            for id in lo..=hi {
+                let e = &self.ring[(id as usize) & (Self::CAP - 1)];
+                if e.id != id {
+                    continue;
+                }
+                let marker = if id == started_id && id == finished_id {
+                    "<<< STARTED+FINISHED"
+                } else if id == started_id {
+                    "<<< STARTED (HUNG?)"
+                } else if id == finished_id {
+                    "<<< FINISHED"
+                } else {
+                    ""
+                };
+                let args_dump = Self::read_va_words(st, e.args_va);
+                let count_dump = Self::read_va_words(st, e.count_va);
+                tracing::warn!(
+                    id = e.id,
+                    marker,
+                    frame = e.frame,
+                    kind = e.kind,
+                    pso = %e.pso,
+                    draws = e.draw_count,
+                    detail = %e.detail,
+                    args_va = format_args!("{:#x}", e.args_va),
+                    count_va = format_args!("{:#x}", e.count_va),
+                    args_dump = %args_dump,
+                    count_dump = %count_dump,
+                    "[victory-vulkan] GPU BREADCRUMB ENTRY"
+                );
+            }
+        }
+    }
+
     #[derive(Copy, Clone)]
     struct MappedShadow {
         cap: usize,
@@ -852,6 +1075,7 @@ mod imp {
         in_flight_upload_texs: Vec<(u64, Arc<VulkanTexture>)>,
         dirty_gpu_write: bool,
         profiler: Option<GpuProfiler>,
+        breadcrumbs: Option<GpuBreadcrumbs>,
         mem_bars: Vec<vk::MemoryBarrier2<'static>>,
         img_bars: Vec<vk::ImageMemoryBarrier2<'static>>,
         batch_bda_cache: HashMap<(u64, bool), Option<vk::DeviceAddress>>,
@@ -1126,6 +1350,7 @@ mod imp {
                                 in_flight_upload_texs: Vec::with_capacity(64),
                                 dirty_gpu_write: false,
                                 profiler: GpuProfiler::new_if_enabled(backend.device.clone()),
+                                breadcrumbs: GpuBreadcrumbs::new_if_enabled(backend.device.clone()),
                                 mem_bars: Vec::with_capacity(16),
                                 img_bars: Vec::with_capacity(64),
                                 batch_bda_cache: HashMap::with_capacity(256),
@@ -3201,6 +3426,9 @@ mod imp {
                     }
                 }
                 Err(e) => {
+                    if let Some(bc) = rs.breadcrumbs.as_mut() {
+                        bc.dump_on_hang(st, "staging CommandRing::begin");
+                    }
                     static ERR: AtomicU64 = AtomicU64::new(0);
                     if ERR.fetch_add(1, Ordering::Relaxed) < 8 {
                         tracing::warn!(error = %format!("{e:#}"), "[victory-vulkan] CommandRing::begin failed");
@@ -7006,6 +7234,7 @@ mod imp {
         prof_start_q: Option<u32>,
         prof_label: String,
         prof_draws: u32,
+        bc_id: Option<u32>,
     }
 
     #[inline]
@@ -7073,11 +7302,15 @@ mod imp {
         dirty_gpu_write: &mut bool,
         st: &BridgeState,
         profiler: Option<&mut GpuProfiler>,
+        breadcrumbs: Option<&mut GpuBreadcrumbs>,
     ) {
         let Some(ap) = active.take() else {
             return;
         };
         rec.end_rendering();
+        if let (Some(bc), Some(id)) = (breadcrumbs, ap.bc_id) {
+            bc.end(rec, id);
+        }
         if let (Some(p), Some(sq)) = (profiler, ap.prof_start_q) {
             let lbl = if ap.prof_draws > 1 {
                 format!("{}+{}", ap.prof_label, ap.prof_draws - 1)
@@ -7172,6 +7405,9 @@ mod imp {
         let mut rec = match rs.ring.begin() {
             Ok(r) => r,
             Err(e) => {
+                if let Some(bc) = rs.breadcrumbs.as_mut() {
+                    bc.dump_on_hang(st, "CommandRing::begin");
+                }
                 static ERR: AtomicU64 = AtomicU64::new(0);
                 if ERR.fetch_add(1, Ordering::Relaxed) < 8 {
                     tracing::warn!(error = %format!("{e:#}"), "[victory-vulkan] CommandRing::begin failed");
@@ -7194,6 +7430,8 @@ mod imp {
         let pending_uploads = &mut rs.pending_uploads;
         let dirty_gpu_write = &mut rs.dirty_gpu_write;
         let mut profiler = rs.profiler.as_mut();
+        let mut breadcrumbs = rs.breadcrumbs.as_mut();
+        let frame_num = st.vk_presents_ok.load(Ordering::Relaxed);
         if let Some(p) = profiler.as_deref_mut() {
             p.maybe_reset(&mut rec);
         }
@@ -7231,6 +7469,13 @@ mod imp {
         static BARRIER_PER_DISPATCH: OnceLock<bool> = OnceLock::new();
         let barrier_per_dispatch = *BARRIER_PER_DISPATCH.get_or_init(|| {
             std::env::var_os("VICTORY_VK_BARRIER_PER_DISPATCH").is_some_and(|v| v == "1")
+        });
+        static MAX_PASS_DRAWS: OnceLock<u32> = OnceLock::new();
+        let max_pass_draws = *MAX_PASS_DRAWS.get_or_init(|| {
+            std::env::var("VICTORY_VK_MAX_PASS_DRAWS")
+                .ok()
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(32)
         });
         let mut active_pass: Option<ActiveRenderPass> = None;
         let mut last_pso: Option<(usize, Arc<CachedPipeline>)> = None;
@@ -7387,6 +7632,7 @@ mod imp {
                     dirty_gpu_write,
                     st,
                     profiler.as_deref_mut(),
+                    breadcrumbs.as_deref_mut(),
                 );
             }
             if !matches!(cmd, VkCmd::Dispatch { .. } | VkCmd::DispatchIndirect { .. }) {
@@ -8237,6 +8483,17 @@ mod imp {
                         )
                     {
                         let csq = profiler.as_deref_mut().and_then(|p| p.begin_span(&mut rec));
+                        let bc_id = breadcrumbs.as_deref_mut().map(|bc| {
+                            bc.begin(
+                                &mut rec,
+                                frame_num,
+                                "CopyBuffer",
+                                format!("size={size}"),
+                                format!("src={src_va:#x} dst={dst_va:#x}"),
+                                src_va,
+                                dst_va,
+                            )
+                        });
                         rec.copy_buffer(sb, so, db, doff, size);
                         rec.memory_barrier(
                             vk::PipelineStageFlags2::TRANSFER,
@@ -8246,6 +8503,9 @@ mod imp {
                         );
                         st.vk_barriers_emitted.fetch_add(1, Ordering::Relaxed);
                         st.vk_barrier_calls.fetch_add(1, Ordering::Relaxed);
+                        if let (Some(bc), Some(id)) = (breadcrumbs.as_deref_mut(), bc_id) {
+                            bc.end(&mut rec, id);
+                        }
                         if let Some(p) = profiler.as_deref_mut() {
                             p.end_span(&mut rec, csq, "copy", "CopyBuffer");
                         }
@@ -8444,7 +8704,24 @@ mod imp {
                                 .is_ok()
                         {
                             let dsq = profiler.as_deref_mut().and_then(|p| p.begin_span(&mut rec));
+                            let bc_id = breadcrumbs.as_deref_mut().map(|bc| {
+                                bc.begin(
+                                    &mut rec,
+                                    frame_num,
+                                    "Dispatch",
+                                    pso_key.clone(),
+                                    format!(
+                                        "groups={groups:?} buf_uav={has_buf_uav} stores={shader_stores} uavs={}",
+                                        uav_textures.len()
+                                    ),
+                                    0,
+                                    0,
+                                )
+                            });
                             rec.dispatch(groups[0], groups[1], groups[2]);
+                            if let (Some(bc), Some(id)) = (breadcrumbs.as_deref_mut(), bc_id) {
+                                bc.end(&mut rec, id);
+                            }
                             if barrier_per_dispatch {
                                 rec.memory_barrier(
                                     vk::PipelineStageFlags2::ALL_COMMANDS,
@@ -8692,7 +8969,24 @@ mod imp {
                                 .is_ok()
                         {
                             let dsq = profiler.as_deref_mut().and_then(|p| p.begin_span(&mut rec));
+                            let bc_id = breadcrumbs.as_deref_mut().map(|bc| {
+                                bc.begin(
+                                    &mut rec,
+                                    frame_num,
+                                    "DispatchIndirect",
+                                    pso_key.clone(),
+                                    format!(
+                                        "arg_off={arg_off} buf_uav={has_buf_uav} stores={shader_stores} uavs={}",
+                                        uav_textures.len()
+                                    ),
+                                    args_va,
+                                    0,
+                                )
+                            });
                             rec.dispatch_indirect(arg_buf, arg_off);
+                            if let (Some(bc), Some(id)) = (breadcrumbs.as_deref_mut(), bc_id) {
+                                bc.end(&mut rec, id);
+                            }
                             if barrier_per_dispatch {
                                 rec.memory_barrier(
                                     vk::PipelineStageFlags2::ALL_COMMANDS,
@@ -8786,12 +9080,15 @@ mod imp {
                         continue;
                     }
                     let has_draw_uavs = !d.uav_textures.is_empty();
+                    let bc_per_draw = breadcrumbs.as_deref().is_some_and(|bc| bc.per_draw);
                     let depth_read_only = want_depth && !depth_write && !stencil_write;
                     // Fast path: when targets, subresources, formats, and depth-write mode match
                     // the currently open render pass (~89% of draws), skip texture/view lookups.
                     let fast_reuse_pass = !has_draw_uavs
+                        && !bc_per_draw
                         && active_pass.as_ref().is_some_and(|ap| {
-                            ap.target_ids.len() == color_fmts.len()
+                            (max_pass_draws == 0 || ap.prof_draws < max_pass_draws)
+                                && ap.target_ids.len() == color_fmts.len()
                                 && ap.depth_read_only == depth_read_only
                                 && !(ap.wrote_depth && !depth_write)
                                 && ap.target_ids.iter().enumerate().all(|(i, &(tid, sub, fmt))| {
@@ -9049,8 +9346,10 @@ mod imp {
                         let depth_key =
                             depth_handle.as_ref().map(|&(did, _, ds_view, _)| (did, ds_view));
                         let can_reuse_pass = !has_draw_uavs
+                            && !bc_per_draw
                             && active_pass.as_ref().is_some_and(|ap| {
-                                ap.area == area
+                                (max_pass_draws == 0 || ap.prof_draws < max_pass_draws)
+                                    && ap.area == area
                                     && ap.color_keys == color_keys
                                     && ap.depth_key == depth_key
                                     && ap.depth_read_only == depth_read_only
@@ -9072,6 +9371,7 @@ mod imp {
                                 dirty_gpu_write,
                                 st,
                                 profiler.as_deref_mut(),
+                                breadcrumbs.as_deref_mut(),
                             );
                             push_dirty_compute_barrier(mem_bars, dirty_gpu_write);
                             for &tid in &d.uav_textures {
@@ -9138,6 +9438,23 @@ mod imp {
                             // (`VUID-vkCmdBindDescriptorBuffersEXT-renderpass`) before opening the pass.
                             let _ = rec.bind_descriptor_buffers(res_heap, samp_heap);
                             let rp_sq = profiler.as_deref_mut().and_then(|p| p.begin_span(&mut rec));
+                            let bc_id = breadcrumbs.as_deref_mut().map(|bc| {
+                                bc.begin(
+                                    &mut rec,
+                                    frame_num,
+                                    "RenderPass",
+                                    d.pso_key.clone(),
+                                    format!(
+                                        "area={}x{} rts={} ds={}",
+                                        area_w,
+                                        area_h,
+                                        color_handles.len(),
+                                        depth_handle.is_some()
+                                    ),
+                                    0,
+                                    0,
+                                )
+                            });
                             rec.begin_rendering(area, &color_atts, depth_att.as_ref());
                             let target_ids: Vec<(usize, (u32, u32), vk::Format)> = d
                                 .targets
@@ -9178,6 +9495,7 @@ mod imp {
                                 prof_start_q: rp_sq,
                                 prof_label: d.pso_key.clone(),
                                 prof_draws: 1,
+                                bc_id,
                             });
                         }
                     }
@@ -9430,6 +9748,55 @@ mod imp {
                                 }
                             }
                         }
+                        if let (Some(bc), Some(id)) = (
+                            breadcrumbs.as_deref_mut(),
+                            active_pass.as_ref().and_then(|ap| ap.bc_id),
+                        ) {
+                            let (draw_desc, a_va, c_va) = match d.kind {
+                                VkDrawKind::Instanced {
+                                    vertices,
+                                    instances,
+                                    ..
+                                } => (format!("Draw({vertices},{instances})"), 0, 0),
+                                VkDrawKind::Indexed {
+                                    indices,
+                                    instances,
+                                    ..
+                                } => (format!("Indexed({indices},{instances})"), 0, 0),
+                                VkDrawKind::Mesh { groups } => (format!("Mesh({groups:?})"), 0, 0),
+                                VkDrawKind::Indirect {
+                                    args_va,
+                                    stride,
+                                    max_count,
+                                    count_va,
+                                } => (
+                                    format!("Indirect(max={max_count},st={stride})"),
+                                    args_va,
+                                    count_va.unwrap_or(0),
+                                ),
+                                VkDrawKind::IndexedIndirect {
+                                    args_va,
+                                    stride,
+                                    max_count,
+                                    count_va,
+                                } => (
+                                    format!("IndexedIndirect(max={max_count},st={stride})"),
+                                    args_va,
+                                    count_va.unwrap_or(0),
+                                ),
+                                VkDrawKind::MeshIndirect {
+                                    args_va,
+                                    stride,
+                                    max_count,
+                                    count_va,
+                                } => (
+                                    format!("MeshIndirect(max={max_count},st={stride})"),
+                                    args_va,
+                                    count_va.unwrap_or(0),
+                                ),
+                            };
+                            bc.append_pass_draw(id, &d.pso_key, &draw_desc, a_va, c_va);
+                        }
                         if let Some(first_rt) = active_pass
                             .as_ref()
                             .and_then(|ap| ap.color_handles.first().map(|(tid, _)| *tid))
@@ -9462,7 +9829,7 @@ mod imp {
                     // If this draw wrote UAV textures, close the render pass immediately so UAV
                     // writes are visible and transition back to SHADER_READ_ONLY_OPTIMAL; otherwise
                     // keep `active_pass` open to coalesce consecutive draws sharing the same targets.
-                    if has_draw_uavs {
+                    if has_draw_uavs || bc_per_draw {
                         queue_close_active_pass(
                             &mut rec,
                             layouts,
@@ -9472,6 +9839,7 @@ mod imp {
                             dirty_gpu_write,
                             st,
                             profiler.as_deref_mut(),
+                            breadcrumbs.as_deref_mut(),
                         );
                         for (tid, th) in &draw_uav_handles {
                             if th.can_sample {
@@ -9532,7 +9900,21 @@ mod imp {
                                 std::env::var_os("VICTORY_AMBIENT_ONCE").is_some_and(|v| v == "1")
                             });
                             let asq = profiler.as_deref_mut().and_then(|p| p.begin_span(&mut rec));
+                            let bc_id = breadcrumbs.as_deref_mut().map(|bc| {
+                                bc.begin(
+                                    &mut rec,
+                                    frame_num,
+                                    "AmbientRadiance",
+                                    format!("rad={rad_id:#x}"),
+                                    format!("w={} h={}", rad_th.tex.width, rad_th.tex.height),
+                                    0,
+                                    0,
+                                )
+                            });
                             filter.record_radiance_cells(&mut rec, rad_th.tex.view, 0.04, 20.0, once);
+                            if let (Some(bc), Some(id)) = (breadcrumbs.as_deref_mut(), bc_id) {
+                                bc.end(&mut rec, id);
+                            }
                             if let Some(p) = profiler.as_deref_mut() {
                                 p.end_span(&mut rec, asq, "ambient", "AmbientRadiance");
                             }
@@ -9644,6 +10026,17 @@ mod imp {
                             });
                             filter.reset_ema_if_black(0.005);
                             let asq = profiler.as_deref_mut().and_then(|p| p.begin_span(&mut rec));
+                            let bc_id = breadcrumbs.as_deref_mut().map(|bc| {
+                                bc.begin(
+                                    &mut rec,
+                                    frame_num,
+                                    "AmbientResolve",
+                                    format!("light={light_id:#x}"),
+                                    format!("w={} h={}", light_th.tex.width, light_th.tex.height),
+                                    0,
+                                    0,
+                                )
+                            });
                             filter.record_resolve_diffuse_ex(
                                 &mut rec,
                                 light_view,
@@ -9658,6 +10051,9 @@ mod imp {
                                 0.45,
                                 once,
                             );
+                            if let (Some(bc), Some(id)) = (breadcrumbs.as_deref_mut(), bc_id) {
+                                bc.end(&mut rec, id);
+                            }
                             if let Some(p) = profiler.as_deref_mut() {
                                 p.end_span(&mut rec, asq, "ambient", "AmbientResolve");
                             }
@@ -9717,6 +10113,20 @@ mod imp {
                             );
                             filter.reset_ema_if_black(0.005);
                             let asq = profiler.as_deref_mut().and_then(|p| p.begin_span(&mut rec));
+                            let bc_id = breadcrumbs.as_deref_mut().map(|bc| {
+                                bc.begin(
+                                    &mut rec,
+                                    frame_num,
+                                    "AmbientAir",
+                                    format!("air={air_id:#x}"),
+                                    format!(
+                                        "w={} h={} d={}",
+                                        air_th.tex.width, air_th.tex.height, air_th.tex.depth
+                                    ),
+                                    0,
+                                    0,
+                                )
+                            });
                             filter.record_clamp_air(
                                 &mut rec,
                                 air_th.tex.view,
@@ -9725,6 +10135,9 @@ mod imp {
                                 air_th.tex.depth,
                                 air_mult,
                             );
+                            if let (Some(bc), Some(id)) = (breadcrumbs.as_deref_mut(), bc_id) {
+                                bc.end(&mut rec, id);
+                            }
                             if let Some(p) = profiler.as_deref_mut() {
                                 p.end_span(&mut rec, asq, "ambient", "AmbientAir");
                             }
@@ -9824,6 +10237,17 @@ mod imp {
                             });
                             filter.reset_ema_if_black(0.005);
                             let asq = profiler.as_deref_mut().and_then(|p| p.begin_span(&mut rec));
+                            let bc_id = breadcrumbs.as_deref_mut().map(|bc| {
+                                bc.begin(
+                                    &mut rec,
+                                    frame_num,
+                                    "AmbientSpecular",
+                                    format!("refl={refl_id:#x}"),
+                                    format!("w={} h={}", refl_th.tex.width, refl_th.tex.height),
+                                    0,
+                                    0,
+                                )
+                            });
                             filter.record_reflect_specular(
                                 &mut rec,
                                 refl_th.tex.view,
@@ -9837,6 +10261,9 @@ mod imp {
                                 0.1,
                                 0.45,
                             );
+                            if let (Some(bc), Some(id)) = (breadcrumbs.as_deref_mut(), bc_id) {
+                                bc.end(&mut rec, id);
+                            }
                             if let Some(p) = profiler.as_deref_mut() {
                                 p.end_span(&mut rec, asq, "ambient", "AmbientSpecular");
                             }
@@ -9867,6 +10294,7 @@ mod imp {
             dirty_gpu_write,
             st,
             profiler.as_deref_mut(),
+            breadcrumbs.as_deref_mut(),
         );
         flush_uav_reads(
             &mut rec,
@@ -9954,6 +10382,9 @@ mod imp {
                     }
                 }
                 Err(e) => {
+                    if let Some(bc) = breadcrumbs.as_deref_mut() {
+                        bc.dump_on_hang(st, "CommandRecorder::submit");
+                    }
                     static ERR: AtomicU64 = AtomicU64::new(0);
                     if ERR.fetch_add(1, Ordering::Relaxed) < 12 {
                         tracing::warn!(
@@ -10283,6 +10714,9 @@ mod imp {
                             st.vk_wait_us.fetch_add(wait_us, Ordering::Relaxed);
                             st.vk_wait_present_us.fetch_add(wait_us, Ordering::Relaxed);
                             if let Err(e) = wait_res {
+                                if let Some(bc) = rs.breadcrumbs.as_mut() {
+                                    bc.dump_on_hang(st, "present wait_timeout");
+                                }
                                 tracing::warn!(
                                     frame,
                                     present_seq,
