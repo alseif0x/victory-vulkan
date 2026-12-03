@@ -1613,14 +1613,70 @@ pub(crate) fn writes_since_view(start: usize, end: usize, since: u64) -> Option<
     Some(answer)
 }
 
-/// Returns monotonic epochs for `(PUBLISHED.epoch(), BESIDE.epoch(), WRITTEN_MAX_W)`.
+const UNPUB_RING_LEN: usize = 8192;
+static UNPUB_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static UNPUB_RING: [std::sync::atomic::AtomicU64; UNPUB_RING_LEN] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; UNPUB_RING_LEN];
+
+/// Wait-free, VEH-signal-safe ring record of blocks leaving `PUBLISHED` (or entering `BESIDE`).
+/// `usize::MAX` (or `block >= 0x8000_0000`) encodes the bit-31 overflow sentinel.
 #[inline]
-pub(crate) fn watch_epochs() -> (u64, u64, u64) {
-    (
-        PUBLISHED.epoch(),
-        BESIDE.epoch(),
-        WRITTEN_MAX_W.load(std::sync::atomic::Ordering::Acquire),
-    )
+fn record_unpub_block(block: usize) {
+    let seq = UNPUB_SEQ.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    let low = if block < 0x8000_0000 {
+        block as u64
+    } else {
+        0x8000_0000u64
+    };
+    let tag = ((seq.wrapping_add(1) as u32) as u64) << 32;
+    UNPUB_RING[(seq as usize) & (UNPUB_RING_LEN - 1)]
+        .store(tag | low, std::sync::atomic::Ordering::Release);
+}
+
+/// Returns monotonic maximum asking recorded in `Written`.
+#[inline]
+pub(crate) fn written_max_w() -> u64 {
+    WRITTEN_MAX_W.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Drains blocks that became unpublished (`PUBLISHED` cleared or `BESIDE` set) since `since`.
+/// Returns `(new_seq, true)` if exact, or `(new_seq, false)` on wrap / overflow sentinel.
+pub(crate) fn drain_unpub_blocks_since(since: u64, out: &mut Vec<usize>) -> (u64, bool) {
+    use std::sync::atomic::Ordering::Acquire;
+    crate::heap_hooks::tell_watch();
+    out.clear();
+    let head = UNPUB_SEQ.load(Acquire);
+    if head == since {
+        return (head, true);
+    }
+    if head.saturating_sub(since) >= (UNPUB_RING_LEN as u64 - 64) {
+        return (head, false);
+    }
+    for s in since..head {
+        let slot = &UNPUB_RING[(s as usize) & (UNPUB_RING_LEN - 1)];
+        let want_tag = s.wrapping_add(1) as u32;
+        let mut val = slot.load(Acquire);
+        if (val >> 32) as u32 != want_tag {
+            for _ in 0..32 {
+                std::hint::spin_loop();
+                val = slot.load(Acquire);
+                if (val >> 32) as u32 == want_tag {
+                    break;
+                }
+            }
+            if (val >> 32) as u32 != want_tag {
+                return (UNPUB_SEQ.load(Acquire), false);
+            }
+        }
+        if (val & 0x8000_0000) != 0 {
+            return (UNPUB_SEQ.load(Acquire), false);
+        }
+        out.push((val & 0x7FFF_FFFF) as usize);
+    }
+    if UNPUB_SEQ.load(Acquire).saturating_sub(since) >= UNPUB_RING_LEN as u64 {
+        return (UNPUB_SEQ.load(Acquire), false);
+    }
+    (head, true)
 }
 
 /// Collects all written page indices across the entire `Written` journal with `write > since`,
@@ -1781,10 +1837,10 @@ pub(crate) fn light() -> bool {
 }
 
 /// A bit per block of the address space, in pieces made when first needed
-/// and never let go.
+/// and never let go. `track_mode`: 0 = untracked, 1 = track clears (`PUBLISHED`), 2 = track sets (`BESIDE`).
 struct Bits(
     [std::sync::atomic::AtomicPtr<BitsPiece>; Bits::PIECES],
-    std::sync::atomic::AtomicU64,
+    u8,
 );
 
 /// The bits of 4 GiB.
@@ -1796,15 +1852,14 @@ impl Bits {
     const PIECES: usize = 1 << 15;
 
     const fn new() -> Bits {
-        Bits(
-            [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; Bits::PIECES],
-            std::sync::atomic::AtomicU64::new(0),
-        )
+        Self::new_tracked(0)
     }
 
-    #[inline]
-    fn epoch(&self) -> u64 {
-        self.1.load(std::sync::atomic::Ordering::Acquire)
+    const fn new_tracked(track_mode: u8) -> Bits {
+        Bits(
+            [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; Bits::PIECES],
+            track_mode,
+        )
     }
 
     fn piece(&self, word: usize) -> Option<&BitsPiece> {
@@ -1820,7 +1875,7 @@ impl Bits {
     /// Sets it; whether it was set already (so too of a block outside the
     /// address space, which has no bit).
     fn swap_on(&self, block: usize) -> bool {
-        use std::sync::atomic::Ordering::{AcqRel, Acquire, Release, SeqCst};
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, SeqCst};
         let word = block / 64;
         let Some(place) = self.0.get(word / Bits::WORDS) else {
             return true;
@@ -1837,8 +1892,8 @@ impl Bits {
         let had = self
             .piece(word)
             .is_none_or(|piece| piece[word % Bits::WORDS].fetch_or(bit, SeqCst) & bit != 0);
-        if !had {
-            self.1.fetch_add(1, Release);
+        if !had && self.1 == 2 {
+            record_unpub_block(block);
         }
         had
     }
@@ -1855,8 +1910,8 @@ impl Bits {
             let took = self
                 .piece(word)
                 .is_some_and(|piece| piece[word % Bits::WORDS].fetch_and(!bit, std::sync::atomic::Ordering::SeqCst) & bit != 0);
-            if took {
-                self.1.fetch_add(1, std::sync::atomic::Ordering::Release);
+            if took && self.1 == 1 {
+                record_unpub_block(block);
             }
             took
         }
@@ -1868,8 +1923,10 @@ impl Bits {
             let bit = 1 << (block % 64);
             // Ahead of the protection's change, and seen by whoever the
             // writer tells of its write.
-            if piece[word % Bits::WORDS].fetch_and(!bit, std::sync::atomic::Ordering::SeqCst) & bit != 0 {
-                self.1.fetch_add(1, std::sync::atomic::Ordering::Release);
+            if piece[word % Bits::WORDS].fetch_and(!bit, std::sync::atomic::Ordering::SeqCst) & bit != 0
+                && self.1 == 1
+            {
+                record_unpub_block(block);
             }
         }
     }
@@ -1879,14 +1936,27 @@ impl Bits {
         // (No bit past the address space's end.)
         let last = last.min(Bits::PIECES * Bits::WORDS * 64);
         let mut block = first;
+        let mut recorded_overflow = false;
         while block < last {
             let word = block / 64;
             let until = ((word + 1) * 64).min(last);
             let mask = (u64::MAX >> (64 - (until - block))) << (block % 64);
             match self.piece(word) {
                 Some(piece) => {
-                    if piece[word % Bits::WORDS].fetch_and(!mask, std::sync::atomic::Ordering::SeqCst) & mask != 0 {
-                        self.1.fetch_add(1, std::sync::atomic::Ordering::Release);
+                    let prev = piece[word % Bits::WORDS].fetch_and(!mask, std::sync::atomic::Ordering::SeqCst);
+                    let cleared = prev & mask;
+                    if self.1 == 1 && cleared != 0 {
+                        if last - first <= 64 {
+                            let mut bits = cleared;
+                            while bits != 0 {
+                                let bit_idx = bits.trailing_zeros() as usize;
+                                record_unpub_block(word * 64 + bit_idx);
+                                bits &= bits - 1;
+                            }
+                        } else if !recorded_overflow {
+                            record_unpub_block(usize::MAX);
+                            recorded_overflow = true;
+                        }
                     }
                     block = until;
                 }
@@ -1954,7 +2024,7 @@ impl Bits {
 /// So too for the blocks of placeholders that were copied as zeros
 /// (`Guards::held`): nothing can be there before the runtime maps it, and
 /// it tells of that ([`title_memory_remapped`]) before the title is.
-static PUBLISHED: Bits = Bits::new();
+static PUBLISHED: Bits = Bits::new_tracked(1);
 
 /// The blocks read-only by our hand, or about to be: set under the guards'
 /// lock ahead of the protection, cleared under it when the block is open
@@ -1980,7 +2050,7 @@ static PROTECTED: Bits = Bits::new();
 /// guards' notes of them still say. A change of what the address shows
 /// ([`title_memory_remapped`], [`title_memory_unmapping`]) forgets the bit:
 /// the block is told as written then anyway.
-static BESIDE: Bits = Bits::new();
+static BESIDE: Bits = Bits::new_tracked(2);
 
 /// The blocks a write fault is opening, or has opened, without the guards'
 /// lock ([`open_unlocked`]), until the next holder of the lock has brought

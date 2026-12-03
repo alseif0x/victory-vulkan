@@ -1071,17 +1071,23 @@ mod imp {
         Failed,
     }
 
+    #[inline]
+    fn is_pipelined() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_VK_PIPELINED").is_none_or(|v| v != "0"))
+    }
+
     #[derive(Default)]
     struct WsyncScratch {
         initialized: bool,
-        last_pub_epoch: u64,
-        last_beside_epoch: u64,
+        last_unpub_seq: u64,
         last_written_max: u64,
-        last_map_gen: u64,
         dirty_list: Vec<(usize, usize, usize, usize, u64)>,
         clean_list: Vec<(usize, usize, usize, usize, u64)>,
         pending_need_watch: Vec<usize>,
         dirty_pages_buf: Vec<usize>,
+        unpub_blocks_buf: Vec<usize>,
+        dirty_bases_tmp: Vec<usize>,
         query: Vec<(usize, usize, u64)>,
         gpu_clear_pages: Vec<usize>,
         dirty_updates: Vec<(usize, usize, usize, u64)>,
@@ -1160,7 +1166,8 @@ mod imp {
         slab_uploads_pending: AtomicBool,
         /// Guest base -> non-overlapping slice inside `mapped_slabs`.
         mapped_shadows: RwLock<BTreeMap<usize, MappedShadow>>,
-        mapped_shadows_gen: AtomicU64,
+        new_or_dirty_shadows: Mutex<Vec<usize>>,
+        new_or_dirty_pending: AtomicBool,
         /// Cross-boundary / wider slices inside `mapped_slabs`
         /// (allocated on exact requested bounds without merging neighbors, preventing O(N^2) slab growth).
         wide_shadows: RwLock<Vec<WideShadow>>,
@@ -1370,7 +1377,7 @@ mod imp {
                         } else {
                             None
                         };
-                        let cmd_ring = CommandRing::with_slots(backend.device.clone(), 64).ok().map(
+                        let cmd_ring = CommandRing::with_slots(backend.device.clone(), 96).ok().map(
                             |ring| RingState {
                                 ring,
                                 tex_layouts: HashMap::new(),
@@ -1595,7 +1602,8 @@ mod imp {
                             slab_uploads: Mutex::new(SlabUploadQueue::default()),
                             slab_uploads_pending: AtomicBool::new(false),
                             mapped_shadows: RwLock::new(BTreeMap::new()),
-                            mapped_shadows_gen: AtomicU64::new(0),
+                            new_or_dirty_shadows: Mutex::new(Vec::with_capacity(64)),
+                            new_or_dirty_pending: AtomicBool::new(false),
                             wide_shadows: RwLock::new(Vec::new()),
                             wide_shadows_len: AtomicUsize::new(0),
                             wsync_scratch: Mutex::new(WsyncScratch::default()),
@@ -1903,7 +1911,7 @@ mod imp {
         if nbytes == 0 || dst_off.saturating_add(nbytes) > slab.capacity {
             return;
         }
-        if !slab.is_device_local {
+        if !slab.is_device_local && !is_pipelined() {
             unsafe {
                 if already_verified {
                     std::ptr::copy_nonoverlapping(src_va as *const u8, slab.mapped.add(dst_off), nbytes);
@@ -1981,7 +1989,7 @@ mod imp {
         {
             return;
         }
-        if !src_slab.is_device_local && !dst_slab.is_device_local {
+        if !src_slab.is_device_local && !dst_slab.is_device_local && !is_pipelined() {
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     src_slab.mapped.add(src_off),
@@ -2136,7 +2144,7 @@ mod imp {
         prefer_vram: bool,
     ) -> Option<(usize, usize, Arc<MappedBdaBuffer>)> {
         let mut alloc = st.mapped_slab_alloc.lock().unwrap_or_else(|e| e.into_inner());
-        let reserve_bytes = (256usize << 20).min(alloc.vram_max_bytes / 2);
+        let reserve_bytes = (64usize << 20).min(alloc.vram_max_bytes / 4);
         let vram_budget = if prefer_vram {
             alloc.vram_max_bytes
         } else {
@@ -2290,13 +2298,6 @@ mod imp {
         None
     }
 
-    fn lookup_mapped_shadow_bda(st: &BridgeState, va: usize, len: usize) -> Option<vk::DeviceAddress> {
-        let (slab_idx, off) = lookup_mapped_shadow_loc(st, va, len)?;
-        let slabs = st.mapped_slabs.read().ok()?;
-        let slab = slabs.get(slab_idx)?;
-        Some(slab.bda + off as u64)
-    }
-
     fn lookup_mapped_shadow_bda_loc(
         st: &BridgeState,
         va: usize,
@@ -2352,17 +2353,20 @@ mod imp {
         let Ok(mut scratch) = st.wsync_scratch.lock() else {
             return;
         };
-        let (pub_epoch, beside_epoch, written_max) = crate::watch::watch_epochs();
-        let map_gen = st.mapped_shadows_gen.load(Ordering::Acquire);
+        let written_max = crate::watch::written_max_w();
+        let has_shadow_events = st.new_or_dirty_pending.load(Ordering::Acquire);
+        let (new_unpub_seq, unpub_ok) = crate::watch::drain_unpub_blocks_since(
+            scratch.last_unpub_seq,
+            &mut scratch.unpub_blocks_buf,
+        );
         let fast_unchanged = scratch.initialized
+            && !has_shadow_events
             && scratch.pending_need_watch.is_empty()
-            && pub_epoch == scratch.last_pub_epoch
-            && beside_epoch == scratch.last_beside_epoch
-            && map_gen == scratch.last_map_gen
+            && unpub_ok
+            && scratch.unpub_blocks_buf.is_empty()
             && written_max == scratch.last_written_max;
         if fast_unchanged {
-            // Check whether any entry was dirtied since `last_map_gen`? (`on_host_memory_freeing`
-            // always bumps `mapped_shadows_gen`, so `map_gen == last_map_gen` means zero new dirty!)
+            scratch.last_unpub_seq = new_unpub_seq;
             st.vk_watch_sync_us
                 .fetch_add(ws_t0.elapsed().as_micros() as u64, Ordering::Relaxed);
             return;
@@ -2370,14 +2374,14 @@ mod imp {
 
         let WsyncScratch {
             initialized,
-            last_pub_epoch,
-            last_beside_epoch,
+            last_unpub_seq,
             last_written_max,
-            last_map_gen,
             dirty_list,
             clean_list,
             pending_need_watch,
             dirty_pages_buf,
+            unpub_blocks_buf,
+            dirty_bases_tmp,
             query,
             gpu_clear_pages,
             dirty_updates,
@@ -2385,34 +2389,78 @@ mod imp {
         } = &mut *scratch;
         dirty_list.clear();
         clean_list.clear();
+        dirty_bases_tmp.clear();
         query.clear();
         gpu_clear_pages.clear();
         dirty_updates.clear();
         asking_updates.clear();
 
-        let can_incremental_dirty = *initialized
-            && pub_epoch == *last_pub_epoch
-            && beside_epoch == *last_beside_epoch
-            && map_gen == *last_map_gen;
+        if has_shadow_events
+            && let Ok(mut v) = st.new_or_dirty_shadows.lock()
+        {
+            dirty_bases_tmp.append(&mut *v);
+            st.new_or_dirty_pending.store(false, Ordering::Release);
+        }
 
+        let incremental = *initialized && unpub_ok;
         let mut unwatched_cnt = 0u64;
-        if can_incremental_dirty {
-            // O(pending_need_watch + dirty_pages): avoid scanning all ~9,300 published regions!
-            if !pending_need_watch.is_empty() {
+        if incremental {
+            *last_unpub_seq = new_unpub_seq;
+            let mut need_map_read = !dirty_bases_tmp.is_empty()
+                || !unpub_blocks_buf.is_empty()
+                || !pending_need_watch.is_empty();
+            if need_map_read {
                 match st.mapped_shadows.read() {
                     Ok(map) => {
-                        for &base in pending_need_watch.iter() {
-                            if let Some(e) = map.get(&base)
+                        for &base in dirty_bases_tmp.iter() {
+                            if let Some(e) = map.get(&base) {
+                                if e.dirty {
+                                    dirty_list.push((
+                                        base,
+                                        e.cap,
+                                        e.slab_idx,
+                                        e.slab_off,
+                                        e.asking,
+                                    ));
+                                } else if e.asking != u64::MAX {
+                                    pending_need_watch.push(base);
+                                }
+                            }
+                        }
+                        for &block in unpub_blocks_buf.iter() {
+                            let pg_va = block * crate::watch::PAGE;
+                            if let Some((&base, e)) = map.range(..=pg_va).next_back()
+                                && pg_va < base.saturating_add(e.cap)
                                 && !e.dirty
                                 && e.asking != u64::MAX
                             {
-                                clean_list.push((base, e.cap, e.slab_idx, e.slab_off, e.asking));
+                                pending_need_watch.push(base);
+                            }
+                        }
+                        if !pending_need_watch.is_empty() {
+                            pending_need_watch.sort_unstable();
+                            pending_need_watch.dedup();
+                            for &base in pending_need_watch.iter() {
+                                if let Some(e) = map.get(&base)
+                                    && !e.dirty
+                                    && e.asking != u64::MAX
+                                {
+                                    clean_list.push((
+                                        base,
+                                        e.cap,
+                                        e.slab_idx,
+                                        e.slab_off,
+                                        e.asking,
+                                    ));
+                                }
                             }
                         }
                     }
                     Err(_) => return,
                 }
             }
+            need_map_read = false;
+            let _ = need_map_read;
         } else {
             match st.mapped_shadows.read() {
                 Ok(map) => {
@@ -2529,8 +2577,8 @@ mod imp {
             gpu_clear_pages.extend_from_slice(pages);
         };
 
-        if can_incremental_dirty {
-            let mut reg_checks = clean_list.len() as u64;
+        if incremental {
+            let mut reg_checks = (dirty_list.len() + clean_list.len()) as u64;
             if written_max > *last_written_max {
                 let new_max =
                     crate::watch::dirty_pages_since(*last_written_max, dirty_pages_buf);
@@ -2578,6 +2626,7 @@ mod imp {
                 *last_written_max = new_max;
             }
             st.vk_wsync_regions.fetch_add(reg_checks, Ordering::Relaxed);
+            pending_need_watch.clear();
             if !clean_list.is_empty() {
                 query.extend(
                     clean_list
@@ -2598,7 +2647,6 @@ mod imp {
                         asking_updates.push((base, slab_idx, slab_off, new_asking));
                     }
                 }
-                let mut next_pending = Vec::with_capacity(need_watch.len());
                 for idx in need_watch {
                     let (base, cap, slab_idx, slab_off, last_asking) = clean_list[idx];
                     let Some(slab) = slabs_snap.get(slab_idx) else {
@@ -2614,12 +2662,11 @@ mod imp {
                         if new_asking > last_asking {
                             asking_updates.push((base, slab_idx, slab_off, new_asking));
                         }
-                        next_pending.push(base);
+                        pending_need_watch.push(base);
                     } else {
                         asking_updates.push((base, slab_idx, slab_off, u64::MAX));
                     }
                 }
-                *pending_need_watch = next_pending;
             }
         } else {
             let total_regs = (dirty_list.len() + clean_list.len()) as u64;
@@ -2670,10 +2717,8 @@ mod imp {
                 }
             }
             *initialized = true;
-            *last_pub_epoch = pub_epoch;
-            *last_beside_epoch = beside_epoch;
+            *last_unpub_seq = new_unpub_seq;
             *last_written_max = written_max;
-            *last_map_gen = map_gen;
         }
 
         if !gpu_clear_pages.is_empty()
@@ -3344,7 +3389,11 @@ mod imp {
                         asking: init_asking,
                     },
                 );
-                st.mapped_shadows_gen.fetch_add(1, Ordering::Release);
+                drop(smap);
+                if let Ok(mut v) = st.new_or_dirty_shadows.lock() {
+                    v.push(lo);
+                    st.new_or_dirty_pending.store(true, Ordering::Release);
+                }
                 static SHADOW_LOG: AtomicU64 = AtomicU64::new(0);
                 if SHADOW_LOG.fetch_add(1, Ordering::Relaxed) < 12 {
                     tracing::info!(
@@ -3935,10 +3984,7 @@ mod imp {
             st.vk_wait_upload_us.fetch_add(us, Ordering::Relaxed);
             rs.in_flight_upload_texs.clear();
         }
-        static PIPELINED: OnceLock<bool> = OnceLock::new();
-        let pipelined = *PIPELINED.get_or_init(|| {
-            std::env::var_os("VICTORY_VK_PIPELINED").is_some_and(|v| v == "1")
-        });
+        let pipelined = is_pipelined();
         let half_cap = rs.staging.as_ref().map_or(0, |s| s.capacity / 2);
         rs.staging_cursor = if pipelined {
             (rs.staging_half & 1) * half_cap
@@ -4056,10 +4102,7 @@ mod imp {
             Some(s) => s.capacity,
             None => return,
         };
-        static PIPELINED: OnceLock<bool> = OnceLock::new();
-        let pipelined = *PIPELINED.get_or_init(|| {
-            std::env::var_os("VICTORY_VK_PIPELINED").is_some_and(|v| v == "1")
-        });
+        let pipelined = is_pipelined();
         let (half_base, half_end) = if pipelined {
             let half_cap = staging_cap / 2;
             let base = (rs.staging_half & 1) * half_cap;
@@ -5180,15 +5223,24 @@ mod imp {
         {
             // Mark overlapping `mapped_slabs` entries dirty so they refresh IN PLACE at the same
             // `(slab_idx, slab_off)` on next use (zero slab churn, zero dangling Set 0 BDAs).
-            let mut smap = st.mapped_shadows.write().unwrap_or_else(|e| e.into_inner());
-            for (&r_at, entry) in smap.iter_mut() {
-                if r_at < end && at < r_at.saturating_add(entry.cap) {
-                    entry.dirty = true;
-                    if entry.asking == u64::MAX {
-                        entry.asking = 0;
+            let mut dirty_bases = Vec::new();
+            {
+                let mut smap = st.mapped_shadows.write().unwrap_or_else(|e| e.into_inner());
+                for (&r_at, entry) in smap.iter_mut() {
+                    if r_at < end && at < r_at.saturating_add(entry.cap) {
+                        entry.dirty = true;
+                        if entry.asking == u64::MAX {
+                            entry.asking = 0;
+                        }
+                        dirty_bases.push(r_at);
                     }
-                    st.mapped_shadows_gen.fetch_add(1, Ordering::Release);
                 }
+            }
+            if !dirty_bases.is_empty()
+                && let Ok(mut v) = st.new_or_dirty_shadows.lock()
+            {
+                v.extend(dirty_bases);
+                st.new_or_dirty_pending.store(true, Ordering::Release);
             }
             if st.wide_shadows_len.load(Ordering::Relaxed) > 0 {
                 let mut wide = st.wide_shadows.write().unwrap_or_else(|e| e.into_inner());
@@ -7950,7 +8002,7 @@ mod imp {
             && let Ok(mut q) = st.slab_uploads.lock()
         {
             for chunk in retired {
-                if q.free.len() < 4
+                if q.free.len() < 6
                     && q.active.as_ref().is_none_or(|a| a.buffer != chunk.buffer)
                     && !in_flight.iter().any(|(_, c)| c.buffer == chunk.buffer)
                     && !q.free.iter().any(|f| f.buffer == chunk.buffer)
@@ -7983,6 +8035,14 @@ mod imp {
                 std::mem::take(&mut q.pending_dev),
             )
         };
+        if is_pipelined() {
+            rec.memory_barrier(
+                vk::PipelineStageFlags2::ALL_COMMANDS,
+                vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+                vk::PipelineStageFlags2::TRANSFER,
+                vk::AccessFlags2::TRANSFER_WRITE,
+            );
+        }
         let had_host = !pending_host.is_empty();
         for (src_chunk, src_off, dst_buf, dst_off, len) in pending_host {
             rec.copy_buffer(src_chunk.buffer, src_off, dst_buf, dst_off, len);
@@ -11404,10 +11464,7 @@ mod imp {
                     // fences recycle guest RAM / indirect buffers / descriptor slots.
                     // Opt-in 2-frame overlap (`VICTORY_VK_PIPELINED=1`) is reserved for Phase 2
                     // once Vulkan directly owns the title's `ID3D12Fence` completion values.
-                    static PIPELINED: OnceLock<bool> = OnceLock::new();
-                    let single_frame = !*PIPELINED.get_or_init(|| {
-                        std::env::var_os("VICTORY_VK_PIPELINED").is_some_and(|v| v == "1")
-                    });
+                    let single_frame = !is_pipelined();
                     if !pres_upload_texs.is_empty() {
                         rs.in_flight_upload_texs
                             .extend(pres_upload_texs.into_iter().map(|t| (present_seq, t)));
@@ -11442,6 +11499,7 @@ mod imp {
                                     hub.drain_up_to(wait_target);
                                 }
                                 rs.in_flight_upload_texs.retain(|(s, _)| *s > wait_target);
+                                recycle_slab_staging(st, &mut rs.in_flight_slab_staging, wait_target);
                                 if wait_us > 2_000_000 {
                                     tracing::warn!(
                                         frame,
@@ -11484,6 +11542,7 @@ mod imp {
                         rs.prev_present_seq = present_seq;
                         if let Ok(done) = rs.ring.completed_value() {
                             rs.in_flight_upload_texs.retain(|(s, _)| *s > done);
+                            recycle_slab_staging(st, &mut rs.in_flight_slab_staging, done);
                         }
                     }
                     drop(ring_guard);
