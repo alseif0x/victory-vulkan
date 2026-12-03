@@ -63,17 +63,17 @@ Experimental pure-Rust native Linux Vulkan 1.3/1.4 backend for VIctory — zero 
 - **M9 / M10**: Native 2-plane `PlaneCompositor`, SSBO twin rewrite for bindless raw buffers, `IndirectLightFilter`, 1D/swizzled views, full-color zero-Xid 3D rendering.
 - **M11 / M12 / M12b**: 32-slot async `CommandRing`, dynamic topology, pass coalescing, spatial `64×36` + `160×90` directional SH ambient, and `EXTENDED_USAGE` cross-format SRV aliasing (`R32_UINT` / `R9G9B9E5`).
 
-### Milestones M13–M15d — D3D12 Bypass, Hollow Textures, Barrier & `watch` Optimizations (`feat/broadside-vulkan`)
+### Milestones M13–M16 — D3D12 Bypass, Hollow Textures, Barrier/Watch & Root-SRV Code Tables (`feat/broadside-vulkan`)
 
-| Metric (RTX 3070 Ti 8 GiB) | Phase 1 (`cf753d0`, M13+M14) | Phase 2 (`0fce58a`, M15a+M15b) | M15c (`266b230`) | **M15d (current)** |
-|---|---|---|---|---|
-| DXGI Process VRAM (`the card's own`) | — | `5,575 MB` | **`3,468–3,648 MB`** | **`3,403–3,650 MB`** (`vram_res=2,559–2,815 MB`) |
-| Total GPU VRAM (`nvidia-smi`) | — | `~7,658 / 8,192 MiB` | **`5,429–5,707 / 8,192 MiB`** | **`5,645–6,107 / 8,192 MiB`** |
-| 3D Frame Rate | `2.1 FPS` | `3.4–8.3 FPS` (`29.7–30.1 FPS` menu) | `3.3–6.2 FPS` (`30.0 FPS` menu) | **`8.6–9.8 FPS` steady 3D** (`9.4 FPS` outdoor; `30.0 FPS` menu) |
-| Frame Time Breakdown `ms_f` (3D) | `tot=468–482`, `wait=229–270`, `other=184–219` | `tot=120.1–294.6`, `wait=57.9–189.3`, `other=54.5–132.6` | `tot=160.0–299.7`, `wait=78.3–201.3`, `other=69.3–85.8` | **`tot=102.2–116.1`**, `wait=54.6–65.6` (`34.7` outdoor), `other=37.3–53.3` |
-| Shared Host Memory (`shared`) | `11,598 MB` | `6,022–6,082 MB` | `6,378–6,570 MB` | `~6,300 MB` |
-| Native Swapchain / Windowing | Dual window (`VIctory` + `Americas`) | Single `Americas` window (`B8G8R8A8_UNORM` `1912×1072`, 4 images, zero flicker) | Single `Americas` window (`DIFF_MEAN=11.19 / 9.70`) | Single `Americas` window (`DIFF_MEAN=12.38 / 1.31`) |
-| Stability | `0` Xids / `0` VK errors | `0` Xids / `0` VK errors | `0` Xids / `0` VK errors / `0` fallbacks (`frame=3,797+`) | **`0` Xids / `0` VK errors / `0` fallbacks** (`frame=3,357+`) |
+| Metric (RTX 3070 Ti 8 GiB) | Phase 1 (`cf753d0`, M13+M14) | Phase 2 (`0fce58a`, M15a+M15b) | M15c (`266b230`) | M15d (`e14efa5`) | **M16 (current)** |
+|---|---|---|---|---|---|
+| DXGI / Process VRAM | — | `5,575 MB` | **`3,468–3,648 MB`** | **`3,403–3,650 MB`** (`vram_res=2,559–2,815 MB`) | **`4,158–4,297 MiB` proc** (`vram_res=2,559–2,623 MB`) |
+| Total GPU VRAM (`nvidia-smi`) | — | `~7,658 / 8,192 MiB` | **`5,429–5,707 / 8,192 MiB`** | **`5,645–6,107 / 8,192 MiB`** | **`5,632–5,855 / 8,192 MiB`** (`5,344–5,693` w/ guard-later) |
+| 3D Frame Rate | `2.1 FPS` | `3.4–8.3 FPS` (`29.7–30.1 FPS` menu) | `3.3–6.2 FPS` (`30.0 FPS` menu) | **`8.6–9.8 FPS` steady 3D** (`9.4` outdoor; `30.0` menu) | **`8.7–9.6 FPS` steady 3D** (`30.0 FPS` menu, `avg_pso=19.07 ms`) |
+| Frame Time Breakdown `ms_f` (3D) | `tot=468–482`, `wait=229–270`, `other=184–219` | `tot=120.1–294.6`, `wait=57.9–189.3`, `other=54.5–132.6` | `tot=160.0–299.7`, `wait=78.3–201.3`, `other=69.3–85.8` | **`tot=102.2–116.1`**, `wait=54.6–65.6`, `other=37.3–53.3` | **`tot=103.6–114.7`**, `wait=57.5–68.6`, `other=33.2–40.9`, `wsync=13.2–19.0` |
+| Shared Host Memory (`shared`) | `11,598 MB` | `6,022–6,082 MB` | `6,378–6,570 MB` | `~6,300 MB` | `host_live=2,089 MB`, `code_tables=85 (216 KB)` |
+| Native Swapchain / Windowing | Dual window (`VIctory` + `Americas`) | Single `Americas` window (`B8G8R8A8_UNORM` `1912×1072`, 4 images, zero flicker) | Single `Americas` window (`DIFF_MEAN=11.19 / 9.70`) | Single `Americas` window (`DIFF_MEAN=12.38 / 1.31`) | Single `Americas` window (`DIFF_MEAN=40.28 / 32.27`) |
+| Stability | `0` Xids / `0` VK errors | `0` Xids / `0` VK errors | `0` Xids / `0` VK errors / `0` fallbacks (`frame=3,797+`) | `0` Xids / `0` VK errors / `0` fallbacks (`frame=3,357+`) | **`0` Xids / `0` VK/PSO errors / `0` fallbacks** (`2,879` shaders OK) |
 
 - **M15a (`Host::submit_vulkan_bypass`, `PreludeUpload::upload_to_vulkan`, `vk_bypass_draw`)**: Replaces D3D12 `ExecuteCommandLists`, shadow buffer refreshes, and copy-backs with direct Vulkan list submission and bindless `vk_heap_buffer_pass` / `State::vk_heap_buffers` descriptor sync.
 - **M15b (`vk_bypass_buf_views`)**: Skips duplicate D3D12 CBV/SRV/UAV buffer view allocations while preserving Vulkan Set 0 descriptor/stride mirroring.
@@ -85,8 +85,12 @@ Experimental pure-Rust native Linux Vulkan 1.3/1.4 backend for VIctory — zero 
 - **Whole-Span `MEM_PRIVATE` Import & Window Fix**: Extends `ensure_host_range_imported_ex` to register contiguous `AllocationBase` spans up to `1 GiB` (or `128 MiB`-aligned tiles) zero-copy via `VK_EXT_external_memory_host`, and attaches `Host::present_vulkan_native` directly to `title_window()`.
 - **2-Frame Pipelining A/B Benchmark (`VICTORY_VK_PIPELINED=1`)**: Verified as opt-in only — stalled at `frame=5,825` (`37% GPU`, `0` Xids) under heavy 3D load because overlapping frames require Vulkan ownership of guest `ID3D12Fence` waits first.
 
+- **M16 (Root-SRV Constant Tables `SLOT_CODE_TABLE=249` / `SLOT_CODE_TABLE_PS=248` & `VICTORY_GUARD_LATER=1` A/B)**:
+  - **Shared Root-SRV Constant Tables (`HostShader::code_table` + `CodeTablePool`)**: Moves translated `code_dword` tables out of DXIL internal constant arrays (`SPIR-V Private`, which causes NVIDIA Vulkan drivers to reserve per-thread scratch VRAM) into deduplicated `4 MiB` `HOST_VISIBLE | HOST_COHERENT | BDA` system-RAM chunks (`0` VRAM; `SLOT_CODE_TABLE = 249` for non-PS and `SLOT_CODE_TABLE_PS = 248` for PS to avoid push-constant collisions with `SLOT_VIEW_ADDRESSES = 250` across stages, `shader_cache` `FORMAT = 2`, `VICTORY_CODE_TABLE_PRIVATE=1` fallback). Live-verified `85` unique tables (`216 KB` RAM), `2,879` shaders (`0` errors), `pso_cs=768/768`, `pso_ms=1021/1021`, `pso_vs=687/687`, `4,297 MiB` process VRAM (`vram_res=2,559–2,623 MB`), `0` Xids. (On RTX 3070 Ti Vulkan native in the prologue, peak GPU VRAM was already ~4.2 GiB rather than the 12+ GiB case, trimming peak GPU total from `6,107 MiB` -> `5,855 MiB` while keeping all later hair/fog scratch bounded.)
+  - **Async Page Re-Protection A/B (`VICTORY_GUARD_LATER=1` in `watch.rs`)**: Offloads `VirtualProtect(PAGE_READONLY)` to a background `victory-guard` thread in 4-block batches without marking newly guarded blocks `clean`. Live A/B telemetry showed `nw` (`need_watch` scan count) expanding from `~10k` to `1.38–1.57M` and `wsync` increasing from `13.2–19.0 ms/f` to `24.1–30.5 ms/f` with neutral FPS (`8.3–9.0 FPS`, `0` Xids), so it is kept **opt-in** via `VICTORY_GUARD_LATER=1`.
+
 ## Roadmap (Next)
-- **M16**: Reduce the remaining `~15 ms/f` `need_watch` `guard()` overhead & `prep=11–16 ms/f` CPU work, decouple the single per-frame `ReadBackTexture` sync (`wait=54–65 ms`), and transfer `ID3D12Fence` ownership to Vulkan to unlock 2-frame `VICTORY_VK_PIPELINED=1` (`12–15+ FPS`).
+- **M17**: Decouple the single per-frame `ReadBackTexture` sync (`wait=57.5–68.6 ms`, ~55% of frame time!) and transfer `ID3D12Fence` ownership to Vulkan to unlock 2-frame `VICTORY_VK_PIPELINED=1` (`12–15+ FPS`), plus evaluate wave32 LDS/reduction optimizations.
 - **Native Linux ELF**: Integrate `victory-vulkan` with a native Linux x86-64 HLE/ELF loader to drop Wine/`.exe` completely.
 
 ## Build & Run Hardware Tests
