@@ -217,6 +217,7 @@ pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
 /// a range walked four to six nodes, a cache miss each. A piece is one array
 /// read, and the pages of a copy are in one piece.
 struct Written {
+    max_w: u64,
     pieces: std::collections::HashMap<usize, (u64, Box<[u64]>), std::hash::BuildHasherDefault<PageHash>>,
 }
 
@@ -226,6 +227,7 @@ impl Written {
 
     const fn new() -> Written {
         Written {
+            max_w: 0,
             pieces: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
         }
     }
@@ -244,6 +246,7 @@ impl Written {
             .pieces
             .entry(piece)
             .or_insert_with(|| (0, vec![0u64; Self::PAGES].into_boxed_slice()));
+        self.max_w = self.max_w.max(now);
         entry.0 = entry.0.max(now);
         std::mem::replace(&mut entry.1[at], now)
     }
@@ -276,6 +279,9 @@ impl Written {
     fn range_since_into(&self, first: usize, last: usize, since: u64, out: &mut Vec<usize>) {
         out.clear();
         if first >= last || since == u64::MAX {
+            return;
+        }
+        if since > 0 && self.max_w <= since {
             return;
         }
         for piece in first / Self::PAGES..=(last - 1) / Self::PAGES {
