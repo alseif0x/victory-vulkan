@@ -190,6 +190,11 @@ impl CommandRing {
         self.fence.current_value()
     }
 
+    /// Raw `VK_KHR_timeline_semaphore` handle monotonically signaled by submissions on this ring.
+    pub fn timeline_semaphore(&self) -> vk::Semaphore {
+        self.fence.semaphore
+    }
+
     /// Waits for all in-flight submissions recorded on this ring to complete.
     pub fn wait_idle(&self) -> Result<()> {
         let max_val = self
