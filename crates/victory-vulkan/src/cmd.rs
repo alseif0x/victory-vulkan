@@ -1242,6 +1242,23 @@ impl<'a> CommandRecorder<'a> {
         }
     }
 
+    /// Emits any combination of memory and image barriers in a single `vkCmdPipelineBarrier2` call.
+    pub fn pipeline_barriers(
+        &mut self,
+        memory_barriers: &[vk::MemoryBarrier2],
+        image_barriers: &[vk::ImageMemoryBarrier2],
+    ) {
+        if memory_barriers.is_empty() && image_barriers.is_empty() {
+            return;
+        }
+        let dep = vk::DependencyInfo::default()
+            .memory_barriers(memory_barriers)
+            .image_memory_barriers(image_barriers);
+        unsafe {
+            self.ring.dev.device.cmd_pipeline_barrier2(self.cmd, &dep);
+        }
+    }
+
     /// Makes prior GPU writes visible to HOST_COHERENT zero-copy memory.
     pub fn host_readback_barrier(
         &mut self,
