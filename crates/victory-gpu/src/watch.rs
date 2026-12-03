@@ -221,6 +221,8 @@ struct Written {
     pieces: std::collections::HashMap<usize, (u64, Box<[u64]>), std::hash::BuildHasherDefault<PageHash>>,
 }
 
+static WRITTEN_MAX_W: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl Written {
     /// The pages of a piece: 32 MiB of title memory, a 4 KiB array.
     const PAGES: usize = 512;
@@ -247,6 +249,7 @@ impl Written {
             .entry(piece)
             .or_insert_with(|| (0, vec![0u64; Self::PAGES].into_boxed_slice()));
         self.max_w = self.max_w.max(now);
+        WRITTEN_MAX_W.fetch_max(now, std::sync::atomic::Ordering::Release);
         entry.0 = entry.0.max(now);
         std::mem::replace(&mut entry.1[at], now)
     }
@@ -1610,6 +1613,40 @@ pub(crate) fn writes_since_view(start: usize, end: usize, since: u64) -> Option<
     Some(answer)
 }
 
+/// Returns monotonic epochs for `(PUBLISHED.epoch(), BESIDE.epoch(), WRITTEN_MAX_W)`.
+#[inline]
+pub(crate) fn watch_epochs() -> (u64, u64, u64) {
+    (
+        PUBLISHED.epoch(),
+        BESIDE.epoch(),
+        WRITTEN_MAX_W.load(std::sync::atomic::Ordering::Acquire),
+    )
+}
+
+/// Collects all written page indices across the entire `Written` journal with `write > since`,
+/// sorted ascending, and returns `(new_max_w, new_max_w)`. Skips 32 MiB pieces whose `max_w <= since`.
+pub(crate) fn dirty_pages_since(since: u64, out: &mut Vec<usize>) -> u64 {
+    crate::heap_hooks::tell_watch();
+    out.clear();
+    let j = journal();
+    if since > 0 && j.written.max_w <= since {
+        return j.written.max_w;
+    }
+    for (&piece, (p_max, words)) in &j.written.pieces {
+        if since > 0 && *p_max <= since {
+            continue;
+        }
+        let base = piece * Written::PAGES;
+        for (at, &write) in words.iter().enumerate() {
+            if write > since {
+                out.push(base + at);
+            }
+        }
+    }
+    out.sort_unstable();
+    j.written.max_w
+}
+
 /// Race-free batch fast-path for checking many `[base, end)` regions at once:
 /// calls `heap_hooks::tell_watch()` ONCE, classifies regions lock-free into published vs
 /// `need_watch`, takes ONE `JOURNAL` read lock for all published regions using strictly each
@@ -1745,7 +1782,10 @@ pub(crate) fn light() -> bool {
 
 /// A bit per block of the address space, in pieces made when first needed
 /// and never let go.
-struct Bits([std::sync::atomic::AtomicPtr<BitsPiece>; Bits::PIECES]);
+struct Bits(
+    [std::sync::atomic::AtomicPtr<BitsPiece>; Bits::PIECES],
+    std::sync::atomic::AtomicU64,
+);
 
 /// The bits of 4 GiB.
 type BitsPiece = [std::sync::atomic::AtomicU64; Bits::WORDS];
@@ -1756,7 +1796,15 @@ impl Bits {
     const PIECES: usize = 1 << 15;
 
     const fn new() -> Bits {
-        Bits([const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; Bits::PIECES])
+        Bits(
+            [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; Bits::PIECES],
+            std::sync::atomic::AtomicU64::new(0),
+        )
+    }
+
+    #[inline]
+    fn epoch(&self) -> u64 {
+        self.1.load(std::sync::atomic::Ordering::Acquire)
     }
 
     fn piece(&self, word: usize) -> Option<&BitsPiece> {
@@ -1772,7 +1820,7 @@ impl Bits {
     /// Sets it; whether it was set already (so too of a block outside the
     /// address space, which has no bit).
     fn swap_on(&self, block: usize) -> bool {
-        use std::sync::atomic::Ordering::{AcqRel, Acquire, SeqCst};
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, Release, SeqCst};
         let word = block / 64;
         let Some(place) = self.0.get(word / Bits::WORDS) else {
             return true;
@@ -1786,7 +1834,13 @@ impl Bits {
             }
         }
         let bit = 1 << (block % 64);
-        self.piece(word).is_none_or(|piece| piece[word % Bits::WORDS].fetch_or(bit, SeqCst) & bit != 0)
+        let had = self
+            .piece(word)
+            .is_none_or(|piece| piece[word % Bits::WORDS].fetch_or(bit, SeqCst) & bit != 0);
+        if !had {
+            self.1.fetch_add(1, Release);
+        }
+        had
     }
 
     /// Sixty-four of them.
@@ -1798,17 +1852,25 @@ impl Bits {
     fn take(&self, block: usize) -> bool {
         self.any(block, block + 1) && {
             let (word, bit) = (block / 64, 1 << (block % 64));
-            self.piece(word)
-                .is_some_and(|piece| piece[word % Bits::WORDS].fetch_and(!bit, std::sync::atomic::Ordering::SeqCst) & bit != 0)
+            let took = self
+                .piece(word)
+                .is_some_and(|piece| piece[word % Bits::WORDS].fetch_and(!bit, std::sync::atomic::Ordering::SeqCst) & bit != 0);
+            if took {
+                self.1.fetch_add(1, std::sync::atomic::Ordering::Release);
+            }
+            took
         }
     }
 
     fn clear(&self, block: usize) {
         let word = block / 64;
         if let Some(piece) = self.piece(word) {
+            let bit = 1 << (block % 64);
             // Ahead of the protection's change, and seen by whoever the
             // writer tells of its write.
-            piece[word % Bits::WORDS].fetch_and(!(1 << (block % 64)), std::sync::atomic::Ordering::SeqCst);
+            if piece[word % Bits::WORDS].fetch_and(!bit, std::sync::atomic::Ordering::SeqCst) & bit != 0 {
+                self.1.fetch_add(1, std::sync::atomic::Ordering::Release);
+            }
         }
     }
 
@@ -1823,7 +1885,9 @@ impl Bits {
             let mask = (u64::MAX >> (64 - (until - block))) << (block % 64);
             match self.piece(word) {
                 Some(piece) => {
-                    piece[word % Bits::WORDS].fetch_and(!mask, std::sync::atomic::Ordering::SeqCst);
+                    if piece[word % Bits::WORDS].fetch_and(!mask, std::sync::atomic::Ordering::SeqCst) & mask != 0 {
+                        self.1.fetch_add(1, std::sync::atomic::Ordering::Release);
+                    }
                     block = until;
                 }
                 // None of the piece's.

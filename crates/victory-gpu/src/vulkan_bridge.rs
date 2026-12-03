@@ -559,14 +559,18 @@ mod imp {
         mapped: *mut u8,
         bda: vk::DeviceAddress,
         capacity: usize,
+        is_device_local: bool,
     }
-    // SAFETY: persistently mapped coherent host memory; writes use aligned volatile stores.
+    // SAFETY: persistently mapped coherent host memory or device-local GPU buffer;
+    // host writes use aligned volatile stores and device uploads go via `SlabUploadQueue`.
     unsafe impl Send for MappedBdaBuffer {}
     unsafe impl Sync for MappedBdaBuffer {}
     impl Drop for MappedBdaBuffer {
         fn drop(&mut self) {
             unsafe {
-                self.dev.device.unmap_memory(self.memory);
+                if !self.mapped.is_null() {
+                    self.dev.device.unmap_memory(self.memory);
+                }
                 self.dev.device.destroy_buffer(self.buffer, None);
                 self.dev.device.free_memory(self.memory, None);
             }
@@ -946,15 +950,19 @@ mod imp {
                 && let Some(slab) = slabs.get(slab_idx)
                 && off + 16 <= slab.capacity
             {
-                let mut sl = [0u32; 4];
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        slab.mapped.add(off),
-                        sl.as_mut_ptr() as *mut u8,
-                        16,
-                    );
+                if slab.mapped.is_null() {
+                    format!(" vram_slab=chunk[{slab_idx}]+{off:#x}")
+                } else {
+                    let mut sl = [0u32; 4];
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            slab.mapped.add(off),
+                            sl.as_mut_ptr() as *mut u8,
+                            16,
+                        );
+                    }
+                    format!(" slab={sl:?}")
                 }
-                format!(" slab={sl:?}")
             } else {
                 String::new()
             };
@@ -1033,10 +1041,25 @@ mod imp {
     }
 
     struct MappedSlabAlloc {
-        active_cursor: usize,
-        total_used: usize,
+        vram_idx: Option<usize>,
+        vram_cursor: usize,
+        vram_used: usize,
+        vram_max_bytes: usize,
+        vram_chunk_bytes: usize,
+        host_idx: Option<usize>,
+        host_cursor: usize,
+        host_used: usize,
         max_bytes: usize,
         chunk_bytes: usize,
+    }
+
+    #[derive(Default)]
+    struct SlabUploadQueue {
+        active: Option<Arc<MappedBdaBuffer>>,
+        free: Vec<Arc<MappedBdaBuffer>>,
+        cursor: usize,
+        pending_host: Vec<(Arc<MappedBdaBuffer>, u64, vk::Buffer, u64, u64)>,
+        pending_dev: Vec<(vk::Buffer, u64, vk::Buffer, u64, u64)>,
     }
 
     #[derive(Copy, Clone, PartialEq, Eq)]
@@ -1050,8 +1073,15 @@ mod imp {
 
     #[derive(Default)]
     struct WsyncScratch {
+        initialized: bool,
+        last_pub_epoch: u64,
+        last_beside_epoch: u64,
+        last_written_max: u64,
+        last_map_gen: u64,
         dirty_list: Vec<(usize, usize, usize, usize, u64)>,
         clean_list: Vec<(usize, usize, usize, usize, u64)>,
+        pending_need_watch: Vec<usize>,
+        dirty_pages_buf: Vec<usize>,
         query: Vec<(usize, usize, u64)>,
         gpu_clear_pages: Vec<usize>,
         dirty_updates: Vec<(usize, usize, usize, u64)>,
@@ -1073,6 +1103,7 @@ mod imp {
         prev_present_seq: u64,
         pending_uploads: Vec<PendingTexUpload>,
         in_flight_upload_texs: Vec<(u64, Arc<VulkanTexture>)>,
+        in_flight_slab_staging: Vec<(u64, Arc<MappedBdaBuffer>)>,
         dirty_gpu_write: bool,
         profiler: Option<GpuProfiler>,
         breadcrumbs: Option<GpuBreadcrumbs>,
@@ -1125,8 +1156,11 @@ mod imp {
         /// never shrunk/relocated) backing `MEM_MAPPED` (`xmem`) shadow slices.
         mapped_slabs: RwLock<Vec<Arc<MappedBdaBuffer>>>,
         mapped_slab_alloc: Mutex<MappedSlabAlloc>,
+        slab_uploads: Mutex<SlabUploadQueue>,
+        slab_uploads_pending: AtomicBool,
         /// Guest base -> non-overlapping slice inside `mapped_slabs`.
         mapped_shadows: RwLock<BTreeMap<usize, MappedShadow>>,
+        mapped_shadows_gen: AtomicU64,
         /// Cross-boundary / wider slices inside `mapped_slabs`
         /// (allocated on exact requested bounds without merging neighbors, preventing O(N^2) slab growth).
         wide_shadows: RwLock<Vec<WideShadow>>,
@@ -1136,6 +1170,7 @@ mod imp {
         /// `mapped_slab` so CPU-to-slab refreshes never clobber GPU outputs.
         gpu_written_mapped: RwLock<HashSet<usize>>,
         mapped_shadow_bytes: AtomicU64,
+        vram_shadow_bytes: AtomicU64,
         /// Deduplicated `VkSampler` cache keyed by raw D3D12 sampler words (avoids 4K sampler limit).
         sampler_cache: Mutex<HashMap<[u32; 13], vk::Sampler>>,
         /// Lightweight texture metadata registered on `hand_out_resource` (zero VRAM until bound).
@@ -1181,6 +1216,9 @@ mod imp {
         tex_uav_writes_ok: AtomicU64,
         buf_srv_writes_ok: AtomicU64,
         buf_uav_writes_ok: AtomicU64,
+        uav_loc_vram: AtomicU64,
+        uav_loc_host: AtomicU64,
+        uav_loc_reg: AtomicU64,
         cmd_submits_ok: AtomicU64,
         vk_cmds_recorded: AtomicU64,
         vk_clears_ok: AtomicU64,
@@ -1348,6 +1386,7 @@ mod imp {
                                 prev_present_seq: 0,
                                 pending_uploads: Vec::with_capacity(64),
                                 in_flight_upload_texs: Vec::with_capacity(64),
+                                in_flight_slab_staging: Vec::with_capacity(16),
                                 dirty_gpu_write: false,
                                 profiler: GpuProfiler::new_if_enabled(backend.device.clone()),
                                 breadcrumbs: GpuBreadcrumbs::new_if_enabled(backend.device.clone()),
@@ -1390,11 +1429,32 @@ mod imp {
                             );
                         }
                         let cbv_ring = create_mapped_bda_buffer(backend.device.clone(), 256 << 20);
-                        let slab_init_mb: usize = std::env::var("VICTORY_VK_MAPPED_SLAB_INIT_MB")
+                        let dev_local_bytes: u64 = (0..backend
+                            .device
+                            .memory_properties
+                            .memory_heap_count as usize)
+                            .filter_map(|i| {
+                                let h = backend.device.memory_properties.memory_heaps[i];
+                                (h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
+                                    && h.size >= (1 << 30))
+                                    .then_some(h.size)
+                            })
+                            .sum();
+                        let vram_slab_default_mb = if dev_local_bytes >= (7u64 << 30) {
+                            1024usize
+                        } else {
+                            0usize
+                        };
+                        let vram_slab_mb: usize = std::env::var("VICTORY_VK_VRAM_SLAB_MB")
                             .ok()
                             .and_then(|s| s.trim().parse().ok())
-                            .unwrap_or(1024)
-                            .clamp(256, 4096);
+                            .unwrap_or(vram_slab_default_mb)
+                            .min(4096);
+                        let vram_slab_chunk_mb: usize = std::env::var("VICTORY_VK_VRAM_SLAB_CHUNK_MB")
+                            .ok()
+                            .and_then(|s| s.trim().parse().ok())
+                            .unwrap_or(128)
+                            .clamp(64, 512);
                         let slab_chunk_mb: usize = std::env::var("VICTORY_VK_MAPPED_SLAB_CHUNK_MB")
                             .ok()
                             .and_then(|s| s.trim().parse().ok())
@@ -1404,13 +1464,8 @@ mod imp {
                             .ok()
                             .and_then(|s| s.trim().parse().ok())
                             .unwrap_or(6144)
-                            .clamp(slab_init_mb, 12288);
-                        let mut mapped_slabs_init = Vec::with_capacity(8);
-                        if let Some(first_slab) =
-                            create_mapped_bda_buffer(backend.device.clone(), slab_init_mb << 20)
-                        {
-                            mapped_slabs_init.push(Arc::new(first_slab));
-                        }
+                            .clamp(slab_chunk_mb, 12288);
+                        let mapped_slabs_init = Vec::with_capacity(16);
                         tracing::info!(
                             mode = ?m,
                             gpu = %c.device_name,
@@ -1526,17 +1581,27 @@ mod imp {
                             regions: Mutex::new(HashMap::new()),
                             mapped_slabs: RwLock::new(mapped_slabs_init),
                             mapped_slab_alloc: Mutex::new(MappedSlabAlloc {
-                                active_cursor: 0,
-                                total_used: 0,
+                                vram_idx: None,
+                                vram_cursor: 0,
+                                vram_used: 0,
+                                vram_max_bytes: vram_slab_mb << 20,
+                                vram_chunk_bytes: vram_slab_chunk_mb << 20,
+                                host_idx: None,
+                                host_cursor: 0,
+                                host_used: 0,
                                 max_bytes: slab_max_mb << 20,
                                 chunk_bytes: slab_chunk_mb << 20,
                             }),
+                            slab_uploads: Mutex::new(SlabUploadQueue::default()),
+                            slab_uploads_pending: AtomicBool::new(false),
                             mapped_shadows: RwLock::new(BTreeMap::new()),
+                            mapped_shadows_gen: AtomicU64::new(0),
                             wide_shadows: RwLock::new(Vec::new()),
                             wide_shadows_len: AtomicUsize::new(0),
                             wsync_scratch: Mutex::new(WsyncScratch::default()),
                             gpu_written_mapped: RwLock::new(HashSet::new()),
                             mapped_shadow_bytes: AtomicU64::new(0),
+                            vram_shadow_bytes: AtomicU64::new(0),
                             sampler_cache: Mutex::new(HashMap::new()),
                             tex_meta: RwLock::new(HashMap::new()),
                             textures: RwLock::new(HashMap::new()),
@@ -1576,6 +1641,9 @@ mod imp {
                             tex_uav_writes_ok: AtomicU64::new(0),
                             buf_srv_writes_ok: AtomicU64::new(0),
                             buf_uav_writes_ok: AtomicU64::new(0),
+                            uav_loc_vram: AtomicU64::new(0),
+                            uav_loc_host: AtomicU64::new(0),
+                            uav_loc_reg: AtomicU64::new(0),
                             cmd_submits_ok: AtomicU64::new(0),
                             vk_cmds_recorded: AtomicU64::new(0),
                             vk_clears_ok: AtomicU64::new(0),
@@ -1690,6 +1758,8 @@ mod imp {
             .usage(
                 vk::BufferUsageFlags::STORAGE_BUFFER
                     | vk::BufferUsageFlags::UNIFORM_BUFFER
+                    | vk::BufferUsageFlags::UNIFORM_TEXEL_BUFFER
+                    | vk::BufferUsageFlags::STORAGE_TEXEL_BUFFER
                     | vk::BufferUsageFlags::VERTEX_BUFFER
                     | vk::BufferUsageFlags::INDEX_BUFFER
                     | vk::BufferUsageFlags::INDIRECT_BUFFER
@@ -1750,7 +1820,187 @@ mod imp {
             mapped,
             bda,
             capacity,
+            is_device_local: false,
         })
+    }
+
+    /// Creates a non-host-visible `DEVICE_LOCAL | SHADER_DEVICE_ADDRESS` buffer in discrete VRAM
+    /// (`memoryHeaps[0]` on RTX GPUs), avoiding the 246 MiB PCIe BAR heap.
+    fn create_device_local_bda_buffer(
+        dev: Arc<victory_vulkan::VulkanDevice>,
+        capacity: usize,
+    ) -> Option<MappedBdaBuffer> {
+        let buf_info = vk::BufferCreateInfo::default()
+            .size(capacity as u64)
+            .usage(
+                vk::BufferUsageFlags::STORAGE_BUFFER
+                    | vk::BufferUsageFlags::UNIFORM_BUFFER
+                    | vk::BufferUsageFlags::UNIFORM_TEXEL_BUFFER
+                    | vk::BufferUsageFlags::STORAGE_TEXEL_BUFFER
+                    | vk::BufferUsageFlags::VERTEX_BUFFER
+                    | vk::BufferUsageFlags::INDEX_BUFFER
+                    | vk::BufferUsageFlags::INDIRECT_BUFFER
+                    | vk::BufferUsageFlags::TRANSFER_SRC
+                    | vk::BufferUsageFlags::TRANSFER_DST
+                    | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+            )
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        let buffer = unsafe { dev.device.create_buffer(&buf_info, None) }.ok()?;
+        let req = unsafe { dev.device.get_buffer_memory_requirements(buffer) };
+        let count = dev.memory_properties.memory_type_count;
+        let mem_type = (0..count).find(|&i| {
+            let flags = dev.memory_properties.memory_types[i as usize].property_flags;
+            (req.memory_type_bits & (1u32 << i)) != 0
+                && flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                && !flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE)
+        })?;
+        let mut flags_info =
+            vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let alloc_info = vk::MemoryAllocateInfo::default()
+            .allocation_size(req.size)
+            .memory_type_index(mem_type)
+            .push_next(&mut flags_info);
+        let memory = match unsafe { dev.device.allocate_memory(&alloc_info, None) } {
+            Ok(m) => m,
+            Err(_) => {
+                unsafe { dev.device.destroy_buffer(buffer, None) };
+                return None;
+            }
+        };
+        if unsafe { dev.device.bind_buffer_memory(buffer, memory, 0) }.is_err() {
+            unsafe {
+                dev.device.destroy_buffer(buffer, None);
+                dev.device.free_memory(memory, None);
+            }
+            return None;
+        }
+        let bda_info = vk::BufferDeviceAddressInfo::default().buffer(buffer);
+        let bda = unsafe { dev.device.get_buffer_device_address(&bda_info) };
+        Some(MappedBdaBuffer {
+            dev,
+            buffer,
+            memory,
+            mapped: std::ptr::null_mut(),
+            bda,
+            capacity,
+            is_device_local: true,
+        })
+    }
+
+    const SLAB_STAGE_CHUNK: usize = 32 << 20;
+
+    /// Leaf helper: writes guest bytes into either a host-mapped slab directly or a recycled
+    /// `32 MiB` staging chunk queued on `st.slab_uploads` for async `vkCmdCopyBuffer`.
+    /// Acquires ONLY `st.slab_uploads` (never any other lock).
+    fn write_slab_from_guest(
+        st: &BridgeState,
+        slab: &MappedBdaBuffer,
+        dst_off: usize,
+        src_va: usize,
+        nbytes: usize,
+        already_verified: bool,
+    ) {
+        if nbytes == 0 || dst_off.saturating_add(nbytes) > slab.capacity {
+            return;
+        }
+        if !slab.is_device_local {
+            unsafe {
+                if already_verified {
+                    std::ptr::copy_nonoverlapping(src_va as *const u8, slab.mapped.add(dst_off), nbytes);
+                } else {
+                    safe_copy_committed(src_va, slab.mapped.add(dst_off), nbytes);
+                }
+            }
+            return;
+        }
+        let Ok(mut q) = st.slab_uploads.lock() else {
+            return;
+        };
+        let mut done = 0usize;
+        while done < nbytes {
+            let piece = (nbytes - done).min(SLAB_STAGE_CHUNK);
+            let need_align = q.cursor.next_multiple_of(16);
+            let fits_active = q
+                .active
+                .as_ref()
+                .is_some_and(|c| need_align.saturating_add(piece) <= c.capacity);
+            if !fits_active {
+                let next_chunk = q
+                    .free
+                    .pop()
+                    .filter(|c| c.capacity >= piece)
+                    .or_else(|| {
+                        create_mapped_bda_buffer(
+                            st.backend.device.clone(),
+                            piece.max(SLAB_STAGE_CHUNK),
+                        )
+                        .map(Arc::new)
+                    });
+                let Some(chunk) = next_chunk else {
+                    return;
+                };
+                q.active = Some(chunk);
+                q.cursor = 0;
+            }
+            let off = q.cursor.next_multiple_of(16);
+            let chunk = Arc::clone(q.active.as_ref().unwrap());
+            unsafe {
+                if already_verified {
+                    std::ptr::copy_nonoverlapping(
+                        (src_va + done) as *const u8,
+                        chunk.mapped.add(off),
+                        piece,
+                    );
+                } else {
+                    std::ptr::write_bytes(chunk.mapped.add(off), 0, piece);
+                    safe_copy_committed(src_va + done, chunk.mapped.add(off), piece);
+                }
+            }
+            q.cursor = off + piece;
+            let slab_buf = slab.buffer;
+            q.pending_host
+                .push((chunk, off as u64, slab_buf, (dst_off + done) as u64, piece as u64));
+            done += piece;
+        }
+        st.slab_uploads_pending.store(true, Ordering::Release);
+    }
+
+    /// Leaf helper: copies between two slab slices (direct `memcpy` if both are host-mapped, or
+    /// queued into `st.slab_uploads.pending_dev` for `vkCmdCopyBuffer` if either is `DEVICE_LOCAL`).
+    fn copy_slab_to_slab(
+        st: &BridgeState,
+        src_slab: &MappedBdaBuffer,
+        src_off: usize,
+        dst_slab: &MappedBdaBuffer,
+        dst_off: usize,
+        nbytes: usize,
+    ) {
+        if nbytes == 0
+            || src_off.saturating_add(nbytes) > src_slab.capacity
+            || dst_off.saturating_add(nbytes) > dst_slab.capacity
+        {
+            return;
+        }
+        if !src_slab.is_device_local && !dst_slab.is_device_local {
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    src_slab.mapped.add(src_off),
+                    dst_slab.mapped.add(dst_off),
+                    nbytes,
+                );
+            }
+            return;
+        }
+        if let Ok(mut q) = st.slab_uploads.lock() {
+            q.pending_dev.push((
+                src_slab.buffer,
+                src_off as u64,
+                dst_slab.buffer,
+                dst_off as u64,
+                nbytes as u64,
+            ));
+            st.slab_uploads_pending.store(true, Ordering::Release);
+        }
     }
 
     /// Uploads or deduplicates a shader constant table into the `CodeTablePool`
@@ -1883,35 +2133,110 @@ mod imp {
     fn alloc_mapped_slab_slice(
         st: &BridgeState,
         alloc_bytes: usize,
+        prefer_vram: bool,
     ) -> Option<(usize, usize, Arc<MappedBdaBuffer>)> {
         let mut alloc = st.mapped_slab_alloc.lock().unwrap_or_else(|e| e.into_inner());
-        let last_slab = {
-            let slabs = st.mapped_slabs.read().unwrap_or_else(|e| e.into_inner());
-            let idx = slabs.len().checked_sub(1)?;
-            (idx, Arc::clone(&slabs[idx]))
-        };
-        let (last_idx, last_buf) = last_slab;
-        let guard = if last_buf.capacity >= (64 << 20) && alloc_bytes + (4 << 20) <= last_buf.capacity
-        {
-            4 << 20
+        let reserve_bytes = (256usize << 20).min(alloc.vram_max_bytes / 2);
+        let vram_budget = if prefer_vram {
+            alloc.vram_max_bytes
         } else {
-            0
+            alloc.vram_max_bytes.saturating_sub(reserve_bytes)
         };
-        let usable = last_buf.capacity.saturating_sub(guard);
-        if alloc.active_cursor.saturating_add(alloc_bytes) <= usable {
-            let off = alloc.active_cursor;
-            alloc.active_cursor = off + alloc_bytes;
-            alloc.total_used += alloc_bytes;
-            st.mapped_shadow_bytes
-                .store(alloc.total_used as u64, Ordering::Relaxed);
-            return Some((last_idx, off, last_buf));
+        if vram_budget > 0 {
+            if let Some(vidx) = alloc.vram_idx {
+                let vbuf = {
+                    let slabs = st.mapped_slabs.read().unwrap_or_else(|e| e.into_inner());
+                    slabs.get(vidx).cloned()
+                };
+                if let Some(vbuf) = vbuf {
+                    let guard = if vbuf.capacity >= (64 << 20)
+                        && alloc_bytes + (4 << 20) <= vbuf.capacity
+                    {
+                        4 << 20
+                    } else {
+                        0
+                    };
+                    let usable = vbuf.capacity.saturating_sub(guard);
+                    if alloc.vram_cursor.saturating_add(alloc_bytes) <= usable {
+                        let off = alloc.vram_cursor;
+                        alloc.vram_cursor = off + alloc_bytes;
+                        let new_vram_total = st
+                            .vram_shadow_bytes
+                            .fetch_add(alloc_bytes as u64, Ordering::Relaxed)
+                            + alloc_bytes as u64;
+                        st.mapped_shadow_bytes
+                            .store(new_vram_total + alloc.host_used as u64, Ordering::Relaxed);
+                        return Some((vidx, off, vbuf));
+                    }
+                }
+            }
+            if alloc.vram_used.saturating_add(alloc_bytes) <= vram_budget {
+                let avail = vram_budget - alloc.vram_used;
+                let new_cap = alloc_bytes.max(alloc.vram_chunk_bytes.min(avail));
+                if let Some(new_chunk) =
+                    create_device_local_bda_buffer(st.backend.device.clone(), new_cap)
+                {
+                    let new_arc = Arc::new(new_chunk);
+                    let new_idx = {
+                        let mut slabs = st.mapped_slabs.write().unwrap_or_else(|e| e.into_inner());
+                        let idx = slabs.len();
+                        slabs.push(Arc::clone(&new_arc));
+                        idx
+                    };
+                    alloc.vram_idx = Some(new_idx);
+                    alloc.vram_cursor = alloc_bytes;
+                    alloc.vram_used += new_cap;
+                    let new_vram_total = st
+                        .vram_shadow_bytes
+                        .fetch_add(alloc_bytes as u64, Ordering::Relaxed)
+                        + alloc_bytes as u64;
+                    st.mapped_shadow_bytes
+                        .store(new_vram_total + alloc.host_used as u64, Ordering::Relaxed);
+                    tracing::info!(
+                        chunk_idx = new_idx,
+                        chunk_mb = new_cap >> 20,
+                        vram_alloc_mb = alloc.vram_used >> 20,
+                        vram_used_mb = new_vram_total >> 20,
+                        prefer_vram,
+                        "[victory-vulkan] allocated DEVICE_LOCAL VRAM slab chunk"
+                    );
+                    return Some((new_idx, 0, new_arc));
+                }
+            }
+        }
+        if let Some(hidx) = alloc.host_idx {
+            let hbuf = {
+                let slabs = st.mapped_slabs.read().unwrap_or_else(|e| e.into_inner());
+                slabs.get(hidx).cloned()
+            };
+            if let Some(hbuf) = hbuf {
+                let guard = if hbuf.capacity >= (64 << 20)
+                    && alloc_bytes + (4 << 20) <= hbuf.capacity
+                {
+                    4 << 20
+                } else {
+                    0
+                };
+                let usable = hbuf.capacity.saturating_sub(guard);
+                if alloc.host_cursor.saturating_add(alloc_bytes) <= usable {
+                    let off = alloc.host_cursor;
+                    alloc.host_cursor = off + alloc_bytes;
+                    alloc.host_used += alloc_bytes;
+                    let vram_used = st.vram_shadow_bytes.load(Ordering::Relaxed);
+                    st.mapped_shadow_bytes
+                        .store(vram_used + alloc.host_used as u64, Ordering::Relaxed);
+                    return Some((hidx, off, hbuf));
+                }
+            }
         }
         let new_cap = alloc_bytes.max(alloc.chunk_bytes);
-        if alloc.total_used.saturating_add(new_cap) > alloc.max_bytes {
+        let total_host_and_vram =
+            alloc.host_used + (st.vram_shadow_bytes.load(Ordering::Relaxed) as usize);
+        if total_host_and_vram.saturating_add(new_cap) > alloc.max_bytes {
             static FULL_LOG: AtomicU64 = AtomicU64::new(0);
             if FULL_LOG.fetch_add(1, Ordering::Relaxed) < 4 {
                 tracing::warn!(
-                    used_mb = alloc.total_used >> 20,
+                    used_mb = total_host_and_vram >> 20,
                     req_bytes = alloc_bytes,
                     max_mb = alloc.max_bytes >> 20,
                     "[victory-vulkan] mapped_slabs max budget reached; refusing unsafe wrap"
@@ -1920,7 +2245,7 @@ mod imp {
             return None;
         }
         let Some(new_chunk) = create_mapped_bda_buffer(st.backend.device.clone(), new_cap) else {
-            tracing::warn!(new_mb = new_cap >> 20, "[victory-vulkan] failed to allocate overflow mapped_slab chunk");
+            tracing::warn!(new_mb = new_cap >> 20, "[victory-vulkan] failed to allocate host mapped_slab chunk");
             return None;
         };
         let new_arc = Arc::new(new_chunk);
@@ -1930,15 +2255,17 @@ mod imp {
             slabs.push(Arc::clone(&new_arc));
             idx
         };
-        alloc.active_cursor = alloc_bytes;
-        alloc.total_used += alloc_bytes;
+        alloc.host_idx = Some(new_idx);
+        alloc.host_cursor = alloc_bytes;
+        alloc.host_used += alloc_bytes;
+        let vram_used = st.vram_shadow_bytes.load(Ordering::Relaxed);
         st.mapped_shadow_bytes
-            .store(alloc.total_used as u64, Ordering::Relaxed);
+            .store(vram_used + alloc.host_used as u64, Ordering::Relaxed);
         tracing::info!(
             chunk_idx = new_idx,
             chunk_mb = new_cap >> 20,
-            total_used_mb = alloc.total_used >> 20,
-            "[victory-vulkan] allocated overflow mapped_slab chunk"
+            host_used_mb = alloc.host_used >> 20,
+            "[victory-vulkan] allocated host mapped_slab chunk"
         );
         Some((new_idx, 0, new_arc))
     }
@@ -1968,6 +2295,17 @@ mod imp {
         let slabs = st.mapped_slabs.read().ok()?;
         let slab = slabs.get(slab_idx)?;
         Some(slab.bda + off as u64)
+    }
+
+    fn lookup_mapped_shadow_bda_loc(
+        st: &BridgeState,
+        va: usize,
+        len: usize,
+    ) -> Option<(vk::DeviceAddress, bool)> {
+        let (slab_idx, off) = lookup_mapped_shadow_loc(st, va, len)?;
+        let slabs = st.mapped_slabs.read().ok()?;
+        let slab = slabs.get(slab_idx)?;
+        Some((slab.bda + off as u64, slab.is_device_local))
     }
 
     fn lookup_mapped_shadow_buf(st: &BridgeState, va: usize, len: usize) -> Option<(vk::Buffer, u64)> {
@@ -2014,9 +2352,32 @@ mod imp {
         let Ok(mut scratch) = st.wsync_scratch.lock() else {
             return;
         };
+        let (pub_epoch, beside_epoch, written_max) = crate::watch::watch_epochs();
+        let map_gen = st.mapped_shadows_gen.load(Ordering::Acquire);
+        let fast_unchanged = scratch.initialized
+            && scratch.pending_need_watch.is_empty()
+            && pub_epoch == scratch.last_pub_epoch
+            && beside_epoch == scratch.last_beside_epoch
+            && map_gen == scratch.last_map_gen
+            && written_max == scratch.last_written_max;
+        if fast_unchanged {
+            // Check whether any entry was dirtied since `last_map_gen`? (`on_host_memory_freeing`
+            // always bumps `mapped_shadows_gen`, so `map_gen == last_map_gen` means zero new dirty!)
+            st.vk_watch_sync_us
+                .fetch_add(ws_t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+            return;
+        }
+
         let WsyncScratch {
+            initialized,
+            last_pub_epoch,
+            last_beside_epoch,
+            last_written_max,
+            last_map_gen,
             dirty_list,
             clean_list,
+            pending_need_watch,
+            dirty_pages_buf,
             query,
             gpu_clear_pages,
             dirty_updates,
@@ -2028,35 +2389,51 @@ mod imp {
         gpu_clear_pages.clear();
         dirty_updates.clear();
         asking_updates.clear();
+
+        let can_incremental_dirty = *initialized
+            && pub_epoch == *last_pub_epoch
+            && beside_epoch == *last_beside_epoch
+            && map_gen == *last_map_gen;
+
         let mut unwatched_cnt = 0u64;
-        match st.mapped_shadows.read() {
-            Ok(map) => {
-                for (&base, e) in map.iter() {
-                    if e.dirty {
-                        dirty_list.push((base, e.cap, e.slab_idx, e.slab_off, e.asking));
-                    } else if e.asking == u64::MAX {
-                        unwatched_cnt += 1;
-                    } else {
-                        clean_list.push((base, e.cap, e.slab_idx, e.slab_off, e.asking));
+        if can_incremental_dirty {
+            // O(pending_need_watch + dirty_pages): avoid scanning all ~9,300 published regions!
+            if !pending_need_watch.is_empty() {
+                match st.mapped_shadows.read() {
+                    Ok(map) => {
+                        for &base in pending_need_watch.iter() {
+                            if let Some(e) = map.get(&base)
+                                && !e.dirty
+                                && e.asking != u64::MAX
+                            {
+                                clean_list.push((base, e.cap, e.slab_idx, e.slab_off, e.asking));
+                            }
+                        }
                     }
+                    Err(_) => return,
                 }
             }
-            Err(_) => return,
+        } else {
+            match st.mapped_shadows.read() {
+                Ok(map) => {
+                    for (&base, e) in map.iter() {
+                        if e.dirty {
+                            dirty_list.push((base, e.cap, e.slab_idx, e.slab_off, e.asking));
+                        } else if e.asking == u64::MAX {
+                            unwatched_cnt += 1;
+                        } else {
+                            clean_list.push((base, e.cap, e.slab_idx, e.slab_off, e.asking));
+                        }
+                    }
+                }
+                Err(_) => return,
+            }
         }
-        let total_regs = (dirty_list.len() + clean_list.len()) as u64;
-        if total_regs == 0 && unwatched_cnt == 0 {
-            return;
-        }
-        // Snapshot `mapped_slabs` AFTER reading `mapped_shadows`: since `mapped_slabs` is
-        // append-only and chunks are registered before any shadow references them, every
-        // `slab_idx` collected above is guaranteed to be present in `slabs_snap`.
+
         let slabs_snap: Vec<Arc<MappedBdaBuffer>> = match st.mapped_slabs.read() {
             Ok(s) if !s.is_empty() => s.clone(),
             _ => return,
         };
-        st.vk_wsync_regions.fetch_add(total_regs, Ordering::Relaxed);
-        st.vk_wsync_unwatched
-            .fetch_add(unwatched_cnt, Ordering::Relaxed);
         let mut updated_pages = 0u64;
         for &(base, cap, slab_idx, slab_off, last_asking) in dirty_list.iter() {
             let Some(slab) = slabs_snap.get(slab_idx) else {
@@ -2075,11 +2452,7 @@ mod imp {
                 if !is_gpu {
                     let dst_off = slab_off + (p - base);
                     let nbytes = chunk_hi - p;
-                    if dst_off + nbytes <= slab.capacity {
-                        unsafe {
-                            safe_copy_committed(p, slab.mapped.add(dst_off), nbytes);
-                        }
-                    }
+                    write_slab_from_guest(st, slab, dst_off, p, nbytes, false);
                 }
                 p = chunk_hi;
             }
@@ -2136,13 +2509,14 @@ mod imp {
                                 break;
                             }
                             if vq_cache.2 {
-                                unsafe {
-                                    std::ptr::copy_nonoverlapping(
-                                        cur as *const u8,
-                                        slab.mapped.add(dst_off + (cur - run_lo)),
-                                        step,
-                                    );
-                                }
+                                write_slab_from_guest(
+                                    st,
+                                    slab,
+                                    dst_off + (cur - run_lo),
+                                    cur,
+                                    step,
+                                    true,
+                                );
                             }
                             cur += step;
                         }
@@ -2155,46 +2529,151 @@ mod imp {
             gpu_clear_pages.extend_from_slice(pages);
         };
 
-        if !clean_list.is_empty() {
-            query.extend(
-                clean_list
-                    .iter()
-                    .map(|&(base, cap, _, _, last_asking)| {
-                        (base, base.saturating_add(cap), last_asking)
-                    }),
-            );
-            let (updated, need_watch) = crate::watch::scan_published_batch(query);
-            st.vk_wsync_need_watch
-                .fetch_add(need_watch.len() as u64, Ordering::Relaxed);
-            for (idx, new_asking, pages) in updated {
-                let (base, cap, slab_idx, slab_off, last_asking) = clean_list[idx];
-                let Some(slab) = slabs_snap.get(slab_idx) else {
-                    continue;
-                };
-                copy_pages(base, base.saturating_add(cap), slab, slab_off, &pages);
-                if new_asking > last_asking {
-                    asking_updates.push((base, slab_idx, slab_off, new_asking));
-                }
-            }
-            for idx in need_watch {
-                let (base, cap, slab_idx, slab_off, last_asking) = clean_list[idx];
-                let Some(slab) = slabs_snap.get(slab_idx) else {
-                    continue;
-                };
-                let end = base.saturating_add(cap);
-                if let Some((new_asking, pages)) =
-                    crate::watch::writes_since_view(base, end, last_asking)
+        if can_incremental_dirty {
+            let mut reg_checks = clean_list.len() as u64;
+            if written_max > *last_written_max {
+                let new_max =
+                    crate::watch::dirty_pages_since(*last_written_max, dirty_pages_buf);
+                if !dirty_pages_buf.is_empty()
+                    && let Ok(map) = st.mapped_shadows.read()
                 {
-                    if !pages.is_empty() {
-                        copy_pages(base, end, slab, slab_off, &pages);
+                    let mut i = 0usize;
+                    while i < dirty_pages_buf.len() {
+                        let first_pg = dirty_pages_buf[i];
+                        let pg_va = first_pg * crate::watch::PAGE;
+                        if let Some((&base, e)) = map.range(..=pg_va).next_back()
+                            && pg_va < base.saturating_add(e.cap)
+                            && !e.dirty
+                            && e.asking > 0
+                            && e.asking != u64::MAX
+                        {
+                            let end = base.saturating_add(e.cap);
+                            let mut j = i + 1;
+                            while j < dirty_pages_buf.len()
+                                && dirty_pages_buf[j] * crate::watch::PAGE < end
+                            {
+                                j += 1;
+                            }
+                            if !pending_need_watch.contains(&base)
+                                && let Some(slab) = slabs_snap.get(e.slab_idx)
+                            {
+                                reg_checks += 1;
+                                copy_pages(
+                                    base,
+                                    end,
+                                    slab,
+                                    e.slab_off,
+                                    &dirty_pages_buf[i..j],
+                                );
+                                if new_max > e.asking {
+                                    asking_updates.push((base, e.slab_idx, e.slab_off, new_max));
+                                }
+                            }
+                            i = j;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+                *last_written_max = new_max;
+            }
+            st.vk_wsync_regions.fetch_add(reg_checks, Ordering::Relaxed);
+            if !clean_list.is_empty() {
+                query.extend(
+                    clean_list
+                        .iter()
+                        .map(|&(base, cap, _, _, last_asking)| {
+                            (base, base.saturating_add(cap), last_asking)
+                        }),
+                );
+                let (updated, need_watch) = crate::watch::scan_published_batch(query);
+                st.vk_wsync_need_watch
+                    .fetch_add(need_watch.len() as u64, Ordering::Relaxed);
+                for (idx, new_asking, pages) in updated {
+                    let (base, cap, slab_idx, slab_off, last_asking) = clean_list[idx];
+                    if let Some(slab) = slabs_snap.get(slab_idx) {
+                        copy_pages(base, base.saturating_add(cap), slab, slab_off, &pages);
                     }
                     if new_asking > last_asking {
                         asking_updates.push((base, slab_idx, slab_off, new_asking));
                     }
-                } else {
-                    asking_updates.push((base, slab_idx, slab_off, u64::MAX));
+                }
+                let mut next_pending = Vec::with_capacity(need_watch.len());
+                for idx in need_watch {
+                    let (base, cap, slab_idx, slab_off, last_asking) = clean_list[idx];
+                    let Some(slab) = slabs_snap.get(slab_idx) else {
+                        continue;
+                    };
+                    let end = base.saturating_add(cap);
+                    if let Some((new_asking, pages)) =
+                        crate::watch::writes_since_view(base, end, last_asking)
+                    {
+                        if !pages.is_empty() {
+                            copy_pages(base, end, slab, slab_off, &pages);
+                        }
+                        if new_asking > last_asking {
+                            asking_updates.push((base, slab_idx, slab_off, new_asking));
+                        }
+                        next_pending.push(base);
+                    } else {
+                        asking_updates.push((base, slab_idx, slab_off, u64::MAX));
+                    }
+                }
+                *pending_need_watch = next_pending;
+            }
+        } else {
+            let total_regs = (dirty_list.len() + clean_list.len()) as u64;
+            st.vk_wsync_regions.fetch_add(total_regs, Ordering::Relaxed);
+            st.vk_wsync_unwatched
+                .fetch_add(unwatched_cnt, Ordering::Relaxed);
+            pending_need_watch.clear();
+            if !clean_list.is_empty() {
+                query.extend(
+                    clean_list
+                        .iter()
+                        .map(|&(base, cap, _, _, last_asking)| {
+                            (base, base.saturating_add(cap), last_asking)
+                        }),
+                );
+                let (updated, need_watch) = crate::watch::scan_published_batch(query);
+                st.vk_wsync_need_watch
+                    .fetch_add(need_watch.len() as u64, Ordering::Relaxed);
+                for (idx, new_asking, pages) in updated {
+                    let (base, cap, slab_idx, slab_off, last_asking) = clean_list[idx];
+                    let Some(slab) = slabs_snap.get(slab_idx) else {
+                        continue;
+                    };
+                    copy_pages(base, base.saturating_add(cap), slab, slab_off, &pages);
+                    if new_asking > last_asking {
+                        asking_updates.push((base, slab_idx, slab_off, new_asking));
+                    }
+                }
+                for idx in need_watch {
+                    let (base, cap, slab_idx, slab_off, last_asking) = clean_list[idx];
+                    let Some(slab) = slabs_snap.get(slab_idx) else {
+                        continue;
+                    };
+                    let end = base.saturating_add(cap);
+                    if let Some((new_asking, pages)) =
+                        crate::watch::writes_since_view(base, end, last_asking)
+                    {
+                        if !pages.is_empty() {
+                            copy_pages(base, end, slab, slab_off, &pages);
+                        }
+                        if new_asking > last_asking {
+                            asking_updates.push((base, slab_idx, slab_off, new_asking));
+                        }
+                        pending_need_watch.push(base);
+                    } else {
+                        asking_updates.push((base, slab_idx, slab_off, u64::MAX));
+                    }
                 }
             }
+            *initialized = true;
+            *last_pub_epoch = pub_epoch;
+            *last_beside_epoch = beside_epoch;
+            *last_written_max = written_max;
+            *last_map_gen = map_gen;
         }
 
         if !gpu_clear_pages.is_empty()
@@ -2297,11 +2776,7 @@ mod imp {
                 if !is_gpu {
                     let dst_off = slab_off + (p - base);
                     let nbytes = chunk_hi - p;
-                    if dst_off + nbytes <= slab.capacity {
-                        unsafe {
-                            safe_copy_committed(p, slab.mapped.add(dst_off), nbytes);
-                        }
-                    }
+                    write_slab_from_guest(st, slab, dst_off, p, nbytes, false);
                 }
                 p = chunk_hi;
             }
@@ -2324,6 +2799,16 @@ mod imp {
         va: usize,
         len: usize,
         allow_watch: bool,
+    ) -> ImportStatus {
+        ensure_host_range_imported_hint(st, va, len, allow_watch, false)
+    }
+
+    fn ensure_host_range_imported_hint(
+        st: &BridgeState,
+        va: usize,
+        len: usize,
+        allow_watch: bool,
+        prefer_vram: bool,
     ) -> ImportStatus {
         if va < 0x10000 || len == 0 {
             return ImportStatus::Unmapped;
@@ -2654,11 +3139,7 @@ mod imp {
                     if !is_gpu {
                         let dst_off = slab_off + (p - base);
                         let nbytes = chunk_hi - p;
-                        if dst_off + nbytes <= slab.capacity {
-                            unsafe {
-                                safe_copy_committed(p, slab.mapped.add(dst_off), nbytes);
-                            }
-                        }
+                        write_slab_from_guest(st, slab, dst_off, p, nbytes, false);
                     }
                     p = chunk_hi;
                 }
@@ -2667,8 +3148,8 @@ mod imp {
             // Snapshot `mapped_slabs` AFTER acquiring `smap.write()` so every existing
             // `mapped_shadows` / `wide_shadows` `slab_idx` is guaranteed to be in `slabs_snap`.
             let slabs_snap: Vec<Arc<MappedBdaBuffer>> = match st.mapped_slabs.read() {
-                Ok(s) if !s.is_empty() => s.clone(),
-                _ => return ImportStatus::Failed,
+                Ok(s) => s.clone(),
+                Err(_) => return ImportStatus::Failed,
             };
             if let Some((&base, entry)) = smap.range_mut(..=va).next_back()
                 && req_end <= base.saturating_add(entry.cap)
@@ -2773,47 +3254,53 @@ mod imp {
                 return ImportStatus::Failed;
             }
             let alloc_bytes = final_bytes.next_multiple_of(256);
-            let Some((slab_idx, slab_off, slab)) = alloc_mapped_slab_slice(st, alloc_bytes) else {
+            let prefer_vram_final = prefer_vram
+                || subsumed
+                    .iter()
+                    .any(|&(_, _, o_idx, _)| slabs_snap.get(o_idx).is_some_and(|s| s.is_device_local));
+            let Some((slab_idx, slab_off, slab)) =
+                alloc_mapped_slab_slice(st, alloc_bytes, prefer_vram_final)
+            else {
                 return ImportStatus::Failed;
             };
             let t0 = Instant::now();
-            // SAFETY: `slab.mapped + slab_off` has `alloc_bytes >= final_bytes` inside coherent `mapped_slabs`.
-            unsafe {
-                safe_copy_committed(lo, slab.mapped.add(slab_off), final_bytes);
-                // Preserve any GPU-written 64 KiB pages from overlapping/subsumed `smap` slices.
-                if (crosses || !subsumed.is_empty())
-                    && let Ok(gw) = st.gpu_written_mapped.read()
-                    && !gw.is_empty()
-                {
-                    let iter_src: Vec<(usize, usize, usize, usize)> = if !subsumed.is_empty() {
-                        subsumed.clone()
-                    } else {
-                        smap.iter()
-                            .filter_map(|(&o_at, e)| {
-                                let o_end = o_at.saturating_add(e.cap);
-                                (o_at < hi && o_end > lo).then_some((o_at, e.cap, e.slab_idx, e.slab_off))
-                            })
-                            .collect()
+            write_slab_from_guest(st, &slab, slab_off, lo, final_bytes, false);
+            // Preserve any GPU-written 64 KiB pages from overlapping/subsumed `smap` slices.
+            if (crosses || !subsumed.is_empty())
+                && let Ok(gw) = st.gpu_written_mapped.read()
+                && !gw.is_empty()
+            {
+                let iter_src: Vec<(usize, usize, usize, usize)> = if !subsumed.is_empty() {
+                    subsumed.clone()
+                } else {
+                    smap.iter()
+                        .filter_map(|(&o_at, e)| {
+                            let o_end = o_at.saturating_add(e.cap);
+                            (o_at < hi && o_end > lo).then_some((o_at, e.cap, e.slab_idx, e.slab_off))
+                        })
+                        .collect()
+                };
+                for (o_at, o_len, o_slab_idx, o_off) in iter_src {
+                    let Some(o_slab) = slabs_snap.get(o_slab_idx) else {
+                        continue;
                     };
-                    for (o_at, o_len, o_slab_idx, o_off) in iter_src {
-                        let Some(o_slab) = slabs_snap.get(o_slab_idx) else {
-                            continue;
-                        };
-                        let o_end = o_at.saturating_add(o_len);
-                        let mut p = o_at.max(lo);
-                        let end_p = o_end.min(hi);
-                        while p < end_p {
-                            let next_pg_end = ((p >> 16) + 1) << 16;
-                            let chunk_hi = end_p.min(next_pg_end);
-                            if gw.contains(&(p >> 16)) {
-                                std::ptr::copy_nonoverlapping(
-                                    o_slab.mapped.add(o_off + (p - o_at)),
-                                    slab.mapped.add(slab_off + (p - lo)),
-                                    chunk_hi - p,
-                                );
-                            }
-                            p = chunk_hi;
+                    let o_end = o_at.saturating_add(o_len);
+                    let mut p = o_at.max(lo);
+                    let end_p = o_end.min(hi);
+                    while p < end_p {
+                        let next_pg_end = ((p >> 16) + 1) << 16;
+                        let chunk_hi = end_p.min(next_pg_end);
+                        if gw.contains(&(p >> 16)) {
+                            copy_slab_to_slab(
+                                st,
+                                o_slab,
+                                o_off + (p - o_at),
+                                &slab,
+                                slab_off + (p - lo),
+                                chunk_hi - p,
+                            );
                         }
+                        p = chunk_hi;
                     }
                 }
             }
@@ -2857,6 +3344,7 @@ mod imp {
                         asking: init_asking,
                     },
                 );
+                st.mapped_shadows_gen.fetch_add(1, Ordering::Release);
                 static SHADOW_LOG: AtomicU64 = AtomicU64::new(0);
                 if SHADOW_LOG.fetch_add(1, Ordering::Relaxed) < 12 {
                     tracing::info!(
@@ -2963,18 +3451,20 @@ mod imp {
         va: usize,
         len: usize,
         allow_watch: bool,
-    ) -> Option<(vk::DeviceAddress, bool)> {
+        prefer_vram: bool,
+    ) -> Option<(vk::DeviceAddress, u8)> {
         if let Some(bda) = st.backend.translate_gpu_address(va, len) {
-            return Some((bda, false));
+            return Some((bda, 0));
         }
-        if let Some(bda) = lookup_mapped_shadow_bda(st, va, len) {
-            return Some((bda, true));
+        if let Some((bda, is_vram)) = lookup_mapped_shadow_bda_loc(st, va, len) {
+            return Some((bda, if is_vram { 2 } else { 1 }));
         }
-        let _ = ensure_host_range_imported_ex(st, va, len, allow_watch);
+        let _ = ensure_host_range_imported_hint(st, va, len, allow_watch, prefer_vram);
         if let Some(bda) = st.backend.translate_gpu_address(va, len) {
-            return Some((bda, false));
+            return Some((bda, 0));
         }
-        lookup_mapped_shadow_bda(st, va, len).map(|bda| (bda, true))
+        lookup_mapped_shadow_bda_loc(st, va, len)
+            .map(|(bda, is_vram)| (bda, if is_vram { 2 } else { 1 }))
     }
 
     fn translate_bda_or_import_ex(
@@ -2983,7 +3473,7 @@ mod imp {
         len: usize,
         allow_watch: bool,
     ) -> Option<vk::DeviceAddress> {
-        translate_bda_or_import_kind(st, va, len, allow_watch).map(|(bda, _)| bda)
+        translate_bda_or_import_kind(st, va, len, allow_watch, false).map(|(bda, _)| bda)
     }
 
     fn translate_bda_or_import(st: &BridgeState, va: usize, len: usize) -> Option<vk::DeviceAddress> {
@@ -3010,7 +3500,7 @@ mod imp {
             if !seen.insert((va, req, is_write)) {
                 return;
             }
-            match ensure_host_range_imported_ex(st, va, req, true) {
+            match ensure_host_range_imported_hint(st, va, req, true, is_write) {
                 ImportStatus::HostZeroCopy => {}
                 ImportStatus::MappedWatched => {
                     if is_write {
@@ -4697,6 +5187,7 @@ mod imp {
                     if entry.asking == u64::MAX {
                         entry.asking = 0;
                     }
+                    st.mapped_shadows_gen.fetch_add(1, Ordering::Release);
                 }
             }
             if st.wide_shadows_len.load(Ordering::Relaxed) > 0 {
@@ -6238,10 +6729,10 @@ mod imp {
                 }
                 if let Some((addr, len)) = crate::descriptor::host::buffer_range(view) {
                     let bytes = (len as usize).max(16);
-                    if let Some((bda, is_mapped)) =
-                        translate_bda_or_import_kind(st, addr as usize, bytes, true)
+                    if let Some((bda, loc)) =
+                        translate_bda_or_import_kind(st, addr as usize, bytes, true, *is_uav)
                     {
-                        if is_mapped {
+                        if loc != 0 {
                             if *is_uav {
                                 mark_mapped_gpu_written(st, addr as usize, bytes);
                             } else {
@@ -6251,6 +6742,17 @@ mod imp {
                         if write_buffer_slot(heap, slot, raw_slot, *is_uav, view, bda, bytes as u64) {
                             if *is_uav {
                                 st.buf_uav_writes_ok.fetch_add(1, Ordering::Relaxed);
+                                match loc {
+                                    2 => {
+                                        st.uav_loc_vram.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    1 => {
+                                        st.uav_loc_host.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    _ => {
+                                        st.uav_loc_reg.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                }
                             } else {
                                 st.buf_srv_writes_ok.fetch_add(1, Ordering::Relaxed);
                             }
@@ -6270,10 +6772,10 @@ mod imp {
                 });
                 if let Some((addr, len)) = buf_span {
                     let bytes = (len as usize).max(16);
-                    if let Some((bda, is_mapped)) =
-                        translate_bda_or_import_kind(st, addr as usize, bytes, true)
+                    if let Some((bda, loc)) =
+                        translate_bda_or_import_kind(st, addr as usize, bytes, true, false)
                     {
-                        if is_mapped {
+                        if loc != 0 {
                             refresh_mapped_shadow(st, addr as usize, bytes);
                         }
                         if write_buffer_slot(heap, slot, raw_slot, false, view, bda, bytes as u64) {
@@ -6379,14 +6881,25 @@ mod imp {
                 });
                 if let Some((addr, len)) = buf_span {
                     let bytes = (len as usize).max(16);
-                    if let Some((bda, is_mapped)) =
-                        translate_bda_or_import_kind(st, addr as usize, bytes, true)
+                    if let Some((bda, loc)) =
+                        translate_bda_or_import_kind(st, addr as usize, bytes, true, true)
                     {
-                        if is_mapped {
+                        if loc != 0 {
                             mark_mapped_gpu_written(st, addr as usize, bytes);
                         }
                         if write_buffer_slot(heap, slot, raw_slot, true, view, bda, bytes as u64) {
                             st.buf_uav_writes_ok.fetch_add(1, Ordering::Relaxed);
+                            match loc {
+                                2 => {
+                                    st.uav_loc_vram.fetch_add(1, Ordering::Relaxed);
+                                }
+                                1 => {
+                                    st.uav_loc_host.fetch_add(1, Ordering::Relaxed);
+                                }
+                                _ => {
+                                    st.uav_loc_reg.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
                         }
                     } else {
                         static NULL_BUF_LOG: AtomicU64 = AtomicU64::new(0);
@@ -7225,6 +7738,8 @@ mod imp {
         depth_read_only: bool,
         color_handles: Vec<(usize, TexHandle)>,
         depth_handle: Option<(usize, TexHandle)>,
+        saved_color_atts: Vec<ColorAttachment>,
+        saved_depth_att: Option<DepthAttachment>,
         last_vp: Option<[u32; 6]>,
         last_sc: Option<[i32; 4]>,
         last_blend: Option<[u32; 4]>,
@@ -7359,6 +7874,147 @@ mod imp {
         *dirty_gpu_write = false;
     }
 
+    /// Splits a coalesced dynamic render pass in place (`end_rendering` + immediate `begin_rendering`
+    /// with `LOAD_OP_LOAD`) at `MAX_PASS_DRAWS` to preserve GPU preemption without image transitions
+    /// or `ALL_GRAPHICS -> ALL_COMMANDS` global memory stalls.
+    fn split_active_pass_in_place(
+        rec: &mut CommandRecorder<'_>,
+        ap: &mut ActiveRenderPass,
+        profiler: Option<&mut GpuProfiler>,
+        breadcrumbs: Option<&mut GpuBreadcrumbs>,
+        frame_num: u64,
+        pso_key: &str,
+    ) {
+        rec.end_rendering();
+        if let Some(bc) = breadcrumbs {
+            if let Some(id) = ap.bc_id.take() {
+                bc.end(rec, id);
+            }
+            ap.bc_id = Some(bc.begin(
+                rec,
+                frame_num,
+                "RenderPass",
+                pso_key.to_string(),
+                format!(
+                    "split area={}x{} rts={} ds={}",
+                    ap.area.extent.width,
+                    ap.area.extent.height,
+                    ap.saved_color_atts.len(),
+                    ap.saved_depth_att.is_some()
+                ),
+                0,
+                0,
+            ));
+        }
+        if let Some(p) = profiler {
+            if let Some(sq) = ap.prof_start_q.take() {
+                let lbl = if ap.prof_draws > 1 {
+                    format!("{}+{}", ap.prof_label, ap.prof_draws - 1)
+                } else {
+                    ap.prof_label.clone()
+                };
+                p.end_span(rec, Some(sq), "render_pass", lbl);
+            }
+            ap.prof_start_q = p.begin_span(rec);
+        }
+        ap.prof_label = pso_key.to_string();
+        ap.prof_draws = 0;
+        ap.last_vp = None;
+        ap.last_sc = None;
+        ap.last_blend = None;
+        ap.last_stencil = None;
+        ap.last_db = None;
+        ap.last_topo = None;
+        rec.begin_rendering(ap.area, &ap.saved_color_atts, ap.saved_depth_att.as_ref());
+    }
+
+    fn recycle_slab_staging(
+        st: &BridgeState,
+        in_flight: &mut Vec<(u64, Arc<MappedBdaBuffer>)>,
+        done_seq: u64,
+    ) {
+        if in_flight.is_empty() {
+            return;
+        }
+        let mut retired = Vec::new();
+        let mut idx = 0usize;
+        while idx < in_flight.len() {
+            if in_flight[idx].0 <= done_seq {
+                let (_, chunk) = in_flight.swap_remove(idx);
+                retired.push(chunk);
+            } else {
+                idx += 1;
+            }
+        }
+        if !retired.is_empty()
+            && let Ok(mut q) = st.slab_uploads.lock()
+        {
+            for chunk in retired {
+                if q.free.len() < 4
+                    && q.active.as_ref().is_none_or(|a| a.buffer != chunk.buffer)
+                    && !in_flight.iter().any(|(_, c)| c.buffer == chunk.buffer)
+                    && !q.free.iter().any(|f| f.buffer == chunk.buffer)
+                {
+                    q.free.push(chunk);
+                }
+            }
+        }
+    }
+
+    fn flush_slab_uploads(
+        st: &BridgeState,
+        rec: &mut CommandRecorder<'_>,
+        batch_slab_staging: &mut Vec<Arc<MappedBdaBuffer>>,
+        recorded_gpu_work: &mut bool,
+    ) {
+        if !st.slab_uploads_pending.load(Ordering::Acquire) {
+            return;
+        }
+        let (pending_host, pending_dev) = {
+            let Ok(mut q) = st.slab_uploads.lock() else {
+                return;
+            };
+            st.slab_uploads_pending.store(false, Ordering::Release);
+            if q.pending_host.is_empty() && q.pending_dev.is_empty() {
+                return;
+            }
+            (
+                std::mem::take(&mut q.pending_host),
+                std::mem::take(&mut q.pending_dev),
+            )
+        };
+        let had_host = !pending_host.is_empty();
+        for (src_chunk, src_off, dst_buf, dst_off, len) in pending_host {
+            rec.copy_buffer(src_chunk.buffer, src_off, dst_buf, dst_off, len);
+            if !batch_slab_staging
+                .iter()
+                .any(|c| c.buffer == src_chunk.buffer)
+            {
+                batch_slab_staging.push(src_chunk);
+            }
+        }
+        if !pending_dev.is_empty() {
+            if had_host {
+                rec.memory_barrier(
+                    vk::PipelineStageFlags2::TRANSFER,
+                    vk::AccessFlags2::TRANSFER_WRITE,
+                    vk::PipelineStageFlags2::TRANSFER,
+                    vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::TRANSFER_WRITE,
+                );
+            }
+            for (src_buf, src_off, dst_buf, dst_off, len) in pending_dev {
+                rec.copy_buffer(src_buf, src_off, dst_buf, dst_off, len);
+            }
+        }
+        rec.memory_barrier(
+            vk::PipelineStageFlags2::TRANSFER,
+            vk::AccessFlags2::TRANSFER_WRITE,
+            vk::PipelineStageFlags2::ALL_COMMANDS,
+            vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+        );
+        *recorded_gpu_work = true;
+    }
+
     fn clear_rects_to_areas(
         rects: &[[i32; 4]],
         mip_w: u32,
@@ -7402,6 +8058,9 @@ mod imp {
         sync_wait: bool,
     ) -> (bool, bool) {
         let rec_t0 = Instant::now();
+        if let Ok(done) = rs.ring.completed_value() {
+            recycle_slab_staging(st, &mut rs.in_flight_slab_staging, done);
+        }
         let mut rec = match rs.ring.begin() {
             Ok(r) => r,
             Err(e) => {
@@ -7442,10 +8101,18 @@ mod imp {
         let rb_buf_info = rb_arc.as_ref().map(|r| (r.buffer, r.mapped, r.capacity));
         let rb_cursor = &mut rs.rb_cursor;
         let stencil_scratch = rs.stencil_scratch.as_ref().map(|s| (s.buffer, s.capacity));
+        let mut batch_slab_staging: Vec<Arc<MappedBdaBuffer>> = Vec::new();
         let mut pending_readbacks: Vec<(usize, usize, usize, usize, usize, usize)> = Vec::new();
         let mut batch_upload_texs: Vec<Arc<VulkanTexture>> = Vec::new();
         let batch_len = batch.len();
-        let mut recorded_gpu_work = if !pending_uploads.is_empty()
+        let mut recorded_gpu_work = false;
+        flush_slab_uploads(
+            st,
+            &mut rec,
+            &mut batch_slab_staging,
+            &mut recorded_gpu_work,
+        );
+        if !pending_uploads.is_empty()
             && let Some(sbuf) = staging_buf
         {
             let up_sq = profiler.as_deref_mut().and_then(|p| p.begin_span(&mut rec));
@@ -7462,10 +8129,8 @@ mod imp {
             if ok && let Some(p) = profiler.as_deref_mut() {
                 p.end_span(&mut rec, up_sq, "uploads", "batch_uploads");
             }
-            ok
-        } else {
-            false
-        };
+            recorded_gpu_work |= ok;
+        }
         static BARRIER_PER_DISPATCH: OnceLock<bool> = OnceLock::new();
         let barrier_per_dispatch = *BARRIER_PER_DISPATCH.get_or_init(|| {
             std::env::var_os("VICTORY_VK_BARRIER_PER_DISPATCH").is_some_and(|v| v == "1")
@@ -7634,6 +8299,15 @@ mod imp {
                     profiler.as_deref_mut(),
                     breadcrumbs.as_deref_mut(),
                 );
+                if st.slab_uploads_pending.load(Ordering::Acquire) {
+                    flush_barriers(&mut rec, mem_bars, img_bars, st);
+                    flush_slab_uploads(
+                        st,
+                        &mut rec,
+                        &mut batch_slab_staging,
+                        &mut recorded_gpu_work,
+                    );
+                }
             }
             if !matches!(cmd, VkCmd::Dispatch { .. } | VkCmd::DispatchIndirect { .. }) {
                 flush_uav_reads(
@@ -9086,9 +9760,9 @@ mod imp {
                     // the currently open render pass (~89% of draws), skip texture/view lookups.
                     let fast_reuse_pass = !has_draw_uavs
                         && !bc_per_draw
+                        && !st.slab_uploads_pending.load(Ordering::Acquire)
                         && active_pass.as_ref().is_some_and(|ap| {
-                            (max_pass_draws == 0 || ap.prof_draws < max_pass_draws)
-                                && ap.target_ids.len() == color_fmts.len()
+                            ap.target_ids.len() == color_fmts.len()
                                 && ap.depth_read_only == depth_read_only
                                 && !(ap.wrote_depth && !depth_write)
                                 && ap.target_ids.iter().enumerate().all(|(i, &(tid, sub, fmt))| {
@@ -9334,9 +10008,19 @@ mod imp {
                         )
                     };
                     draw_uav_handles.clear();
-                    if fast_reuse_pass {
+                    if fast_reuse_pass && active_pass.is_some() {
                         st.vk_pass_merges.fetch_add(1, Ordering::Relaxed);
                         if let Some(ap) = active_pass.as_mut() {
+                            if max_pass_draws > 0 && ap.prof_draws >= max_pass_draws {
+                                split_active_pass_in_place(
+                                    &mut rec,
+                                    ap,
+                                    profiler.as_deref_mut(),
+                                    breadcrumbs.as_deref_mut(),
+                                    frame_num,
+                                    &d.pso_key,
+                                );
+                            }
                             ap.wrote_depth |= depth_write;
                             ap.prof_draws += 1;
                         }
@@ -9347,9 +10031,9 @@ mod imp {
                             depth_handle.as_ref().map(|&(did, _, ds_view, _)| (did, ds_view));
                         let can_reuse_pass = !has_draw_uavs
                             && !bc_per_draw
+                            && !st.slab_uploads_pending.load(Ordering::Acquire)
                             && active_pass.as_ref().is_some_and(|ap| {
-                                (max_pass_draws == 0 || ap.prof_draws < max_pass_draws)
-                                    && ap.area == area
+                                ap.area == area
                                     && ap.color_keys == color_keys
                                     && ap.depth_key == depth_key
                                     && ap.depth_read_only == depth_read_only
@@ -9358,6 +10042,16 @@ mod imp {
                         if can_reuse_pass {
                             st.vk_pass_merges.fetch_add(1, Ordering::Relaxed);
                             if let Some(ap) = active_pass.as_mut() {
+                                if max_pass_draws > 0 && ap.prof_draws >= max_pass_draws {
+                                    split_active_pass_in_place(
+                                        &mut rec,
+                                        ap,
+                                        profiler.as_deref_mut(),
+                                        breadcrumbs.as_deref_mut(),
+                                        frame_num,
+                                        &d.pso_key,
+                                    );
+                                }
                                 ap.wrote_depth |= depth_write;
                                 ap.prof_draws += 1;
                             }
@@ -9373,6 +10067,15 @@ mod imp {
                                 profiler.as_deref_mut(),
                                 breadcrumbs.as_deref_mut(),
                             );
+                            if st.slab_uploads_pending.load(Ordering::Acquire) {
+                                flush_barriers(&mut rec, mem_bars, img_bars, st);
+                                flush_slab_uploads(
+                                    st,
+                                    &mut rec,
+                                    &mut batch_slab_staging,
+                                    &mut recorded_gpu_work,
+                                );
+                            }
                             push_dirty_compute_barrier(mem_bars, dirty_gpu_write);
                             for &tid in &d.uav_textures {
                                 if !color_handles.iter().any(|(c, _, _, _)| *c == tid)
@@ -9486,6 +10189,8 @@ mod imp {
                                 depth_handle: depth_handle
                                     .as_ref()
                                     .map(|(did, dh, _, _)| (*did, dh.clone())),
+                                saved_color_atts: color_atts.clone(),
+                                saved_depth_att: depth_att,
                                 last_vp: None,
                                 last_sc: None,
                                 last_blend: None,
@@ -10339,9 +11044,16 @@ mod imp {
                     st.cmd_submits_ok.fetch_add(1, Ordering::Relaxed);
                     if need_wait {
                         rs.in_flight_upload_texs.retain(|(s, _)| *s > seq);
-                    } else if !batch_upload_texs.is_empty() {
-                        rs.in_flight_upload_texs
-                            .extend(batch_upload_texs.into_iter().map(|t| (seq, t)));
+                        recycle_slab_staging(st, &mut rs.in_flight_slab_staging, seq);
+                    } else {
+                        if !batch_upload_texs.is_empty() {
+                            rs.in_flight_upload_texs
+                                .extend(batch_upload_texs.into_iter().map(|t| (seq, t)));
+                        }
+                        if !batch_slab_staging.is_empty() {
+                            rs.in_flight_slab_staging
+                                .extend(batch_slab_staging.into_iter().map(|c| (seq, c)));
+                        }
                     }
                     if !pending_readbacks.is_empty()
                         && let Some(rb) = rb_arc
@@ -10900,6 +11612,10 @@ mod imp {
         let img_bar = st.vk_img_barriers_emitted.swap(0, Ordering::Relaxed);
         let bar_calls = st.vk_barrier_calls.swap(0, Ordering::Relaxed);
         let slab_mb = st.mapped_shadow_bytes.load(Ordering::Relaxed) >> 20;
+        let vram_slab_mb = st.vram_shadow_bytes.load(Ordering::Relaxed) >> 20;
+        let uav_v = st.uav_loc_vram.swap(0, Ordering::Relaxed);
+        let uav_h = st.uav_loc_host.swap(0, Ordering::Relaxed);
+        let uav_r = st.uav_loc_reg.swap(0, Ordering::Relaxed);
         let slab_ch = st.mapped_slabs.read().map_or(0, |s| s.len());
         let preimp_ms = st.vk_preimport_us.swap(0, Ordering::Relaxed) as f64 / 1000.0;
         let prep_ms = st.vk_submit_prep_us.swap(0, Ordering::Relaxed) as f64 / 1000.0;
@@ -11004,7 +11720,9 @@ mod imp {
             img_bar,
             bar_calls,
             slab_mb,
+            vram_slab_mb,
             slab_ch,
+            uav_loc = %format!("{uav_v}/{uav_h}/{uav_r}"),
             skip_draw = %format!("pso={skip_draw_pso},rt={skip_draw_rt},bda={skip_draw_bda},vb={skip_draw_vb}"),
             skip_disp = %format!("pso={skip_disp_pso},bda={skip_disp_bda}"),
             hwnd_surface,
