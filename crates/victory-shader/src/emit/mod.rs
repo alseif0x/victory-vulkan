@@ -168,9 +168,9 @@ pub use lower::{
 };
 pub use rect::rect_list_gs;
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, PAIR_MISS_ENTRIES, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_SAMPLED, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK,
-    constants_raw, program_key, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
+    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, PAIR_MISS_ENTRIES, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_CODE_TABLE, SLOT_CODE_TABLE_PS, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_SAMPLED,
+    SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS,
+    USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK, constants_raw, program_key, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 // The card's ray tracing cores for the title's walks (`VICTORY_RT_HW`).
 pub use shader::{
@@ -568,6 +568,11 @@ pub struct HostShader {
     pub root_uavs: Vec<u8>,
     /// Heap descriptors that can be selected from root state at bind time.
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
+    /// The program's constant table (the code from the first byte it reads
+    /// through `s_getpc_b64` on), in dwords, when the shader reads it from
+    /// root SRV `t<SLOT_CODE_TABLE>` or `t<SLOT_CODE_TABLE_PS>` in
+    /// [`ROOT_CBV_SPACE`]. Empty when none or `VICTORY_CODE_TABLE_PRIVATE=1`.
+    pub code_table: Vec<u32>,
     /// Where the program's walks of the title's ray tracing structures run:
     /// on the card's ray tracing cores or in shader arithmetic, and why.
     pub ray_tracing: RayTracing,
@@ -2051,6 +2056,7 @@ fn emit_program_plain(
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
+        code_table: l.code_table,
         // Where its walks run: the walks the lowering gave the card's ray
         // tracing cores, or why they are emulated.
         ray_tracing: l.ray_tracing,
@@ -2957,6 +2963,7 @@ mod tests {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
+            code_table: Vec::new(),
             ray_tracing: Default::default(),
         };
         let file = |var: &str, stage| {
@@ -2970,6 +2977,7 @@ mod tests {
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
                 root_indexed_views: Vec::new(),
+                code_table: Vec::new(),
                 ray_tracing: Default::default(),
             })
         };
@@ -3716,6 +3724,7 @@ mod tests {
             root_srvs: l.root_srvs,
             root_uavs: l.root_uavs,
             root_indexed_views: Vec::new(),
+            code_table: Vec::new(),
             ray_tracing: Default::default(),
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
@@ -3859,6 +3868,7 @@ mod tests {
             root_srvs: l.root_srvs,
             root_uavs: l.root_uavs,
             root_indexed_views: Vec::new(),
+            code_table: Vec::new(),
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
         let cases: [(u32, u32, u32, u32); 12] = [
@@ -4008,6 +4018,7 @@ mod tests {
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
+                code_table: Vec::new(),
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let views: Vec<super::host::View> = if raw {
@@ -4168,6 +4179,7 @@ mod tests {
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
+                code_table: Vec::new(),
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let out = host
@@ -4309,6 +4321,7 @@ mod tests {
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
+                code_table: Vec::new(),
                 ray_tracing: Default::default(),
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
@@ -4835,6 +4848,7 @@ mod barycentric_tests {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
+            code_table: Vec::new(),
             ray_tracing: Default::default(),
         };
         validate(&vs);

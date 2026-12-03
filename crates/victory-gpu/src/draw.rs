@@ -3286,6 +3286,23 @@ impl State {
                         }
                         continue;
                     }
+                    if srv
+                        && matches!(
+                            slot,
+                            victory_shader::emit::SLOT_CODE_TABLE
+                                | victory_shader::emit::SLOT_CODE_TABLE_PS
+                        )
+                    {
+                        // SAFETY: an open list; the constant table lives for the process.
+                        unsafe {
+                            if compute {
+                                l.SetComputeRootShaderResourceView(param, stage.code_table);
+                            } else {
+                                l.SetGraphicsRootShaderResourceView(param, stage.code_table);
+                            }
+                        }
+                        continue;
+                    }
                     if srv && slot == victory_shader::emit::SLOT_STRIDES {
                         // Ours, not the title's: the shader picks buffers
                         // from the view heap by an index it computes.
@@ -7935,7 +7952,8 @@ impl State {
     ) -> Vec<crate::vulkan_bridge::VkRootSource> {
         use crate::vulkan_bridge::VkRootSource;
         use victory_shader::emit::{
-            SLOT_MEMORY, SLOT_RT_TABLE, SLOT_STRIDES, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES,
+            SLOT_CODE_TABLE, SLOT_CODE_TABLE_PS, SLOT_MEMORY, SLOT_RT_TABLE, SLOT_STRIDES,
+            SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES,
         };
         let mut keys: Vec<(u32, u8)> = p
             .stages
@@ -7965,6 +7983,36 @@ impl State {
                     }
                     if slot == u32::from(SLOT_RT_TABLE) {
                         return VkRootSource::ScratchNull;
+                    }
+                    if slot == u32::from(SLOT_CODE_TABLE) {
+                        let bda = p
+                            .stages
+                            .iter()
+                            .find(|s| {
+                                s.translated().host.stage != victory_shader::HwStage::Ps
+                                    && s.vk_code_table_bda != 0
+                            })
+                            .map_or(0, |s| s.vk_code_table_bda);
+                        return if bda != 0 {
+                            VkRootSource::CodeTable(bda)
+                        } else {
+                            VkRootSource::ScratchNull
+                        };
+                    }
+                    if slot == u32::from(SLOT_CODE_TABLE_PS) {
+                        let bda = p
+                            .stages
+                            .iter()
+                            .find(|s| {
+                                s.translated().host.stage == victory_shader::HwStage::Ps
+                                    && s.vk_code_table_bda != 0
+                            })
+                            .map_or(0, |s| s.vk_code_table_bda);
+                        return if bda != 0 {
+                            VkRootSource::CodeTable(bda)
+                        } else {
+                            VkRootSource::ScratchNull
+                        };
                     }
                 }
                 if class == 2 && slot >= 250 {

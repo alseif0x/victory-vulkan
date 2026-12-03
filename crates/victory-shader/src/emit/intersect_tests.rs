@@ -194,6 +194,7 @@ pub(super) fn build_compute_shader(
         root_srvs: lowered.root_srvs,
         root_uavs: lowered.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
+        code_table: lowered.code_table,
         ray_tracing: Default::default(),
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
@@ -906,6 +907,7 @@ fn flat_global_stores_and_atomics_fence_uavs_at_group_barriers_across_waves() {
             root_srvs: lowered.root_srvs,
             root_uavs: lowered.root_uavs,
             root_indexed_views: res.root_indexed_views,
+            code_table: lowered.code_table,
         }
     };
 

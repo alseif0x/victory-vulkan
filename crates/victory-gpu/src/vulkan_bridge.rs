@@ -185,6 +185,7 @@ mod imp {
         StridesTable,
         ViewAddressesTable,
         MemoryDirectory,
+        CodeTable(u64),
         ScratchNull,
     }
 
@@ -361,6 +362,27 @@ mod imp {
                 self.dev.device.unmap_memory(self.memory);
                 self.dev.device.destroy_buffer(self.buffer, None);
                 self.dev.device.free_memory(self.memory, None);
+            }
+        }
+    }
+
+    /// Host copies of translated shaders' constant tables (`SLOT_CODE_TABLE` /
+    /// `SLOT_CODE_TABLE_PS`) deduplicated by content into persistently mapped
+    /// 4 MiB `HOST_VISIBLE | HOST_COHERENT | BDA` system-RAM chunks (0 VRAM).
+    struct CodeTablePool {
+        chunks: Vec<MappedBdaBuffer>,
+        offset: usize,
+        by: HashMap<Vec<u32>, vk::DeviceAddress>,
+        total_bytes: usize,
+    }
+
+    impl CodeTablePool {
+        fn new() -> Self {
+            Self {
+                chunks: Vec::new(),
+                offset: 0,
+                by: HashMap::new(),
+                total_bytes: 0,
             }
         }
     }
@@ -592,6 +614,7 @@ mod imp {
         aux_strides: Option<MappedBdaBuffer>,
         aux_memory_dir: Option<MappedBdaBuffer>,
         aux_scratch: Option<MappedBdaBuffer>,
+        code_table_pool: Mutex<CodeTablePool>,
         cbv_ring: Option<MappedBdaBuffer>,
         cbv_cursor: AtomicU64,
         pso_fast_tx: Option<SyncSender<PsoJob>>,
@@ -944,6 +967,7 @@ mod imp {
                             aux_strides,
                             aux_memory_dir,
                             aux_scratch,
+                            code_table_pool: Mutex::new(CodeTablePool::new()),
                             cbv_ring,
                             cbv_cursor: AtomicU64::new(0),
                             pso_fast_tx: Some(pso_fast_tx),
@@ -1196,6 +1220,49 @@ mod imp {
             bda,
             capacity,
         })
+    }
+
+    /// Uploads or deduplicates a shader constant table into the `CodeTablePool`
+    /// and returns its 64-bit Vulkan `VkDeviceAddress` (0 if empty or inactive).
+    pub(crate) fn register_code_table(words: &[u32]) -> u64 {
+        const CHUNK_BYTES: usize = 4 << 20;
+        if words.is_empty() {
+            return 0;
+        }
+        let Some(st) = get() else {
+            return 0;
+        };
+        let mut pool = st.code_table_pool.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&bda) = pool.by.get(words) {
+            return bda;
+        }
+        let byte_len = words.len() * 4;
+        let alloc_bytes = byte_len.next_multiple_of(256);
+        let need_new = pool
+            .chunks
+            .last()
+            .is_none_or(|c| pool.offset + alloc_bytes > c.capacity);
+        if need_new {
+            let cap = alloc_bytes.max(CHUNK_BYTES);
+            let Some(chunk) = create_mapped_bda_buffer(st.backend.device.clone(), cap) else {
+                tracing::warn!(alloc_bytes, "[victory-vulkan] failed to allocate CodeTablePool chunk");
+                return 0;
+            };
+            pool.chunks.push(chunk);
+            pool.offset = 0;
+        }
+        let (bda, dst) = {
+            let chunk = pool.chunks.last().expect("chunk just ensured");
+            let off = pool.offset;
+            // SAFETY: `off + byte_len <= chunk.capacity` and `mapped` is persistently mapped.
+            (chunk.bda + off as u64, unsafe { chunk.mapped.add(off) })
+        };
+        // SAFETY: aligned non-overlapping copy into `HOST_COHERENT` mapped buffer.
+        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), dst, byte_len) };
+        pool.offset += alloc_bytes;
+        pool.total_bytes += byte_len;
+        pool.by.insert(words.to_vec(), bda);
+        bda
     }
 
     pub(crate) fn on_strides_heap_created(count: u32) {
@@ -2422,6 +2489,7 @@ mod imp {
                 .as_ref()
                 .map(|b| b.bda + crate::descriptor::host::VIEW_ADDRESSES_OFFSET),
             VkRootSource::MemoryDirectory => st.aux_memory_dir.as_ref().map(|b| b.bda),
+            VkRootSource::CodeTable(bda) => (bda != 0).then_some(bda),
             VkRootSource::ScratchNull => st.aux_scratch.as_ref().map(|b| b.bda),
         }
     }
@@ -9426,6 +9494,10 @@ mod imp {
         let vram = st.backend.device.vram.stats();
         let hwnd_surface = st.hwnd_surface_ok.load(Ordering::Relaxed);
         let unique_samplers = st.sampler_cache.lock().map_or(0, |c| c.len());
+        let (code_tables, code_table_kb) = st
+            .code_table_pool
+            .try_lock()
+            .map_or((0, 0), |p| (p.by.len(), p.total_bytes >> 10));
         tracing::info!(
             frame,
             fps = format_args!("{fps:.1}"),
@@ -9455,6 +9527,8 @@ mod imp {
             cbv_writes = cbv_ok,
             sampler_writes = samp_ok,
             unique_samplers,
+            code_tables,
+            code_table_kb,
             tex_srv,
             tex_uav,
             buf_srv,
@@ -9541,6 +9615,7 @@ mod imp {
         StridesTable,
         ViewAddressesTable,
         MemoryDirectory,
+        CodeTable(u64),
         ScratchNull,
     }
 
@@ -9575,6 +9650,9 @@ mod imp {
     }
     pub(crate) fn bypass_d3d12() -> bool {
         false
+    }
+    pub(crate) fn register_code_table(_words: &[u32]) -> u64 {
+        0
     }
     pub(crate) fn on_shader_translated(_hash: &str, _stage: &str, _dxil_bytes: &[u8]) {}
     pub(crate) fn on_compute_pipeline(_pso_id: usize, _key: &str, _cs: &HostShader) {}
@@ -9804,5 +9882,5 @@ pub(crate) use imp::{
     record_copy_buffer_to_texture, record_copy_resource,
     record_copy_texture_region, record_dispatch, record_dispatch_indirect, record_draw,
     record_ambient_air, record_ambient_radiance, record_ambient_resolve, record_ambient_specular,
-    record_barrier, record_read_back_texture,
+    record_barrier, record_read_back_texture, register_code_table,
 };

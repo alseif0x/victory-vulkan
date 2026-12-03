@@ -1043,6 +1043,12 @@ pub(crate) fn guard_line(frames: f64) {
         per(resting),
         per(runs),
     );
+    let [named, done] = [0, 1].map(|i| LATER_DONE[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    if named > 0.0 {
+        tracing::info!(
+            "written blocks guarded beside the askings (VICTORY_GUARD_LATER=1) per frame: {named:.1} runs named, {done:.1} blocks made read-only by the thread beside"
+        );
+    }
 }
 
 /// `VICTORY_ASK_FIRST=1` (off by default; with [`once`]): a submission's one
@@ -3151,26 +3157,33 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     }
     // For [`guard_line`]: blocks resting open, and runs made read-only
     // again, summed here and added once below.
+    let later = guard_later();
     let (mut resting, mut runs) = (0u64, 0u64);
     let mut run: Option<(usize, usize)> = None;
     for &block in &written {
         if let Some((from, to)) = run
             && to != block
         {
-            protect(&mut g, from, to, &soft);
+            if later {
+                protect_later(from, to);
+            } else {
+                protect(&mut g, from, to, &soft);
+                drop(g);
+                g = guards_timed();
+            }
             runs += 1;
             run = None;
-            // Faults of the title's wait for the lock: each block is done on
-            // its own, and looked at anew below.
-            drop(g);
-            g = guards_timed();
         }
         // Opened by a fault that took no lock, or another view of such a
         // block's page, and not settled yet: told as written, and left as it
         // is (`OPENING`).
         if unsettled(block, block + 1) {
             if let Some((from, to)) = run.take() {
-                protect(&mut g, from, to, &soft);
+                if later {
+                    protect_later(from, to);
+                } else {
+                    protect(&mut g, from, to, &soft);
+                }
                 runs += 1;
             }
             continue;
@@ -3184,10 +3197,18 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             // because one could not be made so. (Or clean, and bytes were put
             // in beside the guard: it stays.)
             if let Some((from, to)) = run.take() {
-                protect(&mut g, from, to, &soft);
+                if later {
+                    protect_later(from, to);
+                } else {
+                    protect(&mut g, from, to, &soft);
+                }
                 runs += 1;
             }
             if g.clean.contains(block) {
+                continue;
+            }
+            if later && !covered(&g, block) {
+                protect_later(block, block + 1);
                 continue;
             }
             if cover(&mut g, block, block + 1) {
@@ -3207,14 +3228,22 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
                     resting += 1;
                 }
                 if let Some((from, to)) = run.take() {
-                    protect(&mut g, from, to, &soft);
+                    if later {
+                        protect_later(from, to);
+                    } else {
+                        protect(&mut g, from, to, &soft);
+                    }
                     runs += 1;
                 }
             }
         }
     }
     if let Some((from, to)) = run {
-        protect(&mut g, from, to, &soft);
+        if later {
+            protect_later(from, to);
+        } else {
+            protect(&mut g, from, to, &soft);
+        }
         runs += 1;
     }
     drop(g);
@@ -3277,11 +3306,153 @@ fn is_view(start: usize, end: usize) -> bool {
 /// noting those not committed (unmapped) absent. The same physical pages
 /// at every other view of them are made read-only too: a write through
 /// one of those is this memory written, and only a fault can say so.
+/// `VICTORY_GUARD_LATER=1`: written blocks an asking finds open are named
+/// to a background thread ("victory-guard") that makes them (and their pages'
+/// other views) read-only a moment later without noting them `clean`, moving
+/// `VirtualProtect` syscalls off the hot `guard()` / `wsync` path while
+/// guaranteeing any write between copy and guard is re-detected on the next
+/// asking.
+fn guard_later() -> bool {
+    #[cfg(test)]
+    if LATER_IN_TEST.get() {
+        return true;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GUARD_LATER").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`guard_later`], for what this thread asks.
+    pub(crate) static LATER_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs of blocks `[from, to)` queued to `"victory-guard"` ([`guard_later`]).
+static LATER: (Mutex<Vec<(usize, usize)>>, std::sync::Condvar) =
+    (Mutex::new(Vec::new()), std::sync::Condvar::new());
+
+/// Telemetry since last `guard_line`: `[0]` runs queued, `[1]` blocks guarded.
+static LATER_DONE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Queues `[from, to)` to be guarded asynchronously by `"victory-guard"`.
+fn protect_later(from: usize, to: usize) {
+    static THREAD: std::sync::Once = std::sync::Once::new();
+    THREAD.call_once(|| {
+        let made = std::thread::Builder::new().name("victory-guard".into()).spawn(|| {
+            loop {
+                let mut runs = {
+                    let mut named = LATER.0.lock().unwrap_or_else(|e| e.into_inner());
+                    while named.is_empty() {
+                        named = LATER.1.wait(named).unwrap_or_else(|e| e.into_inner());
+                    }
+                    std::mem::take(&mut *named)
+                };
+                runs.sort_unstable();
+                let mut joined: Vec<(usize, usize)> = Vec::with_capacity(runs.len());
+                for (from, to) in runs {
+                    match joined.last_mut() {
+                        Some(last) if from <= last.1 => last.1 = last.1.max(to),
+                        _ => joined.push((from, to)),
+                    }
+                }
+                for (from, to) in joined {
+                    let mut at = from;
+                    while at < to {
+                        let next = (at + 4).min(to);
+                        // Check view membership outside `guards_timed()` so `VirtualQuery`
+                        // never runs under the guards lock and never touches freed pages.
+                        let mut view_mask = 0u8;
+                        for (idx, block) in (at..next).enumerate() {
+                            if is_view(block * BLOCK, (block + 1) * BLOCK) {
+                                view_mask |= 1u8 << idx;
+                            }
+                        }
+                        let mut g = guards_timed();
+                        let done = protect_named(&mut g, at, next, view_mask);
+                        drop(g);
+                        LATER_DONE[1].fetch_add(done as u64, Ordering::Relaxed);
+                        at = next;
+                    }
+                }
+            }
+        });
+        if let Err(e) = made {
+            tracing::warn!(
+                error = %e,
+                "failed to spawn victory-guard thread (VICTORY_GUARD_LATER=1)"
+            );
+        }
+    });
+    LATER_DONE[0].fetch_add(1, Ordering::Relaxed);
+    LATER.0.lock().unwrap_or_else(|e| e.into_inner()).push((from, to));
+    LATER.1.notify_one();
+}
+
+/// Guards those blocks of `[from, to)` that remain open view memory (or soft
+/// views), without marking them `clean`.
+fn protect_named(g: &mut Guards, from: usize, to: usize, view_mask: u8) -> usize {
+    let rest = rest();
+    let soft = soft_runs(from * BLOCK, (to - from) * BLOCK);
+    let in_books = |block: usize| {
+        soft.iter()
+            .any(|&(at, n)| at <= block * BLOCK && (block + 1) * BLOCK <= at + n)
+    };
+    let mut start: Option<usize> = None;
+    let mut done = 0;
+    for (idx, block) in (from..to).enumerate() {
+        let is_v = (view_mask >> idx) & 1 != 0 || in_books(block);
+        if unsettled(block, block + 1) {
+            if let Some(s) = start.take() {
+                protect_as(g, s, block, &soft, false);
+            }
+            continue;
+        }
+        if g.protected.contains(block) {
+            if let Some(s) = start.take() {
+                protect_as(g, s, block, &soft, false);
+            }
+            if !g.clean.contains(block) && is_v {
+                let _ = cover(g, block, block + 1);
+                done += 1;
+            }
+            continue;
+        }
+        let due = is_v
+            && !g.absent.contains(block)
+            && !g.foreign.contains(&block)
+            && !g.left_alone(block)
+            && !g.rests(block, rest);
+        if due {
+            start.get_or_insert(block);
+            done += 1;
+        } else if let Some(s) = start.take() {
+            protect_as(g, s, block, &soft, false);
+        }
+    }
+    if let Some(s) = start {
+        protect_as(g, s, to, &soft, false);
+    }
+    done
+}
+
+/// Whether `cover` of `block` would change no alias protection.
+fn covered(g: &Guards, block: usize) -> bool {
+    elsewhere(block * BLOCK, BLOCK)
+        .into_iter()
+        .filter(|(page, _)| g.protected.contains(page / BLOCK))
+        .all(|(_, others)| others.into_iter().all(|other| g.protected.contains(other / BLOCK)))
+}
+
+/// Guards `[from, to)` and every other view of its pages.
 /// `VICTORY_VIEW_GUARD=0` leaves the other views as they are, as before.
 fn protect(g: &mut Guards, from: usize, to: usize, soft: &[(usize, usize)]) {
+    protect_as(g, from, to, soft, true);
+}
+
+fn protect_as(g: &mut Guards, from: usize, to: usize, soft: &[(usize, usize)], clean: bool) {
     #[cfg(feature = "diagnostics")]
     crate::faultbook::note(crate::faultbook::What::Taken, from, to, 0);
-    protect_here(g, from, to, soft);
+    protect_here_as(g, from, to, soft, clean);
     cover(g, from, to);
 }
 
@@ -3392,8 +3563,15 @@ fn protect_alias(g: &mut Guards, block: usize) -> bool {
     false
 }
 
-/// [`protect`] for one range, without the other views of its pages.
-fn protect_here(g: &mut Guards, from: usize, to: usize, soft: &[(usize, usize)]) {
+/// [`protect`] for one range, without the other views of its pages,
+/// marking `clean` only when requested.
+fn protect_here_as(
+    g: &mut Guards,
+    from: usize,
+    to: usize,
+    soft: &[(usize, usize)],
+    clean: bool,
+) {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
     let set = |from: usize, to: usize| {
         let mut old = 0;
@@ -3424,7 +3602,9 @@ fn protect_here(g: &mut Guards, from: usize, to: usize, soft: &[(usize, usize)])
     };
     let note = |g: &mut Guards, from: usize, to: usize| {
         g.protected.insert_all(from..to);
-        g.clean.insert_all(from..to);
+        if clean {
+            g.clean.insert_all(from..to);
+        }
     };
     // Ahead of the protection (`PROTECTED`).
     (from..to).for_each(|block| PROTECTED.set(block));

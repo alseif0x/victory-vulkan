@@ -727,6 +727,62 @@ pub(crate) struct Stage {
     /// ([`sampler_table`]): the root parameter, the offset of the block in
     /// the tail and its length; none for static samplers or no samplers.
     pub(crate) samplers: Option<(u32, u32, u32)>,
+    /// D3D12 GPU address of the host copy of its constant table
+    /// (`SLOT_CODE_TABLE` / `SLOT_CODE_TABLE_PS`), 0 when none or bypassed.
+    pub(crate) code_table: u64,
+    /// Native Vulkan 64-bit BDA of the deduplicated constant table, 0 if none.
+    pub(crate) vk_code_table_bda: u64,
+}
+
+/// Host copies of translated shaders' constant tables (`SLOT_CODE_TABLE` /
+/// `SLOT_CODE_TABLE_PS`) for the D3D12 path: upload buffers written once per
+/// unique table and kept for the lifetime of the process.
+fn code_table_address(host: &crate::host::Host, words: &[u32]) -> Option<u64> {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    const CHUNK: u64 = 4 << 20;
+    struct Pool {
+        chunks: Vec<ID3D12Resource>,
+        at: *mut u8,
+        gpu: u64,
+        left: u64,
+        by: HashMap<Vec<u32>, u64>,
+    }
+    // SAFETY: mappings are written only under `POOL` lock.
+    unsafe impl Send for Pool {}
+    static POOL: Mutex<Option<Pool>> = Mutex::new(None);
+    let mut guard = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let pool = guard.get_or_insert_with(|| Pool {
+        chunks: Vec::new(),
+        at: std::ptr::null_mut(),
+        gpu: 0,
+        left: 0,
+        by: HashMap::new(),
+    });
+    if let Some(&gpu) = pool.by.get(words) {
+        return Some(gpu);
+    }
+    let bytes = (words.len() as u64 * 4).next_multiple_of(256);
+    if bytes > pool.left {
+        let size = bytes.max(CHUNK);
+        let (buffer, at) = host.upload_buffer(size)?;
+        // SAFETY: freshly created committed resource.
+        pool.gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        pool.at = at;
+        pool.left = size;
+        pool.chunks.push(buffer);
+        tracing::debug!(chunks = pool.chunks.len(), "D3D12 constant-table buffer made");
+    }
+    // SAFETY: `pool.left >= bytes` at `pool.at` inside persistently mapped upload buffer.
+    unsafe {
+        std::ptr::copy_nonoverlapping(words.as_ptr(), pool.at.cast::<u32>(), words.len());
+        pool.at = pool.at.add(bytes as usize);
+    }
+    let gpu = pool.gpu;
+    pool.gpu += bytes;
+    pool.left -= bytes;
+    pool.by.insert(words.to_vec(), gpu);
+    Some(gpu)
 }
 
 impl Stage {
@@ -915,7 +971,17 @@ impl HostPipeline {
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
                 samplers: None,
+                code_table: 0,
+                vk_code_table_bda: 0,
             };
+            if !t.code_table.is_empty() {
+                if !crate::vulkan_bridge::bypass_d3d12() {
+                    stage.code_table = code_table_address(host, &t.code_table)?;
+                }
+                if crate::vulkan_bridge::is_active() {
+                    stage.vk_code_table_bda = crate::vulkan_bridge::register_code_table(&t.code_table);
+                }
+            }
             let dwords = t.user_data_dwords();
             if dwords > 0 {
                 stage.user_data = Some((params.len() as u32, dwords));
@@ -968,6 +1034,8 @@ impl HostPipeline {
                             || slot == victory_shader::emit::SLOT_VIEW_ADDRESSES
                             || slot == victory_shader::emit::SLOT_MEMORY
                             || slot == victory_shader::emit::SLOT_RT_TABLE
+                            || slot == victory_shader::emit::SLOT_CODE_TABLE
+                            || slot == victory_shader::emit::SLOT_CODE_TABLE_PS
                     };
                     if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV) && !ours && bounded_root_srvs() {
                         // A one-view table: the view's size bounds the
@@ -2501,6 +2569,7 @@ mod tests {
                 root_srvs,
                 root_uavs,
                 root_indexed_views: Vec::new(),
+                code_table: Vec::new(),
             },
             mesh_requires_link: false,
             threads: (hw == victory_shader::HwStage::Cs).then_some([1, 1, 1]),

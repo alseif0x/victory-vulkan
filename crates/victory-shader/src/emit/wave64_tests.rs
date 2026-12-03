@@ -143,6 +143,7 @@ fn lowered_counted(
         root_srvs: lowered.root_srvs,
         root_uavs: lowered.root_uavs,
         root_indexed_views: res.root_indexed_views,
+        code_table: lowered.code_table,
         ray_tracing: Default::default(),
     })
 }
@@ -488,6 +489,7 @@ fn on_64_lanes(native: &NativeProgram, p: &ir::Program) -> HostShader {
         root_srvs: lowered.root_srvs,
         root_uavs: lowered.root_uavs,
         root_indexed_views: res.root_indexed_views,
+        code_table: lowered.code_table,
         ray_tracing: Default::default(),
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
@@ -1021,6 +1023,7 @@ fn lowered_with_wave(
         root_srvs: lowered.root_srvs,
         root_uavs: lowered.root_uavs,
         root_indexed_views: res.root_indexed_views,
+        code_table: lowered.code_table,
         ray_tracing: Default::default(),
     };
     (lowered.wave_size, shader)
@@ -1819,6 +1822,7 @@ fn run_wave32_lds_on_hardware(
         root_srvs: low.root_srvs,
         root_uavs: low.root_uavs,
         root_indexed_views: res.root_indexed_views,
+        code_table: Vec::new(),
     };
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let host = match Host::new(false) {
@@ -2717,6 +2721,7 @@ fn threads_past_a_dispatch_x_count_do_nothing() {
             root_srvs: lowered.root_srvs,
             root_uavs: lowered.root_uavs,
             root_indexed_views: res.root_indexed_views.clone(),
+            code_table: lowered.code_table,
         };
         if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
             let mut copy = shader.dxil.clone();

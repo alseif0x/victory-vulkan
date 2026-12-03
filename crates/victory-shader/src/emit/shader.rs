@@ -33,6 +33,18 @@ pub const SLOT_TABLE_STRIDES: u8 = 252;
 /// 64-bit entry holds the title slot count, followed by one address per
 /// title slot and a zero address for an out-of-range index.
 pub const SLOT_VIEW_ADDRESSES: u8 = 250;
+/// The program's constant table ([`super::HostShader::code_table`]): a raw
+/// root SRV in [`ROOT_CBV_SPACE`] the host fills once per shader. Kept in the
+/// shader as an internal constant array, the table becomes a SPIR-V `Private`
+/// per-thread array on the host that NVIDIA's Vulkan driver puts in permanent
+/// per-thread scratch VRAM (~125 MB per KB of table).
+/// Non-PS stages (`cs`, `vs`, `ms`) bind [`SLOT_CODE_TABLE`] (`249`); pixel
+/// shaders bind [`SLOT_CODE_TABLE_PS`] (`248`) so both stages can coexist in a
+/// shared Vulkan push-constant root table without colliding.
+/// `VICTORY_CODE_TABLE_PRIVATE=1` keeps the old in-shader array.
+pub const SLOT_CODE_TABLE: u8 = 249;
+/// Pixel-stage counterpart of [`SLOT_CODE_TABLE`] in [`ROOT_CBV_SPACE`].
+pub const SLOT_CODE_TABLE_PS: u8 = 248;
 /// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
 pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format

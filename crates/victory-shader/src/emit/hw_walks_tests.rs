@@ -97,6 +97,7 @@ fn binds_views(l: &lower::Lowered) -> bool {
         root_srvs: Vec::new(),
         root_uavs: Vec::new(),
         root_indexed_views: Vec::new(),
+        code_table: Vec::new(),
         ray_tracing: l.ray_tracing,
     }
     .rt_views()
@@ -481,6 +482,7 @@ pub(super) fn card_shader(program: &NativeProgram, mode: u32) -> HostShader {
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
         root_indexed_views: Vec::new(),
+        code_table: l.code_table,
         ray_tracing: l.ray_tracing,
     }
 }

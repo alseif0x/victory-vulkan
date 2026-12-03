@@ -20,7 +20,7 @@ use victory_shader::{HwStage, RootType};
 /// The form of an entry. The fingerprint (`build.rs`) reads this file without its
 /// comments, but an `encode` or `decode` change can leave old entries readable and
 /// wrong: raise this when entries of the old form must not be read back.
-pub(crate) const FORMAT: u32 = 1;
+pub(crate) const FORMAT: u32 = 2;
 
 /// The helpers of the build script's fingerprint, tested here.
 #[cfg(test)]
@@ -78,7 +78,7 @@ pub(crate) fn counts() -> (u64, u64) {
 /// were. (Upstream's order: this list was put in it at the merge, so every
 /// entry was named anew once.) The other switches the translator reads are in the key another way or
 /// change no translation: the tests check each of them.
-const KEYED: [&str; 46] = [
+const KEYED: [&str; 47] = [
     "VICTORY_WAVE_WIDE",
     "VICTORY_WATER_VOLUME_PORTALS",
     "VICTORY_WAVE_DEEP_SKIPS",
@@ -117,6 +117,7 @@ const KEYED: [&str; 46] = [
     "VICTORY_DEFRAG",
     "VICTORY_SAFE_SINGLE_WAVE",
     "VICTORY_CODE_TABLE_AFTER",
+    "VICTORY_CODE_TABLE_PRIVATE",
     "VICTORY_WAVE_FOLDED",
     "VICTORY_WAVE_FOLDED_ONLY",
     "VICTORY_WAVE_FOLDED_SKIP",
@@ -1028,6 +1029,13 @@ fn encode(s: &HostShader) -> Vec<u8> {
     for value in s.ray_tracing.words() {
         word(&mut out, value);
     }
+    // Last, and only when present: program constant table dwords.
+    if !s.code_table.is_empty() {
+        word(&mut out, s.code_table.len() as u32);
+        for &v in &s.code_table {
+            word(&mut out, v);
+        }
+    }
     out
 }
 
@@ -1104,6 +1112,14 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     }
     // (an entry written before the walks were noted ends here: refused)
     let ray_tracing = RayTracing::from_words([r.word()?, r.word()?])?;
+    let mut code_table = Vec::new();
+    if !r.0.is_empty() {
+        let n = r.count(4)?;
+        code_table.reserve(n.min(1 << 16));
+        for _ in 0..n {
+            code_table.push(r.word()?);
+        }
+    }
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -1114,6 +1130,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         root_srvs,
         root_uavs,
         root_indexed_views,
+        code_table,
         ray_tracing,
     })
 }
@@ -1149,6 +1166,7 @@ mod tests {
                 byte_offset: 32,
                 shift: 5,
             }],
+            code_table: vec![7, 0xdead_beef],
             ray_tracing: RayTracing::Emulated(RayTracing::NOT_RECOGNISED),
         }
     }
