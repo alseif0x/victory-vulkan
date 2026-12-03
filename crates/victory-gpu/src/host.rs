@@ -6067,6 +6067,9 @@ fn split<T>(lists: Vec<T>, order: Vec<usize>, cut: usize) -> Result<[Run<T>; 2],
 /// air, if there are any, and is set when they are settled. Whether it
 /// did; if not the caller sets the fence now.
 pub(crate) fn late_signal(fence: crate::object::This, value: u64) -> bool {
+    if crate::vulkan_bridge::bypass_d3d12() {
+        return crate::vulkan_bridge::defer_fence_signal(fence, value);
+    }
     if !late() {
         return false;
     }
@@ -6092,6 +6095,13 @@ pub(crate) fn late_signal(fence: crate::object::This, value: u64) -> bool {
 /// the value in a way not known here (shaders, a timestamp, another
 /// width), they are settled and memory is asked again.
 pub(crate) fn late_met(wait: &crate::list::ValueWait) -> bool {
+    if crate::vulkan_bridge::bypass_d3d12() {
+        if let Some(met) = late_met_known(wait) {
+            return met;
+        }
+        crate::vulkan_bridge::wait_for_completions();
+        return wait.met();
+    }
     if let Some(met) = late_met_known(wait) {
         return met;
     }
@@ -6101,6 +6111,9 @@ pub(crate) fn late_met(wait: &crate::list::ValueWait) -> bool {
 
 /// [`late_met`] without a wait for the card; `None`: it has to be waited for.
 pub(crate) fn late_met_known(wait: &crate::list::ValueWait) -> Option<bool> {
+    if crate::vulkan_bridge::bypass_d3d12() {
+        return crate::vulkan_bridge::pending_write_meets(wait);
+    }
     let (address, bytes) = wait.place();
     {
         let line = line();
@@ -6249,6 +6262,10 @@ pub(crate) fn settle_for_present() {
     settle_now(WHY_SYNC);
 }
 pub(crate) fn settle_for_fence() {
+    if crate::vulkan_bridge::bypass_d3d12() {
+        crate::vulkan_bridge::wait_for_completions();
+        return;
+    }
     settle_now(WHY_FENCE);
 }
 
@@ -9277,11 +9294,11 @@ impl Host {
         let ids: Vec<usize> = runs.iter().map(|r| r.vk_id()).collect();
         crate::vulkan_bridge::add_submit_prep_us(prep_t0.elapsed().as_micros() as u64);
         crate::vulkan_bridge::on_lists_submitted(&ids);
+        let mut deferred_writes = Vec::new();
         for list in runs {
-            for &(at, what, bytes) in &list.deferred().writes {
-                what.write(at as *mut u8, bytes);
-            }
+            deferred_writes.extend_from_slice(&list.deferred().writes);
         }
+        crate::vulkan_bridge::defer_memory_writes(&deferred_writes);
         batch.give_back();
         FINISHED.store(this_submission, Ordering::Release);
         drop(_submitted);

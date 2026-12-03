@@ -11,12 +11,12 @@
 
 #[cfg(feature = "vulkan")]
 mod imp {
-    use std::collections::{BTreeMap, HashMap, HashSet};
+    use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
     use std::ffi::c_void;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::mpsc::{SyncSender, sync_channel};
-    use std::sync::{Arc, Mutex, OnceLock, RwLock};
+    use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
     use std::time::Instant;
 
     use victory_shader::emit::{HostShader, RayTracing, StaticSampler};
@@ -339,8 +339,215 @@ mod imp {
         mapped: *mut u8,
         capacity: usize,
     }
-    // SAFETY: protected by `BridgeState::cmd_ring` mutex.
+    // SAFETY: protected by `BridgeState::cmd_ring` mutex; readback ring slots are disjoint
+    // and synchronized by `VK_KHR_timeline_semaphore`.
     unsafe impl Send for StagingBuffer {}
+    unsafe impl Sync for StagingBuffer {}
+
+    enum VkCompletionAction {
+        ReadBack {
+            rb: Arc<StagingBuffer>,
+            rb_off: usize,
+            dst_va: usize,
+            row_bytes: usize,
+            rows: usize,
+            dst_pitch: usize,
+        },
+        MemoryWrite {
+            at: usize,
+            what: crate::queue::Written,
+            bytes: usize,
+        },
+        FenceSignal {
+            fence: crate::fence::FenceRef,
+            value: u64,
+        },
+    }
+
+    struct PendingVkCompletion {
+        seq: u64,
+        action: VkCompletionAction,
+    }
+
+    struct CompletionQueueState {
+        queue: VecDeque<PendingVkCompletion>,
+        executing: bool,
+    }
+
+    struct CompletionHub {
+        dev: Arc<victory_vulkan::VulkanDevice>,
+        timeline: vk::Semaphore,
+        state: Mutex<CompletionQueueState>,
+        wake: Condvar,
+        drained: Condvar,
+        completed_seq: AtomicU64,
+        async_rb_count: AtomicU64,
+        async_fence_count: AtomicU64,
+    }
+
+    impl CompletionHub {
+        fn new(dev: Arc<victory_vulkan::VulkanDevice>, timeline: vk::Semaphore) -> Self {
+            Self {
+                dev,
+                timeline,
+                state: Mutex::new(CompletionQueueState {
+                    queue: VecDeque::with_capacity(256),
+                    executing: false,
+                }),
+                wake: Condvar::new(),
+                drained: Condvar::new(),
+                completed_seq: AtomicU64::new(0),
+                async_rb_count: AtomicU64::new(0),
+                async_fence_count: AtomicU64::new(0),
+            }
+        }
+
+        #[inline]
+        fn semaphore_value(&self) -> u64 {
+            // SAFETY: `self.timeline` lives for the entire `BRIDGE` lifetime.
+            unsafe {
+                self.dev
+                    .device
+                    .get_semaphore_counter_value(self.timeline)
+                    .unwrap_or(0)
+            }
+        }
+
+        fn wait_semaphore(&self, target: u64) {
+            if target == 0 || self.semaphore_value() >= target {
+                return;
+            }
+            let sems = [self.timeline];
+            let vals = [target];
+            let wait_info = vk::SemaphoreWaitInfo::default()
+                .semaphores(&sems)
+                .values(&vals);
+            // SAFETY: valid device and live timeline semaphore handle.
+            let _ = unsafe { self.dev.device.wait_semaphores(&wait_info, 20_000_000_000) };
+        }
+
+        fn start_worker(hub: &Arc<Self>) {
+            let worker_hub = Arc::clone(hub);
+            let _ = std::thread::Builder::new()
+                .name("vk-complete".into())
+                .spawn(move || {
+                    let mut ready: Vec<PendingVkCompletion> = Vec::with_capacity(64);
+                    loop {
+                        let target_seq = {
+                            let mut st = worker_hub.state.lock().unwrap_or_else(|e| e.into_inner());
+                            while st.queue.is_empty() {
+                                st = worker_hub.wake.wait(st).unwrap_or_else(|e| e.into_inner());
+                            }
+                            st.queue.front().expect("checked non-empty").seq
+                        };
+                        worker_hub.wait_semaphore(target_seq);
+                        let done = worker_hub.semaphore_value().max(target_seq);
+                        {
+                            let mut st = worker_hub.state.lock().unwrap_or_else(|e| e.into_inner());
+                            while st.queue.front().is_some_and(|c| c.seq <= done) {
+                                if let Some(item) = st.queue.pop_front() {
+                                    ready.push(item);
+                                }
+                            }
+                            if !ready.is_empty() {
+                                st.executing = true;
+                            }
+                        }
+                        if ready.is_empty() {
+                            continue;
+                        }
+                        let mut woke_queues = false;
+                        for item in ready.drain(..) {
+                            match item.action {
+                                VkCompletionAction::ReadBack {
+                                    rb,
+                                    rb_off,
+                                    dst_va,
+                                    row_bytes,
+                                    rows,
+                                    dst_pitch,
+                                } => {
+                                    let need = row_bytes.saturating_mul(rows);
+                                    if rb_off + need <= rb.capacity {
+                                        // SAFETY: GPU copy completed (`seq <= done`) and `dst_va` is validated.
+                                        unsafe {
+                                            let src_base = rb.mapped.add(rb_off);
+                                            for r in 0..rows {
+                                                std::ptr::copy_nonoverlapping(
+                                                    src_base.add(r * row_bytes),
+                                                    (dst_va + r * dst_pitch) as *mut u8,
+                                                    row_bytes,
+                                                );
+                                            }
+                                        }
+                                        worker_hub.async_rb_count.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                }
+                                VkCompletionAction::MemoryWrite { at, what, bytes } => {
+                                    what.write(at as *mut u8, bytes);
+                                    woke_queues = true;
+                                }
+                                VkCompletionAction::FenceSignal { fence, value } => {
+                                    #[cfg(windows)]
+                                    crate::fence::set(fence.as_this(), value);
+                                    #[cfg(not(windows))]
+                                    let _ = (fence, value);
+                                    worker_hub.async_fence_count.fetch_add(1, Ordering::Relaxed);
+                                    woke_queues = true;
+                                }
+                            }
+                        }
+                        if woke_queues {
+                            #[cfg(windows)]
+                            crate::queue::release_held(false);
+                        }
+                        worker_hub.completed_seq.fetch_max(done, Ordering::Release);
+                        {
+                            let mut st = worker_hub.state.lock().unwrap_or_else(|e| e.into_inner());
+                            st.executing = false;
+                        }
+                        worker_hub.drained.notify_all();
+                    }
+                });
+        }
+
+        fn enqueue_batch<I>(&self, items: I)
+        where
+            I: IntoIterator<Item = PendingVkCompletion>,
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut pushed = false;
+            for mut item in items {
+                if let Some(back) = st.queue.back()
+                    && item.seq < back.seq
+                {
+                    item.seq = back.seq;
+                }
+                st.queue.push_back(item);
+                pushed = true;
+            }
+            if pushed {
+                self.wake.notify_one();
+            }
+        }
+
+        fn drain_up_to(&self, target: u64) {
+            if target == 0 {
+                return;
+            }
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            while st.executing || st.queue.front().is_some_and(|c| c.seq <= target) {
+                let (next, timed_out) = self
+                    .drained
+                    .wait_timeout(st, std::time::Duration::from_secs(20))
+                    .unwrap_or_else(|e| e.into_inner());
+                st = next;
+                if timed_out.timed_out() {
+                    break;
+                }
+            }
+        }
+    }
 
     /// Persistently-mapped `HOST_VISIBLE | HOST_COHERENT | SHADER_DEVICE_ADDRESS` buffer
     /// used to back `victory-shader` synthetic root SRVs (`SLOT_STRIDES`, `SLOT_VIEW_ADDRESSES`,
@@ -588,8 +795,9 @@ mod imp {
         tex_layouts: HashMap<usize, vk::ImageLayout>,
         staging: Option<StagingBuffer>,
         vb_staging: Option<StagingBuffer>,
-        readback: Option<StagingBuffer>,
+        readback: Option<Arc<StagingBuffer>>,
         stencil_scratch: Option<StagingBuffer>,
+        rb_cursor: usize,
         vb_cursor: usize,
         vb_half: usize,
         staging_cursor: usize,
@@ -607,6 +815,7 @@ mod imp {
         samp_heap: Option<DescriptorBufferHeap>,
         pipeline_cache: Option<PipelineCache>,
         cmd_ring: Mutex<Option<RingState>>,
+        completions: Option<Arc<CompletionHub>>,
         swapchain: Mutex<Option<VulkanSwapchain>>,
         compositor: Mutex<Option<PlaneCompositor>>,
         depth_blitter: Mutex<Option<DepthPlaneBlitter>>,
@@ -832,9 +1041,10 @@ mod imp {
                         );
                         let readback = create_staging_buffer(
                             &backend.device,
-                            256 << 10,
+                            4 << 20,
                             vk::BufferUsageFlags::TRANSFER_DST,
-                        );
+                        )
+                        .map(Arc::new);
                         let stencil_scratch = if m == Mode::Vulkan {
                             create_staging_buffer(
                                 &backend.device,
@@ -853,6 +1063,7 @@ mod imp {
                                 vb_staging,
                                 readback,
                                 stencil_scratch,
+                                rb_cursor: 0,
                                 vb_cursor: 0,
                                 vb_half: 0,
                                 staging_cursor: 0,
@@ -864,6 +1075,14 @@ mod imp {
                                 profiler: GpuProfiler::new_if_enabled(backend.device.clone()),
                             },
                         );
+                        let completions = cmd_ring.as_ref().map(|rs| {
+                            let hub = Arc::new(CompletionHub::new(
+                                backend.device.clone(),
+                                rs.ring.timeline_semaphore(),
+                            ));
+                            CompletionHub::start_worker(&hub);
+                            hub
+                        });
                         // Synthetic victory-shader tables (zeroed HOST_VISIBLE | BDA):
                         // - aux_strides: 8 MiB SLOT_STRIDES + 8 MiB SLOT_VIEW_ADDRESSES (16 MiB)
                         // - aux_memory_dir: 16 MiB SLOT_MEMORY directory (MEMORY_PAGES * 8)
@@ -960,6 +1179,7 @@ mod imp {
                             samp_heap,
                             pipeline_cache,
                             cmd_ring: Mutex::new(cmd_ring),
+                            completions,
                             swapchain: Mutex::new(None),
                             compositor: Mutex::new(None),
                             depth_blitter: Mutex::new(None),
@@ -2968,6 +3188,131 @@ mod imp {
 
     pub(crate) fn bypass_d3d12() -> bool {
         get().is_some_and(|st| st.bypass_d3d12)
+    }
+
+    pub(crate) fn defer_fence_signal(fence: crate::object::This, value: u64) -> bool {
+        #[cfg(windows)]
+        {
+            let Some(st) = get() else {
+                return false;
+            };
+            let Some(hub) = &st.completions else {
+                return false;
+            };
+            let mut qst = hub.state.lock().unwrap_or_else(|e| e.into_inner());
+            let target = st
+                .last_submit_seq
+                .load(Ordering::Acquire)
+                .max(qst.queue.back().map_or(0, |c| c.seq));
+            if target == 0
+                || (!qst.executing && qst.queue.is_empty() && hub.semaphore_value() >= target)
+            {
+                return false;
+            }
+            qst.queue.push_back(PendingVkCompletion {
+                seq: target,
+                action: VkCompletionAction::FenceSignal {
+                    fence: crate::fence::FenceRef::retain(fence),
+                    value,
+                },
+            });
+            hub.wake.notify_one();
+            true
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (fence, value);
+            false
+        }
+    }
+
+    pub(crate) fn defer_memory_writes(writes: &[(usize, crate::queue::Written, usize)]) {
+        if writes.is_empty() {
+            return;
+        }
+        let Some(st) = get() else {
+            for &(at, what, bytes) in writes {
+                what.write(at as *mut u8, bytes);
+            }
+            return;
+        };
+        let Some(hub) = &st.completions else {
+            for &(at, what, bytes) in writes {
+                what.write(at as *mut u8, bytes);
+            }
+            return;
+        };
+        let mut qst = hub.state.lock().unwrap_or_else(|e| e.into_inner());
+        let target = st
+            .last_submit_seq
+            .load(Ordering::Acquire)
+            .max(qst.queue.back().map_or(0, |c| c.seq));
+        if target == 0
+            || (!qst.executing && qst.queue.is_empty() && hub.semaphore_value() >= target)
+        {
+            drop(qst);
+            for &(at, what, bytes) in writes {
+                what.write(at as *mut u8, bytes);
+            }
+            return;
+        }
+        for &(at, what, bytes) in writes {
+            qst.queue.push_back(PendingVkCompletion {
+                seq: target,
+                action: VkCompletionAction::MemoryWrite { at, what, bytes },
+            });
+        }
+        hub.wake.notify_one();
+    }
+
+    pub(crate) fn pending_write_meets(wait: &crate::list::ValueWait) -> Option<bool> {
+        let Some(st) = get() else {
+            return Some(false);
+        };
+        let Some(hub) = &st.completions else {
+            return Some(false);
+        };
+        let (address, bytes) = wait.place();
+        let qst = hub.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut unsure = qst.executing;
+        for item in qst.queue.iter().rev() {
+            if let VkCompletionAction::MemoryWrite { at, what, bytes: n } = item.action {
+                if at >= address + bytes || address >= at + n {
+                    continue;
+                }
+                match what {
+                    crate::queue::Written::Value(v) if at == address && n >= bytes => {
+                        return Some(wait.holds_for(v));
+                    }
+                    _ => unsure = true,
+                }
+            }
+        }
+        if unsure { None } else { Some(false) }
+    }
+
+    pub(crate) fn wait_for_completions() {
+        let Some(st) = get() else {
+            return;
+        };
+        let Some(hub) = &st.completions else {
+            return;
+        };
+        let mut target = st.last_submit_seq.load(Ordering::Acquire);
+        {
+            let qst = hub.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(back) = qst.queue.back() {
+                target = target.max(back.seq);
+            }
+            if !qst.executing
+                && qst.queue.is_empty()
+                && (target == 0 || hub.semaphore_value() >= target)
+            {
+                return;
+            }
+        }
+        hub.wait_semaphore(target);
+        hub.drain_up_to(target);
     }
 
     fn collect_root_descriptors(stages: &[&HostShader]) -> Vec<VictoryRootDescriptor> {
@@ -6516,9 +6861,10 @@ mod imp {
         let vb_staging = rs.vb_staging.as_ref();
         let vb_cursor = &mut rs.vb_cursor;
         let vb_half = rs.vb_half;
-        let rb_buf_info = rs.readback.as_ref().map(|r| (r.buffer, r.mapped, r.capacity));
+        let rb_arc = rs.readback.as_ref().cloned();
+        let rb_buf_info = rb_arc.as_ref().map(|r| (r.buffer, r.mapped, r.capacity));
+        let rb_cursor = &mut rs.rb_cursor;
         let stencil_scratch = rs.stencil_scratch.as_ref().map(|s| (s.buffer, s.capacity));
-        let mut rb_cursor: usize = 0;
         let mut pending_readbacks: Vec<(usize, usize, usize, usize, usize, usize)> = Vec::new();
         let mut batch_upload_texs: Vec<Arc<VulkanTexture>> = Vec::new();
         let batch_len = batch.len();
@@ -7293,7 +7639,10 @@ mod imp {
                             let cw = bw.min(sw.saturating_sub(sx));
                             let ch = bh.min(sh.saturating_sub(sy));
                             let total = row_bytes.saturating_mul(rows);
-                            let aligned_off = rb_cursor.next_multiple_of(16);
+                            let mut aligned_off = rb_cursor.next_multiple_of(16);
+                            if aligned_off + total > rb_cap {
+                                aligned_off = 0;
+                            }
                             if cw > 0 && ch > 0 && total > 0 && aligned_off + total <= rb_cap {
                                 let prev_layout = layouts
                                     .get(&src_res)
@@ -7336,6 +7685,12 @@ mod imp {
                                         &[region],
                                     );
                                 }
+                                rec.memory_barrier(
+                                    vk::PipelineStageFlags2::TRANSFER,
+                                    vk::AccessFlags2::TRANSFER_WRITE,
+                                    vk::PipelineStageFlags2::HOST,
+                                    vk::AccessFlags2::HOST_READ,
+                                );
                                 let restore = if prev_layout != vk::ImageLayout::UNDEFINED {
                                     prev_layout
                                 } else if src.can_sample {
@@ -7344,7 +7699,7 @@ mod imp {
                                     vk::ImageLayout::GENERAL
                                 };
                                 transition_tex(&mut rec, layouts, src_res, &src.tex, restore);
-                                rb_cursor = aligned_off + total;
+                                *rb_cursor = aligned_off + total;
                                 pending_readbacks.push((
                                     src_res,
                                     aligned_off,
@@ -8926,7 +9281,11 @@ mod imp {
             .fetch_add(rec_t0.elapsed().as_micros() as u64, Ordering::Relaxed);
 
         if recorded_gpu_work {
-            let need_wait = sync_wait || !pending_readbacks.is_empty();
+            static ASYNC_READBACK: OnceLock<bool> = OnceLock::new();
+            let async_rb = *ASYNC_READBACK.get_or_init(|| {
+                std::env::var_os("VICTORY_VK_ASYNC_READBACK").is_none_or(|v| v != "0")
+            }) && st.completions.is_some();
+            let need_wait = sync_wait || (!pending_readbacks.is_empty() && !async_rb);
             let sub_t0 = Instant::now();
             let res = if need_wait {
                 rec.submit_and_wait_timeout(20_000_000_000)
@@ -8945,7 +9304,7 @@ mod imp {
             }
             match res {
                 Ok(seq) => {
-                    st.last_submit_seq.store(seq, Ordering::Relaxed);
+                    st.last_submit_seq.store(seq, Ordering::Release);
                     st.cmd_submits_ok.fetch_add(1, Ordering::Relaxed);
                     if need_wait {
                         rs.in_flight_upload_texs.retain(|(s, _)| *s > seq);
@@ -8954,24 +9313,40 @@ mod imp {
                             .extend(batch_upload_texs.into_iter().map(|t| (seq, t)));
                     }
                     if !pending_readbacks.is_empty()
-                        && let Some((_, rb_ptr, rb_cap)) = rb_buf_info
+                        && let Some(rb) = rb_arc
                     {
-                        for (_src_res, rb_off, dst_va, row_bytes, rows, dst_pitch) in pending_readbacks {
-                            let need = row_bytes.saturating_mul(rows);
-                            if rb_off + need <= rb_cap {
-                                // SAFETY: GPU copy into `rb_ptr + rb_off` just completed;
-                                // `dst_va` is a validated title destination buffer from `list::read_back`.
-                                unsafe {
-                                    let src_base = rb_ptr.add(rb_off);
-                                    for r in 0..rows {
-                                        std::ptr::copy_nonoverlapping(
-                                            src_base.add(r * row_bytes),
-                                            (dst_va + r * dst_pitch) as *mut u8,
-                                            row_bytes,
-                                        );
+                        if need_wait {
+                            for (_src_res, rb_off, dst_va, row_bytes, rows, dst_pitch) in pending_readbacks {
+                                let need = row_bytes.saturating_mul(rows);
+                                if rb_off + need <= rb.capacity {
+                                    // SAFETY: GPU copy into `rb.mapped + rb_off` just completed;
+                                    // `dst_va` is a validated title destination buffer from `list::read_back`.
+                                    unsafe {
+                                        let src_base = rb.mapped.add(rb_off);
+                                        for r in 0..rows {
+                                            std::ptr::copy_nonoverlapping(
+                                                src_base.add(r * row_bytes),
+                                                (dst_va + r * dst_pitch) as *mut u8,
+                                                row_bytes,
+                                            );
+                                        }
                                     }
                                 }
                             }
+                        } else if let Some(hub) = &st.completions {
+                            hub.enqueue_batch(pending_readbacks.into_iter().map(
+                                |(_src_res, rb_off, dst_va, row_bytes, rows, dst_pitch)| PendingVkCompletion {
+                                    seq,
+                                    action: VkCompletionAction::ReadBack {
+                                        rb: Arc::clone(&rb),
+                                        rb_off,
+                                        dst_va,
+                                        row_bytes,
+                                        rows,
+                                        dst_pitch,
+                                    },
+                                },
+                            ));
                         }
                     }
                 }
@@ -9246,7 +9621,7 @@ mod imp {
             )),
             Some((acq.render_finished, vk::PipelineStageFlags2::ALL_COMMANDS)),
         ) {
-            st.last_submit_seq.store(present_seq, Ordering::Relaxed);
+            st.last_submit_seq.store(present_seq, Ordering::Release);
             st.cmd_submits_ok.fetch_add(1, Ordering::Relaxed);
             match sc.present(acq.image_index, acq.render_finished) {
                 Ok(suboptimal) => {
@@ -9292,6 +9667,9 @@ mod imp {
                                     "[victory-vulkan] present wait_timeout failed"
                                 );
                             } else {
+                                if let Some(hub) = &st.completions {
+                                    hub.drain_up_to(wait_target);
+                                }
                                 rs.in_flight_upload_texs.retain(|(s, _)| *s > wait_target);
                                 if wait_us > 2_000_000 {
                                     tracing::warn!(
@@ -9470,6 +9848,12 @@ mod imp {
         let ws_pg = st.vk_wsync_pages.swap(0, Ordering::Relaxed);
         let ws_cp_ms = st.vk_wsync_copy_us.swap(0, Ordering::Relaxed) as f64 / 1000.0;
         let rb_waits = st.vk_readback_waits.swap(0, Ordering::Relaxed);
+        let (rb_async, vk_fences) = st.completions.as_ref().map_or((0, 0), |h| {
+            (
+                h.async_rb_count.swap(0, Ordering::Relaxed),
+                h.async_fence_count.swap(0, Ordering::Relaxed),
+            )
+        });
         let f_win = frame.saturating_sub(prev_frame).max(1) as f64;
         let tot_f = if last > 0 && frame > prev_frame {
             dt_ms as f64 / f_win
@@ -9549,6 +9933,8 @@ mod imp {
             wait_ms = format_args!("{wait_ms:.1}"),
             ms_f = %format!("tot={tot_f:.1},rec={rec_f:.1},sub={sub_f:.1},up={up_f:.1},pres={pres_f:.1},wait={wait_f:.1},other={other_f:.1}"),
             wait_split = %format!("pres={wait_pres_f:.1},rb={wait_rb_f:.1}({rb_waits}),up={wait_up_f:.1}"),
+            rb_async,
+            vk_fences,
             cpu_split = %format!("prep={prep_f:.1},preimp={preimp_f:.1},wsync={ws_f:.1}"),
             wsync_st = %format!("reg={ws_reg},nw={ws_nw},unw={ws_unw},pg={ws_pg},cp={ws_cp_f:.1}"),
             up_flushes,
@@ -9654,6 +10040,18 @@ mod imp {
     pub(crate) fn register_code_table(_words: &[u32]) -> u64 {
         0
     }
+    pub(crate) fn defer_fence_signal(_fence: crate::object::This, _value: u64) -> bool {
+        false
+    }
+    pub(crate) fn defer_memory_writes(writes: &[(usize, crate::queue::Written, usize)]) {
+        for &(at, what, bytes) in writes {
+            what.write(at as *mut u8, bytes);
+        }
+    }
+    pub(crate) fn pending_write_meets(_wait: &crate::list::ValueWait) -> Option<bool> {
+        Some(false)
+    }
+    pub(crate) fn wait_for_completions() {}
     pub(crate) fn on_shader_translated(_hash: &str, _stage: &str, _dxil_bytes: &[u8]) {}
     pub(crate) fn on_compute_pipeline(_pso_id: usize, _key: &str, _cs: &HostShader) {}
     #[allow(clippy::too_many_arguments)]
@@ -9869,18 +10267,18 @@ mod imp {
 }
 
 pub(crate) use imp::{
-    VkDrawKind, VkDrawRecord, VkRootSource, add_submit_prep_us, bypass_d3d12, init, is_active,
-    is_native_vulkan,
+    VkDrawKind, VkDrawRecord, VkRootSource, add_submit_prep_us, bypass_d3d12,
+    defer_fence_signal, defer_memory_writes, init, is_active, is_native_vulkan,
     on_compute_pipeline, on_constant_view, on_descriptor_cleared, on_descriptor_view,
     on_frame_presented, on_graphics_pipeline,
     on_host_memory_freeing, on_host_memory_placed, on_list_reset, on_lists_submitted,
     on_mesh_pipeline, on_shader_translated, on_stride_written, on_strides_heap_created,
     on_texture_created, on_texture_released, on_texture_uploaded, on_texture_uploaded_with,
     on_view_address_written,
-    on_window_ready, present_native_frame, record_clear_color, record_clear_depth,
-    record_clear_uav_float, record_clear_uav_uint, record_copy_buffer,
+    on_window_ready, pending_write_meets, present_native_frame, record_clear_color,
+    record_clear_depth, record_clear_uav_float, record_clear_uav_uint, record_copy_buffer,
     record_copy_buffer_to_texture, record_copy_resource,
     record_copy_texture_region, record_dispatch, record_dispatch_indirect, record_draw,
     record_ambient_air, record_ambient_radiance, record_ambient_resolve, record_ambient_specular,
-    record_barrier, record_read_back_texture, register_code_table,
+    record_barrier, record_read_back_texture, register_code_table, wait_for_completions,
 };

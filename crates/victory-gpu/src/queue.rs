@@ -680,7 +680,7 @@ fn census_line(frames: f64) {
 /// will once those in the air have run.
 #[cfg(windows)]
 fn value_met(wait: &crate::list::ValueWait) -> bool {
-    wait.met() || (crate::host::late() && crate::host::late_met(wait))
+    wait.met() || ((crate::host::late() || crate::vulkan_bridge::bypass_d3d12()) && crate::host::late_met(wait))
 }
 
 fn queue<'a>(this: This) -> &'a Queue {
