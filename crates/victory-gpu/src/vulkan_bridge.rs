@@ -11289,6 +11289,158 @@ mod imp {
         (true, recorded_gpu_work)
     }
 
+    fn take_vk_snapshot_path(frame: u64) -> Option<std::path::PathBuf> {
+        if let Some(path) = crate::screenshot::take() {
+            return Some(path);
+        }
+        static SNAP_DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+        let dir = SNAP_DIR
+            .get_or_init(|| {
+                std::env::var_os("VICTORY_VK_SNAPSHOT_DIR")
+                    .filter(|v| !v.is_empty())
+                    .map(std::path::PathBuf::from)
+            })
+            .as_ref()?;
+        let trigger = dir.join("snap");
+        let text = std::fs::read_to_string(&trigger).ok()?;
+        let _ = std::fs::remove_file(&trigger);
+        let raw_name = text.lines().next().map(str::trim).unwrap_or("");
+        let file = std::path::Path::new(raw_name)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty());
+        let name = file
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("frame-{frame}.png"));
+        Some(dir.join(name))
+    }
+
+    fn destroy_staging_buffer(dev: &victory_vulkan::VulkanDevice, sb: StagingBuffer) {
+        // SAFETY: caller owns `sb` exclusively and all GPU work referencing it has completed or been aborted before submit.
+        unsafe {
+            dev.device.unmap_memory(sb._memory);
+            dev.device.destroy_buffer(sb.buffer, None);
+            dev.device.free_memory(sb._memory, None);
+        }
+    }
+
+    fn finish_swapchain_present_or_snapshot(
+        rec: &mut victory_vulkan::CommandRecorder<'_>,
+        image: vk::Image,
+        sub: vk::ImageSubresourceRange,
+        extent: vk::Extent2D,
+        snap_buf: Option<&StagingBuffer>,
+    ) {
+        if let Some(sb) = snap_buf {
+            rec.image_barrier(
+                image,
+                sub,
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                vk::PipelineStageFlags2::TRANSFER,
+                vk::AccessFlags2::TRANSFER_READ,
+            );
+            let region = vk::BufferImageCopy::default()
+                .buffer_offset(0)
+                .buffer_row_length(0)
+                .buffer_image_height(0)
+                .image_subresource(
+                    vk::ImageSubresourceLayers::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .mip_level(0)
+                        .base_array_layer(0)
+                        .layer_count(1),
+                )
+                .image_offset(vk::Offset3D::default())
+                .image_extent(vk::Extent3D {
+                    width: extent.width,
+                    height: extent.height,
+                    depth: 1,
+                });
+            rec.copy_image_to_buffer(
+                image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                sb.buffer,
+                &[region],
+            );
+            rec.memory_barrier(
+                vk::PipelineStageFlags2::TRANSFER,
+                vk::AccessFlags2::TRANSFER_WRITE,
+                vk::PipelineStageFlags2::HOST,
+                vk::AccessFlags2::HOST_READ,
+            );
+            rec.image_barrier(
+                image,
+                sub,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                vk::ImageLayout::PRESENT_SRC_KHR,
+                vk::PipelineStageFlags2::TRANSFER,
+                vk::AccessFlags2::TRANSFER_READ,
+                vk::PipelineStageFlags2::BOTTOM_OF_PIPE,
+                vk::AccessFlags2::NONE,
+            );
+        } else {
+            rec.image_barrier(
+                image,
+                sub,
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                vk::ImageLayout::PRESENT_SRC_KHR,
+                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                vk::PipelineStageFlags2::BOTTOM_OF_PIPE,
+                vk::AccessFlags2::NONE,
+            );
+        }
+    }
+
+    fn spawn_save_swapchain_snapshot(
+        path: std::path::PathBuf,
+        frame: u64,
+        w: u32,
+        h: u32,
+        is_bgra: bool,
+        pixels: Vec<u8>,
+    ) {
+        std::thread::spawn(move || {
+            let row_pixels = w as usize;
+            let height = h as usize;
+            let mut raw = Vec::with_capacity((row_pixels * 3 + 1) * height);
+            for y in 0..height {
+                raw.push(0);
+                let row = &pixels[y * row_pixels * 4..][..row_pixels * 4];
+                for p in row.chunks_exact(4) {
+                    if is_bgra {
+                        raw.extend([p[2], p[1], p[0]]);
+                    } else {
+                        raw.extend_from_slice(&p[..3]);
+                    }
+                }
+            }
+            let png = crate::screenshot::encode_png(w, h, &raw);
+            let res = path
+                .parent()
+                .map_or(Ok(()), std::fs::create_dir_all)
+                .and_then(|()| std::fs::write(&path, png));
+            match res {
+                Ok(()) => tracing::info!(
+                    frame,
+                    path = %path.display(),
+                    width = w,
+                    height = h,
+                    "[victory-vulkan] swapchain snapshot saved"
+                ),
+                Err(e) => tracing::warn!(
+                    frame,
+                    path = %path.display(),
+                    error = %e,
+                    "[victory-vulkan] swapchain snapshot failed"
+                ),
+            }
+        });
+    }
+
     /// Native `VICTORY_BACKEND=vulkan` two-plane presentation: acquires the next image
     /// from `VulkanSwapchain::from_win32`, alpha-composites the optional overlay plane
     /// over the base scene plane via `PlaneCompositor` (bilinear resampling + NaN-safe
@@ -11416,6 +11568,21 @@ mod imp {
         let Ok(mut rec) = rs.ring.begin() else {
             return false;
         };
+        let is_bgra = matches!(
+            sc.format,
+            vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB
+        );
+        let mut snap = take_vk_snapshot_path(frame).and_then(|path| {
+            let bytes = (acq.extent.width as usize)
+                .checked_mul(acq.extent.height as usize)?
+                .checked_mul(4)?;
+            let sb = create_staging_buffer(
+                &st.backend.device,
+                bytes,
+                vk::BufferUsageFlags::TRANSFER_DST,
+            )?;
+            Some((path, sb, bytes))
+        });
         if let Some(p) = rs.profiler.as_mut() {
             p.maybe_reset(&mut rec);
         }
@@ -11502,15 +11669,12 @@ mod imp {
             if let Some(p) = rs.profiler.as_mut() {
                 p.end_span(&mut rec, comp_sq, "present", "compose");
             }
-            rec.image_barrier(
+            finish_swapchain_present_or_snapshot(
+                &mut rec,
                 acq.image,
                 sc_sub,
-                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                vk::ImageLayout::PRESENT_SRC_KHR,
-                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-                vk::PipelineStageFlags2::BOTTOM_OF_PIPE,
-                vk::AccessFlags2::NONE,
+                acq.extent,
+                snap.as_ref().map(|(_, sb, _)| sb),
             );
         } else {
             push_img_barrier(
@@ -11538,15 +11702,12 @@ mod imp {
                 None,
             );
             rec.end_rendering();
-            rec.image_barrier(
+            finish_swapchain_present_or_snapshot(
+                &mut rec,
                 acq.image,
                 sc_sub,
-                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                vk::ImageLayout::PRESENT_SRC_KHR,
-                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-                vk::PipelineStageFlags2::BOTTOM_OF_PIPE,
-                vk::AccessFlags2::NONE,
+                acq.extent,
+                snap.as_ref().map(|(_, sb, _)| sb),
             );
         }
 
@@ -11578,6 +11739,7 @@ mod imp {
                         rs.in_flight_upload_texs
                             .extend(pres_upload_texs.into_iter().map(|t| (present_seq, t)));
                     }
+                    let mut waited_present_seq = false;
                     if in_3d && !st.sync_every_batch {
                         let wait_target = if single_frame {
                             present_seq
@@ -11604,6 +11766,7 @@ mod imp {
                                     "[victory-vulkan] present wait_timeout failed"
                                 );
                             } else {
+                                waited_present_seq = wait_target == present_seq;
                                 if let Some(hub) = &st.completions {
                                     hub.drain_up_to(wait_target);
                                 }
@@ -11650,9 +11813,28 @@ mod imp {
                     } else {
                         rs.prev_present_seq = present_seq;
                         if let Ok(done) = rs.ring.completed_value() {
+                            waited_present_seq = done >= present_seq;
                             rs.in_flight_upload_texs.retain(|(s, _)| *s > done);
                             recycle_slab_staging(st, &mut rs.in_flight_slab_staging, done);
                         }
+                    }
+                    if let Some((path, sb, bytes)) = snap.take() {
+                        if !waited_present_seq {
+                            waited_present_seq = rs.ring.wait_timeout(present_seq, 20_000_000_000).is_ok();
+                        }
+                        if waited_present_seq && !sb.mapped.is_null() {
+                            // SAFETY: `present_seq` completed and `sb.mapped` covers `bytes` host-coherent bytes.
+                            let pixels = unsafe { std::slice::from_raw_parts(sb.mapped, bytes) }.to_vec();
+                            spawn_save_swapchain_snapshot(
+                                path,
+                                frame,
+                                acq.extent.width,
+                                acq.extent.height,
+                                is_bgra,
+                                pixels,
+                            );
+                        }
+                        destroy_staging_buffer(&st.backend.device, sb);
                     }
                     drop(ring_guard);
                     drop(sc_guard);
@@ -11660,9 +11842,15 @@ mod imp {
                     return true;
                 }
                 Err(_) => {
+                    let _ = rs.ring.wait_timeout(present_seq, 20_000_000_000);
+                    if let Some((_, sb, _)) = snap.take() {
+                        destroy_staging_buffer(&st.backend.device, sb);
+                    }
                     let _ = sc.recreate(width.max(64), height.max(64));
                 }
             }
+        } else if let Some((_, sb, _)) = snap.take() {
+            destroy_staging_buffer(&st.backend.device, sb);
         }
         false
     }

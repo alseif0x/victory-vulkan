@@ -5034,7 +5034,7 @@ impl HostHeap {
     /// Writes `word` (stride | format kind) for view-heap slot `index` into
     /// the host's [`victory_shader::emit::SLOT_STRIDES`] table.
     #[inline]
-    fn write_stride(&self, index: u32, word: u32) {
+    pub(crate) fn write_stride(&self, index: u32, word: u32) {
         if let Some((_, _, data)) = &self.strides
             && index < victory_shader::emit::SLOT_STRIDES_COUNT
         {

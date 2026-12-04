@@ -2179,6 +2179,9 @@ impl State {
     pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
         self.topology = topology;
         self.topology_set = true;
+        if crate::vulkan_bridge::bypass_d3d12() {
+            return;
+        }
         let host = match topology {
             RECTANGLES => 4,
             TRIANGLE_FAN | LINE_LOOP | QUADS | QUAD_STRIP => {
@@ -2343,6 +2346,46 @@ impl State {
         let depth_before = self.depth;
         self.targets.clear();
         self.target_subs.clear();
+        let vk_fast = vk_bypass_draw() && !crate::host::program_stamps::on();
+        if vk_fast {
+            for &h in handles {
+                let Some(record) = crate::descriptor::rtv_record(h) else {
+                    once!(
+                        handle = format_args!("{h:#x}"),
+                        "render target without a recorded view"
+                    );
+                    continue;
+                };
+                if crate::resource::host_resource(record.resource).is_none() {
+                    continue;
+                }
+                let rtv_desc = record.desc();
+                self.targets.push(record.resource as usize);
+                self.target_subs.push(rtv_subresource(rtv_desc.as_ref()));
+                #[cfg(feature = "diagnostics")]
+                crate::capture::note_target(record.resource);
+            }
+            self.depth = 0;
+            self.depth_sub = (0, 0);
+            self.depth_state = DEPTH_WRITE;
+            if let Some(record) = crate::descriptor::dsv_record(depth)
+                && let Some(texture) = crate::resource::host_resource(record.resource)
+            {
+                let desc = record.depth_desc();
+                self.depth = record.resource as usize;
+                self.depth_sub = dsv_subresource(desc.as_ref());
+                self.depth_state = depth_state(texture, desc.as_ref());
+                if crate::resource::depth_and_unordered(record.resource) {
+                    crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
+                }
+                #[cfg(feature = "diagnostics")]
+                crate::capture::note_target(record.resource);
+            }
+            if kept.is_some() && self.targets == self.targets_before && self.depth == depth_before {
+                self.ensured = kept;
+            }
+            return;
+        }
         let mut views = Vec::with_capacity(handles.len());
         let mut keys = Vec::with_capacity(handles.len());
         for &h in handles {
@@ -6718,7 +6761,24 @@ impl State {
             && mesh_kept(self.pipeline)
             && self.prepare_for(list, false, true)
         {
-            match list.list.cast::<ID3D12GraphicsCommandList6>() {
+            if vk_bypass_draw() {
+                #[cfg(feature = "diagnostics")]
+                if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
+                    list.ran_indirect(p.pso.as_raw() as usize, &p.name, crate::host::indirects::DIRECT, _total, &self.user);
+                }
+                if crate::vulkan_bridge::is_active() {
+                    self.vk_record_draw(
+                        list,
+                        true,
+                        crate::vulkan_bridge::VkDrawKind::Mesh { groups: [x, y, z] },
+                    );
+                }
+                self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
+                self.finish_depth_writes(list);
+                DRAWN.fetch_add(1, Ordering::Relaxed);
+                true
+            } else {
+                match list.list.cast::<ID3D12GraphicsCommandList6>() {
                 Ok(l6) => {
                     #[cfg(feature = "diagnostics")]
                     list.note_op(|| self.op_text(format!("mesh {x}x{y}x{z}"), false));
@@ -6746,6 +6806,7 @@ impl State {
                     true
                 }
                 Err(_) => false,
+                }
             }
         } else {
             false
@@ -7228,6 +7289,10 @@ impl State {
                             address,
                             size,
                         );
+                        if vk_bypass_draw() {
+                            host.write_stride(index, 0);
+                            continue;
+                        }
                         // One lookup of the copy for both switches (each
                         // lookup takes the copies' map locks, and this runs
                         // for every table constant buffer of every draw).
@@ -7958,34 +8023,37 @@ impl State {
             SLOT_CODE_TABLE, SLOT_CODE_TABLE_PS, SLOT_MEMORY, SLOT_RT_TABLE, SLOT_STRIDES,
             SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES,
         };
-        let mut keys: Vec<(u32, u8)> = p
-            .stages
-            .iter()
-            .flat_map(|s| {
-                let h = &s.translated().host;
-                let c = h.root_cbvs.iter().map(|&r| (u32::from(r), 0u8));
-                let sr = h.root_srvs.iter().map(|&r| (u32::from(r), 1u8));
-                let u = h.root_uavs.iter().map(|&r| (u32::from(r), 2u8));
-                c.chain(sr).chain(u)
-            })
-            .collect();
+        let mut keys: Few<(u32, u8), 16> = Few::default();
+        for s in &p.stages {
+            let h = &s.translated().host;
+            for &r in &h.root_cbvs {
+                keys.push((u32::from(r), 0u8));
+            }
+            for &r in &h.root_srvs {
+                keys.push((u32::from(r), 1u8));
+            }
+            for &r in &h.root_uavs {
+                keys.push((u32::from(r), 2u8));
+            }
+        }
         keys.sort_unstable();
         keys.dedup();
         let roots = self.roots_ref(compute);
-        keys.into_iter()
-            .map(|(slot, class)| {
+        let mut out = Vec::with_capacity(keys.len());
+        for &(slot, class) in keys.iter() {
+            let src = 'src: {
                 if class == 1 {
                     if slot == u32::from(SLOT_STRIDES) || slot == u32::from(SLOT_TABLE_STRIDES) {
-                        return VkRootSource::StridesTable;
+                        break 'src VkRootSource::StridesTable;
                     }
                     if slot == u32::from(SLOT_VIEW_ADDRESSES) {
-                        return VkRootSource::ViewAddressesTable;
+                        break 'src VkRootSource::ViewAddressesTable;
                     }
                     if slot == u32::from(SLOT_MEMORY) {
-                        return VkRootSource::MemoryDirectory;
+                        break 'src VkRootSource::MemoryDirectory;
                     }
                     if slot == u32::from(SLOT_RT_TABLE) {
-                        return VkRootSource::ScratchNull;
+                        break 'src VkRootSource::ScratchNull;
                     }
                     if slot == u32::from(SLOT_CODE_TABLE) {
                         let bda = p
@@ -7996,7 +8064,7 @@ impl State {
                                     && s.vk_code_table_bda != 0
                             })
                             .map_or(0, |s| s.vk_code_table_bda);
-                        return if bda != 0 {
+                        break 'src if bda != 0 {
                             VkRootSource::CodeTable(bda)
                         } else {
                             VkRootSource::ScratchNull
@@ -8011,7 +8079,7 @@ impl State {
                                     && s.vk_code_table_bda != 0
                             })
                             .map_or(0, |s| s.vk_code_table_bda);
-                        return if bda != 0 {
+                        break 'src if bda != 0 {
                             VkRootSource::CodeTable(bda)
                         } else {
                             VkRootSource::ScratchNull
@@ -8021,7 +8089,7 @@ impl State {
                 if class == 2 && slot >= 250 {
                     // Synthetic host diagnostic/fault UAVs (SLOT_FAULTS, SLOT_SAMPLED,
                     // SLOT_MEET, SLOT_PAIR_MISSES, SLOT_RT_COUNTS).
-                    return VkRootSource::ScratchNull;
+                    break 'src VkRootSource::ScratchNull;
                 }
                 match roots.get(slot as usize) {
                     Some(&Root::View(va)) if va >= 0x10000 => {
@@ -8033,8 +8101,74 @@ impl State {
                     }
                     _ => VkRootSource::ScratchNull,
                 }
-            })
-            .collect()
+            };
+            out.push(src);
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn vk_record_indirect(
+        &self,
+        list: &HostList,
+        p: &HostPipeline,
+        kind: u32,
+        stride: u32,
+        max: u32,
+        arguments: u64,
+        count: Option<u64>,
+    ) {
+        const DRAW: u32 = 0;
+        const INDEXED: u32 = 1;
+        const DISPATCH: u32 = 2;
+        const MESH: u32 = 10;
+        match kind {
+            DISPATCH => {
+                let rds = self.vk_collect_root_vas(p, true);
+                crate::vulkan_bridge::record_dispatch_indirect(
+                    list.vk_id(),
+                    p.pso.as_raw() as usize,
+                    &p.name,
+                    rds,
+                    self.vk_user_data.clone(),
+                    self.vk_uav_textures.clone(),
+                    self.vk_has_buf_uav,
+                    self.vk_shader_stores,
+                    arguments,
+                );
+            }
+            DRAW => self.vk_record_draw(
+                list,
+                false,
+                crate::vulkan_bridge::VkDrawKind::Indirect {
+                    args_va: arguments,
+                    stride,
+                    max_count: max,
+                    count_va: count,
+                },
+            ),
+            INDEXED => self.vk_record_draw(
+                list,
+                false,
+                crate::vulkan_bridge::VkDrawKind::IndexedIndirect {
+                    args_va: arguments,
+                    stride,
+                    max_count: max,
+                    count_va: count,
+                },
+            ),
+            MESH => self.vk_record_draw(
+                list,
+                true,
+                crate::vulkan_bridge::VkDrawKind::MeshIndirect {
+                    args_va: arguments,
+                    stride,
+                    max_count: max,
+                    count_va: count,
+                },
+            ),
+            _ => {}
+        }
     }
 
     fn vk_record_draw(&self, list: &HostList, is_mesh: bool, kind: crate::vulkan_bridge::VkDrawKind) {
@@ -8054,14 +8188,22 @@ impl State {
             .scissors
             .first()
             .map(|r| [r.left, r.top, r.right, r.bottom]);
-        let vertex_vas: Vec<(u32, u64, u32, u32)> = self
-            .vertex
-            .iter()
-            .enumerate()
-            .filter(|(_, v)| v.address != 0 && v.size > 0)
-            .map(|(slot, v)| (slot as u32, v.address, v.size, v.stride))
-            .collect();
-        let index_va = (self.index.address != 0 && self.index.size > 0)
+        let vertex_vas: Vec<(u32, u64, u32, u32)> = if !is_mesh && p.slots != 0 {
+            self.vertex
+                .iter()
+                .enumerate()
+                .filter(|&(slot, v)| p.slots & (1u32 << slot) != 0 && v.address != 0 && v.size > 0)
+                .map(|(slot, v)| (slot as u32, v.address, v.size, v.stride))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let index_va = (matches!(
+            kind,
+            crate::vulkan_bridge::VkDrawKind::Indexed { .. }
+                | crate::vulkan_bridge::VkDrawKind::IndexedIndirect { .. }
+        ) && self.index.address != 0
+            && self.index.size > 0)
             .then_some((self.index.address, self.index.size, self.index.format == 42));
         crate::vulkan_bridge::record_draw(
             list.vk_id(),
@@ -8371,6 +8513,85 @@ impl State {
             ));
             return false;
         }
+        if kind == MESH && (mesh_test() == 1 || !mesh_kept(self.pipeline)) {
+            why("mesh draws are switched off (VICTORY_MESH_TEST=skip)");
+            return false;
+        }
+        if vk_bypass_draw() {
+            let min_stride = match kind {
+                DRAW => 16,
+                INDEXED => 20,
+                DISPATCH | MESH => 12,
+                _ => {
+                    why("no host signature");
+                    return false;
+                }
+            };
+            let len = u64::from(stride) * u64::from(max.max(1));
+            if arguments == 0
+                || arguments % 4 != 0
+                || stride < min_stride
+                || stride % 4 != 0
+                || count.is_some_and(|c| c == 0 || c % 4 != 0)
+                || crate::shadow::find_any(arguments, len).is_none()
+                || count.is_some_and(|at| crate::shadow::find_any(at, 4).is_none())
+            {
+                why("arguments outside title buffers or invalid indirect layout");
+                return false;
+            }
+            self.window = None;
+            let ran = match kind {
+                DRAW | INDEXED => self.prepare(list, kind == INDEXED),
+                MESH => self.prepare_for(list, false, true),
+                DISPATCH => {
+                    let bound = self.bind(list, p, true);
+                    if bound {
+                        note_defrag(p, None);
+                    }
+                    bound
+                }
+                _ => false,
+            };
+            if !ran {
+                why("prepare failed");
+                return false;
+            }
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| {
+                self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
+            });
+            if crate::vulkan_bridge::is_active() {
+                self.vk_record_indirect(list, p, kind, stride, max, arguments, count);
+            }
+            #[cfg(feature = "diagnostics")]
+            list.ran_indirect(p.pso.as_raw() as usize, &p.name, kind, max, &self.user);
+            if kind == DISPATCH {
+                if crate::barstat::on() {
+                    let access = self.barstat_access(p, true).map(|mut a| {
+                        a.range(arguments, u64::from(stride) * u64::from(max.max(1)), false);
+                        if let Some(c) = count {
+                            a.range(c, 4, false);
+                        }
+                        a
+                    });
+                    self.bar.dispatch(access, true);
+                }
+                self.buffers_written();
+                if let Some(role @ crate::ambient::Role::Miss) = p.stages.first().and_then(|s| s.shader.ambient)
+                    && crate::ambient::on(role)
+                {
+                    self.vk_ambient(list, p, role);
+                }
+                DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            } else {
+                self.drew(Some(p));
+                DRAWN.fetch_add(1, Ordering::Relaxed);
+            }
+            self.finish_depth_writes(list);
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::stage("ei.after", &mut mark);
+            return true;
+        }
         // The copies and clamp passes below are recorded past no mesh
         // pipeline (`crate::mesh_rest`; an execution's own one is bound
         // again by its bind).
@@ -8399,10 +8620,6 @@ impl State {
             why("no host signature");
             return false;
         };
-        if kind == MESH && (mesh_test() == 1 || !mesh_kept(self.pipeline)) {
-            why("mesh draws are switched off (VICTORY_MESH_TEST=skip)");
-            return false;
-        }
         // One record without a count: clamped in a batch (`batches`).
         let batch = if batches() > 0 && max == 1 && count.is_none() {
             args.refresh(list, arguments, len);
@@ -8645,53 +8862,7 @@ impl State {
                     execute(list);
                 }
                 if crate::vulkan_bridge::is_active() {
-                    match kind {
-                        DISPATCH => {
-                            let rds = self.vk_collect_root_vas(p, true);
-                            crate::vulkan_bridge::record_dispatch_indirect(
-                                list.vk_id(),
-                                p.pso.as_raw() as usize,
-                                &p.name,
-                                rds,
-                                self.vk_user_data.clone(),
-                                self.vk_uav_textures.clone(),
-                                self.vk_has_buf_uav,
-                                self.vk_shader_stores,
-                                arguments,
-                            );
-                        }
-                        DRAW => self.vk_record_draw(
-                            list,
-                            false,
-                            crate::vulkan_bridge::VkDrawKind::Indirect {
-                                args_va: arguments,
-                                stride,
-                                max_count: max,
-                                count_va: count,
-                            },
-                        ),
-                        INDEXED => self.vk_record_draw(
-                            list,
-                            false,
-                            crate::vulkan_bridge::VkDrawKind::IndexedIndirect {
-                                args_va: arguments,
-                                stride,
-                                max_count: max,
-                                count_va: count,
-                            },
-                        ),
-                        MESH => self.vk_record_draw(
-                            list,
-                            true,
-                            crate::vulkan_bridge::VkDrawKind::MeshIndirect {
-                                args_va: arguments,
-                                stride,
-                                max_count: max,
-                                count_va: count,
-                            },
-                        ),
-                        _ => {}
-                    }
+                    self.vk_record_indirect(list, p, kind, stride, max, arguments, count);
                 }
                 if let Some(stamp) = stamp {
                     crate::host::call_stamps::stamp_done(list, stamp);
