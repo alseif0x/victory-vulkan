@@ -101,6 +101,8 @@ mod imp {
     struct AltViews {
         dev: Arc<victory_vulkan::VulkanDevice>,
         views: Mutex<HashMap<ViewKey, vk::ImageView>>,
+        default_srv_desc: OnceLock<[u8; 64]>,
+        desc_cache: RwLock<HashMap<(u64, i32, bool), [u8; 64]>>,
     }
 
     impl Drop for AltViews {
@@ -1667,6 +1669,7 @@ mod imp {
                             desc_buf = c.has_descriptor_buffer,
                             desc_slots = desc_heap.as_ref().map_or(0, |h| h.slot_count),
                             desc_stride = c.max_resource_descriptor_size,
+                            fast_ssbo = desc_heap.as_ref().map_or("none", |h| h.fast_ssbo_label()),
                             mesh_shader = c.has_mesh_shader,
                             dyn_render = c.has_dynamic_rendering,
                             win32_surf = c.has_win32_surface,
@@ -6355,6 +6358,8 @@ mod imp {
                 let alt_views = Arc::new(AltViews {
                     dev: st.backend.device.clone(),
                     views: Mutex::new(HashMap::new()),
+                    default_srv_desc: OnceLock::new(),
+                    desc_cache: RwLock::new(HashMap::new()),
                 });
                 st.tex_created_ok.fetch_add(1, Ordering::Relaxed);
                 st.tex_bytes_live.fetch_add(est_bytes, Ordering::Relaxed);
@@ -6441,6 +6446,8 @@ mod imp {
         let alt_views = Arc::new(AltViews {
             dev: st.backend.device.clone(),
             views: Mutex::new(HashMap::new()),
+            default_srv_desc: OnceLock::new(),
+            desc_cache: RwLock::new(HashMap::new()),
         });
         Some(TexHandle {
             tex: Arc::new(tex),
@@ -6963,24 +6970,151 @@ mod imp {
         }
     }
 
+    /// Cached 64-byte raw `VK_EXT_descriptor_buffer` bytes (plus optional raw twin)
+    /// for resolved `loc <= 2` buffer SRVs only, bypassing `LIST_VIEWS` re-encoding.
+    #[derive(Clone, Copy)]
+    pub(crate) struct VkCachedSlot {
+        has_raw: bool,
+        primary: [u8; 64],
+        raw: [u8; 64],
+    }
+
+    fn write_cached_image_slot(
+        heap: &DescriptorBufferHeap,
+        th: &TexHandle,
+        slot: u32,
+        img_view: vk::ImageView,
+        layout: vk::ImageLayout,
+        is_storage: bool,
+    ) -> bool {
+        let expected_default_layout = if is_depth_format(th.tex.format) {
+            vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+        } else {
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+        };
+        if !is_storage && img_view == th.tex.view && layout == expected_default_layout {
+            if let Some(bytes) = th.alt_views.default_srv_desc.get() {
+                return heap.write_raw_slot(slot, bytes).is_ok();
+            }
+            if let Ok(bytes) =
+                heap.encode_image_descriptor(vk::DescriptorType::SAMPLED_IMAGE, img_view, layout)
+            {
+                let _ = th.alt_views.default_srv_desc.set(bytes);
+                return heap.write_raw_slot(slot, &bytes).is_ok();
+            }
+            return false;
+        }
+        let key = (vk::Handle::as_raw(img_view), layout.as_raw(), is_storage);
+        if let Ok(cache) = th.alt_views.desc_cache.read()
+            && let Some(bytes) = cache.get(&key)
+        {
+            return heap.write_raw_slot(slot, bytes).is_ok();
+        }
+        let ty = if is_storage {
+            vk::DescriptorType::STORAGE_IMAGE
+        } else {
+            vk::DescriptorType::SAMPLED_IMAGE
+        };
+        let Ok(bytes) = heap.encode_image_descriptor(ty, img_view, layout) else {
+            return false;
+        };
+        if let Ok(mut cache) = th.alt_views.desc_cache.write() {
+            cache.insert(key, bytes);
+        }
+        heap.write_raw_slot(slot, &bytes).is_ok()
+    }
+
     /// Mirrors live shader-visible descriptor writes (`View::Constant`, `View::Sampler`,
     /// `View::ConsoleSampler`, `View::Shader`, `View::Unordered`) straight into
     /// `DescriptorBufferHeap` Set 0 / Set 1 (including raw twin slots for buffer/CBV views).
     pub(crate) fn on_descriptor_view(slot: u32, raw_slot: Option<u32>, view: &View) {
+        let _ = on_descriptor_view_inner(slot, raw_slot, view, false);
+    }
+
+    /// Like [`on_descriptor_view`], and returns a [`VkCachedSlot`] ONLY when the view
+    /// is a resolved buffer SRV (`loc <= 2`) whose raw descriptor bytes can be safely
+    /// replayed within the same command-list recording without skipping `refresh_mapped_shadow`
+    /// or `mark_mapped_gpu_written_known`.
+    pub(crate) fn on_descriptor_view_cacheable(
+        slot: u32,
+        raw_slot: Option<u32>,
+        view: &View,
+    ) -> Option<VkCachedSlot> {
+        on_descriptor_view_inner(slot, raw_slot, view, true)
+    }
+
+    pub(crate) fn write_cached_descriptor_slot(
+        slot: u32,
+        raw_slot: Option<u32>,
+        cached: &VkCachedSlot,
+    ) -> bool {
         let Some(st) = get() else {
-            return;
+            return false;
         };
+        let Some(heap) = &st.desc_heap else {
+            return false;
+        };
+        let eff_raw = effective_raw_slot(st, slot, raw_slot);
+        if eff_raw.is_some() != cached.has_raw {
+            return false;
+        }
+        if heap
+            .write_raw_slot_pair(
+                slot,
+                eff_raw,
+                &cached.primary,
+                cached.has_raw.then_some(&cached.raw),
+            )
+            .is_ok()
+        {
+            st.buf_srv_writes_ok.fetch_add(1, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn snapshot_buf_srv_slot(
+        heap: &DescriptorBufferHeap,
+        slot: u32,
+        raw_slot: Option<u32>,
+    ) -> Option<VkCachedSlot> {
+        let primary = heap.read_raw_slot(slot)?;
+        if let Some(rs) = raw_slot.filter(|&rs| rs < heap.slot_count && rs != slot) {
+            let raw = heap.read_raw_slot(rs)?;
+            Some(VkCachedSlot {
+                has_raw: true,
+                primary,
+                raw,
+            })
+        } else {
+            Some(VkCachedSlot {
+                has_raw: false,
+                primary,
+                raw: [0u8; 64],
+            })
+        }
+    }
+
+    fn on_descriptor_view_inner(
+        slot: u32,
+        raw_slot: Option<u32>,
+        view: &View,
+        want_cache: bool,
+    ) -> Option<VkCachedSlot> {
+        let st = get()?;
         let raw_slot = effective_raw_slot(st, slot, raw_slot);
         let placed = crate::descriptor::host::placed_texture(view);
         let view = placed.as_ref().unwrap_or(view);
         match view {
             View::Constant(address, size) => {
                 on_constant_view(slot, raw_slot, *address, *size);
+                None
             }
             View::Sampler(words) => {
-                let Some(heap) = &st.samp_heap else { return };
+                let heap = st.samp_heap.as_ref()?;
                 if slot >= heap.slot_count {
-                    return;
+                    return None;
                 }
                 // SAFETY: 13 words in D3D12_SAMPLER_DESC layout.
                 let desc = unsafe {
@@ -6993,11 +7127,12 @@ mod imp {
                 {
                     st.sampler_writes_ok.fetch_add(1, Ordering::Relaxed);
                 }
+                None
             }
             View::ConsoleSampler(words) => {
-                let Some(heap) = &st.samp_heap else { return };
+                let heap = st.samp_heap.as_ref()?;
                 if slot >= heap.slot_count {
-                    return;
+                    return None;
                 }
                 let desc = crate::sampler::console(words, false);
                 if let Some(vk_s) = get_or_create_sampler(st, &desc)
@@ -7005,11 +7140,12 @@ mod imp {
                 {
                     st.sampler_writes_ok.fetch_add(1, Ordering::Relaxed);
                 }
+                None
             }
             View::Placed(is_uav, _, _) => {
-                let Some(heap) = &st.desc_heap else { return };
+                let heap = st.desc_heap.as_ref()?;
                 if slot >= heap.slot_count {
-                    return;
+                    return None;
                 }
                 if let Some((addr, len)) = crate::descriptor::host::buffer_range(view) {
                     let bytes = (len as usize).max(16);
@@ -7037,19 +7173,26 @@ mod imp {
                                         st.uav_loc_reg.fetch_add(1, Ordering::Relaxed);
                                     }
                                 }
+                                return None;
                             } else {
                                 st.buf_srv_writes_ok.fetch_add(1, Ordering::Relaxed);
+                                return if want_cache && loc <= 2 {
+                                    snapshot_buf_srv_slot(heap, slot, raw_slot)
+                                } else {
+                                    None
+                                };
                             }
                         }
-                        return;
+                        return None;
                     }
                 }
                 clear_slot_pair(heap, slot, raw_slot);
+                None
             }
             View::Shader(res_id, desc) => {
-                let Some(heap) = &st.desc_heap else { return };
+                let heap = st.desc_heap.as_ref()?;
                 if slot >= heap.slot_count {
-                    return;
+                    return None;
                 }
                 let buf_span = crate::descriptor::host::buffer_range(view).or_else(|| {
                     crate::resource::buffer_bytes(*res_id as _).map(|(p, l)| (p as u64, l))
@@ -7064,7 +7207,13 @@ mod imp {
                         }
                         if write_buffer_slot(heap, slot, raw_slot, false, view, bda, bytes as u64) {
                             st.buf_srv_writes_ok.fetch_add(1, Ordering::Relaxed);
+                            return if want_cache && loc <= 2 {
+                                snapshot_buf_srv_slot(heap, slot, raw_slot)
+                            } else {
+                                None
+                            };
                         }
+                        None
                     } else {
                         static NULL_BUF_LOG: AtomicU64 = AtomicU64::new(0);
                         if NULL_BUF_LOG.fetch_add(1, Ordering::Relaxed) < 8 {
@@ -7076,6 +7225,7 @@ mod imp {
                             );
                         }
                         clear_slot_pair(heap, slot, raw_slot);
+                        None
                     }
                 } else {
                     // Zero-copy hardware aliasing for placed cross-format SRVs (e.g. R9G9B9E5
@@ -7133,14 +7283,7 @@ mod imp {
                         } else {
                             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
                         };
-                        if heap
-                            .write_sampled_image(
-                                slot,
-                                img_view,
-                                srv_layout,
-                            )
-                            .is_ok()
-                        {
+                        if write_cached_image_slot(heap, &th, slot, img_view, srv_layout, false) {
                             st.tex_srv_writes_ok.fetch_add(1, Ordering::Relaxed);
                         } else {
                             let _ = heap.write_null(slot);
@@ -7153,12 +7296,13 @@ mod imp {
                     } else {
                         clear_slot_pair(heap, slot, raw_slot);
                     }
+                    None
                 }
             }
             View::Unordered(res_id, _, desc) => {
-                let Some(heap) = &st.desc_heap else { return };
+                let heap = st.desc_heap.as_ref()?;
                 if slot >= heap.slot_count {
-                    return;
+                    return None;
                 }
                 let buf_span = crate::descriptor::host::buffer_range(view).or_else(|| {
                     crate::resource::buffer_bytes(*res_id as _).map(|(p, l)| (p as u64, l))
@@ -7241,9 +7385,14 @@ mod imp {
                         None
                     };
                     if let Some(img_view) = img_view
-                        && heap
-                            .write_storage_image(slot, img_view, vk::ImageLayout::GENERAL)
-                            .is_ok()
+                        && write_cached_image_slot(
+                            heap,
+                            &th,
+                            slot,
+                            img_view,
+                            vk::ImageLayout::GENERAL,
+                            true,
+                        )
                     {
                         st.tex_uav_writes_ok.fetch_add(1, Ordering::Relaxed);
                     } else {
@@ -7257,6 +7406,7 @@ mod imp {
                 } else {
                     clear_slot_pair(heap, slot, raw_slot);
                 }
+                None
             }
         }
     }
@@ -12618,6 +12768,30 @@ mod imp {
     }
     pub(crate) fn on_window_ready(_hwnd: *mut c_void, _width: u32, _height: u32) {}
     pub(crate) fn on_descriptor_view(_slot: u32, _raw_slot: Option<u32>, _view: &View) {}
+
+    #[allow(dead_code)]
+    #[derive(Clone, Copy)]
+    pub(crate) struct VkCachedSlot {
+        has_raw: bool,
+        primary: [u8; 64],
+        raw: [u8; 64],
+    }
+
+    pub(crate) fn on_descriptor_view_cacheable(
+        _slot: u32,
+        _raw_slot: Option<u32>,
+        _view: &View,
+    ) -> Option<VkCachedSlot> {
+        None
+    }
+
+    pub(crate) fn write_cached_descriptor_slot(
+        _slot: u32,
+        _raw_slot: Option<u32>,
+        _cached: &VkCachedSlot,
+    ) -> bool {
+        false
+    }
     pub(crate) fn on_constant_view(_slot: u32, _raw_slot: Option<u32>, _address: u64, _size: u32) {}
     pub(crate) fn on_strides_heap_created(_count: u32) {}
     pub(crate) fn on_stride_written(_index: u32, _word: u32) {}
@@ -12766,10 +12940,10 @@ mod imp {
 }
 
 pub(crate) use imp::{
-    VkDrawKind, VkDrawRecord, VkRootSource, add_submit_prep_us, bypass_d3d12,
+    VkCachedSlot, VkDrawKind, VkDrawRecord, VkRootSource, add_submit_prep_us, bypass_d3d12,
     defer_fence_signal, defer_memory_writes, init, is_active, is_native_vulkan,
     on_compute_pipeline, on_constant_view, on_descriptor_cleared, on_descriptor_view,
-    on_frame_presented, on_graphics_pipeline,
+    on_descriptor_view_cacheable, on_frame_presented, on_graphics_pipeline,
     on_host_memory_freeing, on_host_memory_placed, on_list_reset, on_lists_submitted,
     on_mesh_pipeline, on_shader_translated, on_stride_written, on_strides_heap_created,
     on_texture_created, on_texture_released, on_texture_uploaded, on_texture_uploaded_with,
@@ -12780,4 +12954,5 @@ pub(crate) use imp::{
     record_copy_texture_region, record_dispatch, record_dispatch_indirect, record_draw,
     record_ambient_air, record_ambient_radiance, record_ambient_resolve, record_ambient_specular,
     record_barrier, record_read_back_texture, register_code_table, wait_for_completions,
+    write_cached_descriptor_slot,
 };

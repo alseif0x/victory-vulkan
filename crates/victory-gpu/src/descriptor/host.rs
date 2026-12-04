@@ -5124,6 +5124,9 @@ impl HostHeap {
     /// Takes the resources the taken dynamic slots `at..at + n` keep into
     /// `retired`, before another allocation can publish a new one in them.
     fn take_kept(&self, slots: &DynamicSlots, at: u32, n: u32, retired: &mut Vec<ID3D12Resource>) {
+        if vk_bypass_buf_views() {
+            return;
+        }
         for slot in at..at.saturating_add(n).min(self.dynamic) {
             if slots.is_taken(slot) == Some(true)
                 && let Some(kept) = self.kept.get((self.count + slot) as usize)
@@ -5177,6 +5180,11 @@ impl HostHeap {
     /// host cannot.
     pub(crate) fn make_at(&self, index: u32, view: &View) {
         crate::vulkan_bridge::on_descriptor_view(index, self.raw_twin_slot(index), view);
+        if vk_bypass_buf_views() && index >= self.count {
+            let made = make_twinned(view, self.at(index), self.twin(index)).is_some();
+            self.write_stride(index, if made { view_stride_word(view) } else { 0 });
+            return;
+        }
         let kept = make_twinned(view, self.at(index), self.twin(index));
         let stand_in = if kept.is_none() {
             neutral_for(view, self.at(index))
@@ -5198,6 +5206,7 @@ impl HostHeap {
         if self.sampler {
             return None;
         }
+        let vk_bypass = vk_bypass_buf_views() && index >= self.count;
         LIST_VIEWS.with(|views| {
             let mut views = views.borrow_mut();
             if views.is_none() {
@@ -5207,6 +5216,18 @@ impl HostHeap {
             if views.recording != recording {
                 views.recording = recording;
                 views.made.clear();
+            }
+            if vk_bypass && let Some(made) = views.made.get(&words) {
+                let raw_slot = self.raw_twin_slot(index);
+                if let Some(ref cached) = made.vk_cached
+                    && crate::vulkan_bridge::write_cached_descriptor_slot(index, raw_slot, cached)
+                {
+                    self.write_stride(index, made.stride_word);
+                    return Some(made.listed);
+                }
+                crate::vulkan_bridge::on_descriptor_view(index, raw_slot, &made.view);
+                self.write_stride(index, made.stride_word);
+                return Some(made.listed);
             }
             let twins = self.twins.get(index as usize).is_some();
             let emit = |made: &ListView, views: &ListViews| -> Listed {
@@ -5240,7 +5261,36 @@ impl HostHeap {
                 ready: (0, 0, false),
                 tabled: None,
             };
-            let entry = ListView { view, at, twin, stride_word, kept, listed };
+            if vk_bypass {
+                let vk_cached = crate::vulkan_bridge::on_descriptor_view_cacheable(
+                    index,
+                    self.raw_twin_slot(index),
+                    &view,
+                );
+                self.write_stride(index, stride_word);
+                views.made.insert(
+                    words,
+                    ListView {
+                        view,
+                        at,
+                        twin,
+                        stride_word,
+                        kept,
+                        listed,
+                        vk_cached,
+                    },
+                );
+                return Some(listed);
+            }
+            let entry = ListView {
+                view,
+                at,
+                twin,
+                stride_word,
+                kept,
+                listed,
+                vk_cached: None,
+            };
             let result = emit(&entry, views);
             views.made.insert(words, entry);
             Some(result)
@@ -5304,6 +5354,9 @@ impl HostHeap {
 
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
+        if vk_bypass_buf_views() && index >= self.count {
+            return;
+        }
         let Some(slot) = self.kept.get(index as usize) else {
             return;
         };
@@ -5326,6 +5379,9 @@ impl HostHeap {
     /// As [`HostHeap::keep`], borrowing `resource` so a slot that already
     /// holds the same COM object returns without cloning (`AddRef`/`Release`).
     fn keep_ref(&self, index: u32, resource: Option<&ID3D12Resource>) {
+        if vk_bypass_buf_views() && index >= self.count {
+            return;
+        }
         let Some(slot) = self.kept.get(index as usize) else {
             return;
         };
@@ -11068,6 +11124,7 @@ struct ListView {
     stride_word: u32,
     kept: Kept,
     listed: Listed,
+    vk_cached: Option<crate::vulkan_bridge::VkCachedSlot>,
 }
 
 /// The descriptors a thread made for one recording of a list, by the record
