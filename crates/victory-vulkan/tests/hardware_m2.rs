@@ -298,3 +298,90 @@ fn m2_dxil_spirv_batch_audit() {
         "Expected >= 85% real DXIL shaders to compile to VkShaderModule, got {vk_ok_count}/{tested}"
     );
 }
+
+#[test]
+fn m2_fast_ssbo_and_raw_slot_bit_exact() {
+    let backend = VulkanBackend::new(64).expect("VulkanBackend::new failed");
+    let dev = backend.device.clone();
+    let heap = DescriptorBufferHeap::new(dev.clone(), vk::DescriptorType::MUTABLE_EXT, 128)
+        .expect("DescriptorBufferHeap::new(MUTABLE_EXT) failed");
+    println!(
+        "M28 fast_ssbo: active={} label={} probes={}",
+        heap.fast_ssbo_active(),
+        heap.fast_ssbo_label(),
+        heap.fast_ssbo_probe_summary()
+    );
+
+    let ext_db = dev
+        .ext_descriptor_buffer
+        .as_ref()
+        .expect("VK_EXT_descriptor_buffer unavailable");
+    let desc_len = dev.caps.storage_buffer_descriptor_size;
+    let base = heap.device_address;
+    let offsets = [0u64, 16, 48, 64, 128, 256, 512, 4096];
+    let ranges = [16u64, 256, 4096, 65_536, 16 << 20, 256 << 20];
+
+    let mut checked = 0usize;
+    for &off in &offsets {
+        for &range in &ranges {
+            let addr = base.wrapping_add(off);
+            let slot = (checked % 48) as u32;
+            let twin = slot + 64;
+            heap.write_storage_buffer_pair(slot, Some(twin), addr, range)
+                .expect("write_storage_buffer_pair");
+            let got_slot = heap.read_raw_slot(slot).expect("read_raw_slot(slot)");
+            let got_twin = heap.read_raw_slot(twin).expect("read_raw_slot(twin)");
+
+            let mut expected = [0u8; 64];
+            let addr_info = vk::DescriptorAddressInfoEXT::default()
+                .address(addr)
+                .range(range)
+                .format(vk::Format::UNDEFINED);
+            let get_info = vk::DescriptorGetInfoEXT::default()
+                .ty(vk::DescriptorType::STORAGE_BUFFER)
+                .data(vk::DescriptorDataEXT {
+                    p_storage_buffer: &addr_info,
+                });
+            unsafe { ext_db.get_descriptor(&get_info, &mut expected[..desc_len]) };
+            assert_eq!(got_slot, expected, "fast_ssbo mismatch at addr={addr:#x} range={range:#x}");
+            assert_eq!(got_twin, expected, "twin mismatch at addr={addr:#x} range={range:#x}");
+            checked += 1;
+            if checked >= 32 {
+                break;
+            }
+        }
+        if checked >= 32 {
+            break;
+        }
+    }
+    assert_eq!(checked, 32);
+
+    let tex = VulkanTexture::new_2d(
+        dev.clone(),
+        32,
+        32,
+        vk::Format::R8G8B8A8_UNORM,
+        vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+    )
+    .expect("VulkanTexture::new_2d failed");
+    let encoded = heap
+        .encode_image_descriptor(
+            vk::DescriptorType::SAMPLED_IMAGE,
+            tex.view,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        )
+        .expect("encode_image_descriptor");
+    heap.write_raw_slot(10, &encoded).expect("write_raw_slot");
+    heap.write_sampled_image(11, tex.view, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+        .expect("write_sampled_image");
+    assert_eq!(
+        heap.read_raw_slot(10),
+        heap.read_raw_slot(11),
+        "encode_image_descriptor + write_raw_slot mismatch vs write_sampled_image"
+    );
+    drop(tex);
+    println!(
+        "M28 fast_ssbo & raw_slot PASS: verified {checked} SSBO pairs + image descriptor cache bit-exact (label={})",
+        heap.fast_ssbo_label()
+    );
+}

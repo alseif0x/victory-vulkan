@@ -12,6 +12,155 @@ use ash::vk;
 
 use crate::device::VulkanDevice;
 
+/// Verified formula for encoding 16-byte `STORAGE_BUFFER` descriptors in host RAM
+/// without calling `vkGetDescriptorEXT`. Selected only after bit-exact runtime probing.
+#[derive(Clone, Copy, Debug)]
+enum FastSsboEncoder {
+    /// 16-byte `[address: u64, range | hi_mask: u64]`
+    AddrRange64 { hi_mask: u64 },
+    /// 16-byte `[address: u64, (range - 1) | hi_mask: u64]`
+    AddrRange64Minus1 { hi_mask: u64 },
+    /// 16-byte `[address: u64, (range as u32) as u64 | (hi_word << 32)]` (for 1 <= range <= u32::MAX)
+    AddrRange32 { hi_word: u32 },
+    /// 16-byte `[address: u64, ((range - 1) as u32) as u64 | (hi_word << 32)]` (for 1 <= range <= u32::MAX)
+    AddrRange32Minus1 { hi_word: u32 },
+}
+
+impl FastSsboEncoder {
+    fn probe(
+        ext_db: &ash::ext::descriptor_buffer::Device,
+        base_bda: vk::DeviceAddress,
+    ) -> (Option<Self>, String) {
+        let probes: [(u64, u64); 6] = [
+            (base_bda, 16),
+            (base_bda.wrapping_add(16), 256),
+            (base_bda.wrapping_add(48), 4096),
+            (base_bda.wrapping_add(256), 65_536),
+            (base_bda.wrapping_add(512), 16 << 20),
+            (base_bda.wrapping_add(1024), 0x0800_0000),
+        ];
+        let mut samples = [(0u64, 0u64, 0u64, 0u64); 6];
+        for (i, &(addr, range)) in probes.iter().enumerate() {
+            let mut raw = [0u8; 16];
+            let addr_info = vk::DescriptorAddressInfoEXT::default()
+                .address(addr)
+                .range(range)
+                .format(vk::Format::UNDEFINED);
+            let get_info = vk::DescriptorGetInfoEXT::default()
+                .ty(vk::DescriptorType::STORAGE_BUFFER)
+                .data(vk::DescriptorDataEXT {
+                    p_storage_buffer: &addr_info,
+                });
+            unsafe { ext_db.get_descriptor(&get_info, &mut raw) };
+            let w0 = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+            let w1 = u64::from_le_bytes(raw[8..16].try_into().unwrap());
+            samples[i] = (addr, range, w0, w1);
+        }
+
+        let summary = samples
+            .iter()
+            .take(2)
+            .map(|(a, r, w0, w1)| format!("({a:#x},{r:#x})->[{w0:#018x},{w1:#018x}]"))
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        if !samples.iter().all(|(a, _, w0, _)| *w0 == *a) {
+            return (None, summary);
+        }
+
+        let r0 = samples[0].1;
+        let w1_0 = samples[0].3;
+
+        let hi_mask_64 = w1_0 & !r0;
+        if (hi_mask_64 & 0x0000_FFFF_FFFF_FFFF) == 0
+            && samples
+                .iter()
+                .all(|(_, r, _, w1)| (*r & hi_mask_64) == 0 && (*r | hi_mask_64) == *w1)
+        {
+            return (Some(Self::AddrRange64 { hi_mask: hi_mask_64 }), summary);
+        }
+
+        let hi_mask_64m1 = w1_0 & !(r0 - 1);
+        if (hi_mask_64m1 & 0x0000_FFFF_FFFF_FFFF) == 0
+            && samples
+                .iter()
+                .all(|(_, r, _, w1)| ((*r - 1) & hi_mask_64m1) == 0 && ((*r - 1) | hi_mask_64m1) == *w1)
+        {
+            return (
+                Some(Self::AddrRange64Minus1 {
+                    hi_mask: hi_mask_64m1,
+                }),
+                summary,
+            );
+        }
+
+        let hi_word = (w1_0 >> 32) as u32;
+        if samples
+            .iter()
+            .all(|(_, r, _, w1)| *w1 == ((*r as u32) as u64 | (u64::from(hi_word) << 32)))
+        {
+            return (Some(Self::AddrRange32 { hi_word }), summary);
+        }
+
+        if samples
+            .iter()
+            .all(|(_, r, _, w1)| *w1 == (((*r - 1) as u32) as u64 | (u64::from(hi_word) << 32)))
+        {
+            return (Some(Self::AddrRange32Minus1 { hi_word }), summary);
+        }
+
+        (None, summary)
+    }
+
+    #[inline]
+    fn label(self) -> &'static str {
+        match self {
+            Self::AddrRange64 { .. } => "AddrRange64",
+            Self::AddrRange64Minus1 { .. } => "AddrRange64Minus1",
+            Self::AddrRange32 { .. } => "AddrRange32",
+            Self::AddrRange32Minus1 { .. } => "AddrRange32Minus1",
+        }
+    }
+
+    #[inline]
+    fn encode(self, address: u64, range: u64) -> Option<[u8; 16]> {
+        if address == 0 || range == 0 {
+            return None;
+        }
+        let w1 = match self {
+            Self::AddrRange64 { hi_mask } => {
+                if (range & hi_mask) != 0 {
+                    return None;
+                }
+                range | hi_mask
+            }
+            Self::AddrRange64Minus1 { hi_mask } => {
+                let rm1 = range - 1;
+                if (rm1 & hi_mask) != 0 {
+                    return None;
+                }
+                rm1 | hi_mask
+            }
+            Self::AddrRange32 { hi_word } => {
+                if range > u64::from(u32::MAX) {
+                    return None;
+                }
+                range | (u64::from(hi_word) << 32)
+            }
+            Self::AddrRange32Minus1 { hi_word } => {
+                if range > u64::from(u32::MAX) {
+                    return None;
+                }
+                (range - 1) | (u64::from(hi_word) << 32)
+            }
+        };
+        let mut out = [0u8; 16];
+        out[0..8].copy_from_slice(&address.to_le_bytes());
+        out[8..16].copy_from_slice(&w1.to_le_bytes());
+        Some(out)
+    }
+}
+
 /// A persistently mapped `VK_EXT_descriptor_buffer` holding an array of
 /// resource descriptors (`STORAGE_BUFFER`, `UNIFORM_BUFFER`, `SAMPLED_IMAGE`,
 /// `STORAGE_IMAGE`, etc.) indexed directly by shaders.
@@ -26,6 +175,8 @@ pub struct DescriptorBufferHeap {
     pub stride: usize,
     pub binding_offset: u64,
     pub total_bytes: u64,
+    fast_ssbo: Option<FastSsboEncoder>,
+    probe_summary: String,
 }
 
 // SAFETY: GPU memory pointer is valid for the lifetime of `DescriptorBufferHeap`;
@@ -170,6 +321,18 @@ impl DescriptorBufferHeap {
         let bda_info = vk::BufferDeviceAddressInfo::default().buffer(buffer);
         let device_address = unsafe { dev.device.get_buffer_device_address(&bda_info) };
 
+        let (fast_ssbo, probe_summary) = if matches!(
+            descriptor_type,
+            vk::DescriptorType::STORAGE_BUFFER | vk::DescriptorType::MUTABLE_EXT
+        ) && dev.caps.storage_buffer_descriptor_size == 16
+            && stride >= 16
+            && std::env::var_os("VICTORY_VK_NO_FAST_SSBO").is_none_or(|v| v != "1")
+        {
+            FastSsboEncoder::probe(ext_db, device_address)
+        } else {
+            (None, String::from("disabled"))
+        };
+
         Ok(Self {
             dev,
             set_layout,
@@ -181,7 +344,21 @@ impl DescriptorBufferHeap {
             stride,
             binding_offset,
             total_bytes,
+            fast_ssbo,
+            probe_summary,
         })
+    }
+
+    pub fn fast_ssbo_active(&self) -> bool {
+        self.fast_ssbo.is_some()
+    }
+
+    pub fn fast_ssbo_label(&self) -> &'static str {
+        self.fast_ssbo.map_or("none", FastSsboEncoder::label)
+    }
+
+    pub fn fast_ssbo_probe_summary(&self) -> &str {
+        &self.probe_summary
     }
 
     /// Writes a `STORAGE_BUFFER` (SRV/UAV) descriptor directly into `slot` in
@@ -192,13 +369,7 @@ impl DescriptorBufferHeap {
         address: vk::DeviceAddress,
         range: u64,
     ) -> Result<()> {
-        self.write_buffer_desc(
-            slot,
-            vk::DescriptorType::STORAGE_BUFFER,
-            address,
-            range,
-            vk::Format::UNDEFINED,
-        )
+        self.write_storage_buffer_pair(slot, None, address, range)
     }
 
     /// Writes a `UNIFORM_BUFFER` (CBV) descriptor directly into `slot`.
@@ -234,7 +405,8 @@ impl DescriptorBufferHeap {
     }
 
     /// Writes a `STORAGE_BUFFER` descriptor into `slot` and optionally mirrors the
-    /// identical encoded bytes into `twin_slot` with a single `vkGetDescriptorEXT` call.
+    /// identical encoded bytes into `twin_slot` cleanly (using bit-exact fast encoding
+    /// when verified, else a single `vkGetDescriptorEXT` call).
     pub fn write_storage_buffer_pair(
         &self,
         slot: u32,
@@ -244,6 +416,14 @@ impl DescriptorBufferHeap {
     ) -> Result<()> {
         if slot >= self.slot_count {
             bail!("Descriptor slot {slot} out of bounds (max {})", self.slot_count);
+        }
+        if let Some(enc) = self.fast_ssbo
+            && let Some(bytes16) = enc.encode(address, range)
+            && self.stride <= 64
+        {
+            let mut tmp = [0u8; 64];
+            tmp[..16].copy_from_slice(&bytes16);
+            return self.write_raw_slot_pair(slot, twin_slot, &tmp, None);
         }
         let ext_db = self
             .dev
@@ -276,6 +456,104 @@ impl DescriptorBufferHeap {
                     );
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Encodes a `SAMPLED_IMAGE` or `STORAGE_IMAGE` descriptor via `vkGetDescriptorEXT`
+    /// into a 64-byte zero-padded array for caching and fast `write_raw_slot` reuse.
+    pub fn encode_image_descriptor(
+        &self,
+        ty: vk::DescriptorType,
+        image_view: vk::ImageView,
+        image_layout: vk::ImageLayout,
+    ) -> Result<[u8; 64]> {
+        if self.stride > 64 {
+            bail!("Descriptor stride {} exceeds 64-byte cache limit", self.stride);
+        }
+        let ext_db = self
+            .dev
+            .ext_descriptor_buffer
+            .as_ref()
+            .context("VK_EXT_descriptor_buffer unavailable")?;
+        let img_info = vk::DescriptorImageInfo::default()
+            .image_view(image_view)
+            .image_layout(image_layout);
+        let data = match ty {
+            vk::DescriptorType::SAMPLED_IMAGE => vk::DescriptorDataEXT {
+                p_sampled_image: &img_info,
+            },
+            vk::DescriptorType::STORAGE_IMAGE => vk::DescriptorDataEXT {
+                p_storage_image: &img_info,
+            },
+            _ => bail!("Unsupported image descriptor type {ty:?}"),
+        };
+        let get_info = vk::DescriptorGetInfoEXT::default().ty(ty).data(data);
+        let desc_len = match ty {
+            vk::DescriptorType::SAMPLED_IMAGE => self.dev.caps.sampled_image_descriptor_size,
+            vk::DescriptorType::STORAGE_IMAGE => self.dev.caps.storage_image_descriptor_size,
+            _ => self.stride,
+        };
+        if desc_len > self.stride {
+            bail!("Image descriptor size {desc_len} exceeds stride {}", self.stride);
+        }
+        let mut out = [0u8; 64];
+        unsafe { ext_db.get_descriptor(&get_info, &mut out[..desc_len]) };
+        Ok(out)
+    }
+
+    /// Writes a pre-encoded `self.stride`-byte descriptor directly into `slot`.
+    pub fn write_raw_slot(&self, slot: u32, raw: &[u8; 64]) -> Result<()> {
+        if slot >= self.slot_count {
+            bail!("Descriptor slot {slot} out of bounds (max {})", self.slot_count);
+        }
+        if self.stride == 0 || self.stride > 64 {
+            bail!("Invalid descriptor stride {}", self.stride);
+        }
+        let byte_off = self.binding_offset as usize + (slot as usize) * self.stride;
+        if byte_off + self.stride > self.total_bytes as usize {
+            bail!(
+                "Descriptor write overflows buffer ({byte_off}+{} > {})",
+                self.stride,
+                self.total_bytes
+            );
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(raw.as_ptr(), self.mapped.add(byte_off), self.stride);
+        }
+        Ok(())
+    }
+
+    /// Reads the currently mapped descriptor bytes from `slot` (up to 64 bytes).
+    pub fn read_raw_slot(&self, slot: u32) -> Option<[u8; 64]> {
+        if slot >= self.slot_count || self.stride == 0 || self.stride > 64 {
+            return None;
+        }
+        let byte_off = self.binding_offset as usize + (slot as usize) * self.stride;
+        if byte_off + self.stride > self.total_bytes as usize {
+            return None;
+        }
+        let mut out = [0u8; 64];
+        unsafe {
+            std::ptr::copy_nonoverlapping(self.mapped.add(byte_off), out.as_mut_ptr(), self.stride);
+        }
+        Some(out)
+    }
+
+    /// Writes `primary` into `slot` and optionally `raw_twin.unwrap_or(primary)` into `twin_slot`.
+    pub fn write_raw_slot_pair(
+        &self,
+        slot: u32,
+        twin_slot: Option<u32>,
+        primary: &[u8; 64],
+        raw_twin: Option<&[u8; 64]>,
+    ) -> Result<()> {
+        self.write_raw_slot(slot, primary)?;
+        if let Some(ts) = twin_slot
+            && ts < self.slot_count
+            && ts != slot
+        {
+            self.write_raw_slot(ts, raw_twin.unwrap_or(primary))?;
         }
         Ok(())
     }
