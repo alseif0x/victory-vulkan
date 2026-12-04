@@ -189,13 +189,13 @@ mod imp {
         ScratchNull,
     }
 
-    pub(crate) struct VkDrawRecord {
+    pub(crate) struct VkDrawRecord<'a> {
         pub(crate) pso_id: usize,
-        pub(crate) pso_key: String,
+        pub(crate) pso_key: &'a str,
         pub(crate) is_mesh: bool,
         pub(crate) topology: u32,
-        pub(crate) targets: Vec<usize>,
-        pub(crate) target_subs: Vec<(u32, u32)>,
+        pub(crate) targets: &'a [usize],
+        pub(crate) target_subs: &'a [(u32, u32)],
         pub(crate) depth: usize,
         pub(crate) depth_sub: (u32, u32),
         pub(crate) viewport: Option<[f32; 6]>,
@@ -203,13 +203,189 @@ mod imp {
         pub(crate) blend: Option<[f32; 4]>,
         pub(crate) stencil: Option<u32>,
         pub(crate) depth_bounds: Option<[f32; 2]>,
-        pub(crate) root_sources: Vec<VkRootSource>,
-        pub(crate) user_data: Vec<u32>,
-        pub(crate) uav_textures: Vec<usize>,
+        pub(crate) root_sources: &'a [VkRootSource],
+        pub(crate) user_data: &'a [u32],
+        pub(crate) uav_textures: &'a [usize],
         pub(crate) shader_writes: bool,
-        pub(crate) vertex_vas: Vec<(u32, u64, u32, u32)>,
+        pub(crate) vertex_vas: &'a [(u32, u64, u32, u32)],
         pub(crate) index_va: Option<(u64, u32, bool)>,
         pub(crate) kind: VkDrawKind,
+    }
+
+    #[derive(Clone, Copy, Default)]
+    struct ArenaSpan {
+        start: u32,
+        len: u16,
+    }
+
+    impl ArenaSpan {
+        #[inline]
+        fn slice<'a, T>(&self, buf: &'a [T]) -> &'a [T] {
+            let s = self.start as usize;
+            let e = s + self.len as usize;
+            buf.get(s..e).unwrap_or(&[])
+        }
+
+        #[inline]
+        fn str<'a>(&self, buf: &'a str) -> &'a str {
+            let s = self.start as usize;
+            let e = s + self.len as usize;
+            buf.get(s..e).unwrap_or("")
+        }
+
+        #[inline]
+        fn is_empty(&self) -> bool {
+            self.len == 0
+        }
+    }
+
+    #[derive(Default)]
+    struct VkCmdArena {
+        targets: Vec<(usize, (u32, u32))>,
+        root_sources: Vec<VkRootSource>,
+        user_data: Vec<u32>,
+        uav_textures: Vec<usize>,
+        vertex_vas: Vec<(u32, u64, u32, u32)>,
+        pso_keys: String,
+    }
+
+    impl VkCmdArena {
+        fn clear(&mut self) {
+            self.targets.clear();
+            self.root_sources.clear();
+            self.user_data.clear();
+            self.uav_textures.clear();
+            self.vertex_vas.clear();
+            self.pso_keys.clear();
+        }
+
+        fn push_slice<T: Copy>(dst: &mut Vec<T>, src: &[T]) -> ArenaSpan {
+            if src.is_empty() {
+                return ArenaSpan::default();
+            }
+            let start = dst.len();
+            let count = src.len().min(u16::MAX as usize);
+            let Ok(start_u32) = u32::try_from(start) else {
+                return ArenaSpan::default();
+            };
+            dst.extend_from_slice(&src[..count]);
+            ArenaSpan {
+                start: start_u32,
+                len: count as u16,
+            }
+        }
+
+        fn push_targets(&mut self, targets: &[usize], target_subs: &[(u32, u32)]) -> ArenaSpan {
+            if targets.is_empty() {
+                return ArenaSpan::default();
+            }
+            let start = self.targets.len();
+            let count = targets.len().min(u16::MAX as usize);
+            let Ok(start_u32) = u32::try_from(start) else {
+                return ArenaSpan::default();
+            };
+            for (i, &tid) in targets[..count].iter().enumerate() {
+                let sub = target_subs.get(i).copied().unwrap_or((0, 0));
+                self.targets.push((tid, sub));
+            }
+            ArenaSpan {
+                start: start_u32,
+                len: count as u16,
+            }
+        }
+
+        fn push_str(&mut self, s: &str, keep_str: bool) -> ArenaSpan {
+            if !keep_str || s.is_empty() {
+                return ArenaSpan::default();
+            }
+            let start = self.pso_keys.len();
+            let len = s.len().min(u16::MAX as usize);
+            let Ok(start_u32) = u32::try_from(start) else {
+                return ArenaSpan::default();
+            };
+            let mut end = len;
+            while !s.is_char_boundary(end) {
+                end -= 1;
+            }
+            self.pso_keys.push_str(&s[..end]);
+            ArenaSpan {
+                start: start_u32,
+                len: end as u16,
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct VkCmdList {
+        cmds: Vec<VkCmd>,
+        arena: VkCmdArena,
+    }
+
+    impl VkCmdList {
+        fn clear(&mut self) {
+            self.cmds.clear();
+            self.arena.clear();
+        }
+    }
+
+    #[derive(Default)]
+    struct CmdListPool {
+        active: HashMap<usize, VkCmdList>,
+        free: Vec<VkCmdList>,
+    }
+
+    impl CmdListPool {
+        fn entry_mut(&mut self, list_id: usize) -> &mut VkCmdList {
+            let free = &mut self.free;
+            self.active.entry(list_id).or_insert_with(|| {
+                free.pop().unwrap_or_else(|| VkCmdList {
+                    cmds: Vec::with_capacity(256),
+                    arena: VkCmdArena::default(),
+                })
+            })
+        }
+
+        fn take(&mut self, list_id: usize) -> Option<VkCmdList> {
+            self.active.remove(&list_id)
+        }
+
+        fn reset_list(&mut self, list_id: usize) {
+            if let Some(list) = self.active.remove(&list_id) {
+                self.recycle(list);
+            }
+        }
+
+        fn recycle(&mut self, mut list: VkCmdList) {
+            list.clear();
+            if self.free.len() < 16
+                && list.cmds.capacity() <= 32_768
+                && list.arena.root_sources.capacity() <= 131_072
+            {
+                self.free.push(list);
+            }
+        }
+    }
+
+    struct VkDrawCmd {
+        pso_id: usize,
+        pso_key: ArenaSpan,
+        is_mesh: bool,
+        topology: u32,
+        targets: ArenaSpan,
+        depth: usize,
+        depth_sub: (u32, u32),
+        viewport: Option<[f32; 6]>,
+        scissor: Option<[i32; 4]>,
+        blend: Option<[f32; 4]>,
+        stencil: Option<u32>,
+        depth_bounds: Option<[f32; 2]>,
+        root_sources: ArenaSpan,
+        user_data: ArenaSpan,
+        uav_textures: ArenaSpan,
+        shader_writes: bool,
+        vertex_vas: ArenaSpan,
+        index_va: Option<(u64, u32, bool)>,
+        kind: VkDrawKind,
     }
 
     enum VkCmd {
@@ -278,25 +454,25 @@ mod imp {
         },
         Dispatch {
             pso_id: usize,
-            pso_key: String,
-            root_sources: Vec<VkRootSource>,
-            user_data: Vec<u32>,
-            uav_textures: Vec<usize>,
+            pso_key: ArenaSpan,
+            root_sources: ArenaSpan,
+            user_data: ArenaSpan,
+            uav_textures: ArenaSpan,
             has_buf_uav: bool,
             shader_stores: bool,
             groups: [u32; 3],
         },
         DispatchIndirect {
             pso_id: usize,
-            pso_key: String,
-            root_sources: Vec<VkRootSource>,
-            user_data: Vec<u32>,
-            uav_textures: Vec<usize>,
+            pso_key: ArenaSpan,
+            root_sources: ArenaSpan,
+            user_data: ArenaSpan,
+            uav_textures: ArenaSpan,
             has_buf_uav: bool,
             shader_stores: bool,
             args_va: u64,
         },
-        Draw(VkDrawRecord),
+        Draw(VkDrawCmd),
         AmbientRadiance {
             rad_res: usize,
         },
@@ -1112,6 +1288,7 @@ mod imp {
         in_flight_upload_texs: Vec<(u64, Arc<VulkanTexture>)>,
         in_flight_slab_staging: Vec<(u64, Arc<MappedBdaBuffer>)>,
         dirty_gpu_write: bool,
+        dirty_compute_sync: bool,
         profiler: Option<GpuProfiler>,
         breadcrumbs: Option<GpuBreadcrumbs>,
         mem_bars: Vec<vk::MemoryBarrier2<'static>>,
@@ -1151,12 +1328,13 @@ mod imp {
         skip_3d_draw: bool,
         skip_3d_all: bool,
         skip_draw_uav: bool,
+        needs_pso_key: bool,
         seen_shaders: Mutex<HashSet<String>>,
         seen_psos: Mutex<HashSet<usize>>,
         /// Live retained `VulkanPipeline` registry ready for `CommandRecorder` execution.
         pipelines: RwLock<HashMap<usize, Arc<CachedPipeline>>>,
-        /// Per-HostList recorded Vulkan command IR (cleared on reset, flushed on submit).
-        cmd_lists: Mutex<HashMap<usize, Vec<VkCmd>>>,
+        /// Per-HostList pooled Vulkan command IR + flat arenas (cleared on reset, recycled on submit).
+        cmd_lists: Mutex<CmdListPool>,
         /// Live zero-copy `VK_EXT_external_memory_host` regions keyed by aligned guest base.
         regions: Mutex<HashMap<usize, (usize, Arc<HostImportRegion>)>>,
         /// Append-only pool of `HOST_VISIBLE | HOST_COHERENT | BDA` chunks (system RAM, 0 VRAM,
@@ -1396,6 +1574,7 @@ mod imp {
                                 in_flight_upload_texs: Vec::with_capacity(64),
                                 in_flight_slab_staging: Vec::with_capacity(16),
                                 dirty_gpu_write: false,
+                                dirty_compute_sync: false,
                                 profiler: GpuProfiler::new_if_enabled(backend.device.clone()),
                                 breadcrumbs: GpuBreadcrumbs::new_if_enabled(backend.device.clone()),
                                 mem_bars: Vec::with_capacity(16),
@@ -1539,6 +1718,9 @@ mod imp {
                                     }
                                 });
                         }
+                        let needs_pso_key = cmd_ring
+                            .as_ref()
+                            .is_some_and(|rs| rs.profiler.is_some() || rs.breadcrumbs.is_some());
                         Some(BridgeState {
                             backend,
                             desc_heap,
@@ -1582,10 +1764,11 @@ mod imp {
                             skip_draw_uav: std::env::var("VICTORY_VK_SKIP_DRAW_UAV")
                                 .ok()
                                 .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
+                            needs_pso_key,
                             seen_shaders: Mutex::new(HashSet::new()),
                             seen_psos: Mutex::new(HashSet::new()),
                             pipelines: RwLock::new(HashMap::new()),
-                            cmd_lists: Mutex::new(HashMap::new()),
+                            cmd_lists: Mutex::new(CmdListPool::default()),
                             regions: Mutex::new(HashMap::new()),
                             mapped_slabs: RwLock::new(mapped_slabs_init),
                             mapped_slab_alloc: Mutex::new(MappedSlabAlloc {
@@ -3563,160 +3746,174 @@ mod imp {
             .unwrap_or(16)
     }
 
-    /// Pre-materializes and imports all host memory ranges referenced by `batch` BEFORE
+    /// Pre-materializes and imports all host memory ranges referenced by `lists` BEFORE
     /// acquiring `st.cmd_ring` or `st.regions`, guaranteeing zero AB-BA lock inversion with
     /// `watch`/`xmem` -> `title_memory_freeing` -> `on_host_memory_freeing`.
     /// Returns the set of VAs whose `VirtualQuery` proved them uncommitted/unmapped so
     /// `execute_batch_chunk` does not re-probe them.
-    fn preimport_batch_host_ranges(st: &BridgeState, batch: &[VkCmd]) -> HashSet<usize> {
+    fn preimport_batch_host_ranges(st: &BridgeState, lists: &[VkCmdList]) -> HashSet<usize> {
+        thread_local! {
+            static PREIMP_SCRATCH: std::cell::RefCell<(
+                HashSet<(usize, usize, bool)>,
+                HashSet<(u64, bool)>,
+            )> = std::cell::RefCell::new((
+                HashSet::with_capacity(128),
+                HashSet::with_capacity(128),
+            ));
+        }
         sync_mapped_shadows_from_watch(st);
-        let mut seen: HashSet<(usize, usize, bool)> = HashSet::with_capacity(64);
-        let mut seen_root: HashSet<(u64, bool)> = HashSet::with_capacity(64);
-        let mut unmapped_vas: HashSet<usize> = HashSet::new();
-        let mut ensure_range = |va: usize, req: usize, is_write: bool, sync_cap: usize| {
-            if !seen.insert((va, req, is_write)) {
-                return;
-            }
-            match ensure_host_range_imported_hint(st, va, req, true, is_write) {
-                ImportStatus::HostZeroCopy => {}
-                ImportStatus::MappedWatched => {
-                    if is_write {
-                        mark_mapped_gpu_written_known(st, va, sync_cap);
-                    }
+        PREIMP_SCRATCH.with_borrow_mut(|(seen, seen_root)| {
+            seen.clear();
+            seen_root.clear();
+            let mut unmapped_vas: HashSet<usize> = HashSet::new();
+            let mut ensure_range = |va: usize, req: usize, is_write: bool, sync_cap: usize| {
+                if !seen.insert((va, req, is_write)) {
+                    return;
                 }
-                ImportStatus::MappedUnwatched => {
-                    if is_write {
-                        mark_mapped_gpu_written_known(st, va, sync_cap);
-                    } else {
-                        refresh_mapped_shadow(st, va, sync_cap);
-                    }
-                }
-                ImportStatus::Unmapped => {
-                    unmapped_vas.insert(va);
-                }
-                ImportStatus::Failed => {}
-            }
-        };
-        for cmd in batch {
-            match cmd {
-                VkCmd::CopyBuffer {
-                    src_va,
-                    dst_va,
-                    size,
-                } => {
-                    let len = (*size as usize).max(16);
-                    ensure_range(*src_va as usize, len, false, len);
-                    ensure_range(*dst_va as usize, len, true, len);
-                }
-                VkCmd::CopyBufferToTexture {
-                    src_va, src_bytes, ..
-                } => {
-                    let len = (*src_bytes as usize).max(16);
-                    ensure_range(*src_va as usize, len, false, len);
-                }
-                VkCmd::Dispatch { root_sources, .. } => {
-                    for &src in root_sources {
-                        match src {
-                            VkRootSource::GuestVa(va) => {
-                                if seen_root.insert((va, false)) {
-                                    let req = root_va_req_len(va);
-                                    ensure_range(va as usize, req, false, req.min(65_536));
-                                }
-                            }
-                            VkRootSource::GuestUav(va) => {
-                                if seen_root.insert((va, true)) {
-                                    let req = root_va_req_len(va);
-                                    ensure_range(va as usize, req, true, req.min(1 << 20));
-                                }
-                            }
-                            _ => {}
+                match ensure_host_range_imported_hint(st, va, req, true, is_write) {
+                    ImportStatus::HostZeroCopy => {}
+                    ImportStatus::MappedWatched => {
+                        if is_write {
+                            mark_mapped_gpu_written_known(st, va, sync_cap);
                         }
                     }
+                    ImportStatus::MappedUnwatched => {
+                        if is_write {
+                            mark_mapped_gpu_written_known(st, va, sync_cap);
+                        } else {
+                            refresh_mapped_shadow(st, va, sync_cap);
+                        }
+                    }
+                    ImportStatus::Unmapped => {
+                        unmapped_vas.insert(va);
+                    }
+                    ImportStatus::Failed => {}
                 }
-                VkCmd::DispatchIndirect {
-                    root_sources,
-                    args_va,
-                    ..
-                } => {
-                    for &src in root_sources {
-                        match src {
-                            VkRootSource::GuestVa(va) => {
-                                if seen_root.insert((va, false)) {
-                                    let req = root_va_req_len(va);
-                                    ensure_range(va as usize, req, false, req.min(65_536));
-                                }
-                            }
-                            VkRootSource::GuestUav(va) => {
-                                if seen_root.insert((va, true)) {
-                                    let req = root_va_req_len(va);
-                                    ensure_range(va as usize, req, true, req.min(1 << 20));
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    ensure_range(*args_va as usize, 12, false, 12);
-                }
-                VkCmd::Draw(d) => {
-                    for &src in &d.root_sources {
-                        match src {
-                            VkRootSource::GuestVa(va) => {
-                                if seen_root.insert((va, false)) {
-                                    let req = root_va_req_len(va);
-                                    ensure_range(va as usize, req, false, req.min(65_536));
-                                }
-                            }
-                            VkRootSource::GuestUav(va) => {
-                                if seen_root.insert((va, true)) {
-                                    let req = root_va_req_len(va);
-                                    ensure_range(va as usize, req, true, req.min(1 << 20));
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    for &(_, va, sz, _) in &d.vertex_vas {
-                        let req = sz.max(16) as usize;
-                        ensure_range(va as usize, req, false, req);
-                    }
-                    if let Some((va, sz, _)) = d.index_va {
-                        let req = sz.max(4) as usize;
-                        ensure_range(va as usize, req, false, req);
-                    }
-                    match d.kind {
-                        VkDrawKind::Indirect {
-                            args_va,
-                            stride,
-                            max_count,
-                            count_va,
-                        }
-                        | VkDrawKind::IndexedIndirect {
-                            args_va,
-                            stride,
-                            max_count,
-                            count_va,
-                        }
-                        | VkDrawKind::MeshIndirect {
-                            args_va,
-                            stride,
-                            max_count,
-                            count_va,
+            };
+            for list in lists {
+                let arena = &list.arena;
+                for cmd in &list.cmds {
+                    match cmd {
+                        VkCmd::CopyBuffer {
+                            src_va,
+                            dst_va,
+                            size,
                         } => {
-                            let req = (stride as usize)
-                                .saturating_mul(max_count.max(1) as usize)
-                                .max(16);
-                            ensure_range(args_va as usize, req, false, req);
-                            if let Some(cva) = count_va {
-                                ensure_range(cva as usize, 4, false, 4);
+                            let len = (*size as usize).max(16);
+                            ensure_range(*src_va as usize, len, false, len);
+                            ensure_range(*dst_va as usize, len, true, len);
+                        }
+                        VkCmd::CopyBufferToTexture {
+                            src_va, src_bytes, ..
+                        } => {
+                            let len = (*src_bytes as usize).max(16);
+                            ensure_range(*src_va as usize, len, false, len);
+                        }
+                        VkCmd::Dispatch { root_sources, .. } => {
+                            for &src in root_sources.slice(&arena.root_sources) {
+                                match src {
+                                    VkRootSource::GuestVa(va) => {
+                                        if seen_root.insert((va, false)) {
+                                            let req = root_va_req_len(va);
+                                            ensure_range(va as usize, req, false, req.min(65_536));
+                                        }
+                                    }
+                                    VkRootSource::GuestUav(va) => {
+                                        if seen_root.insert((va, true)) {
+                                            let req = root_va_req_len(va);
+                                            ensure_range(va as usize, req, true, req.min(1 << 20));
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        VkCmd::DispatchIndirect {
+                            root_sources,
+                            args_va,
+                            ..
+                        } => {
+                            for &src in root_sources.slice(&arena.root_sources) {
+                                match src {
+                                    VkRootSource::GuestVa(va) => {
+                                        if seen_root.insert((va, false)) {
+                                            let req = root_va_req_len(va);
+                                            ensure_range(va as usize, req, false, req.min(65_536));
+                                        }
+                                    }
+                                    VkRootSource::GuestUav(va) => {
+                                        if seen_root.insert((va, true)) {
+                                            let req = root_va_req_len(va);
+                                            ensure_range(va as usize, req, true, req.min(1 << 20));
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            ensure_range(*args_va as usize, 12, false, 12);
+                        }
+                        VkCmd::Draw(d) => {
+                            for &src in d.root_sources.slice(&arena.root_sources) {
+                                match src {
+                                    VkRootSource::GuestVa(va) => {
+                                        if seen_root.insert((va, false)) {
+                                            let req = root_va_req_len(va);
+                                            ensure_range(va as usize, req, false, req.min(65_536));
+                                        }
+                                    }
+                                    VkRootSource::GuestUav(va) => {
+                                        if seen_root.insert((va, true)) {
+                                            let req = root_va_req_len(va);
+                                            ensure_range(va as usize, req, true, req.min(1 << 20));
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            for &(_, va, sz, _) in d.vertex_vas.slice(&arena.vertex_vas) {
+                                let req = sz.max(16) as usize;
+                                ensure_range(va as usize, req, false, req);
+                            }
+                            if let Some((va, sz, _)) = d.index_va {
+                                let req = sz.max(4) as usize;
+                                ensure_range(va as usize, req, false, req);
+                            }
+                            match d.kind {
+                                VkDrawKind::Indirect {
+                                    args_va,
+                                    stride,
+                                    max_count,
+                                    count_va,
+                                }
+                                | VkDrawKind::IndexedIndirect {
+                                    args_va,
+                                    stride,
+                                    max_count,
+                                    count_va,
+                                }
+                                | VkDrawKind::MeshIndirect {
+                                    args_va,
+                                    stride,
+                                    max_count,
+                                    count_va,
+                                } => {
+                                    let req = (stride as usize)
+                                        .saturating_mul(max_count.max(1) as usize)
+                                        .max(16);
+                                    ensure_range(args_va as usize, req, false, req);
+                                    if let Some(cva) = count_va {
+                                        ensure_range(cva as usize, 4, false, 4);
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                         _ => {}
                     }
                 }
-                _ => {}
             }
-        }
-        unmapped_vas
+            unmapped_vas
+        })
     }
 
     fn translate_buffer_or_import(
@@ -7134,8 +7331,8 @@ mod imp {
             return;
         };
         st.vk_cmds_recorded.fetch_add(1, Ordering::Relaxed);
-        let mut lists = st.cmd_lists.lock().unwrap_or_else(|e| e.into_inner());
-        lists.entry(list_id).or_default().push(cmd);
+        let mut pool = st.cmd_lists.lock().unwrap_or_else(|e| e.into_inner());
+        pool.entry_mut(list_id).cmds.push(cmd);
     }
 
     pub(crate) fn record_clear_color(
@@ -7324,9 +7521,9 @@ mod imp {
         list_id: usize,
         pso_id: usize,
         pso_key: &str,
-        root_sources: Vec<VkRootSource>,
-        user_data: Vec<u32>,
-        uav_textures: Vec<usize>,
+        root_sources: &[VkRootSource],
+        user_data: &[u32],
+        uav_textures: &[usize],
         has_buf_uav: bool,
         shader_stores: bool,
         groups: [u32; 3],
@@ -7334,19 +7531,25 @@ mod imp {
         if !is_active() || groups[0] == 0 || groups[1] == 0 || groups[2] == 0 {
             return;
         }
-        push_cmd(
-            list_id,
-            VkCmd::Dispatch {
-                pso_id,
-                pso_key: pso_key.to_owned(),
-                root_sources,
-                user_data,
-                uav_textures,
-                has_buf_uav,
-                shader_stores,
-                groups,
-            },
-        );
+        let Some(st) = get() else {
+            return;
+        };
+        st.vk_cmds_recorded.fetch_add(1, Ordering::Relaxed);
+        let keep_key = st.needs_pso_key;
+        let mut pool = st.cmd_lists.lock().unwrap_or_else(|e| e.into_inner());
+        let list = pool.entry_mut(list_id);
+        let a = &mut list.arena;
+        let cmd = VkCmd::Dispatch {
+            pso_id,
+            pso_key: a.push_str(pso_key, keep_key),
+            root_sources: VkCmdArena::push_slice(&mut a.root_sources, root_sources),
+            user_data: VkCmdArena::push_slice(&mut a.user_data, user_data),
+            uav_textures: VkCmdArena::push_slice(&mut a.uav_textures, uav_textures),
+            has_buf_uav,
+            shader_stores,
+            groups,
+        };
+        list.cmds.push(cmd);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -7354,9 +7557,9 @@ mod imp {
         list_id: usize,
         pso_id: usize,
         pso_key: &str,
-        root_sources: Vec<VkRootSource>,
-        user_data: Vec<u32>,
-        uav_textures: Vec<usize>,
+        root_sources: &[VkRootSource],
+        user_data: &[u32],
+        uav_textures: &[usize],
         has_buf_uav: bool,
         shader_stores: bool,
         args_va: u64,
@@ -7364,26 +7567,61 @@ mod imp {
         if !is_active() || args_va == 0 {
             return;
         }
-        push_cmd(
-            list_id,
-            VkCmd::DispatchIndirect {
-                pso_id,
-                pso_key: pso_key.to_owned(),
-                root_sources,
-                user_data,
-                uav_textures,
-                has_buf_uav,
-                shader_stores,
-                args_va,
-            },
-        );
+        let Some(st) = get() else {
+            return;
+        };
+        st.vk_cmds_recorded.fetch_add(1, Ordering::Relaxed);
+        let keep_key = st.needs_pso_key;
+        let mut pool = st.cmd_lists.lock().unwrap_or_else(|e| e.into_inner());
+        let list = pool.entry_mut(list_id);
+        let a = &mut list.arena;
+        let cmd = VkCmd::DispatchIndirect {
+            pso_id,
+            pso_key: a.push_str(pso_key, keep_key),
+            root_sources: VkCmdArena::push_slice(&mut a.root_sources, root_sources),
+            user_data: VkCmdArena::push_slice(&mut a.user_data, user_data),
+            uav_textures: VkCmdArena::push_slice(&mut a.uav_textures, uav_textures),
+            has_buf_uav,
+            shader_stores,
+            args_va,
+        };
+        list.cmds.push(cmd);
     }
 
-    pub(crate) fn record_draw(list_id: usize, draw: VkDrawRecord) {
+    pub(crate) fn record_draw(list_id: usize, draw: VkDrawRecord<'_>) {
         if !is_active() {
             return;
         }
-        push_cmd(list_id, VkCmd::Draw(draw));
+        let Some(st) = get() else {
+            return;
+        };
+        st.vk_cmds_recorded.fetch_add(1, Ordering::Relaxed);
+        let keep_key = st.needs_pso_key;
+        let mut pool = st.cmd_lists.lock().unwrap_or_else(|e| e.into_inner());
+        let list = pool.entry_mut(list_id);
+        let a = &mut list.arena;
+        let cmd = VkCmd::Draw(VkDrawCmd {
+            pso_id: draw.pso_id,
+            pso_key: a.push_str(draw.pso_key, keep_key),
+            is_mesh: draw.is_mesh,
+            topology: draw.topology,
+            targets: a.push_targets(draw.targets, draw.target_subs),
+            depth: draw.depth,
+            depth_sub: draw.depth_sub,
+            viewport: draw.viewport,
+            scissor: draw.scissor,
+            blend: draw.blend,
+            stencil: draw.stencil,
+            depth_bounds: draw.depth_bounds,
+            root_sources: VkCmdArena::push_slice(&mut a.root_sources, draw.root_sources),
+            user_data: VkCmdArena::push_slice(&mut a.user_data, draw.user_data),
+            uav_textures: VkCmdArena::push_slice(&mut a.uav_textures, draw.uav_textures),
+            shader_writes: draw.shader_writes,
+            vertex_vas: VkCmdArena::push_slice(&mut a.vertex_vas, draw.vertex_vas),
+            index_va: draw.index_va,
+            kind: draw.kind,
+        });
+        list.cmds.push(cmd);
     }
 
     pub(crate) fn record_ambient_radiance(list_id: usize, rad_res: usize) {
@@ -7457,8 +7695,8 @@ mod imp {
         let Some(st) = get() else {
             return;
         };
-        if let Ok(mut lists) = st.cmd_lists.lock() {
-            lists.remove(&list_id);
+        if let Ok(mut pool) = st.cmd_lists.lock() {
+            pool.reset_list(list_id);
         }
     }
 
@@ -7683,61 +7921,68 @@ mod imp {
         let Some(st) = get() else {
             return;
         };
-        let mut batch: Vec<VkCmd> = Vec::new();
+        let mut lists_out: Vec<VkCmdList> = Vec::with_capacity(list_ids.len());
         {
-            let mut lists = st.cmd_lists.lock().unwrap_or_else(|e| e.into_inner());
+            let mut pool = st.cmd_lists.lock().unwrap_or_else(|e| e.into_inner());
             for &id in list_ids {
-                if let Some(cmds) = lists.remove(&id) {
-                    batch.extend(cmds);
+                if let Some(list) = pool.take(id) {
+                    if list.cmds.is_empty() {
+                        pool.recycle(list);
+                    } else {
+                        lists_out.push(list);
+                    }
                 }
             }
         }
-        if batch.is_empty() {
+        if lists_out.is_empty() {
             return;
         }
         // Pre-materialize & import all guest host ranges BEFORE taking `st.cmd_ring` lock
         // (avoids AB-BA deadlock with `watch`/`xmem` -> `title_memory_freeing`).
         let preimp_t0 = Instant::now();
-        let unmapped_vas = preimport_batch_host_ranges(st, &batch);
+        let unmapped_vas = preimport_batch_host_ranges(st, &lists_out);
         st.vk_preimport_us
             .fetch_add(preimp_t0.elapsed().as_micros() as u64, Ordering::Relaxed);
         // While D3D12 co-executes commands on shared live guest RAM, never double-execute
         // guest-RAM-mutating dispatches/buffer-copies from Vulkan unless Vulkan owns execution
         // (`VICTORY_VK_BYPASS_D3D12=1`) or `VICTORY_VK_EXEC_COMPUTE=1` is explicitly set.
         let allow_host_writes = st.bypass_d3d12 || st.exec_shadow_compute;
-        let Ok(mut ring_guard) = st.cmd_ring.lock() else {
-            return;
-        };
-        let Some(rs) = ring_guard.as_mut() else {
-            return;
-        };
-        if let Ok(done) = rs.ring.completed_value()
-            && let Ok(mut retire) = st.retire_texs.try_lock()
-            && !retire.is_empty()
         {
-            retire.retain(|(seq, _)| *seq > done);
+            let Ok(mut ring_guard) = st.cmd_ring.lock() else {
+                let mut pool = st.cmd_lists.lock().unwrap_or_else(|e| e.into_inner());
+                for list in lists_out {
+                    pool.recycle(list);
+                }
+                return;
+            };
+            if let Some(rs) = ring_guard.as_mut() {
+                if let Ok(done) = rs.ring.completed_value()
+                    && let Ok(mut retire) = st.retire_texs.try_lock()
+                    && !retire.is_empty()
+                {
+                    retire.retain(|(seq, _)| *seq > done);
+                }
+                let in_3d = st.buf_srv_writes_ok.load(Ordering::Relaxed) > 0;
+                if !(in_3d && st.skip_3d_all) {
+                    // Submit 3D intra-frame batches asynchronously on the 64-slot `CommandRing` (waiting only
+                    // on `ReadBackTexture` and once per frame after `present_native_frame`), unless
+                    // `VICTORY_VK_SYNC_EVERY_BATCH=1` is explicitly requested for debugging.
+                    let sync_wait = in_3d && st.sync_every_batch;
+                    let _ = execute_batch_chunk(
+                        st,
+                        rs,
+                        allow_host_writes,
+                        &mut lists_out,
+                        &unmapped_vas,
+                        sync_wait,
+                    );
+                }
+            }
         }
-        let in_3d = st.buf_srv_writes_ok.load(Ordering::Relaxed) > 0;
-        if in_3d && st.skip_3d_all {
-            return;
+        let mut pool = st.cmd_lists.lock().unwrap_or_else(|e| e.into_inner());
+        for list in lists_out {
+            pool.recycle(list);
         }
-        let batch: Vec<VkCmd> = if in_3d && (st.skip_3d_compute || st.skip_3d_draw || st.skip_draw_uav) {
-            batch
-                .into_iter()
-                .filter(|c| match c {
-                    VkCmd::Dispatch { .. } | VkCmd::DispatchIndirect { .. } => !st.skip_3d_compute,
-                    VkCmd::Draw(d) => !st.skip_3d_draw && !(st.skip_draw_uav && !d.uav_textures.is_empty()),
-                    _ => true,
-                })
-                .collect()
-        } else {
-            batch
-        };
-        // Submit 3D intra-frame batches asynchronously on the 64-slot `CommandRing` (waiting only
-        // on `ReadBackTexture` and once per frame after `present_native_frame`), unless
-        // `VICTORY_VK_SYNC_EVERY_BATCH=1` is explicitly requested for debugging.
-        let sync_wait = in_3d && st.sync_every_batch;
-        let _ = execute_batch_chunk(st, rs, allow_host_writes, batch, &unmapped_vas, sync_wait);
     }
 
     /// Decodes a D3D12 subresource index into `(mip, array_layer, aspect)` including
@@ -7863,6 +8108,7 @@ mod imp {
     fn flush_dirty_compute(
         rec: &mut CommandRecorder<'_>,
         dirty_gpu_write: &mut bool,
+        dirty_compute_sync: &mut bool,
         st: &BridgeState,
     ) {
         if *dirty_gpu_write {
@@ -7873,6 +8119,7 @@ mod imp {
                 vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
             );
             *dirty_gpu_write = false;
+            *dirty_compute_sync = false;
             st.vk_barriers_emitted.fetch_add(1, Ordering::Relaxed);
             st.vk_barrier_calls.fetch_add(1, Ordering::Relaxed);
         }
@@ -7924,6 +8171,7 @@ mod imp {
     fn push_dirty_compute_barrier(
         mem_bars: &mut Vec<vk::MemoryBarrier2<'static>>,
         dirty_gpu_write: &mut bool,
+        dirty_compute_sync: &mut bool,
     ) {
         if *dirty_gpu_write {
             push_mem_barrier(
@@ -7934,6 +8182,66 @@ mod imp {
                 vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
             );
             *dirty_gpu_write = false;
+            *dirty_compute_sync = false;
+        }
+    }
+
+    #[inline]
+    fn push_dirty_compute_to_compute(
+        mem_bars: &mut Vec<vk::MemoryBarrier2<'static>>,
+        dirty_gpu_write: &mut bool,
+        dirty_compute_sync: &mut bool,
+    ) {
+        if *dirty_compute_sync && *dirty_gpu_write {
+            push_mem_barrier(
+                mem_bars,
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_WRITE,
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
+            );
+            *dirty_gpu_write = false;
+            *dirty_compute_sync = false;
+        }
+    }
+
+    #[inline]
+    fn push_dirty_compute_to_indirect_compute(
+        mem_bars: &mut Vec<vk::MemoryBarrier2<'static>>,
+        dirty_gpu_write: &mut bool,
+        dirty_compute_sync: &mut bool,
+    ) {
+        if *dirty_compute_sync && *dirty_gpu_write {
+            push_mem_barrier(
+                mem_bars,
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_WRITE,
+                vk::PipelineStageFlags2::DRAW_INDIRECT | vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::INDIRECT_COMMAND_READ
+                    | vk::AccessFlags2::SHADER_READ
+                    | vk::AccessFlags2::SHADER_WRITE,
+            );
+            *dirty_gpu_write = false;
+            *dirty_compute_sync = false;
+        }
+    }
+
+    #[inline]
+    fn push_dirty_compute_to_graphics(
+        mem_bars: &mut Vec<vk::MemoryBarrier2<'static>>,
+        dirty_gpu_write: &mut bool,
+        dirty_compute_sync: &mut bool,
+    ) {
+        if *dirty_gpu_write {
+            push_mem_barrier(
+                mem_bars,
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_WRITE,
+                vk::PipelineStageFlags2::ALL_GRAPHICS | vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+            );
+            *dirty_gpu_write = false;
+            *dirty_compute_sync = false;
         }
     }
 
@@ -8195,7 +8503,7 @@ mod imp {
         st: &BridgeState,
         rs: &mut RingState,
         allow_host_writes: bool,
-        batch: Vec<VkCmd>,
+        lists: &mut [VkCmdList],
         unmapped_vas: &HashSet<usize>,
         sync_wait: bool,
     ) -> (bool, bool) {
@@ -8230,6 +8538,7 @@ mod imp {
         let staging_buf = rs.staging.as_ref().map(|s| s.buffer);
         let pending_uploads = &mut rs.pending_uploads;
         let dirty_gpu_write = &mut rs.dirty_gpu_write;
+        let dirty_compute_sync = &mut rs.dirty_compute_sync;
         let mut profiler = rs.profiler.as_mut();
         let mut breadcrumbs = rs.breadcrumbs.as_mut();
         let frame_num = st.vk_presents_ok.load(Ordering::Relaxed);
@@ -8246,7 +8555,9 @@ mod imp {
         let mut batch_slab_staging: Vec<Arc<MappedBdaBuffer>> = Vec::new();
         let mut pending_readbacks: Vec<(usize, usize, usize, usize, usize, usize)> = Vec::new();
         let mut batch_upload_texs: Vec<Arc<VulkanTexture>> = Vec::new();
-        let batch_len = batch.len();
+        let batch_len: usize = lists.iter().map(|l| l.cmds.len()).sum();
+        let in_3d = st.buf_srv_writes_ok.load(Ordering::Relaxed) > 0;
+        let filter_cmds = in_3d && (st.skip_3d_compute || st.skip_3d_draw || st.skip_draw_uav);
         let mut recorded_gpu_work = false;
         flush_slab_uploads(
             st,
@@ -8398,82 +8709,101 @@ mod imp {
         let mut tail_keys: [usize; 8] = [0; 8];
         let mut tail_idx = 0usize;
 
-        for cmd in batch {
-            match &cmd {
-                VkCmd::Draw(d) if d.is_mesh => {
-                    n_mesh += 1;
-                    tail_keys[tail_idx & 7] = d.pso_id;
-                    tail_idx += 1;
+        for list in lists.iter_mut() {
+            let arena = &list.arena;
+            for cmd in list.cmds.drain(..) {
+                if filter_cmds {
+                    let skip = match &cmd {
+                        VkCmd::Dispatch { .. } | VkCmd::DispatchIndirect { .. } => st.skip_3d_compute,
+                        VkCmd::Draw(d) => {
+                            st.skip_3d_draw || (st.skip_draw_uav && !d.uav_textures.is_empty())
+                        }
+                        _ => false,
+                    };
+                    if skip {
+                        continue;
+                    }
                 }
-                VkCmd::Draw(d) => {
-                    n_draw += 1;
-                    tail_keys[tail_idx & 7] = d.pso_id;
-                    tail_idx += 1;
+                match &cmd {
+                    VkCmd::Draw(d) if d.is_mesh => {
+                        n_mesh += 1;
+                        tail_keys[tail_idx & 7] = d.pso_id;
+                        tail_idx += 1;
+                    }
+                    VkCmd::Draw(d) => {
+                        n_draw += 1;
+                        tail_keys[tail_idx & 7] = d.pso_id;
+                        tail_idx += 1;
+                    }
+                    VkCmd::Dispatch { pso_id, .. } => {
+                        n_disp += 1;
+                        tail_keys[tail_idx & 7] = *pso_id;
+                        tail_idx += 1;
+                    }
+                    VkCmd::DispatchIndirect { pso_id, .. } => {
+                        n_disp_ind += 1;
+                        tail_keys[tail_idx & 7] = *pso_id;
+                        tail_idx += 1;
+                    }
+                    VkCmd::CopyResource { .. }
+                    | VkCmd::CopyTextureRegion { .. }
+                    | VkCmd::CopyBufferToTexture { .. }
+                    | VkCmd::CopyBuffer { .. } => n_copy += 1,
+                    VkCmd::AmbientRadiance { .. }
+                    | VkCmd::AmbientResolve { .. }
+                    | VkCmd::AmbientAir { .. }
+                    | VkCmd::AmbientSpecular { .. } => n_ambient += 1,
+                    _ => {}
                 }
-                VkCmd::Dispatch { pso_id, .. } => {
-                    n_disp += 1;
-                    tail_keys[tail_idx & 7] = *pso_id;
-                    tail_idx += 1;
-                }
-                VkCmd::DispatchIndirect { pso_id, .. } => {
-                    n_disp_ind += 1;
-                    tail_keys[tail_idx & 7] = *pso_id;
-                    tail_idx += 1;
-                }
-                VkCmd::CopyResource { .. }
-                | VkCmd::CopyTextureRegion { .. }
-                | VkCmd::CopyBufferToTexture { .. }
-                | VkCmd::CopyBuffer { .. } => n_copy += 1,
-                VkCmd::AmbientRadiance { .. }
-                | VkCmd::AmbientResolve { .. }
-                | VkCmd::AmbientAir { .. }
-                | VkCmd::AmbientSpecular { .. } => n_ambient += 1,
-                _ => {}
-            }
-            if !matches!(cmd, VkCmd::Draw(_)) {
-                queue_close_active_pass(
-                    &mut rec,
-                    layouts,
-                    mem_bars,
-                    img_bars,
-                    &mut active_pass,
-                    st,
-                    profiler.as_deref_mut(),
-                    breadcrumbs.as_deref_mut(),
-                );
-                if st.slab_uploads_pending.load(Ordering::Acquire) {
-                    flush_dirty_transfers(mem_bars, &mut dirty_transfer_dsts);
-                    flush_barriers(&mut rec, mem_bars, img_bars, st);
-                    flush_slab_uploads(
-                        st,
+                if !matches!(cmd, VkCmd::Draw(_)) {
+                    queue_close_active_pass(
                         &mut rec,
-                        &mut batch_slab_staging,
-                        &mut recorded_gpu_work,
+                        layouts,
+                        mem_bars,
+                        img_bars,
+                        &mut active_pass,
+                        st,
+                        profiler.as_deref_mut(),
+                        breadcrumbs.as_deref_mut(),
+                    );
+                    if st.slab_uploads_pending.load(Ordering::Acquire) {
+                        flush_dirty_transfers(mem_bars, &mut dirty_transfer_dsts);
+                        push_dirty_compute_barrier(mem_bars, dirty_gpu_write, dirty_compute_sync);
+                        flush_barriers(&mut rec, mem_bars, img_bars, st);
+                        flush_slab_uploads(
+                            st,
+                            &mut rec,
+                            &mut batch_slab_staging,
+                            &mut recorded_gpu_work,
+                        );
+                    }
+                }
+                if !matches!(
+                    cmd,
+                    VkCmd::Dispatch { .. } | VkCmd::DispatchIndirect { .. } | VkCmd::Barrier
+                ) {
+                    flush_uav_reads(
+                        &mut rec,
+                        layouts,
+                        mem_bars,
+                        img_bars,
+                        &mut dirty_uav_reads,
+                        &[],
                     );
                 }
-            }
-            if !matches!(
-                cmd,
-                VkCmd::Dispatch { .. } | VkCmd::DispatchIndirect { .. } | VkCmd::Barrier
-            ) {
-                flush_uav_reads(
-                    &mut rec,
-                    layouts,
-                    mem_bars,
-                    img_bars,
-                    &mut dirty_uav_reads,
-                    &[],
-                );
-            }
-            if !matches!(cmd, VkCmd::CopyBuffer { .. }) {
-                flush_dirty_transfers(mem_bars, &mut dirty_transfer_dsts);
-            }
-            if !matches!(
-                cmd,
-                VkCmd::Draw(_) | VkCmd::Dispatch { .. } | VkCmd::DispatchIndirect { .. }
-            ) {
-                push_dirty_compute_barrier(mem_bars, dirty_gpu_write);
-            }
+                if !matches!(cmd, VkCmd::CopyBuffer { .. }) {
+                    flush_dirty_transfers(mem_bars, &mut dirty_transfer_dsts);
+                }
+                if matches!(cmd, VkCmd::Barrier) {
+                    if *dirty_gpu_write {
+                        *dirty_compute_sync = true;
+                    }
+                } else if !matches!(
+                    cmd,
+                    VkCmd::Draw(_) | VkCmd::Dispatch { .. } | VkCmd::DispatchIndirect { .. }
+                ) {
+                    push_dirty_compute_barrier(mem_bars, dirty_gpu_write, dirty_compute_sync);
+                }
             match cmd {
                 VkCmd::ClearColor {
                     res_id,
@@ -9346,6 +9676,10 @@ mod imp {
                     shader_stores,
                     groups,
                 } => {
+                    let pso_key = pso_key.str(&arena.pso_keys);
+                    let root_sources = root_sources.slice(&arena.root_sources);
+                    let user_data = user_data.slice(&arena.user_data);
+                    let uav_textures = uav_textures.slice(&arena.uav_textures);
                     let Some(cached) = lookup_cached_pso(st, &mut last_pso, pso_id) else {
                         st.skip_disp_pso.fetch_add(1, Ordering::Relaxed);
                         continue;
@@ -9442,11 +9776,11 @@ mod imp {
                             mem_bars,
                             img_bars,
                             &mut dirty_uav_reads,
-                            &uav_textures,
+                            uav_textures,
                         );
                         uav_handles.clear();
                         depth_uav_syncs.clear();
-                        for &tid in &uav_textures {
+                        for &tid in uav_textures {
                             if let Some(th) = materialize_tex_cached(tid, true) {
                                 if th.can_ds
                                     && let Some(twins) = st
@@ -9497,10 +9831,11 @@ mod imp {
                                 }
                             }
                         }
+                        push_dirty_compute_to_compute(mem_bars, dirty_gpu_write, dirty_compute_sync);
                         flush_barriers(&mut rec, mem_bars, img_bars, st);
                         rec.bind_compute_pipeline(&pso);
                         let mut ud_pad = [0u32; 64];
-                        let ud = fit_user_data(&pso, bdas.len(), &user_data, &mut ud_pad);
+                        let ud = fit_user_data(&pso, bdas.len(), user_data, &mut ud_pad);
                         if rec
                             .bind_descriptor_heaps(
                                 vk::PipelineBindPoint::COMPUTE,
@@ -9532,7 +9867,7 @@ mod imp {
                                     &mut rec,
                                     frame_num,
                                     "Dispatch",
-                                    pso_key.clone(),
+                                    pso_key.to_owned(),
                                     format!(
                                         "groups={groups:?} buf_uav={has_buf_uav} stores={shader_stores} uavs={}",
                                         uav_textures.len()
@@ -9553,6 +9888,7 @@ mod imp {
                                     vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
                                 );
                                 *dirty_gpu_write = false;
+                                *dirty_compute_sync = false;
                                 st.vk_barriers_emitted.fetch_add(1, Ordering::Relaxed);
                                 st.vk_barrier_calls.fetch_add(1, Ordering::Relaxed);
                             } else {
@@ -9560,7 +9896,7 @@ mod imp {
                                 st.vk_barriers_saved.fetch_add(1, Ordering::Relaxed);
                             }
                             if !depth_uav_syncs.is_empty() {
-                                flush_dirty_compute(&mut rec, dirty_gpu_write, st);
+                                flush_dirty_compute(&mut rec, dirty_gpu_write, dirty_compute_sync, st);
                                 sync_depth_uav_twins(
                                     st,
                                     &mut rec,
@@ -9570,7 +9906,7 @@ mod imp {
                                 );
                             }
                             if let Some(p) = profiler.as_deref_mut() {
-                                p.end_span(&mut rec, dsq, "dispatch", pso_key.clone());
+                                p.end_span(&mut rec, dsq, "dispatch", pso_key.to_owned());
                             }
                             st.vk_dispatches_exec.fetch_add(1, Ordering::Relaxed);
                             recorded_gpu_work = true;
@@ -9594,6 +9930,10 @@ mod imp {
                     shader_stores,
                     args_va,
                 } => {
+                    let pso_key = pso_key.str(&arena.pso_keys);
+                    let root_sources = root_sources.slice(&arena.root_sources);
+                    let user_data = user_data.slice(&arena.user_data);
+                    let uav_textures = uav_textures.slice(&arena.uav_textures);
                     let Some(cached) = lookup_cached_pso(st, &mut last_pso, pso_id) else {
                         st.skip_disp_pso.fetch_add(1, Ordering::Relaxed);
                         flush_barriers(&mut rec, mem_bars, img_bars, st);
@@ -9707,11 +10047,11 @@ mod imp {
                             mem_bars,
                             img_bars,
                             &mut dirty_uav_reads,
-                            &uav_textures,
+                            uav_textures,
                         );
                         uav_handles.clear();
                         depth_uav_syncs.clear();
-                        for &tid in &uav_textures {
+                        for &tid in uav_textures {
                             if let Some(th) = materialize_tex_cached(tid, true) {
                                 if th.can_ds
                                     && let Some(twins) = st
@@ -9762,10 +10102,15 @@ mod imp {
                                 }
                             }
                         }
+                        push_dirty_compute_to_indirect_compute(
+                            mem_bars,
+                            dirty_gpu_write,
+                            dirty_compute_sync,
+                        );
                         flush_barriers(&mut rec, mem_bars, img_bars, st);
                         rec.bind_compute_pipeline(&pso);
                         let mut ud_pad = [0u32; 64];
-                        let ud = fit_user_data(&pso, bdas.len(), &user_data, &mut ud_pad);
+                        let ud = fit_user_data(&pso, bdas.len(), user_data, &mut ud_pad);
                         if rec
                             .bind_descriptor_heaps(
                                 vk::PipelineBindPoint::COMPUTE,
@@ -9797,7 +10142,7 @@ mod imp {
                                     &mut rec,
                                     frame_num,
                                     "DispatchIndirect",
-                                    pso_key.clone(),
+                                    pso_key.to_owned(),
                                     format!(
                                         "arg_off={arg_off} buf_uav={has_buf_uav} stores={shader_stores} uavs={}",
                                         uav_textures.len()
@@ -9818,6 +10163,7 @@ mod imp {
                                     vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
                                 );
                                 *dirty_gpu_write = false;
+                                *dirty_compute_sync = false;
                                 st.vk_barriers_emitted.fetch_add(1, Ordering::Relaxed);
                                 st.vk_barrier_calls.fetch_add(1, Ordering::Relaxed);
                             } else {
@@ -9825,7 +10171,7 @@ mod imp {
                                 st.vk_barriers_saved.fetch_add(1, Ordering::Relaxed);
                             }
                             if !depth_uav_syncs.is_empty() {
-                                flush_dirty_compute(&mut rec, dirty_gpu_write, st);
+                                flush_dirty_compute(&mut rec, dirty_gpu_write, dirty_compute_sync, st);
                                 sync_depth_uav_twins(
                                     st,
                                     &mut rec,
@@ -9835,7 +10181,7 @@ mod imp {
                                 );
                             }
                             if let Some(p) = profiler.as_deref_mut() {
-                                p.end_span(&mut rec, dsq, "dispatch", pso_key.clone());
+                                p.end_span(&mut rec, dsq, "dispatch", pso_key.to_owned());
                             }
                             st.vk_dispatches_exec.fetch_add(1, Ordering::Relaxed);
                             recorded_gpu_work = true;
@@ -9850,6 +10196,12 @@ mod imp {
                     }
                 }
                 VkCmd::Draw(d) => {
+                    let pso_key = d.pso_key.str(&arena.pso_keys);
+                    let targets = d.targets.slice(&arena.targets);
+                    let root_sources = d.root_sources.slice(&arena.root_sources);
+                    let user_data = d.user_data.slice(&arena.user_data);
+                    let uav_textures = d.uav_textures.slice(&arena.uav_textures);
+                    let vertex_vas = d.vertex_vas.slice(&arena.vertex_vas);
                     let Some(cached) = lookup_cached_pso(st, &mut last_pso, d.pso_id) else {
                         st.skip_draw_pso.fetch_add(1, Ordering::Relaxed);
                         continue;
@@ -9870,7 +10222,7 @@ mod imp {
                         if SKIP_RAW_LOG.fetch_add(1, Ordering::Relaxed) < 6 {
                             let prefix = if d.is_mesh { "ms" } else { "vs" };
                             tracing::info!(
-                                pso = %format_args!("{prefix}:{}", d.pso_key),
+                                pso = %format_args!("{prefix}:{pso_key}"),
                                 uses_rt_table,
                                 uses_raw_memory,
                                 "[victory-vulkan] skip_draw_bda: raw_memory/rt_table"
@@ -9893,7 +10245,7 @@ mod imp {
                     // Validate attachment count + formats match the compiled dynamic-rendering PSO.
                     // In D3D12, extra trailing OM render targets or an unused bound DSV when the PSO
                     // has `DSVFormat == UNKNOWN` are legal; bind only the attachments declared by the PSO.
-                    if d.targets.len() < color_fmts.len() {
+                    if targets.len() < color_fmts.len() {
                         st.skip_draw_rt.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
@@ -9902,7 +10254,7 @@ mod imp {
                         st.skip_draw_rt.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
-                    let has_draw_uavs = !d.uav_textures.is_empty();
+                    let has_draw_uavs = !uav_textures.is_empty();
                     let bc_per_draw = breadcrumbs.as_deref().is_some_and(|bc| bc.per_draw);
                     let depth_read_only = want_depth && !depth_write && !stencil_write;
                     // Fast path: when targets, subresources, formats, and depth-write mode match
@@ -9915,9 +10267,8 @@ mod imp {
                                 && ap.depth_read_only == depth_read_only
                                 && !(ap.wrote_depth && !depth_write)
                                 && ap.target_ids.iter().enumerate().all(|(i, &(tid, sub, fmt))| {
-                                    d.targets[i] == tid
-                                        && d.target_subs.get(i).copied().unwrap_or((0, 0)) == sub
-                                        && color_fmts[i] == fmt
+                                    let (dtid, dsub) = targets[i];
+                                    dtid == tid && dsub == sub && color_fmts[i] == fmt
                                 })
                                 && match (want_depth, ap.depth_id) {
                                     (false, None) => true,
@@ -9931,8 +10282,7 @@ mod imp {
                     let mut depth_handle: Option<(usize, TexHandle, vk::ImageView, u32)> = None;
                     if !fast_reuse_pass {
                         let mut att_ok = true;
-                        for (i, &tid) in d.targets.iter().take(color_fmts.len()).enumerate() {
-                            let sub = d.target_subs.get(i).copied().unwrap_or((0, 0));
+                        for (i, &(tid, sub)) in targets.iter().take(color_fmts.len()).enumerate() {
                             if let Some(th) = materialize_tex_cached(tid, true)
                                 && th.can_rt
                                 && let Some(view) = th.view_for_rt_sub(color_fmts[i], sub.0, sub.1)
@@ -9972,11 +10322,10 @@ mod imp {
                                 let d_meta = (d.depth != 0).then(|| {
                                     st.tex_meta.read().ok().and_then(|m| m.get(&d.depth).copied())
                                 });
-                                let rt_info: Vec<_> = d
-                                    .targets
+                                let rt_info: Vec<_> = targets
                                     .iter()
                                     .take(color_fmts.len())
-                                    .map(|tid| {
+                                    .map(|(tid, _)| {
                                         let tex = st.textures.read().ok().and_then(|t| {
                                             t.get(tid).map(|m| (m.tex.format, m.can_rt, m.mutable_format))
                                         });
@@ -9985,7 +10334,7 @@ mod imp {
                                     })
                                     .collect();
                                 tracing::info!(
-                                    pso = %format_args!("{prefix}:{}", d.pso_key),
+                                    pso = %format_args!("{prefix}:{pso_key}"),
                                     ?color_fmts,
                                     ?rt_info,
                                     ?depth_fmt,
@@ -10001,9 +10350,9 @@ mod imp {
 
                     // Translate all required root BDAs (auto-importing committed host pages on demand).
                     bdas.clear();
-                    let mut bdas_ok = d.root_sources.len() >= req_rds;
+                    let mut bdas_ok = root_sources.len() >= req_rds;
                     if bdas_ok {
-                        for &src in d.root_sources.iter().take(req_rds) {
+                        for &src in root_sources.iter().take(req_rds) {
                             if let Some(bda) = resolve_root_cached(src) {
                                 bdas.push(bda);
                             } else {
@@ -10016,7 +10365,7 @@ mod imp {
                         static SKIP_BDA_LOG: AtomicU64 = AtomicU64::new(0);
                         if SKIP_BDA_LOG.fetch_add(1, Ordering::Relaxed) < 6 {
                             let prefix = if d.is_mesh { "ms" } else { "vs" };
-                            let vq = d.root_sources.iter().find_map(|s| match *s {
+                            let vq = root_sources.iter().find_map(|s| match *s {
                                 VkRootSource::GuestVa(va) | VkRootSource::GuestUav(va) => {
                                     use windows_sys::Win32::System::Memory::{
                                         MEMORY_BASIC_INFORMATION, VirtualQuery,
@@ -10034,9 +10383,9 @@ mod imp {
                                 _ => None,
                             });
                             tracing::info!(
-                                pso = %format_args!("{prefix}:{}", d.pso_key),
+                                pso = %format_args!("{prefix}:{pso_key}"),
                                 req_rds,
-                                sources = ?d.root_sources,
+                                sources = ?root_sources,
                                 ?vq,
                                 "[victory-vulkan] skip_draw_bda: root_source unresolved"
                             );
@@ -10057,7 +10406,7 @@ mod imp {
                     let mut vb_ok = true;
                     for &slot in vb_slots {
                         if let Some(&(_, va, sz, stride)) =
-                            d.vertex_vas.iter().find(|&&(s, _, _, _)| s == slot)
+                            vertex_vas.iter().find(|&&(s, _, _, _)| s == slot)
                             && let Some((buf, off)) =
                                 translate_buf_cached(va as usize, sz.max(16) as usize)
                                     .or_else(|| {
@@ -10170,7 +10519,7 @@ mod imp {
                                     profiler.as_deref_mut(),
                                     breadcrumbs.as_deref_mut(),
                                     frame_num,
-                                    &d.pso_key,
+                                    pso_key,
                                 );
                             }
                             ap.wrote_depth |= depth_write;
@@ -10202,7 +10551,7 @@ mod imp {
                                         profiler.as_deref_mut(),
                                         breadcrumbs.as_deref_mut(),
                                         frame_num,
-                                        &d.pso_key,
+                                        pso_key,
                                     );
                                 }
                                 ap.wrote_depth |= depth_write;
@@ -10221,6 +10570,11 @@ mod imp {
                                 breadcrumbs.as_deref_mut(),
                             );
                             if st.slab_uploads_pending.load(Ordering::Acquire) {
+                                push_dirty_compute_barrier(
+                                    mem_bars,
+                                    dirty_gpu_write,
+                                    dirty_compute_sync,
+                                );
                                 flush_barriers(&mut rec, mem_bars, img_bars, st);
                                 flush_slab_uploads(
                                     st,
@@ -10229,8 +10583,12 @@ mod imp {
                                     &mut recorded_gpu_work,
                                 );
                             }
-                            push_dirty_compute_barrier(mem_bars, dirty_gpu_write);
-                            for &tid in &d.uav_textures {
+                            push_dirty_compute_to_graphics(
+                                mem_bars,
+                                dirty_gpu_write,
+                                dirty_compute_sync,
+                            );
+                            for &tid in uav_textures {
                                 if !color_handles.iter().any(|(c, _, _, _)| *c == tid)
                                     && depth_handle.as_ref().is_none_or(|(did, _, _, _)| *did != tid)
                                     && let Some(th) = materialize_tex_cached(tid, false)
@@ -10299,7 +10657,7 @@ mod imp {
                                     &mut rec,
                                     frame_num,
                                     "RenderPass",
-                                    d.pso_key.clone(),
+                                    pso_key.to_owned(),
                                     format!(
                                         "area={}x{} rts={} ds={}",
                                         area_w,
@@ -10312,18 +10670,11 @@ mod imp {
                                 )
                             });
                             rec.begin_rendering(area, &color_atts, depth_att.as_ref());
-                            let target_ids: Vec<(usize, (u32, u32), vk::Format)> = d
-                                .targets
+                            let target_ids: Vec<(usize, (u32, u32), vk::Format)> = targets
                                 .iter()
                                 .take(color_fmts.len())
                                 .enumerate()
-                                .map(|(i, &tid)| {
-                                    (
-                                        tid,
-                                        d.target_subs.get(i).copied().unwrap_or((0, 0)),
-                                        color_fmts[i],
-                                    )
-                                })
+                                .map(|(i, &(tid, sub))| (tid, sub, color_fmts[i]))
                                 .collect();
                             let depth_id =
                                 want_depth.then_some((d.depth, d.depth_sub, depth_fmt));
@@ -10352,7 +10703,7 @@ mod imp {
                                 last_db: None,
                                 last_topo: None,
                                 prof_start_q: rp_sq,
-                                prof_label: d.pso_key.clone(),
+                                prof_label: pso_key.to_owned(),
                                 prof_draws: 1,
                                 bc_id,
                             });
@@ -10477,7 +10828,7 @@ mod imp {
                     }
                     let stages = pso.push_constant_stages;
                     let mut ud_pad = [0u32; 64];
-                    let ud = fit_user_data(&pso, bdas.len(), &d.user_data, &mut ud_pad);
+                    let ud = fit_user_data(&pso, bdas.len(), user_data, &mut ud_pad);
                     if rec
                         .bind_descriptor_heaps(
                             vk::PipelineBindPoint::GRAPHICS,
@@ -10654,7 +11005,7 @@ mod imp {
                                     count_va.unwrap_or(0),
                                 ),
                             };
-                            bc.append_pass_draw(id, &d.pso_key, &draw_desc, a_va, c_va);
+                            bc.append_pass_draw(id, pso_key, &draw_desc, a_va, c_va);
                         }
                         if let Some(first_rt) = active_pass
                             .as_ref()
@@ -10676,11 +11027,11 @@ mod imp {
                                 })
                                 .unwrap_or_default();
                             tracing::info!(
-                                pso = %d.pso_key,
+                                pso = %pso_key,
                                 ?rts,
                                 vp = ?d.viewport,
                                 kind = ?d.kind,
-                                uavs = d.uav_textures.len(),
+                                uavs = uav_textures.len(),
                                 "[victory-vulkan] draw sample"
                             );
                         }
@@ -11157,6 +11508,7 @@ mod imp {
                 }
                 VkCmd::Barrier => {}
             }
+            }
         }
 
         queue_close_active_pass(
@@ -11178,6 +11530,9 @@ mod imp {
             &[],
         );
         flush_dirty_transfers(mem_bars, &mut dirty_transfer_dsts);
+        if sync_wait {
+            push_dirty_compute_barrier(mem_bars, dirty_gpu_write, dirty_compute_sync);
+        }
         flush_barriers(&mut rec, mem_bars, img_bars, st);
         batch_tex_cache.clear();
         batch_bda_cache.clear();
@@ -11607,7 +11962,11 @@ mod imp {
                 p.end_span(&mut rec, up_sq, "uploads", "present_uploads");
             }
         }
-        push_dirty_compute_barrier(&mut rs.mem_bars, &mut rs.dirty_gpu_write);
+        push_dirty_compute_barrier(
+            &mut rs.mem_bars,
+            &mut rs.dirty_gpu_write,
+            &mut rs.dirty_compute_sync,
+        );
         let sc_sub = vk::ImageSubresourceRange::default()
             .aspect_mask(vk::ImageAspectFlags::COLOR)
             .level_count(1)
@@ -12144,13 +12503,13 @@ mod imp {
         ScratchNull,
     }
 
-    pub(crate) struct VkDrawRecord {
+    pub(crate) struct VkDrawRecord<'a> {
         pub(crate) pso_id: usize,
-        pub(crate) pso_key: String,
+        pub(crate) pso_key: &'a str,
         pub(crate) is_mesh: bool,
         pub(crate) topology: u32,
-        pub(crate) targets: Vec<usize>,
-        pub(crate) target_subs: Vec<(u32, u32)>,
+        pub(crate) targets: &'a [usize],
+        pub(crate) target_subs: &'a [(u32, u32)],
         pub(crate) depth: usize,
         pub(crate) depth_sub: (u32, u32),
         pub(crate) viewport: Option<[f32; 6]>,
@@ -12158,11 +12517,11 @@ mod imp {
         pub(crate) blend: Option<[f32; 4]>,
         pub(crate) stencil: Option<u32>,
         pub(crate) depth_bounds: Option<[f32; 2]>,
-        pub(crate) root_sources: Vec<VkRootSource>,
-        pub(crate) user_data: Vec<u32>,
-        pub(crate) uav_textures: Vec<usize>,
+        pub(crate) root_sources: &'a [VkRootSource],
+        pub(crate) user_data: &'a [u32],
+        pub(crate) uav_textures: &'a [usize],
         pub(crate) shader_writes: bool,
-        pub(crate) vertex_vas: Vec<(u32, u64, u32, u32)>,
+        pub(crate) vertex_vas: &'a [(u32, u64, u32, u32)],
         pub(crate) index_va: Option<(u64, u32, bool)>,
         pub(crate) kind: VkDrawKind,
     }
@@ -12344,9 +12703,9 @@ mod imp {
         _list_id: usize,
         _pso_id: usize,
         _pso_key: &str,
-        _root_sources: Vec<VkRootSource>,
-        _user_data: Vec<u32>,
-        _uav_textures: Vec<usize>,
+        _root_sources: &[VkRootSource],
+        _user_data: &[u32],
+        _uav_textures: &[usize],
         _has_buf_uav: bool,
         _shader_stores: bool,
         _groups: [u32; 3],
@@ -12357,15 +12716,15 @@ mod imp {
         _list_id: usize,
         _pso_id: usize,
         _pso_key: &str,
-        _root_sources: Vec<VkRootSource>,
-        _user_data: Vec<u32>,
-        _uav_textures: Vec<usize>,
+        _root_sources: &[VkRootSource],
+        _user_data: &[u32],
+        _uav_textures: &[usize],
         _has_buf_uav: bool,
         _shader_stores: bool,
         _args_va: u64,
     ) {
     }
-    pub(crate) fn record_draw(_list_id: usize, _draw: VkDrawRecord) {}
+    pub(crate) fn record_draw(_list_id: usize, _draw: VkDrawRecord<'_>) {}
     pub(crate) fn record_ambient_radiance(_list_id: usize, _rad_res: usize) {}
     pub(crate) fn record_ambient_resolve(
         _list_id: usize,

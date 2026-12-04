@@ -700,6 +700,10 @@ pub(crate) struct State {
     user: Vec<u32>,
     /// Stage-concatenated root constants mirrored for `victory-vulkan` (`VictoryAbiSpec`).
     vk_user_data: Vec<u32>,
+    /// Reusable scratch buffer for per-draw/dispatch Vulkan root BDA sources.
+    vk_root_sources: Vec<crate::vulkan_bridge::VkRootSource>,
+    /// Reusable scratch buffer for per-draw Vulkan vertex buffer descriptors.
+    vk_vertex_vas: Vec<(u32, u64, u32, u32)>,
     /// Texture UAV resource IDs bound by the last `bind()` (for `GENERAL` layout barriers).
     vk_uav_textures: Vec<usize>,
     /// Whether the last `bind()` referenced any buffer UAV in descriptor tables.
@@ -5581,14 +5585,14 @@ impl State {
                 unsafe { list.list.Dispatch(x, y, z) };
             }
             if crate::vulkan_bridge::is_active() {
-                let rds = self.vk_collect_root_vas(p, true);
+                self.vk_collect_root_vas(p, true);
                 crate::vulkan_bridge::record_dispatch(
                     list.vk_id(),
                     p.pso.as_raw() as usize,
                     &p.name,
-                    rds,
-                    self.vk_user_data.clone(),
-                    self.vk_uav_textures.clone(),
+                    &self.vk_root_sources,
+                    &self.vk_user_data,
+                    &self.vk_uav_textures,
                     self.vk_has_buf_uav,
                     self.vk_shader_stores,
                     [x, y, z],
@@ -8013,11 +8017,7 @@ impl State {
 }
 
 impl State {
-    fn vk_collect_root_vas(
-        &self,
-        p: &HostPipeline,
-        compute: bool,
-    ) -> Vec<crate::vulkan_bridge::VkRootSource> {
+    fn vk_collect_root_vas(&mut self, p: &HostPipeline, compute: bool) {
         use crate::vulkan_bridge::VkRootSource;
         use victory_shader::emit::{
             SLOT_CODE_TABLE, SLOT_CODE_TABLE_PS, SLOT_MEMORY, SLOT_RT_TABLE, SLOT_STRIDES,
@@ -8038,8 +8038,10 @@ impl State {
         }
         keys.sort_unstable();
         keys.dedup();
-        let roots = self.roots_ref(compute);
-        let mut out = Vec::with_capacity(keys.len());
+        self.vk_root_sources.clear();
+        let compute_roots = &self.compute;
+        let graphics_roots = &self.graphics;
+        let roots = if compute { compute_roots } else { graphics_roots };
         for &(slot, class) in keys.iter() {
             let src = 'src: {
                 if class == 1 {
@@ -8102,14 +8104,13 @@ impl State {
                     _ => VkRootSource::ScratchNull,
                 }
             };
-            out.push(src);
+            self.vk_root_sources.push(src);
         }
-        out
     }
 
     #[allow(clippy::too_many_arguments)]
     fn vk_record_indirect(
-        &self,
+        &mut self,
         list: &HostList,
         p: &HostPipeline,
         kind: u32,
@@ -8124,14 +8125,14 @@ impl State {
         const MESH: u32 = 10;
         match kind {
             DISPATCH => {
-                let rds = self.vk_collect_root_vas(p, true);
+                self.vk_collect_root_vas(p, true);
                 crate::vulkan_bridge::record_dispatch_indirect(
                     list.vk_id(),
                     p.pso.as_raw() as usize,
                     &p.name,
-                    rds,
-                    self.vk_user_data.clone(),
-                    self.vk_uav_textures.clone(),
+                    &self.vk_root_sources,
+                    &self.vk_user_data,
+                    &self.vk_uav_textures,
                     self.vk_has_buf_uav,
                     self.vk_shader_stores,
                     arguments,
@@ -8171,7 +8172,7 @@ impl State {
         }
     }
 
-    fn vk_record_draw(&self, list: &HostList, is_mesh: bool, kind: crate::vulkan_bridge::VkDrawKind) {
+    fn vk_record_draw(&mut self, list: &HostList, is_mesh: bool, kind: crate::vulkan_bridge::VkDrawKind) {
         let masked = self
             .pixel_mask()
             .filter(|_| sample_mask_on())
@@ -8179,7 +8180,7 @@ impl State {
         let Some(p) = masked.or_else(|| crate::pipeline::host_pipeline(self.pipeline as This)) else {
             return;
         };
-        let root_sources = self.vk_collect_root_vas(p, false);
+        self.vk_collect_root_vas(p, false);
         let viewport = self
             .viewports
             .first()
@@ -8188,16 +8189,18 @@ impl State {
             .scissors
             .first()
             .map(|r| [r.left, r.top, r.right, r.bottom]);
-        let vertex_vas: Vec<(u32, u64, u32, u32)> = if !is_mesh && p.slots != 0 {
-            self.vertex
-                .iter()
-                .enumerate()
-                .filter(|&(slot, v)| p.slots & (1u32 << slot) != 0 && v.address != 0 && v.size > 0)
-                .map(|(slot, v)| (slot as u32, v.address, v.size, v.stride))
-                .collect()
-        } else {
-            Vec::new()
-        };
+        self.vk_vertex_vas.clear();
+        if !is_mesh && p.slots != 0 {
+            let mut mask = p.slots;
+            while mask != 0 {
+                let slot = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let v = &self.vertex[slot];
+                if v.address != 0 && v.size > 0 {
+                    self.vk_vertex_vas.push((slot as u32, v.address, v.size, v.stride));
+                }
+            }
+        }
         let index_va = (matches!(
             kind,
             crate::vulkan_bridge::VkDrawKind::Indexed { .. }
@@ -8209,11 +8212,11 @@ impl State {
             list.vk_id(),
             crate::vulkan_bridge::VkDrawRecord {
                 pso_id: p.pso.as_raw() as usize,
-                pso_key: p.name.clone(),
+                pso_key: &p.name,
                 is_mesh,
                 topology: self.topology,
-                targets: self.targets.clone(),
-                target_subs: self.target_subs.clone(),
+                targets: &self.targets,
+                target_subs: &self.target_subs,
                 depth: self.depth,
                 depth_sub: self.depth_sub,
                 viewport,
@@ -8221,13 +8224,13 @@ impl State {
                 blend: self.blend,
                 stencil: self.stencil,
                 depth_bounds: self.depth_bounds,
-                root_sources,
-                user_data: self.vk_user_data.clone(),
-                uav_textures: self.vk_uav_textures.clone(),
+                root_sources: &self.vk_root_sources,
+                user_data: &self.vk_user_data,
+                uav_textures: &self.vk_uav_textures,
                 shader_writes: self.vk_shader_stores
                     || self.vk_has_buf_uav
                     || !self.vk_uav_textures.is_empty(),
-                vertex_vas,
+                vertex_vas: &self.vk_vertex_vas,
                 index_va,
                 kind,
             },
