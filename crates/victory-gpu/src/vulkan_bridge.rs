@@ -206,6 +206,7 @@ mod imp {
         pub(crate) root_sources: Vec<VkRootSource>,
         pub(crate) user_data: Vec<u32>,
         pub(crate) uav_textures: Vec<usize>,
+        pub(crate) shader_writes: bool,
         pub(crate) vertex_vas: Vec<(u32, u64, u32, u32)>,
         pub(crate) index_va: Option<(u64, u32, bool)>,
         pub(crate) kind: VkDrawKind,
@@ -7794,6 +7795,7 @@ mod imp {
         depth_key: Option<(usize, vk::ImageView)>,
         area: vk::Rect2D,
         wrote_depth: bool,
+        wrote_uav: bool,
         depth_read_only: bool,
         color_handles: Vec<(usize, TexHandle)>,
         depth_handle: Option<(usize, TexHandle)>,
@@ -7850,17 +7852,59 @@ mod imp {
     }
 
     #[inline]
+    fn push_mem_barrier(
+        mem_bars: &mut Vec<vk::MemoryBarrier2<'static>>,
+        src_stage: vk::PipelineStageFlags2,
+        src_access: vk::AccessFlags2,
+        dst_stage: vk::PipelineStageFlags2,
+        dst_access: vk::AccessFlags2,
+    ) {
+        if mem_bars.iter().any(|b| {
+            b.src_stage_mask == src_stage
+                && b.src_access_mask == src_access
+                && b.dst_stage_mask == dst_stage
+                && b.dst_access_mask == dst_access
+        }) {
+            return;
+        }
+        mem_bars.push(
+            vk::MemoryBarrier2::default()
+                .src_stage_mask(src_stage)
+                .src_access_mask(src_access)
+                .dst_stage_mask(dst_stage)
+                .dst_access_mask(dst_access),
+        );
+    }
+
+    #[inline]
+    fn flush_dirty_transfers(
+        mem_bars: &mut Vec<vk::MemoryBarrier2<'static>>,
+        dirty_transfer_dsts: &mut Vec<(u64, u64)>,
+    ) {
+        if !dirty_transfer_dsts.is_empty() {
+            push_mem_barrier(
+                mem_bars,
+                vk::PipelineStageFlags2::TRANSFER,
+                vk::AccessFlags2::TRANSFER_WRITE,
+                vk::PipelineStageFlags2::ALL_COMMANDS,
+                vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+            );
+            dirty_transfer_dsts.clear();
+        }
+    }
+
+    #[inline]
     fn push_dirty_compute_barrier(
         mem_bars: &mut Vec<vk::MemoryBarrier2<'static>>,
         dirty_gpu_write: &mut bool,
     ) {
         if *dirty_gpu_write {
-            mem_bars.push(
-                vk::MemoryBarrier2::default()
-                    .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-                    .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
-                    .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-                    .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE),
+            push_mem_barrier(
+                mem_bars,
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_WRITE,
+                vk::PipelineStageFlags2::ALL_COMMANDS,
+                vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
             );
             *dirty_gpu_write = false;
         }
@@ -7873,7 +7917,6 @@ mod imp {
         mem_bars: &mut Vec<vk::MemoryBarrier2<'static>>,
         img_bars: &mut Vec<vk::ImageMemoryBarrier2<'static>>,
         active: &mut Option<ActiveRenderPass>,
-        dirty_gpu_write: &mut bool,
         st: &BridgeState,
         profiler: Option<&mut GpuProfiler>,
         breadcrumbs: Option<&mut GpuBreadcrumbs>,
@@ -7921,16 +7964,21 @@ mod imp {
                 st,
             );
         }
-        // Make graphics/mesh/fragment SSBO/UAV and attachment writes visible to subsequent
-        // compute/transfer passes without requiring per-dispatch global barriers.
-        mem_bars.push(
-            vk::MemoryBarrier2::default()
-                .src_stage_mask(vk::PipelineStageFlags2::ALL_GRAPHICS)
-                .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
-                .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-                .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE),
-        );
-        *dirty_gpu_write = false;
+        // Only emit a global graphics->all-commands memory barrier when the pass executed
+        // shader UAV/SSBO writes or targeted non-sampled attachments; normal sampled RT/DS
+        // transitions already carry full image layout + memory visibility dependencies.
+        let any_non_sample = ap.color_handles.iter().any(|(_, th)| !th.can_sample)
+            || ap.depth_handle.as_ref().is_some_and(|(_, dh)| !dh.can_sample);
+        let no_attachments = ap.color_handles.is_empty() && ap.depth_handle.is_none();
+        if ap.wrote_uav || any_non_sample || no_attachments {
+            push_mem_barrier(
+                mem_bars,
+                vk::PipelineStageFlags2::ALL_GRAPHICS,
+                vk::AccessFlags2::MEMORY_WRITE,
+                vk::PipelineStageFlags2::ALL_COMMANDS,
+                vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+            );
+        }
     }
 
     /// Splits a coalesced dynamic render pass in place (`end_rendering` + immediate `begin_rendering`
@@ -8220,6 +8268,7 @@ mod imp {
         let mut bound_vbs: Vec<(u32, vk::Buffer, u64, u64)> = Vec::with_capacity(8);
         let mut draw_uav_handles: Vec<(usize, TexHandle)> = Vec::with_capacity(4);
         let mut dirty_uav_reads: Vec<(usize, TexHandle)> = Vec::with_capacity(8);
+        let mut dirty_transfer_dsts: Vec<(u64, u64)> = Vec::with_capacity(8);
         let mut resolve_root_cached = |src: VkRootSource| -> Option<vk::DeviceAddress> {
             match src {
                 VkRootSource::GuestVa(va) => {
@@ -8361,12 +8410,12 @@ mod imp {
                     mem_bars,
                     img_bars,
                     &mut active_pass,
-                    dirty_gpu_write,
                     st,
                     profiler.as_deref_mut(),
                     breadcrumbs.as_deref_mut(),
                 );
                 if st.slab_uploads_pending.load(Ordering::Acquire) {
+                    flush_dirty_transfers(mem_bars, &mut dirty_transfer_dsts);
                     flush_barriers(&mut rec, mem_bars, img_bars, st);
                     flush_slab_uploads(
                         st,
@@ -8376,7 +8425,10 @@ mod imp {
                     );
                 }
             }
-            if !matches!(cmd, VkCmd::Dispatch { .. } | VkCmd::DispatchIndirect { .. }) {
+            if !matches!(
+                cmd,
+                VkCmd::Dispatch { .. } | VkCmd::DispatchIndirect { .. } | VkCmd::Barrier
+            ) {
                 flush_uav_reads(
                     &mut rec,
                     layouts,
@@ -8386,12 +8438,14 @@ mod imp {
                     &[],
                 );
             }
+            if !matches!(cmd, VkCmd::CopyBuffer { .. }) {
+                flush_dirty_transfers(mem_bars, &mut dirty_transfer_dsts);
+            }
             if !matches!(
                 cmd,
                 VkCmd::Draw(_) | VkCmd::Dispatch { .. } | VkCmd::DispatchIndirect { .. }
             ) {
                 push_dirty_compute_barrier(mem_bars, dirty_gpu_write);
-                flush_barriers(&mut rec, mem_bars, img_bars, st);
             }
             match cmd {
                 VkCmd::ClearColor {
@@ -8440,7 +8494,6 @@ mod imp {
                                     vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                                     st,
                                 );
-                                flush_barriers(&mut rec, mem_bars, img_bars, st);
                             }
                             if let Some(p) = profiler.as_deref_mut() {
                                 p.end_span(&mut rec, csq, "clear", "ClearColor");
@@ -8493,7 +8546,6 @@ mod imp {
                                 vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                                 st,
                             );
-                            flush_barriers(&mut rec, mem_bars, img_bars, st);
                         }
                         if let Some(p) = profiler.as_deref_mut() {
                             p.end_span(&mut rec, csq, "clear", "ClearUavUint");
@@ -8544,7 +8596,6 @@ mod imp {
                                 vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                                 st,
                             );
-                            flush_barriers(&mut rec, mem_bars, img_bars, st);
                         }
                         if let Some(p) = profiler.as_deref_mut() {
                             p.end_span(&mut rec, csq, "clear", "ClearUavFloat");
@@ -8718,7 +8769,6 @@ mod imp {
                                     );
                                 }
                             }
-                            flush_barriers(&mut rec, mem_bars, img_bars, st);
                             if let Some(p) = profiler.as_deref_mut() {
                                 p.end_span(&mut rec, csq, "clear", "ClearDepth");
                             }
@@ -8829,7 +8879,6 @@ mod imp {
                                 st,
                             );
                         }
-                        flush_barriers(&mut rec, mem_bars, img_bars, st);
                         if let Some(p) = profiler.as_deref_mut() {
                             p.end_span(&mut rec, csq, "copy", "CopyResource");
                         }
@@ -8972,7 +9021,6 @@ mod imp {
                                         st,
                                     );
                                 }
-                                flush_barriers(&mut rec, mem_bars, img_bars, st);
                                 if let Some(p) = profiler.as_deref_mut() {
                                     p.end_span(&mut rec, csq, "copy", "CopyTextureRegion");
                                 }
@@ -9080,7 +9128,6 @@ mod imp {
                                         vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                                         st,
                                     );
-                                    flush_barriers(&mut rec, mem_bars, img_bars, st);
                                 }
                                 if let Some(p) = profiler.as_deref_mut() {
                                     p.end_span(&mut rec, csq, "copy", "CopyBufferToTexture");
@@ -9172,12 +9219,12 @@ mod imp {
                                         &[region],
                                     );
                                 }
-                                mem_bars.push(
-                                    vk::MemoryBarrier2::default()
-                                        .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
-                                        .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-                                        .dst_stage_mask(vk::PipelineStageFlags2::HOST)
-                                        .dst_access_mask(vk::AccessFlags2::HOST_READ),
+                                push_mem_barrier(
+                                    mem_bars,
+                                    vk::PipelineStageFlags2::TRANSFER,
+                                    vk::AccessFlags2::TRANSFER_WRITE,
+                                    vk::PipelineStageFlags2::HOST,
+                                    vk::AccessFlags2::HOST_READ,
                                 );
                                 let restore = if prev_layout != vk::ImageLayout::UNDEFINED {
                                     prev_layout
@@ -9196,7 +9243,6 @@ mod imp {
                                     restore,
                                     st,
                                 );
-                                flush_barriers(&mut rec, mem_bars, img_bars, st);
                                 *rb_cursor = aligned_off + total;
                                 pending_readbacks.push((
                                     src_res,
@@ -9223,6 +9269,22 @@ mod imp {
                             translate_buf_cached(dst_va as usize, size as usize),
                         )
                     {
+                        let src_end = src_va.saturating_add(size);
+                        let dst_end = dst_va.saturating_add(size);
+                        let overlaps = dirty_transfer_dsts.iter().any(|&(d0, d1)| {
+                            (src_va < d1 && d0 < src_end) || (dst_va < d1 && d0 < dst_end)
+                        });
+                        if overlaps {
+                            push_mem_barrier(
+                                mem_bars,
+                                vk::PipelineStageFlags2::TRANSFER,
+                                vk::AccessFlags2::TRANSFER_WRITE,
+                                vk::PipelineStageFlags2::TRANSFER,
+                                vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::TRANSFER_WRITE,
+                            );
+                            dirty_transfer_dsts.clear();
+                        }
+                        flush_barriers(&mut rec, mem_bars, img_bars, st);
                         let csq = profiler.as_deref_mut().and_then(|p| p.begin_span(&mut rec));
                         let bc_id = breadcrumbs.as_deref_mut().map(|bc| {
                             bc.begin(
@@ -9236,14 +9298,7 @@ mod imp {
                             )
                         });
                         rec.copy_buffer(sb, so, db, doff, size);
-                        rec.memory_barrier(
-                            vk::PipelineStageFlags2::TRANSFER,
-                            vk::AccessFlags2::TRANSFER_WRITE,
-                            vk::PipelineStageFlags2::ALL_COMMANDS,
-                            vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
-                        );
-                        st.vk_barriers_emitted.fetch_add(1, Ordering::Relaxed);
-                        st.vk_barrier_calls.fetch_add(1, Ordering::Relaxed);
+                        dirty_transfer_dsts.push((dst_va, dst_end));
                         if let (Some(bc), Some(id)) = (breadcrumbs.as_deref_mut(), bc_id) {
                             bc.end(&mut rec, id);
                         }
@@ -10076,6 +10131,7 @@ mod imp {
                             area_h,
                         )
                     };
+                    let pass_wrote_uav = d.shader_writes || has_root_uav || has_draw_uavs;
                     draw_uav_handles.clear();
                     if fast_reuse_pass && active_pass.is_some() {
                         st.vk_pass_merges.fetch_add(1, Ordering::Relaxed);
@@ -10091,6 +10147,7 @@ mod imp {
                                 );
                             }
                             ap.wrote_depth |= depth_write;
+                            ap.wrote_uav |= pass_wrote_uav;
                             ap.prof_draws += 1;
                         }
                     } else {
@@ -10122,6 +10179,7 @@ mod imp {
                                     );
                                 }
                                 ap.wrote_depth |= depth_write;
+                                ap.wrote_uav |= pass_wrote_uav;
                                 ap.prof_draws += 1;
                             }
                         } else {
@@ -10131,7 +10189,6 @@ mod imp {
                                 mem_bars,
                                 img_bars,
                                 &mut active_pass,
-                                dirty_gpu_write,
                                 st,
                                 profiler.as_deref_mut(),
                                 breadcrumbs.as_deref_mut(),
@@ -10250,6 +10307,7 @@ mod imp {
                                 depth_key,
                                 area,
                                 wrote_depth: depth_write,
+                                wrote_uav: pass_wrote_uav,
                                 depth_read_only,
                                 color_handles: color_handles
                                     .iter()
@@ -10610,7 +10668,6 @@ mod imp {
                             mem_bars,
                             img_bars,
                             &mut active_pass,
-                            dirty_gpu_write,
                             st,
                             profiler.as_deref_mut(),
                             breadcrumbs.as_deref_mut(),
@@ -10629,7 +10686,6 @@ mod imp {
                                 );
                             }
                         }
-                        flush_barriers(&mut rec, mem_bars, img_bars, st);
                     }
                 }
                 VkCmd::AmbientRadiance { rad_res } => {
@@ -10662,13 +10718,17 @@ mod imp {
                                     "[victory-vulkan] AmbientRadiance first pass"
                                 );
                             });
-                            transition_tex(
+                            queue_tex_transition(
                                 &mut rec,
                                 layouts,
+                                mem_bars,
+                                img_bars,
                                 rad_id,
                                 &rad_th.tex,
                                 vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                                st,
                             );
+                            flush_barriers(&mut rec, mem_bars, img_bars, st);
                             static AMBIENT_ONCE: OnceLock<bool> = OnceLock::new();
                             let once = *AMBIENT_ONCE.get_or_init(|| {
                                 std::env::var_os("VICTORY_AMBIENT_ONCE").is_some_and(|v| v == "1")
@@ -10832,12 +10892,15 @@ mod imp {
                                 p.end_span(&mut rec, asq, "ambient", "AmbientResolve");
                             }
                             if light_th.can_sample {
-                                transition_tex(
+                                queue_tex_transition(
                                     &mut rec,
                                     layouts,
+                                    mem_bars,
+                                    img_bars,
                                     light_id,
                                     &light_th.tex,
                                     vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                                    st,
                                 );
                             }
                             st.vk_ambient_ok.fetch_add(1, Ordering::Relaxed);
@@ -10878,13 +10941,17 @@ mod imp {
                                     "[victory-vulkan] AmbientAir first pass"
                                 );
                             });
-                            transition_tex(
+                            queue_tex_transition(
                                 &mut rec,
                                 layouts,
+                                mem_bars,
+                                img_bars,
                                 air_id,
                                 &air_th.tex,
                                 vk::ImageLayout::GENERAL,
+                                st,
                             );
+                            flush_barriers(&mut rec, mem_bars, img_bars, st);
                             filter.reset_ema_if_black(0.005);
                             let asq = profiler.as_deref_mut().and_then(|p| p.begin_span(&mut rec));
                             let bc_id = breadcrumbs.as_deref_mut().map(|bc| {
@@ -10916,12 +10983,15 @@ mod imp {
                                 p.end_span(&mut rec, asq, "ambient", "AmbientAir");
                             }
                             if air_th.can_sample {
-                                transition_tex(
+                                queue_tex_transition(
                                     &mut rec,
                                     layouts,
+                                    mem_bars,
+                                    img_bars,
                                     air_id,
                                     &air_th.tex,
                                     vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                                    st,
                                 );
                             }
                             st.vk_ambient_ok.fetch_add(1, Ordering::Relaxed);
@@ -11042,12 +11112,15 @@ mod imp {
                                 p.end_span(&mut rec, asq, "ambient", "AmbientSpecular");
                             }
                             if refl_th.can_sample {
-                                transition_tex(
+                                queue_tex_transition(
                                     &mut rec,
                                     layouts,
+                                    mem_bars,
+                                    img_bars,
                                     refl_id,
                                     &refl_th.tex,
                                     vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                                    st,
                                 );
                             }
                             st.vk_ambient_ok.fetch_add(1, Ordering::Relaxed);
@@ -11065,7 +11138,6 @@ mod imp {
             mem_bars,
             img_bars,
             &mut active_pass,
-            dirty_gpu_write,
             st,
             profiler.as_deref_mut(),
             breadcrumbs.as_deref_mut(),
@@ -11078,6 +11150,7 @@ mod imp {
             &mut dirty_uav_reads,
             &[],
         );
+        flush_dirty_transfers(mem_bars, &mut dirty_transfer_dsts);
         flush_barriers(&mut rec, mem_bars, img_bars, st);
         batch_tex_cache.clear();
         batch_bda_cache.clear();
@@ -11873,6 +11946,7 @@ mod imp {
         pub(crate) root_sources: Vec<VkRootSource>,
         pub(crate) user_data: Vec<u32>,
         pub(crate) uav_textures: Vec<usize>,
+        pub(crate) shader_writes: bool,
         pub(crate) vertex_vas: Vec<(u32, u64, u32, u32)>,
         pub(crate) index_va: Option<(u64, u32, bool)>,
         pub(crate) kind: VkDrawKind,

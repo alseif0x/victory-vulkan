@@ -8082,6 +8082,9 @@ impl State {
                 root_sources,
                 user_data: self.vk_user_data.clone(),
                 uav_textures: self.vk_uav_textures.clone(),
+                shader_writes: self.vk_shader_stores
+                    || self.vk_has_buf_uav
+                    || !self.vk_uav_textures.is_empty(),
                 vertex_vas,
                 index_va,
                 kind,

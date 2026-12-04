@@ -1084,17 +1084,17 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     if let Some(list) = host_list(this)
         && !barriers.is_null()
     {
+        // SAFETY: the title passes `count` barriers.
+        let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
         if count > 0 {
             with_state(this, |_, state| state.synced());
-            if crate::vulkan_bridge::is_active() {
+            if crate::vulkan_bridge::is_active() && legacy_barriers_need_vk(barriers) {
                 crate::vulkan_bridge::record_barrier(list.vk_id());
             }
         }
         if crate::vulkan_bridge::bypass_d3d12() {
             return 0;
         }
-        // SAFETY: the title passes `count` barriers.
-        let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
         let needs_uav = barriers.iter().any(|b| {
             b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
         }) && wait_needed(this);
@@ -2563,6 +2563,9 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
     #[cfg(windows)]
     {
         with_state(this, |_, state| state.synced());
+        if crate::vulkan_bridge::bypass_d3d12() {
+            return;
+        }
         if let Some(list) = host_list(this) {
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
             #[cfg(feature = "diagnostics")]
@@ -3673,6 +3676,99 @@ pub(crate) fn pack_barrier_groups(count: u32, groups: *const u8) -> PackedGroups
     }
 }
 
+/// Fast zero-allocation classifier for legacy D3D12 `ResourceBarrier` slices on the
+/// Vulkan backend: skips split-barrier begins, read-only buffer transitions, and pure
+/// texture layout transitions that Vulkan already tracks and barriers per-image.
+#[cfg(windows)]
+fn legacy_barriers_need_vk(barriers: &[Barrier]) -> bool {
+    const BEGIN_ONLY: u32 = 1;
+    const TEX_UAV_STATE: u32 = 0x8;
+    for b in barriers {
+        match b.kind {
+            0 => {
+                if (b.flags & BEGIN_ONLY) != 0 {
+                    continue;
+                }
+                let before = (b.second >> 32) as u32;
+                let after = b.last as u32;
+                if !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some() {
+                    if buffer_transition_needs_uav(before, after) {
+                        return true;
+                    }
+                } else if ((before | after) & TEX_UAV_STATE) != 0 {
+                    return true;
+                }
+            }
+            1 | 2 => return true,
+            _ => return true,
+        }
+    }
+    false
+}
+
+/// Fast zero-allocation classifier for enhanced `Barrier()` groups on the Vulkan backend:
+/// returns `true` only when a global, buffer write/`COMMON`, or texture UAV/`COMMON`
+/// barrier requires Vulkan ordering beyond tracked per-image layout transitions.
+fn enhanced_groups_need_vk_barrier(count: u32, groups: *const u8) -> bool {
+    const TEX_UAV_ACCESS: u32 = 0x10;
+    if count == 0 {
+        return false;
+    }
+    if groups.is_null() || count > 256 {
+        return true;
+    }
+    let group_ptr = groups.cast::<TitleBarrierGroup>();
+    for g in 0..count as usize {
+        // SAFETY: title passed `count` barrier groups (`count <= 256`, non-null).
+        let group = unsafe { group_ptr.add(g).read_unaligned() };
+        if group.num == 0 {
+            continue;
+        }
+        if group.ptr.is_null() || group.num > 4096 {
+            return true;
+        }
+        match group.kind {
+            0 => {
+                let p = group.ptr.cast::<TitleGlobalBarrier>();
+                for i in 0..group.num as usize {
+                    // SAFETY: title passed `group.num` global barriers (`<= 4096`, non-null).
+                    let b = unsafe { p.add(i).read_unaligned() };
+                    if global_barrier_needs_host(b.sync_before, b.sync_after, b.access_before, b.access_after) {
+                        return true;
+                    }
+                }
+            }
+            1 => {
+                let p = group.ptr.cast::<TitleTextureBarrier>();
+                for i in 0..group.num as usize {
+                    // SAFETY: title passed `group.num` texture barriers (`<= 4096`, non-null).
+                    let b = unsafe { p.add(i).read_unaligned() };
+                    if b.sync_before != 0
+                        && b.sync_after != 0
+                        && (((b.access_before | b.access_after) & TEX_UAV_ACCESS) != 0
+                            || b.access_before == 0
+                            || b.access_after == 0)
+                    {
+                        return true;
+                    }
+                }
+            }
+            2 => {
+                let p = group.ptr.cast::<TitleBufferBarrier>();
+                for i in 0..group.num as usize {
+                    // SAFETY: title passed `group.num` buffer barriers (`<= 4096`, non-null).
+                    let b = unsafe { p.add(i).read_unaligned() };
+                    if buffer_barrier_needs_host(b.sync_before, b.sync_after, b.access_before, b.access_after) {
+                        return true;
+                    }
+                }
+            }
+            _ => return true,
+        }
+    }
+    false
+}
+
 /// Replays compact narrowed enhanced barriers on `this`.
 #[cfg(windows)]
 pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *const CompactBarrier) {
@@ -3688,6 +3784,9 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
     };
     if crate::vulkan_bridge::is_active() {
         crate::vulkan_bridge::record_barrier(list.vk_id());
+    }
+    if crate::vulkan_bridge::bypass_d3d12() {
+        return;
     }
     // SAFETY: caller passes `count` valid `CompactBarrier` records from the thin tape or stack.
     let slice = unsafe { std::slice::from_raw_parts(items, count) };
@@ -3892,6 +3991,15 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     }
     #[cfg(windows)]
     if count > 0 {
+        if crate::vulkan_bridge::bypass_d3d12() {
+            with_state(this, |_, state| state.synced());
+            if enhanced_groups_need_vk_barrier(count, groups)
+                && let Some(list) = host_list(this)
+            {
+                crate::vulkan_bridge::record_barrier(list.vk_id());
+            }
+            return;
+        }
         if crate::host::place::narrow_groups() {
             if !groups.is_null() {
                 match pack_barrier_groups(count, groups) {
@@ -3918,7 +4026,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
             if !crate::host::place::narrow_groups() && !group_waits(writes) {
                 return;
             }
-            if crate::vulkan_bridge::is_active() {
+            if crate::vulkan_bridge::is_active() && enhanced_groups_need_vk_barrier(count, groups) {
                 crate::vulkan_bridge::record_barrier(list.vk_id());
             }
             title_wait(this, true);
