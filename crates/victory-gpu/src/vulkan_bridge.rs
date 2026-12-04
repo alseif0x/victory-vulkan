@@ -6032,9 +6032,16 @@ mod imp {
             || meta.dimension == 4
             || layers > 1;
         let est_bytes = estimate_tex_bytes(meta.width, meta.height, depth, layers, mip_levels, vk_fmt);
-        if is_gpu_target {
+        if priority_rt {
             let live = st.tex_bytes_live.load(Ordering::Relaxed);
-            if live.saturating_add(est_bytes) > st.max_tex_bytes.saturating_add(1536 << 20) {
+            let cap = st.max_tex_bytes.saturating_add(2560 << 20).max(3584 << 20);
+            if live.saturating_add(est_bytes) > cap {
+                return None;
+            }
+        } else if is_gpu_target {
+            let live = st.tex_bytes_live.load(Ordering::Relaxed);
+            let cap = st.max_tex_bytes.saturating_add(2048 << 20).max(3072 << 20);
+            if live.saturating_add(est_bytes) > cap {
                 return None;
             }
         } else {

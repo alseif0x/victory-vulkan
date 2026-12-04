@@ -1090,6 +1090,9 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 crate::vulkan_bridge::record_barrier(list.vk_id());
             }
         }
+        if crate::vulkan_bridge::bypass_d3d12() {
+            return 0;
+        }
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
         let needs_uav = barriers.iter().any(|b| {
@@ -1241,6 +1244,9 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
 /// Moves a title texture's host copy to `state` in the list, if needed.
 #[cfg(windows)]
 pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: u32) {
+    if crate::vulkan_bridge::bypass_d3d12() {
+        return;
+    }
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
     if let Some((texture, before)) = list.transition(resource, state) {
         let state = crate::host::legal_state(texture, state);
@@ -1436,7 +1442,9 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
             // SAFETY: an open list and live textures.
-            unsafe { list.list.CopyResource(to, from) };
+            if !crate::vulkan_bridge::bypass_d3d12() {
+                unsafe { list.list.CopyResource(to, from) };
+            }
             // As for a region copy (`crate::resource::placed_twins`).
             for (twin, twin_levels) in crate::resource::placed_twins(dst) {
                 // A whole copy only into a twin of as many levels and a format
@@ -1460,7 +1468,9 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
                 crate::texture::host_write_listed(list, twin);
                 ensure_state(list, twin, COPY_DEST);
                 // SAFETY: an open list; live textures laid out alike.
-                unsafe { list.list.CopyResource(other, from) };
+                if !crate::vulkan_bridge::bypass_d3d12() {
+                    unsafe { list.list.CopyResource(other, from) };
+                }
             }
         } else if let (Some((to, a)), Some((from, b))) = (
             crate::resource::buffer_bytes(dst),
@@ -2040,11 +2050,24 @@ extern "system" fn clear_rtv(
         };
         let rects = (count > 0 && !rects.is_null()).then(|| {
             // SAFETY: the title passes `count` rectangles, laid out as the host's.
-            unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
+            unsafe { std::slice::from_raw_parts(rects.cast::<windows::Win32::Foundation::RECT>(), count as usize) }
         });
         const RENDER_TARGET: u32 = 0x4;
         let rtv_desc = record.desc();
         let rtv_sub = crate::draw::rtv_subresource(rtv_desc.as_ref());
+        let vk_rects: Vec<[i32; 4]> = rects
+            .map(|rs| rs.iter().map(|r| [r.left, r.top, r.right, r.bottom]).collect())
+            .unwrap_or_default();
+        if crate::vulkan_bridge::bypass_d3d12() {
+            crate::vulkan_bridge::record_clear_color(
+                list.vk_id(),
+                record.resource as usize,
+                rtv_sub,
+                *color,
+                vk_rects,
+            );
+            return;
+        }
         let rtv = host.rtv(Some(texture), rtv_desc.as_ref());
         // SAFETY: an open list, a fresh view of a live texture.
         unsafe {
@@ -2058,9 +2081,6 @@ extern "system" fn clear_rtv(
             }
             list.record_discards();
             list.list.ClearRenderTargetView(rtv, color, rects);
-            let vk_rects: Vec<[i32; 4]> = rects
-                .map(|rs| rs.iter().map(|r| [r.left, r.top, r.right, r.bottom]).collect())
-                .unwrap_or_default();
             crate::vulkan_bridge::record_clear_color(
                 list.vk_id(),
                 record.resource as usize,
@@ -2104,9 +2124,27 @@ extern "system" fn clear_dsv(
         };
         let rects = (count > 0 && !rects.is_null()).then(|| {
             // SAFETY: the title passes `count` rectangles, laid out as the host's.
-            unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
+            unsafe { std::slice::from_raw_parts(rects.cast::<windows::Win32::Foundation::RECT>(), count as usize) }
         });
         const DEPTH_WRITE: u32 = 0x10;
+        let dsv_desc = record.depth_desc();
+        let dsv_sub = crate::draw::dsv_subresource(dsv_desc.as_ref());
+        let vk_rects: Vec<[i32; 4]> = rects
+            .map(|rs| rs.iter().map(|r| [r.left, r.top, r.right, r.bottom]).collect())
+            .unwrap_or_default();
+        if crate::vulkan_bridge::bypass_d3d12() {
+            crate::vulkan_bridge::record_clear_depth(
+                list.vk_id(),
+                record.resource as usize,
+                dsv_sub,
+                depth,
+                u32::from(stencil),
+                (flags & 1) != 0,
+                (flags & 2) != 0,
+                vk_rects,
+            );
+            return;
+        }
         // A depth texture shaders also write: what they wrote, first (the
         // clear may be of one slice or of some rectangles).
         list.twin_use(record.resource, false, true);
@@ -2114,17 +2152,12 @@ extern "system" fn clear_dsv(
         if crate::resource::depth_and_unordered(record.resource) {
             crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        let dsv_desc = record.depth_desc();
-        let dsv_sub = crate::draw::dsv_subresource(dsv_desc.as_ref());
         let dsv = host.dsv(texture, dsv_desc.as_ref());
         // SAFETY: an open list, a fresh view of a live texture.
         unsafe {
             list.list
                 .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
         };
-        let vk_rects: Vec<[i32; 4]> = rects
-            .map(|rs| rs.iter().map(|r| [r.left, r.top, r.right, r.bottom]).collect())
-            .unwrap_or_default();
         crate::vulkan_bridge::record_clear_depth(
             list.vk_id(),
             record.resource as usize,
@@ -2281,6 +2314,28 @@ fn clear_uav_on_host(
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| tracing::warn!("a clear of a buffer's unordered access view: not done"));
         return false;
+    }
+    if crate::vulkan_bridge::bypass_d3d12() {
+        match values {
+            ClearValues::Uint(values) => {
+                crate::vulkan_bridge::record_clear_uav_uint(
+                    list.vk_id(),
+                    resource as usize,
+                    desc,
+                    values,
+                );
+            }
+            ClearValues::Float(values) => {
+                crate::vulkan_bridge::record_clear_uav_float(
+                    list.vk_id(),
+                    resource as usize,
+                    desc,
+                    values,
+                );
+            }
+        }
+        crate::external::output_written(resource);
+        return true;
     }
     // A clear of some rectangles keeps the rest: the texture's contents first.
     if crate::external::prepare_input(list, resource).is_none() {

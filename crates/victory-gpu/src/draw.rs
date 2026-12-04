@@ -1762,6 +1762,9 @@ struct BoundTargets {
 
 impl BoundTargets {
     fn restore(&self, list: &HostList, host: &crate::host::Host) {
+        if crate::vulkan_bridge::bypass_d3d12() {
+            return;
+        }
         let handles = self.colour.iter().map(|(texture, desc)| host.rtv(texture.as_ref(), desc.as_ref()));
         let mut inline = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); 8];
         let overflow;
@@ -9838,21 +9841,33 @@ fn clamp_scissor(rect: RECT, bounds: Option<(i32, i32)>) -> RECT {
 
 /// Fixed-function state, straight onto the host list.
 pub(crate) fn viewports(list: &HostList, viewports: &[D3D12_VIEWPORT]) {
+    if crate::vulkan_bridge::bypass_d3d12() {
+        return;
+    }
     // SAFETY: an open list.
     unsafe { list.list.RSSetViewports(viewports) };
 }
 
 pub(crate) fn scissors(list: &HostList, rects: &[RECT]) {
+    if crate::vulkan_bridge::bypass_d3d12() {
+        return;
+    }
     // SAFETY: an open list.
     unsafe { list.list.RSSetScissorRects(rects) };
 }
 
 pub(crate) fn blend_factor(list: &HostList, factor: Option<&[f32; 4]>) {
+    if crate::vulkan_bridge::bypass_d3d12() {
+        return;
+    }
     // SAFETY: an open list.
     unsafe { list.list.OMSetBlendFactor(factor) };
 }
 
 pub(crate) fn stencil_ref(list: &HostList, reference: u32) {
+    if crate::vulkan_bridge::bypass_d3d12() {
+        return;
+    }
     #[cfg(feature = "diagnostics")]
     crate::capture::op(std::ptr::from_ref(list) as usize, || format!("STENCIL REF {reference:#x}"));
     // SAFETY: an open list.
@@ -9860,6 +9875,9 @@ pub(crate) fn stencil_ref(list: &HostList, reference: u32) {
 }
 
 pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
+    if crate::vulkan_bridge::bypass_d3d12() {
+        return;
+    }
     #[cfg(feature = "diagnostics")]
     crate::capture::op(std::ptr::from_ref(list) as usize, || {
         format!("DEPTH BOUNDS {min}..{max}")

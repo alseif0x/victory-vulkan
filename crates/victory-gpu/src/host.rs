@@ -11043,6 +11043,13 @@ impl HostList {
         let _closing = crate::timeline::span("closing a host list");
         self.left_open[0].store(0, Ordering::Release);
         self.flush_indirect();
+        if crate::vulkan_bridge::bypass_d3d12() {
+            self.card_budget_out();
+            if !coming_at_submit() {
+                self.take_coming();
+            }
+            return;
+        }
         // The run of draws open here ends with the title's last draw (and
         // the executions held back, just recorded), not with what we record
         // below to close the list.
@@ -11349,41 +11356,43 @@ impl HostList {
         self.give_prelude();
         // Open and empty since it was made or last reset: the allocator holds
         // nothing, the list nothing recorded (`HostList::leave_open`).
-        if left_open {
-            FRESH_OPEN[1].fetch_add(1, Ordering::Relaxed);
-        } else {
-            // (`VICTORY_ALLOCATOR_TRIM=1`: an old allocator is taken anew
-            // here, where it holds nothing that runs; memory stack by
-            // skornuta, skornuta/victory-memory-stack 57fb136, GPL-3.0.)
-            let mut allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
-            let (allocator, made) = &mut *allocator;
-            let fresh = allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[0]);
-            // SAFETY: the list is not executing; a fresh allocator is new
-            // and empty.
-            if !fresh && let Err(e) = unsafe { allocator.Reset() } {
-                fail(format_args!("{}", reset_error("allocator", &e)));
-            }
-            // A reset refused for want of memory is asked again once the spares are
-            // freed; only a second refusal ends the run.
-            let (reset, freed) = make_or_free_and_retry(
-                // SAFETY: the list is not executing and its allocator is ready.
-                || unsafe { self.list.Reset(&*allocator, None) },
-                free_all_spares,
-            );
-            match reset {
-                Err(e) => fail(format_args!("{}", reset_error("list", &e))),
-                Ok(()) if freed != 0 => {
-                    short::COUNTS[5].fetch_add(1, Ordering::Relaxed);
+        if !crate::vulkan_bridge::bypass_d3d12() {
+            if left_open {
+                FRESH_OPEN[1].fetch_add(1, Ordering::Relaxed);
+            } else {
+                // (`VICTORY_ALLOCATOR_TRIM=1`: an old allocator is taken anew
+                // here, where it holds nothing that runs; memory stack by
+                // skornuta, skornuta/victory-memory-stack 57fb136, GPL-3.0.)
+                let mut allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
+                let (allocator, made) = &mut *allocator;
+                let fresh = allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[0]);
+                // SAFETY: the list is not executing; a fresh allocator is new
+                // and empty.
+                if !fresh && let Err(e) = unsafe { allocator.Reset() } {
+                    fail(format_args!("{}", reset_error("allocator", &e)));
                 }
-                Ok(()) => {}
+                // A reset refused for want of memory is asked again once the spares are
+                // freed; only a second refusal ends the run.
+                let (reset, freed) = make_or_free_and_retry(
+                    // SAFETY: the list is not executing and its allocator is ready.
+                    || unsafe { self.list.Reset(&*allocator, None) },
+                    free_all_spares,
+                );
+                match reset {
+                    Err(e) => fail(format_args!("{}", reset_error("list", &e))),
+                    Ok(()) if freed != 0 => {
+                        short::COUNTS[5].fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok(()) => {}
+                }
             }
-        }
-        // The list is open and empty. One left open was begun when it was reset
-        // before (the commands of that reset are still in it); any other has
-        // lost the timestamp it was begun with.
-        if !left_open || self.meter.load(Ordering::Relaxed) == u32::MAX {
-            self.meter
-                .store(crate::cardmeter::begin(&self.list, crate::cardmeter::Kind::Lists).raw(), Ordering::Relaxed);
+            // The list is open and empty. One left open was begun when it was reset
+            // before (the commands of that reset are still in it); any other has
+            // lost the timestamp it was begun with.
+            if !left_open || self.meter.load(Ordering::Relaxed) == u32::MAX {
+                self.meter
+                    .store(crate::cardmeter::begin(&self.list, crate::cardmeter::Kind::Lists).raw(), Ordering::Relaxed);
+            }
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
