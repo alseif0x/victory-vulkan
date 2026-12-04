@@ -2084,33 +2084,19 @@ mod imp {
 
     const SLAB_STAGE_CHUNK: usize = 32 << 20;
 
-    /// Leaf helper: writes guest bytes into either a host-mapped slab directly or a recycled
-    /// `32 MiB` staging chunk queued on `st.slab_uploads` for async `vkCmdCopyBuffer`.
-    /// Acquires ONLY `st.slab_uploads` (never any other lock).
-    fn write_slab_from_guest(
+    fn write_slab_from_guest_locked(
         st: &BridgeState,
+        q: &mut SlabUploadQueue,
         slab: &MappedBdaBuffer,
         dst_off: usize,
         src_va: usize,
         nbytes: usize,
         already_verified: bool,
-    ) {
+    ) -> bool {
         if nbytes == 0 || dst_off.saturating_add(nbytes) > slab.capacity {
-            return;
+            return false;
         }
-        if !slab.is_device_local && !is_pipelined() {
-            unsafe {
-                if already_verified {
-                    std::ptr::copy_nonoverlapping(src_va as *const u8, slab.mapped.add(dst_off), nbytes);
-                } else {
-                    safe_copy_committed(src_va, slab.mapped.add(dst_off), nbytes);
-                }
-            }
-            return;
-        }
-        let Ok(mut q) = st.slab_uploads.lock() else {
-            return;
-        };
+        let mut queued = false;
         let mut done = 0usize;
         while done < nbytes {
             let piece = (nbytes - done).min(SLAB_STAGE_CHUNK);
@@ -2132,32 +2118,81 @@ mod imp {
                         .map(Arc::new)
                     });
                 let Some(chunk) = next_chunk else {
-                    return;
+                    return queued;
                 };
                 q.active = Some(chunk);
                 q.cursor = 0;
             }
             let off = q.cursor.next_multiple_of(16);
-            let chunk = Arc::clone(q.active.as_ref().unwrap());
+            let chunk = q.active.as_ref().unwrap();
             unsafe {
                 if already_verified {
-                    std::ptr::copy_nonoverlapping(
-                        (src_va + done) as *const u8,
-                        chunk.mapped.add(off),
-                        piece,
-                    );
+                    if crate::safecopy::on() {
+                        if !crate::safecopy::copy(
+                            chunk.mapped.add(off),
+                            (src_va + done) as *const u8,
+                            piece,
+                        ) {
+                            copy_guest_or_zero(src_va + done, chunk.mapped.add(off), piece);
+                        }
+                    } else {
+                        std::ptr::copy_nonoverlapping(
+                            (src_va + done) as *const u8,
+                            chunk.mapped.add(off),
+                            piece,
+                        );
+                    }
                 } else {
-                    std::ptr::write_bytes(chunk.mapped.add(off), 0, piece);
-                    safe_copy_committed(src_va + done, chunk.mapped.add(off), piece);
+                    copy_guest_or_zero(src_va + done, chunk.mapped.add(off), piece);
                 }
             }
             q.cursor = off + piece;
             let slab_buf = slab.buffer;
-            q.pending_host
-                .push((chunk, off as u64, slab_buf, (dst_off + done) as u64, piece as u64));
+            let dst_cur = (dst_off + done) as u64;
+            let src_cur = off as u64;
+            let len_u64 = piece as u64;
+            if let Some(last) = q.pending_host.last_mut()
+                && last.0.buffer == chunk.buffer
+                && last.2 == slab_buf
+                && last.1 + last.4 == src_cur
+                && last.3 + last.4 == dst_cur
+            {
+                last.4 += len_u64;
+            } else {
+                q.pending_host
+                    .push((Arc::clone(chunk), src_cur, slab_buf, dst_cur, len_u64));
+            }
+            queued = true;
             done += piece;
         }
-        st.slab_uploads_pending.store(true, Ordering::Release);
+        queued
+    }
+
+    /// Leaf helper: writes guest bytes into either a host-mapped slab directly or a recycled
+    /// `32 MiB` staging chunk queued on `st.slab_uploads` for async `vkCmdCopyBuffer`.
+    /// Acquires ONLY `st.slab_uploads` (never any other lock).
+    fn write_slab_from_guest(
+        st: &BridgeState,
+        slab: &MappedBdaBuffer,
+        dst_off: usize,
+        src_va: usize,
+        nbytes: usize,
+    ) {
+        if nbytes == 0 || dst_off.saturating_add(nbytes) > slab.capacity {
+            return;
+        }
+        if !slab.is_device_local && !is_pipelined() {
+            unsafe {
+                copy_guest_or_zero(src_va, slab.mapped.add(dst_off), nbytes);
+            }
+            return;
+        }
+        let Ok(mut q) = st.slab_uploads.lock() else {
+            return;
+        };
+        if write_slab_from_guest_locked(st, &mut q, slab, dst_off, src_va, nbytes, false) {
+            st.slab_uploads_pending.store(true, Ordering::Release);
+        }
     }
 
     /// Leaf helper: copies between two slab slices (direct `memcpy` if both are host-mapped, or
@@ -2286,14 +2321,26 @@ mod imp {
     }
 
     /// Copies committed, readable guest pages in `[src_va, src_va + len)` into `dst`,
-    /// re-checking `VirtualQuery` per region so a concurrent `xmem` decommit cannot AV.
-    unsafe fn safe_copy_committed(src_va: usize, dst: *mut u8, len: usize) {
+    /// zero-filling uncommitted holes. Always validates `MEM_COMMIT` via `VirtualQuery`
+    /// BEFORE reading so `VICTORY_SOFT_VIEWS` placeholders are never fault-materialized
+    /// under `mapped_shadows` locks, and wraps each committed copy in `safecopy::copy`
+    /// so a concurrent `xmem` decommit cannot AV.
+    unsafe fn copy_guest_or_zero(src_va: usize, dst: *mut u8, len: usize) {
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
             PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, VirtualQuery,
         };
         const READABLE: u32 =
             PAGE_READONLY | PAGE_READWRITE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE;
+        let is_readable = |info: &MEMORY_BASIC_INFORMATION| {
+            info.State == MEM_COMMIT
+                && (info.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0
+                && (info.Protect & READABLE) != 0
+        };
+        if len == 0 {
+            return;
+        }
+        let safecopy_on = crate::safecopy::on();
         let mut off = 0usize;
         while off < len {
             let cur = src_va + off;
@@ -2306,23 +2353,65 @@ mod imp {
                 )
             };
             if q == 0 || info.RegionSize == 0 {
+                unsafe { std::ptr::write_bytes(dst.add(off), 0, len - off) };
                 break;
             }
             let reg_end = (info.BaseAddress as usize).saturating_add(info.RegionSize);
             let step = reg_end.saturating_sub(cur).min(len - off);
             if step == 0 {
+                unsafe { std::ptr::write_bytes(dst.add(off), 0, len - off) };
                 break;
             }
-            if info.State == MEM_COMMIT
-                && (info.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0
-                && (info.Protect & READABLE) != 0
-            {
-                unsafe {
-                    std::ptr::copy_nonoverlapping(cur as *const u8, dst.add(off), step);
+            if is_readable(&info) {
+                if safecopy_on {
+                    if !unsafe { crate::safecopy::copy(dst.add(off), cur as *const u8, step) } {
+                        // Concurrent decommit raced VirtualQuery: zero and salvage remaining committed pages.
+                        unsafe { std::ptr::write_bytes(dst.add(off), 0, step) };
+                        let mut p = 0usize;
+                        while p < step {
+                            let p_va = cur + p;
+                            let mut sub_info: MEMORY_BASIC_INFORMATION =
+                                unsafe { std::mem::zeroed() };
+                            let sq = unsafe {
+                                VirtualQuery(
+                                    p_va as *const c_void,
+                                    &mut sub_info,
+                                    std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+                                )
+                            };
+                            if sq == 0 || sub_info.RegionSize == 0 {
+                                break;
+                            }
+                            let sub_end =
+                                (sub_info.BaseAddress as usize).saturating_add(sub_info.RegionSize);
+                            let sub_step = sub_end.saturating_sub(p_va).min(step - p);
+                            if sub_step == 0 {
+                                break;
+                            }
+                            if is_readable(&sub_info) {
+                                let _ = unsafe {
+                                    crate::safecopy::copy(
+                                        dst.add(off + p),
+                                        p_va as *const u8,
+                                        sub_step,
+                                    )
+                                };
+                            }
+                            p += sub_step;
+                        }
+                    }
+                } else {
+                    unsafe { std::ptr::copy_nonoverlapping(cur as *const u8, dst.add(off), step) };
                 }
+            } else {
+                unsafe { std::ptr::write_bytes(dst.add(off), 0, step) };
             }
             off += step;
         }
+    }
+
+    unsafe fn safe_copy_committed(src_va: usize, dst: *mut u8, len: usize) {
+        unsafe { copy_guest_or_zero(src_va, dst, len) };
     }
 
     fn alloc_mapped_slab_slice(
@@ -2682,32 +2771,77 @@ mod imp {
             _ => return,
         };
         let mut updated_pages = 0u64;
-        for &(base, cap, slab_idx, slab_off, last_asking) in dirty_list.iter() {
-            let Some(slab) = slabs_snap.get(slab_idx) else {
-                continue;
-            };
-            let end = base.saturating_add(cap);
-            let new_asking = crate::watch::writes(base, end, true)
-                .map(|(a, _)| a)
-                .unwrap_or(last_asking);
-            let gw = st.gpu_written_mapped.read().ok();
-            let mut p = base;
-            while p < end {
-                let next_pg_end = ((p >> 16) + 1) << 16;
-                let chunk_hi = end.min(next_pg_end);
-                let is_gpu = gw.as_ref().is_some_and(|s| s.contains(&(p >> 16)));
-                if !is_gpu {
-                    let dst_off = slab_off + (p - base);
-                    let nbytes = chunk_hi - p;
-                    write_slab_from_guest(st, slab, dst_off, p, nbytes, false);
-                }
-                p = chunk_hi;
+        let mut dirty_unpub: Vec<usize> = Vec::new();
+        if !dirty_list.is_empty() {
+            query.clear();
+            for &(base, cap, _, _, _) in dirty_list.iter() {
+                query.push((base, base.saturating_add(cap), 0));
             }
-            dirty_updates.push((base, slab_idx, slab_off, new_asking));
+            let dirty_watch_res = crate::watch::writes_since_views_batch(query);
+            query.clear();
+            let gw = st.gpu_written_mapped.read().ok();
+            for (&(base, cap, slab_idx, slab_off, last_asking), wres) in
+                dirty_list.iter().zip(dirty_watch_res)
+            {
+                let Some(slab) = slabs_snap.get(slab_idx) else {
+                    continue;
+                };
+                let (new_asking, still_unpub) = match wres {
+                    Some((a, _, unpub)) => (a, unpub),
+                    None => (last_asking, false),
+                };
+                if still_unpub {
+                    dirty_unpub.push(base);
+                }
+                let end = base.saturating_add(cap);
+                let use_queue = slab.is_device_local || is_pipelined();
+                let mut q_guard: Option<std::sync::MutexGuard<'_, SlabUploadQueue>> = None;
+                let mut queued_any = false;
+                let mut p = base;
+                while p < end {
+                    if gw.as_ref().is_some_and(|s| s.contains(&(p >> 16))) {
+                        p = end.min(((p >> 16) + 1) << 16);
+                        continue;
+                    }
+                    let span_lo = p;
+                    while p < end && !gw.as_ref().is_some_and(|s| s.contains(&(p >> 16))) {
+                        p = end.min(((p >> 16) + 1) << 16);
+                    }
+                    let span_hi = p;
+                    let nbytes = span_hi - span_lo;
+                    let span_dst_off = slab_off + (span_lo - base);
+                    if nbytes > 0 && span_dst_off.saturating_add(nbytes) <= slab.capacity {
+                        if use_queue {
+                            if q_guard.is_none() {
+                                q_guard = st.slab_uploads.lock().ok();
+                            }
+                            if let Some(q) = q_guard.as_mut() {
+                                queued_any |= write_slab_from_guest_locked(
+                                    st,
+                                    q,
+                                    slab,
+                                    span_dst_off,
+                                    span_lo,
+                                    nbytes,
+                                    false,
+                                );
+                            }
+                        } else {
+                            unsafe {
+                                copy_guest_or_zero(span_lo, slab.mapped.add(span_dst_off), nbytes);
+                            }
+                        }
+                    }
+                }
+                if queued_any {
+                    st.slab_uploads_pending.store(true, Ordering::Release);
+                }
+                drop(q_guard);
+                dirty_updates.push((base, slab_idx, slab_off, new_asking));
+            }
         }
 
         let mut copy_us = 0u64;
-        let mut vq_cache: (usize, usize, bool) = (0, 0, false);
         let mut copy_pages = |base: usize, end: usize, slab: &MappedBdaBuffer, slab_off: usize, pages: &[usize]| {
             use windows_sys::Win32::System::Memory::{
                 MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
@@ -2716,6 +2850,10 @@ mod imp {
             const READABLE: u32 =
                 PAGE_READONLY | PAGE_READWRITE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE;
             let cp_t0 = Instant::now();
+            let use_queue = slab.is_device_local || is_pipelined();
+            let safecopy_on = crate::safecopy::on();
+            let mut q_guard: Option<std::sync::MutexGuard<'_, SlabUploadQueue>> = None;
+            let mut queued_any = false;
             let mut i = 0usize;
             while i < pages.len() {
                 let first_pg = pages[i];
@@ -2732,38 +2870,53 @@ mod imp {
                     if dst_off + nbytes <= slab.capacity {
                         let mut cur = run_lo;
                         while cur < run_hi {
-                            if cur < vq_cache.0 || cur >= vq_cache.1 {
-                                let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-                                let q = unsafe {
-                                    VirtualQuery(
-                                        cur as *const c_void,
-                                        &mut info,
-                                        std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
-                                    )
-                                };
-                                if q == 0 || info.RegionSize == 0 {
-                                    break;
-                                }
-                                let m_base = info.BaseAddress as usize;
-                                let m_end = m_base.saturating_add(info.RegionSize);
-                                let ok = info.State == MEM_COMMIT
-                                    && (info.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0
-                                    && (info.Protect & READABLE) != 0;
-                                vq_cache = (m_base, m_end, ok);
+                            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+                            let q = unsafe {
+                                VirtualQuery(
+                                    cur as *const c_void,
+                                    &mut info,
+                                    std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+                                )
+                            };
+                            if q == 0 || info.RegionSize == 0 {
+                                break;
                             }
-                            let step = vq_cache.1.saturating_sub(cur).min(run_hi - cur);
+                            let m_end = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+                            let step = m_end.saturating_sub(cur).min(run_hi - cur);
                             if step == 0 {
                                 break;
                             }
-                            if vq_cache.2 {
-                                write_slab_from_guest(
-                                    st,
-                                    slab,
-                                    dst_off + (cur - run_lo),
-                                    cur,
-                                    step,
-                                    true,
-                                );
+                            let ok = info.State == MEM_COMMIT
+                                && (info.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0
+                                && (info.Protect & READABLE) != 0;
+                            if ok {
+                                let write_off = dst_off + (cur - run_lo);
+                                if use_queue {
+                                    if q_guard.is_none() {
+                                        q_guard = st.slab_uploads.lock().ok();
+                                    }
+                                    if let Some(q) = q_guard.as_mut() {
+                                        queued_any |= write_slab_from_guest_locked(
+                                            st, q, slab, write_off, cur, step, true,
+                                        );
+                                    }
+                                } else {
+                                    unsafe {
+                                        if safecopy_on {
+                                            let _ = crate::safecopy::copy(
+                                                slab.mapped.add(write_off),
+                                                cur as *const u8,
+                                                step,
+                                            );
+                                        } else {
+                                            std::ptr::copy_nonoverlapping(
+                                                cur as *const u8,
+                                                slab.mapped.add(write_off),
+                                                step,
+                                            );
+                                        }
+                                    }
+                                }
                             }
                             cur += step;
                         }
@@ -2772,6 +2925,10 @@ mod imp {
                 }
                 i += 1;
             }
+            if queued_any {
+                st.slab_uploads_pending.store(true, Ordering::Release);
+            }
+            drop(q_guard);
             copy_us += cp_t0.elapsed().as_micros() as u64;
             gpu_clear_pages.extend_from_slice(pages);
         };
@@ -2826,6 +2983,9 @@ mod imp {
             }
             st.vk_wsync_regions.fetch_add(reg_checks, Ordering::Relaxed);
             pending_need_watch.clear();
+            if !dirty_unpub.is_empty() {
+                pending_need_watch.extend_from_slice(&dirty_unpub);
+            }
             if !clean_list.is_empty() {
                 query.extend(
                     clean_list
@@ -2881,6 +3041,9 @@ mod imp {
             st.vk_wsync_unwatched
                 .fetch_add(unwatched_cnt, Ordering::Relaxed);
             pending_need_watch.clear();
+            if !dirty_unpub.is_empty() {
+                pending_need_watch.extend_from_slice(&dirty_unpub);
+            }
             if !clean_list.is_empty() {
                 query.extend(
                     clean_list
@@ -3036,7 +3199,7 @@ mod imp {
                 if !is_gpu {
                     let dst_off = slab_off + (p - base);
                     let nbytes = chunk_hi - p;
-                    write_slab_from_guest(st, slab, dst_off, p, nbytes, false);
+                    write_slab_from_guest(st, slab, dst_off, p, nbytes);
                 }
                 p = chunk_hi;
             }
@@ -3399,7 +3562,7 @@ mod imp {
                     if !is_gpu {
                         let dst_off = slab_off + (p - base);
                         let nbytes = chunk_hi - p;
-                        write_slab_from_guest(st, slab, dst_off, p, nbytes, false);
+                        write_slab_from_guest(st, slab, dst_off, p, nbytes);
                     }
                     p = chunk_hi;
                 }
@@ -3524,7 +3687,7 @@ mod imp {
                 return ImportStatus::Failed;
             };
             let t0 = Instant::now();
-            write_slab_from_guest(st, &slab, slab_off, lo, final_bytes, false);
+            write_slab_from_guest(st, &slab, slab_off, lo, final_bytes);
             // Preserve any GPU-written 64 KiB pages from overlapping/subsumed `smap` slices.
             if (crosses || !subsumed.is_empty())
                 && let Ok(gw) = st.gpu_written_mapped.read()
@@ -4388,6 +4551,8 @@ mod imp {
             .fetch_add(up_t0.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
 
+    static VK_PREP_SPLIT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
     pub(crate) fn init() {
         let _ = get();
     }
@@ -4396,6 +4561,20 @@ mod imp {
         if let Some(st) = get() {
             st.vk_submit_prep_us.fetch_add(us, Ordering::Relaxed);
         }
+    }
+
+    pub(crate) fn add_submit_prep_split(
+        copies_us: u64,
+        up_us: u64,
+        tx_us: u64,
+        hs_us: u64,
+        mw_us: u64,
+    ) {
+        VK_PREP_SPLIT[0].fetch_add(copies_us, Ordering::Relaxed);
+        VK_PREP_SPLIT[1].fetch_add(up_us, Ordering::Relaxed);
+        VK_PREP_SPLIT[2].fetch_add(tx_us, Ordering::Relaxed);
+        VK_PREP_SPLIT[3].fetch_add(hs_us, Ordering::Relaxed);
+        VK_PREP_SPLIT[4].fetch_add(mw_us, Ordering::Relaxed);
     }
 
     pub(crate) fn is_active() -> bool {
@@ -12515,6 +12694,8 @@ mod imp {
         let preimp_f = preimp_ms / f_win;
         let ws_f = ws_ms / f_win;
         let ws_cp_f = ws_cp_ms / f_win;
+        let ws_b = crate::watch::take_vk_batch_stats();
+        let pr_b: [u64; 5] = std::array::from_fn(|i| VK_PREP_SPLIT[i].swap(0, Ordering::Relaxed));
         let other_f = (tot_f - rec_f - sub_f - up_f - pres_f - wait_f).max(0.0);
         let skip_disp_pso = st.skip_disp_pso.load(Ordering::Relaxed);
         let skip_disp_bda = st.skip_disp_bda.load(Ordering::Relaxed);
@@ -12580,6 +12761,8 @@ mod imp {
             vk_fences,
             cpu_split = %format!("prep={prep_f:.1},preimp={preimp_f:.1},wsync={ws_f:.1}"),
             wsync_st = %format!("reg={ws_reg},nw={ws_nw},unw={ws_unw},pg={ws_pg},cp={ws_cp_f:.1}"),
+            ws_brk = %format!("g={:.1},k={:.1},p={:.1},nwg={},nwk={},rst={},run={},uns={}", ws_b[0] as f64 / 1000.0 / f_win, ws_b[1] as f64 / 1000.0 / f_win, ws_b[2] as f64 / 1000.0 / f_win, ws_b[3], ws_b[4], ws_b[5], ws_b[6], ws_b[7]),
+            prep_brk = %format!("cp={:.1},up={:.1},tx={:.1},hs={:.1},mw={:.1}", pr_b[0] as f64 / 1000.0 / f_win, pr_b[1] as f64 / 1000.0 / f_win, pr_b[2] as f64 / 1000.0 / f_win, pr_b[3] as f64 / 1000.0 / f_win, pr_b[4] as f64 / 1000.0 / f_win),
             up_flushes,
             vk_bar = %format!("emit={bar_emit},save={bar_save}"),
             img_bar,
@@ -12937,10 +13120,19 @@ mod imp {
     }
     pub(crate) fn on_frame_presented(_frame: u64) {}
     pub(crate) fn add_submit_prep_us(_us: u64) {}
+    pub(crate) fn add_submit_prep_split(
+        _copies_us: u64,
+        _up_us: u64,
+        _tx_us: u64,
+        _hs_us: u64,
+        _mw_us: u64,
+    ) {
+    }
 }
 
 pub(crate) use imp::{
-    VkCachedSlot, VkDrawKind, VkDrawRecord, VkRootSource, add_submit_prep_us, bypass_d3d12,
+    VkCachedSlot, VkDrawKind, VkDrawRecord, VkRootSource, add_submit_prep_split,
+    add_submit_prep_us, bypass_d3d12,
     defer_fence_signal, defer_memory_writes, init, is_active, is_native_vulkan,
     on_compute_pipeline, on_constant_view, on_descriptor_cleared, on_descriptor_view,
     on_descriptor_view_cacheable, on_frame_presented, on_graphics_pipeline,

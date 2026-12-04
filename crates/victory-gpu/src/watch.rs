@@ -1614,6 +1614,18 @@ pub(crate) fn writes_since_view(start: usize, end: usize, since: u64) -> Option<
     Some(answer)
 }
 
+/// Per-window breakdown for `writes_since_views_batch` / `guard_batch`:
+/// `[0]` guard_batch µs, `[1]` kernel_written µs, `[2]` publish_ranges µs,
+/// `[3]` guarded regions still unpublished, `[4]` kernel_written regions,
+/// `[5]` guard_batch resting blocks, `[6]` guard_batch protect runs,
+/// `[7]` guard_batch unsure_blocks queried.
+static VK_BATCH_STATS: [std::sync::atomic::AtomicU64; 8] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
+pub(crate) fn take_vk_batch_stats() -> [u64; 8] {
+    std::array::from_fn(|i| VK_BATCH_STATS[i].swap(0, std::sync::atomic::Ordering::Relaxed))
+}
+
 /// Batched version of [`writes_since_view`]: processes many `(start, end, since)`
 /// regions in one `tell_watch()`, one `Askings` lock, one `guard_batch`, one
 /// `Journal` update, and one `publish()` call. Returns `(new_asking, pages,
@@ -1694,36 +1706,57 @@ pub(crate) fn writes_since_views_batch(
         .iter()
         .map(|&idx| (regions[idx].0, regions[idx].1))
         .collect();
+    let gb_t0 = std::time::Instant::now();
     let guarded = guard_batch(&guard_bounds);
+    VK_BATCH_STATS[0].fetch_add(
+        gb_t0.elapsed().as_micros() as u64,
+        std::sync::atomic::Ordering::Relaxed,
+    );
     let mut ok_mask: Vec<bool> = Vec::with_capacity(to_guard.len());
+    let mut was_guarded: Vec<bool> = Vec::with_capacity(to_guard.len());
     let mut per_region_pages: Vec<Vec<(usize, u16)>> = Vec::with_capacity(to_guard.len());
-    let mut all_guarded_pages: Vec<usize> = Vec::new();
+    let mut guarded_ranges: Vec<(usize, usize)> = Vec::with_capacity(to_guard.len());
     let mut any_written = false;
+    let mut kw_us = 0u64;
+    let mut kw_regs = 0u64;
     for (&idx, g_res) in to_guard.iter().zip(guarded) {
         let (start, end, _) = regions[idx];
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
         match g_res {
             Some(written) => {
-                for &p in &written {
-                    all_guarded_pages.push(p);
-                }
+                guarded_ranges.push((first, last));
                 let pairs: Vec<(usize, u16)> = written.into_iter().map(|p| (p, WHOLE)).collect();
                 any_written |= !pairs.is_empty();
                 per_region_pages.push(pairs);
                 ok_mask.push(true);
+                was_guarded.push(true);
             }
-            None => match kernel_written(first, last) {
-                Some(pairs) => {
-                    any_written |= !pairs.is_empty();
-                    per_region_pages.push(pairs);
-                    ok_mask.push(true);
+            None => {
+                let kw_t0 = std::time::Instant::now();
+                let kw = kernel_written(first, last);
+                kw_us += kw_t0.elapsed().as_micros() as u64;
+                match kw {
+                    Some(pairs) => {
+                        kw_regs += 1;
+                        any_written |= !pairs.is_empty();
+                        per_region_pages.push(pairs);
+                        ok_mask.push(true);
+                        was_guarded.push(false);
+                    }
+                    None => {
+                        per_region_pages.push(Vec::new());
+                        ok_mask.push(false);
+                        was_guarded.push(false);
+                    }
                 }
-                None => {
-                    per_region_pages.push(Vec::new());
-                    ok_mask.push(false);
-                }
-            },
+            }
         }
+    }
+    if kw_us > 0 {
+        VK_BATCH_STATS[1].fetch_add(kw_us, std::sync::atomic::Ordering::Relaxed);
+    }
+    if kw_regs > 0 {
+        VK_BATCH_STATS[4].fetch_add(kw_regs, std::sync::atomic::Ordering::Relaxed);
     }
     if any_written {
         let mut j = journal_mut();
@@ -1757,16 +1790,30 @@ pub(crate) fn writes_since_views_batch(
             }
         }
     }
-    if is_light && !all_guarded_pages.is_empty() {
-        publish(&all_guarded_pages);
+    if is_light && !guarded_ranges.is_empty() {
+        let pub_t0 = std::time::Instant::now();
+        publish_ranges(&guarded_ranges);
+        VK_BATCH_STATS[2].fetch_add(
+            pub_t0.elapsed().as_micros() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
+    crate::heap_hooks::tell_watch();
+    let mut nwg = 0u64;
     for (pos, &idx) in to_guard.iter().enumerate() {
         if ok_mask[pos]
             && let Some(entry) = results[idx].as_mut()
         {
             let (start, end, _) = regions[idx];
-            entry.2 = !published(start, end);
+            let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
+            entry.2 = !(is_light && PUBLISHED.all(first, last) && !BESIDE.any(first, last));
+            if was_guarded[pos] && entry.2 {
+                nwg += 1;
+            }
         }
+    }
+    if nwg > 0 {
+        VK_BATCH_STATS[3].fetch_add(nwg, std::sync::atomic::Ordering::Relaxed);
     }
     results
 }
@@ -2646,6 +2693,29 @@ fn publish(pages: &[usize]) {
             // here.)
             if BESIDE.any(page, page + 1) || unsettled(page, page + 1) {
                 PUBLISHED.clear(page);
+            }
+        }
+    }
+}
+
+/// An asking verified or made clean blocks in each `[first, last)` range
+/// and noted any written pages in the journal.
+fn publish_ranges(ranges: &[(usize, usize)]) {
+    let g = guards();
+    for &(first, last) in ranges {
+        for word in first / 64..last.div_ceil(64) {
+            let unpub = !PUBLISHED.word(word) & in_word(word * 64, first, last);
+            if unpub == 0 {
+                continue;
+            }
+            for bit in BitsOf(unpub) {
+                let page = word * 64 + bit;
+                if (g.clean.contains(page) || g.held.contains(page)) && !unsettled(page, page + 1) {
+                    PUBLISHED.set(page);
+                    if BESIDE.any(page, page + 1) || unsettled(page, page + 1) {
+                        PUBLISHED.clear(page);
+                    }
+                }
             }
         }
     }
@@ -3611,10 +3681,12 @@ fn guard_batch(ranges: &[(usize, usize)]) -> Vec<Option<Vec<usize>>> {
         GUARD_STATS[0].fetch_add(view_indices.len() as u64, Ordering::Relaxed);
         return out;
     }
+    let mut unsure_cnt = 0u64;
     if !unsure_blocks.is_empty() {
         drop(g);
         unsure_blocks.sort_unstable_by_key(|&(_, block)| block);
         unsure_blocks.dedup_by_key(|entry| entry.1);
+        unsure_cnt = unsure_blocks.len() as u64;
         let mut came: Vec<(usize, bool)> = Vec::with_capacity(unsure_blocks.len());
         let mut uncommitted_until = 0usize;
         for &(_, block) in &unsure_blocks {
@@ -3741,6 +3813,9 @@ fn guard_batch(ranges: &[(usize, usize)]) -> Vec<Option<Vec<usize>>> {
     GUARD_STATS[1].fetch_add(total_written, Ordering::Relaxed);
     GUARD_STATS[2].fetch_add(total_resting, Ordering::Relaxed);
     GUARD_STATS[3].fetch_add(total_runs, Ordering::Relaxed);
+    VK_BATCH_STATS[5].fetch_add(total_resting, Ordering::Relaxed);
+    VK_BATCH_STATS[6].fetch_add(total_runs, Ordering::Relaxed);
+    VK_BATCH_STATS[7].fetch_add(unsure_cnt, Ordering::Relaxed);
     out
 }
 

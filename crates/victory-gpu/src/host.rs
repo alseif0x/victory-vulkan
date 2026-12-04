@@ -9245,7 +9245,9 @@ impl Host {
         let prep_t0 = Instant::now();
         let heaps_synced = crate::descriptor::begin_sync_heaps();
         let mut batch = Batch::reused();
+        let (mut copies_us, mut up_us) = (0u64, 0u64);
         for list in runs {
+            let cp_t0 = Instant::now();
             for step in &list.deferred().copies {
                 match step {
                     &Step::Copy(dst, src, len) => {
@@ -9284,15 +9286,31 @@ impl Host {
                     | Step::GpuWrite(..) => {}
                 }
             }
+            copies_us += cp_t0.elapsed().as_micros() as u64;
+            let up_t0 = Instant::now();
             for (upload, _) in list.prelude_uploads(&mut batch) {
                 upload.upload_to_vulkan();
             }
+            up_us += up_t0.elapsed().as_micros() as u64;
         }
+        let tx_t0 = Instant::now();
         batch.refresh_textures();
+        let tx_us = tx_t0.elapsed().as_micros() as u64;
+        let heaps_began = Instant::now();
         drop(heaps_synced);
+        let hs_us = heaps_began.elapsed().as_micros() as u64;
+        let mw_t0 = Instant::now();
         crate::descriptor::make_waiting();
+        let mw_us = mw_t0.elapsed().as_micros() as u64;
         let ids: Vec<usize> = runs.iter().map(|r| r.vk_id()).collect();
         crate::vulkan_bridge::add_submit_prep_us(prep_t0.elapsed().as_micros() as u64);
+        crate::vulkan_bridge::add_submit_prep_split(
+            copies_us,
+            up_us,
+            tx_us,
+            hs_us,
+            mw_us,
+        );
         crate::vulkan_bridge::on_lists_submitted(&ids);
         let mut deferred_writes = Vec::new();
         for list in runs {
