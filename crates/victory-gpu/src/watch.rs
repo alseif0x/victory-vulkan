@@ -1526,6 +1526,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
 /// View-memory-first incremental query returning only pages written strictly after `since`:
 /// tries `guard` before `kernel_written` so `MEM_MAPPED` view regions avoid wasted
 /// `GetWriteWatch` IPCs, falling back to `kernel_written` if `guard` returns `None`.
+#[allow(dead_code)]
 pub(crate) fn writes_since_view(start: usize, end: usize, since: u64) -> Option<(u64, Vec<usize>)> {
     if since > 0 && published(start, end) {
         #[cfg(feature = "diagnostics")]
@@ -1611,6 +1612,163 @@ pub(crate) fn writes_since_view(start: usize, end: usize, since: u64) -> Option<
         publish(&pages.iter().map(|p| p.0).collect::<Vec<_>>());
     }
     Some(answer)
+}
+
+/// Batched version of [`writes_since_view`]: processes many `(start, end, since)`
+/// regions in one `tell_watch()`, one `Askings` lock, one `guard_batch`, one
+/// `Journal` update, and one `publish()` call. Returns `(new_asking, pages,
+/// still_unpublished)` per input region (`None` if non-view and `kernel_written`
+/// failed).
+pub(crate) fn writes_since_views_batch(
+    regions: &[(usize, usize, u64)],
+) -> Vec<Option<(u64, Vec<usize>, bool)>> {
+    let mut results: Vec<Option<(u64, Vec<usize>, bool)>> = vec![None; regions.len()];
+    if regions.is_empty() {
+        return results;
+    }
+    crate::heap_hooks::tell_watch();
+    let is_light = light();
+    let mut need_hold: Vec<usize> = Vec::new();
+    {
+        let j = journal();
+        for (idx, &(start, end, since)) in regions.iter().enumerate() {
+            let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+            if since > 0 && published(start, end) {
+                let mut pages = Vec::new();
+                j.written.range_since_into(first, last, since, &mut pages);
+                let asking = if pages.is_empty() { since } else { next_asking() };
+                results[idx] = Some((asking, pages, false));
+                continue;
+            }
+            if ahead_holds(&j.ahead, first, last) {
+                let mut pages = Vec::new();
+                j.written.range_since_into(first, last, since, &mut pages);
+                results[idx] = Some((j.ahead_asked, pages, !published(start, end)));
+                continue;
+            }
+            if owned(first, last) || published(start, end) {
+                let mut pages = Vec::new();
+                j.written.range_since_into(first, last, since, &mut pages);
+                results[idx] = Some((next_asking(), pages, !published(start, end)));
+                continue;
+            }
+            need_hold.push(idx);
+        }
+    }
+    if need_hold.is_empty() {
+        return results;
+    }
+    if soft().is_none() {
+        for &idx in &need_hold {
+            let (start, end, _) = regions[idx];
+            materialize(start, end.saturating_sub(start));
+        }
+    }
+    let page_ranges: Vec<(usize, usize)> = need_hold
+        .iter()
+        .map(|&idx| {
+            let (start, end, _) = regions[idx];
+            (start / PAGE, end.div_ceil(PAGE))
+        })
+        .collect();
+    let _ranges = Askings::hold_or_all(merged(page_ranges));
+    let mut to_guard: Vec<usize> = Vec::new();
+    {
+        let j = journal();
+        for &idx in &need_hold {
+            let (start, end, since) = regions[idx];
+            let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+            if ahead_holds(&j.ahead, first, last) {
+                let mut pages = Vec::new();
+                j.written.range_since_into(first, last, since, &mut pages);
+                results[idx] = Some((j.ahead_asked, pages, !published(start, end)));
+            } else {
+                to_guard.push(idx);
+            }
+        }
+    }
+    if to_guard.is_empty() {
+        return results;
+    }
+    let guard_bounds: Vec<(usize, usize)> = to_guard
+        .iter()
+        .map(|&idx| (regions[idx].0, regions[idx].1))
+        .collect();
+    let guarded = guard_batch(&guard_bounds);
+    let mut ok_mask: Vec<bool> = Vec::with_capacity(to_guard.len());
+    let mut per_region_pages: Vec<Vec<(usize, u16)>> = Vec::with_capacity(to_guard.len());
+    let mut all_guarded_pages: Vec<usize> = Vec::new();
+    let mut any_written = false;
+    for (&idx, g_res) in to_guard.iter().zip(guarded) {
+        let (start, end, _) = regions[idx];
+        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+        match g_res {
+            Some(written) => {
+                for &p in &written {
+                    all_guarded_pages.push(p);
+                }
+                let pairs: Vec<(usize, u16)> = written.into_iter().map(|p| (p, WHOLE)).collect();
+                any_written |= !pairs.is_empty();
+                per_region_pages.push(pairs);
+                ok_mask.push(true);
+            }
+            None => match kernel_written(first, last) {
+                Some(pairs) => {
+                    any_written |= !pairs.is_empty();
+                    per_region_pages.push(pairs);
+                    ok_mask.push(true);
+                }
+                None => {
+                    per_region_pages.push(Vec::new());
+                    ok_mask.push(false);
+                }
+            },
+        }
+    }
+    if any_written {
+        let mut j = journal_mut();
+        let now = next_asking();
+        for (pos, pairs) in per_region_pages.iter().enumerate() {
+            if ok_mask[pos] {
+                for &(page, parts) in pairs {
+                    j.note(page, parts, now);
+                }
+            }
+        }
+        for (pos, &idx) in to_guard.iter().enumerate() {
+            if ok_mask[pos] {
+                let (start, end, since) = regions[idx];
+                let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+                let mut pages = Vec::new();
+                j.written.range_since_into(first, last, since, &mut pages);
+                results[idx] = Some((now, pages, true));
+            }
+        }
+    } else {
+        let j = journal();
+        let now = next_asking();
+        for (pos, &idx) in to_guard.iter().enumerate() {
+            if ok_mask[pos] {
+                let (start, end, since) = regions[idx];
+                let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+                let mut pages = Vec::new();
+                j.written.range_since_into(first, last, since, &mut pages);
+                results[idx] = Some((now, pages, true));
+            }
+        }
+    }
+    if is_light && !all_guarded_pages.is_empty() {
+        publish(&all_guarded_pages);
+    }
+    for (pos, &idx) in to_guard.iter().enumerate() {
+        if ok_mask[pos]
+            && let Some(entry) = results[idx].as_mut()
+        {
+            let (start, end, _) = regions[idx];
+            entry.2 = !published(start, end);
+        }
+    }
+    results
 }
 
 const UNPUB_RING_LEN: usize = 8192;
@@ -3395,6 +3553,195 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     #[cfg(feature = "diagnostics")]
     crate::faultbook::note(crate::faultbook::What::Asked, first, last, written.len() as u64);
     Some(written)
+}
+
+/// Batched version of [`guard`]: checks `known` / `is_view` for every `(start, end)`
+/// and then holds the `GUARDS` lock across the whole batch to collect written blocks
+/// and re-protect clean runs. Returns `None` per non-view region.
+fn guard_batch(ranges: &[(usize, usize)]) -> Vec<Option<Vec<usize>>> {
+    crate::heap_hooks::tell_watch();
+    static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let ask = *ASK.get_or_init(|| std::env::var_os("VICTORY_GUARD_ASK").is_some_and(|v| v == "1"));
+    let mut is_known = vec![false; ranges.len()];
+    let mut need_lock_known: Vec<usize> = Vec::new();
+    for (i, &(start, _)) in ranges.iter().enumerate() {
+        let first = start / BLOCK;
+        if !ask && PROTECTED.any(first, first + 1) {
+            is_known[i] = true;
+        } else if !ask {
+            need_lock_known.push(i);
+        }
+    }
+    if !need_lock_known.is_empty() {
+        let g = guards_timed();
+        for i in need_lock_known {
+            let first = ranges[i].0 / BLOCK;
+            is_known[i] = g.protected.contains(first) || g.absent.contains(first);
+        }
+    }
+    let mut view_indices: Vec<usize> = Vec::with_capacity(ranges.len());
+    for (i, &(start, end)) in ranges.iter().enumerate() {
+        if is_known[i] || is_view(start, end) {
+            view_indices.push(i);
+        }
+    }
+    let mut out: Vec<Option<Vec<usize>>> = vec![None; ranges.len()];
+    if view_indices.is_empty() {
+        return out;
+    }
+    install();
+    let mut g = guards_timed();
+    let mut pending_indices: Vec<usize> = Vec::new();
+    let mut unsure_blocks: Vec<(usize, usize)> = Vec::new();
+    for &i in &view_indices {
+        let (start, end) = ranges[i];
+        let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
+        if g.clean.all(first, last) && !BESIDE.any(first, last) && !unsettled(first, last) {
+            out[i] = Some(Vec::new());
+            continue;
+        }
+        pending_indices.push(i);
+        for block in g.absent.range(first..last) {
+            if !g.held.contains(block) {
+                unsure_blocks.push((i, block));
+            }
+        }
+    }
+    if pending_indices.is_empty() {
+        GUARD_STATS[0].fetch_add(view_indices.len() as u64, Ordering::Relaxed);
+        return out;
+    }
+    if !unsure_blocks.is_empty() {
+        drop(g);
+        unsure_blocks.sort_unstable_by_key(|&(_, block)| block);
+        unsure_blocks.dedup_by_key(|entry| entry.1);
+        let mut came: Vec<(usize, bool)> = Vec::with_capacity(unsure_blocks.len());
+        let mut uncommitted_until = 0usize;
+        for &(_, block) in &unsure_blocks {
+            if block >= uncommitted_until {
+                uncommitted_until = uncommitted_end(block);
+            }
+            if block >= uncommitted_until {
+                came.push((block, is_view(block * BLOCK, (block + 1) * BLOCK)));
+            }
+        }
+        g = guards_timed();
+        for (block, view) in came {
+            if g.absent.remove(block) && !view {
+                g.foreign.insert(block);
+            }
+        }
+    }
+    let rest = rest();
+    let later = guard_later();
+    let (mut total_written, mut total_resting, mut total_runs) = (0u64, 0u64, 0u64);
+    for &i in &pending_indices {
+        let (start, end) = ranges[i];
+        let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
+        if g.clean.all(first, last) && !BESIDE.any(first, last) && !unsettled(first, last) {
+            out[i] = Some(Vec::new());
+            continue;
+        }
+        let soft = soft_runs(first * BLOCK, (last - first) * BLOCK);
+        let mut written = Vec::new();
+        for word in first / 64..last.div_ceil(64) {
+            let known = (g.clean.word(word) & !BESIDE.word(word) | g.absent.word(word))
+                & !OPENING.word(word)
+                & !TOLD.word(word);
+            written.extend(BitsOf(!known & in_word(word * 64, first, last)).map(|bit| word * 64 + bit));
+        }
+        let mut run: Option<(usize, usize)> = None;
+        for &block in &written {
+            if let Some((from, to)) = run
+                && to != block
+            {
+                if later {
+                    protect_later(from, to);
+                } else {
+                    protect(&mut g, from, to, &soft);
+                    drop(g);
+                    g = guards_timed();
+                }
+                total_runs += 1;
+                run = None;
+            }
+            if unsettled(block, block + 1) {
+                if let Some((from, to)) = run.take() {
+                    if later {
+                        protect_later(from, to);
+                    } else {
+                        protect(&mut g, from, to, &soft);
+                        drop(g);
+                        g = guards_timed();
+                    }
+                    total_runs += 1;
+                }
+                continue;
+            }
+            if BESIDE.take(block) {
+                put_count(block).store(0, std::sync::atomic::Ordering::Relaxed);
+            }
+            if g.protected.contains(block) {
+                if let Some((from, to)) = run.take() {
+                    if later {
+                        protect_later(from, to);
+                    } else {
+                        protect(&mut g, from, to, &soft);
+                        drop(g);
+                        g = guards_timed();
+                    }
+                    total_runs += 1;
+                }
+                if g.clean.contains(block) {
+                    continue;
+                }
+                if later && !covered(&g, block) {
+                    protect_later(block, block + 1);
+                    continue;
+                }
+                if cover(&mut g, block, block + 1) {
+                    g.clean.insert(block);
+                }
+            } else {
+                let kept_out = g.foreign.contains(&block) || g.left_alone(block);
+                if !kept_out && !g.rests(block, rest) {
+                    run = Some((run.map_or(block, |r| r.0), block + 1));
+                } else {
+                    if !kept_out {
+                        total_resting += 1;
+                    }
+                    if let Some((from, to)) = run.take() {
+                        if later {
+                            protect_later(from, to);
+                        } else {
+                            protect(&mut g, from, to, &soft);
+                            drop(g);
+                            g = guards_timed();
+                        }
+                        total_runs += 1;
+                    }
+                }
+            }
+        }
+        if let Some((from, to)) = run {
+            if later {
+                protect_later(from, to);
+            } else {
+                protect(&mut g, from, to, &soft);
+                drop(g);
+                g = guards_timed();
+            }
+            total_runs += 1;
+        }
+        total_written += written.len() as u64;
+        out[i] = Some(written);
+    }
+    drop(g);
+    GUARD_STATS[0].fetch_add(view_indices.len() as u64, Ordering::Relaxed);
+    GUARD_STATS[1].fetch_add(total_written, Ordering::Relaxed);
+    GUARD_STATS[2].fetch_add(total_resting, Ordering::Relaxed);
+    GUARD_STATS[3].fetch_add(total_runs, Ordering::Relaxed);
+    out
 }
 
 /// Whether `[start, end)` is view memory. The title's views lie in

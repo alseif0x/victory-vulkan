@@ -3435,6 +3435,9 @@ impl HostHeap {
 
 /// A plain point sampler at `at`.
 fn null_sampler(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    if vk_bypass_buf_views() {
+        return;
+    }
     let Some(host) = host() else { return };
     let desc = D3D12_SAMPLER_DESC {
         Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
@@ -5352,6 +5355,10 @@ impl HostHeap {
     /// size, whose reads past it return zeros instead of reaching whatever
     /// the host placed after the buffer.
     pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
+        if vk_bypass_buf_views() {
+            self.write_stride(index, 1);
+            return;
+        }
         let Some(host) = host() else { return };
         let Some(range) = raw_view_range(buffer, offset, len, &RAW_SRV_CUTS) else {
             self.null_raw_at(index);
@@ -5388,6 +5395,10 @@ impl HostHeap {
     /// no resource of its own. (Made by `crate::rt::views_base`, which the
     /// walks' binding at their dispatches asks for.)
     pub(crate) fn structure_at(&self, index: u32, va: u64) {
+        if vk_bypass_buf_views() {
+            self.write_stride(index, 0);
+            return;
+        }
         let Some(host) = host() else { return };
         if va == 0 {
             self.null_raw_at(index);
@@ -5417,6 +5428,10 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
     /// zeros.
     pub(crate) fn null_raw_at(&self, index: u32) {
+        if vk_bypass_buf_views() {
+            self.write_stride(index, 0);
+            return;
+        }
         null_buffer_view(self.at(index));
         self.put(index);
         self.clear_twin(index);
@@ -5429,6 +5444,10 @@ impl HostHeap {
     /// root UAV with a size, whose accesses past it do nothing instead of
     /// reaching whatever the host placed after the buffer.
     pub(crate) fn raw_uav_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
+        if vk_bypass_buf_views() {
+            self.write_stride(index, 1);
+            return;
+        }
         let Some(host) = host() else { return };
         let Some(range) = raw_view_range(buffer, offset, len, &RAW_UAV_CUTS) else {
             self.null_raw_uav_at(index);
@@ -5465,6 +5484,10 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) a raw unordered access view of
     /// nothing: reads give zeros, writes are dropped.
     pub(crate) fn null_raw_uav_at(&self, index: u32) {
+        if vk_bypass_buf_views() {
+            self.write_stride(index, 0);
+            return;
+        }
         let Some(host) = host() else { return };
         let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
@@ -5533,6 +5556,10 @@ impl HostHeap {
     /// lost the device to a page fault in the memory of three freed ones.
     /// `VICTORY_SLOT_HOLDS=0`: only the list holds it, as before.
     pub(crate) fn constant_at(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32) {
+        if vk_bypass_buf_views() {
+            self.write_stride(index, 0);
+            return;
+        }
         let holds = slot_holds();
         let Some(host) = host() else { return };
         let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
@@ -5625,6 +5652,9 @@ impl HostHeap {
         #[cfg(feature = "diagnostics")]
         if let Some(written) = self.written.get(to as usize) {
             written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
+        }
+        if vk_bypass_buf_views() {
+            return;
         }
         let (Some(from), Some(host)) = (staged(self.sampler, which), host()) else {
             return; // made in place
@@ -7199,6 +7229,9 @@ fn make_twinned(
             Some(Some(texture.clone()))
         }
         View::Sampler(words) => {
+            if vk_bypass_buf_views() {
+                return Some(None);
+            }
             // SAFETY: 13 words in the host's layout.
             let desc = unsafe {
                 std::ptr::from_ref(words)
@@ -7210,6 +7243,9 @@ fn make_twinned(
             Some(None)
         }
         View::ConsoleSampler(words) => {
+            if vk_bypass_buf_views() {
+                return Some(None);
+            }
             let desc = crate::sampler::console(words, crate::sampler::aniso_point_mip(device));
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
@@ -7682,6 +7718,9 @@ pub(crate) fn placed_texture(view: &View) -> Option<View> {
 /// cannot make: unordered access (to a buffer or a 2D texture) or a shader
 /// view. Writes to it are dropped, reads give zeros.
 fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    if vk_bypass_buf_views() {
+        return;
+    }
     let Some(host) = host() else { return };
     let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
     // Unordered views: whether a buffer, and the title's view dimension.
@@ -7775,6 +7814,9 @@ fn null_uav_desc(dimension: Option<u32>) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
 /// A buffer view that reads zeros (raw, as translated shaders mostly read
 /// buffers).
 fn null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    if vk_bypass_buf_views() {
+        return;
+    }
     let Some(host) = host() else { return };
     let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT_R32_TYPELESS,
@@ -7798,6 +7840,9 @@ fn null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 /// A texture view that reads zeros with the dimension (and mip and array
 /// counts) of the title's description `words`; 2D if it names none.
 fn null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    if vk_bypass_buf_views() {
+        return;
+    }
     const TEXTURES: std::ops::RangeInclusive<u32> = 2..=10;
     if !TEXTURES.contains(&words[1]) {
         return null_view(at);
@@ -7827,6 +7872,9 @@ fn null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 /// view; null buffer views there did not stop the world's low-address
 /// page faults (2026-11-24, run w10), so they are not the cause.
 fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    if vk_bypass_buf_views() {
+        return;
+    }
     let Some(host) = host() else { return };
     let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT_R8G8B8A8_UNORM,

@@ -2279,35 +2279,53 @@ mod imp {
         Some((new_idx, 0, new_arc))
     }
 
-    fn lookup_mapped_shadow_loc(st: &BridgeState, va: usize, len: usize) -> Option<(usize, usize)> {
+    fn lookup_mapped_shadow_loc_watched(
+        st: &BridgeState,
+        va: usize,
+        len: usize,
+    ) -> Option<(usize, usize, bool)> {
         let end = va.checked_add(len)?;
         if let Ok(map) = st.mapped_shadows.read()
             && let Some((&base, e)) = map.range(..=va).next_back()
             && end <= base.saturating_add(e.cap)
         {
-            return Some((e.slab_idx, e.slab_off + (va - base)));
+            return Some((
+                e.slab_idx,
+                e.slab_off + (va - base),
+                e.asking > 0 && e.asking != u64::MAX,
+            ));
         }
         if st.wide_shadows_len.load(Ordering::Relaxed) > 0
             && let Ok(wide) = st.wide_shadows.read()
         {
             for e in wide.iter() {
                 if va >= e.base && end <= e.base.saturating_add(e.cap) {
-                    return Some((e.slab_idx, e.slab_off + (va - e.base)));
+                    return Some((e.slab_idx, e.slab_off + (va - e.base), false));
                 }
             }
         }
         None
     }
 
+    fn lookup_mapped_shadow_loc(st: &BridgeState, va: usize, len: usize) -> Option<(usize, usize)> {
+        lookup_mapped_shadow_loc_watched(st, va, len).map(|(slab_idx, off, _)| (slab_idx, off))
+    }
+
     fn lookup_mapped_shadow_bda_loc(
         st: &BridgeState,
         va: usize,
         len: usize,
-    ) -> Option<(vk::DeviceAddress, bool)> {
-        let (slab_idx, off) = lookup_mapped_shadow_loc(st, va, len)?;
+    ) -> Option<(vk::DeviceAddress, u8)> {
+        let (slab_idx, off, watched) = lookup_mapped_shadow_loc_watched(st, va, len)?;
         let slabs = st.mapped_slabs.read().ok()?;
         let slab = slabs.get(slab_idx)?;
-        Some((slab.bda + off as u64, slab.is_device_local))
+        let loc = match (slab.is_device_local, watched) {
+            (false, true) => 1,
+            (true, true) => 2,
+            (false, false) => 3,
+            (true, false) => 4,
+        };
+        Some((slab.bda + off as u64, loc))
     }
 
     fn lookup_mapped_shadow_buf(st: &BridgeState, va: usize, len: usize) -> Option<(vk::Buffer, u64)> {
@@ -2323,6 +2341,11 @@ mod imp {
         }
         let first_pg = va >> 16;
         let last_pg = va.saturating_add(len.saturating_sub(1)) >> 16;
+        if let Ok(set) = st.gpu_written_mapped.read()
+            && (first_pg..=last_pg).all(|pg| set.contains(&pg))
+        {
+            return;
+        }
         if let Ok(mut set) = st.gpu_written_mapped.write()
             && set.len() < 65536
         {
@@ -2330,17 +2353,6 @@ mod imp {
                 set.insert(pg);
             }
         }
-    }
-
-    fn mark_mapped_gpu_written(st: &BridgeState, va: usize, len: usize) {
-        if va < 0x10000 || len == 0 || len > (32 << 20) {
-            return;
-        }
-        // Only track pages backed by `mapped_slabs`.
-        if lookup_mapped_shadow_loc(st, va, 1).is_none() {
-            return;
-        }
-        mark_mapped_gpu_written_known(st, va, len);
     }
 
     /// Synchronizes all `watch`-tracked `mapped_slabs` regions with exact 64 KiB CPU-written pages
@@ -2648,24 +2660,32 @@ mod imp {
                         asking_updates.push((base, slab_idx, slab_off, new_asking));
                     }
                 }
-                for idx in need_watch {
-                    let (base, cap, slab_idx, slab_off, last_asking) = clean_list[idx];
-                    let Some(slab) = slabs_snap.get(slab_idx) else {
-                        continue;
-                    };
-                    let end = base.saturating_add(cap);
-                    if let Some((new_asking, pages)) =
-                        crate::watch::writes_since_view(base, end, last_asking)
-                    {
-                        if !pages.is_empty() {
-                            copy_pages(base, end, slab, slab_off, &pages);
+                if !need_watch.is_empty() {
+                    query.clear();
+                    for &idx in &need_watch {
+                        let (base, cap, _, _, last_asking) = clean_list[idx];
+                        query.push((base, base.saturating_add(cap), last_asking));
+                    }
+                    let batch_results = crate::watch::writes_since_views_batch(query);
+                    for (idx, res) in need_watch.into_iter().zip(batch_results) {
+                        let (base, cap, slab_idx, slab_off, last_asking) = clean_list[idx];
+                        let Some(slab) = slabs_snap.get(slab_idx) else {
+                            continue;
+                        };
+                        let end = base.saturating_add(cap);
+                        if let Some((new_asking, pages, still_unpublished)) = res {
+                            if !pages.is_empty() {
+                                copy_pages(base, end, slab, slab_off, &pages);
+                            }
+                            if new_asking > last_asking {
+                                asking_updates.push((base, slab_idx, slab_off, new_asking));
+                            }
+                            if still_unpublished {
+                                pending_need_watch.push(base);
+                            }
+                        } else {
+                            asking_updates.push((base, slab_idx, slab_off, u64::MAX));
                         }
-                        if new_asking > last_asking {
-                            asking_updates.push((base, slab_idx, slab_off, new_asking));
-                        }
-                        pending_need_watch.push(base);
-                    } else {
-                        asking_updates.push((base, slab_idx, slab_off, u64::MAX));
                     }
                 }
             }
@@ -2696,24 +2716,32 @@ mod imp {
                         asking_updates.push((base, slab_idx, slab_off, new_asking));
                     }
                 }
-                for idx in need_watch {
-                    let (base, cap, slab_idx, slab_off, last_asking) = clean_list[idx];
-                    let Some(slab) = slabs_snap.get(slab_idx) else {
-                        continue;
-                    };
-                    let end = base.saturating_add(cap);
-                    if let Some((new_asking, pages)) =
-                        crate::watch::writes_since_view(base, end, last_asking)
-                    {
-                        if !pages.is_empty() {
-                            copy_pages(base, end, slab, slab_off, &pages);
+                if !need_watch.is_empty() {
+                    query.clear();
+                    for &idx in &need_watch {
+                        let (base, cap, _, _, last_asking) = clean_list[idx];
+                        query.push((base, base.saturating_add(cap), last_asking));
+                    }
+                    let batch_results = crate::watch::writes_since_views_batch(query);
+                    for (idx, res) in need_watch.into_iter().zip(batch_results) {
+                        let (base, cap, slab_idx, slab_off, last_asking) = clean_list[idx];
+                        let Some(slab) = slabs_snap.get(slab_idx) else {
+                            continue;
+                        };
+                        let end = base.saturating_add(cap);
+                        if let Some((new_asking, pages, still_unpublished)) = res {
+                            if !pages.is_empty() {
+                                copy_pages(base, end, slab, slab_off, &pages);
+                            }
+                            if new_asking > last_asking {
+                                asking_updates.push((base, slab_idx, slab_off, new_asking));
+                            }
+                            if still_unpublished {
+                                pending_need_watch.push(base);
+                            }
+                        } else {
+                            asking_updates.push((base, slab_idx, slab_off, u64::MAX));
                         }
-                        if new_asking > last_asking {
-                            asking_updates.push((base, slab_idx, slab_off, new_asking));
-                        }
-                        pending_need_watch.push(base);
-                    } else {
-                        asking_updates.push((base, slab_idx, slab_off, u64::MAX));
                     }
                 }
             }
@@ -3506,15 +3534,14 @@ mod imp {
         if let Some(bda) = st.backend.translate_gpu_address(va, len) {
             return Some((bda, 0));
         }
-        if let Some((bda, is_vram)) = lookup_mapped_shadow_bda_loc(st, va, len) {
-            return Some((bda, if is_vram { 2 } else { 1 }));
+        if let Some((bda, loc)) = lookup_mapped_shadow_bda_loc(st, va, len) {
+            return Some((bda, loc));
         }
         let _ = ensure_host_range_imported_hint(st, va, len, allow_watch, prefer_vram);
         if let Some(bda) = st.backend.translate_gpu_address(va, len) {
             return Some((bda, 0));
         }
         lookup_mapped_shadow_bda_loc(st, va, len)
-            .map(|(bda, is_vram)| (bda, if is_vram { 2 } else { 1 }))
     }
 
     fn translate_bda_or_import_ex(
@@ -6794,8 +6821,8 @@ mod imp {
                     {
                         if loc != 0 {
                             if *is_uav {
-                                mark_mapped_gpu_written(st, addr as usize, bytes);
-                            } else {
+                                mark_mapped_gpu_written_known(st, addr as usize, bytes);
+                            } else if loc >= 3 {
                                 refresh_mapped_shadow(st, addr as usize, bytes);
                             }
                         }
@@ -6803,10 +6830,10 @@ mod imp {
                             if *is_uav {
                                 st.buf_uav_writes_ok.fetch_add(1, Ordering::Relaxed);
                                 match loc {
-                                    2 => {
+                                    2 | 4 => {
                                         st.uav_loc_vram.fetch_add(1, Ordering::Relaxed);
                                     }
-                                    1 => {
+                                    1 | 3 => {
                                         st.uav_loc_host.fetch_add(1, Ordering::Relaxed);
                                     }
                                     _ => {
@@ -6835,7 +6862,7 @@ mod imp {
                     if let Some((bda, loc)) =
                         translate_bda_or_import_kind(st, addr as usize, bytes, true, false)
                     {
-                        if loc != 0 {
+                        if loc >= 3 {
                             refresh_mapped_shadow(st, addr as usize, bytes);
                         }
                         if write_buffer_slot(heap, slot, raw_slot, false, view, bda, bytes as u64) {
@@ -6945,15 +6972,15 @@ mod imp {
                         translate_bda_or_import_kind(st, addr as usize, bytes, true, true)
                     {
                         if loc != 0 {
-                            mark_mapped_gpu_written(st, addr as usize, bytes);
+                            mark_mapped_gpu_written_known(st, addr as usize, bytes);
                         }
                         if write_buffer_slot(heap, slot, raw_slot, true, view, bda, bytes as u64) {
                             st.buf_uav_writes_ok.fetch_add(1, Ordering::Relaxed);
                             match loc {
-                                2 => {
+                                2 | 4 => {
                                     st.uav_loc_vram.fetch_add(1, Ordering::Relaxed);
                                 }
-                                1 => {
+                                1 | 3 => {
                                     st.uav_loc_host.fetch_add(1, Ordering::Relaxed);
                                 }
                                 _ => {
