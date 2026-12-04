@@ -9302,6 +9302,9 @@ impl Host {
         batch.give_back();
         FINISHED.store(this_submission, Ordering::Release);
         drop(_submitted);
+        if this_submission & 15 == 0 {
+            bury(this_submission.saturating_sub(48));
+        }
         static LAST_SWEEP_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let now = coarse_ms();
         let last = LAST_SWEEP_MS.load(Ordering::Relaxed);

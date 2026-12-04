@@ -9888,9 +9888,11 @@ mod imp {
                                     .iter()
                                     .take(color_fmts.len())
                                     .map(|tid| {
-                                        st.textures.read().ok().and_then(|t| {
+                                        let tex = st.textures.read().ok().and_then(|t| {
                                             t.get(tid).map(|m| (m.tex.format, m.can_rt, m.mutable_format))
-                                        })
+                                        });
+                                        let meta = st.tex_meta.read().ok().and_then(|m| m.get(tid).copied());
+                                        (*tid, tex, meta)
                                     })
                                     .collect();
                                 tracing::info!(
