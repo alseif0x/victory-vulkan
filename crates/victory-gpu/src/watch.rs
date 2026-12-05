@@ -1818,6 +1818,203 @@ pub(crate) fn writes_since_views_batch(
     results
 }
 
+/// Batched direct `GetWriteWatch` query for write-watched `MEM_PRIVATE` regions,
+/// preserving 4 KiB sub-page dirty bitmasks (`parts: u16`) and never calling `guard_batch`
+/// or `is_view`. Input tuples are `(alloc_base, start, end, since)`.
+pub(crate) fn kernel_writes_batch_4k(
+    regions: &[(usize, usize, usize, u64)],
+) -> Vec<Option<(u64, Vec<(usize, u16)>)>> {
+    let mut results: Vec<Option<(u64, Vec<(usize, u16)>)>> = vec![None; regions.len()];
+    if regions.is_empty() {
+        return results;
+    }
+    crate::heap_hooks::tell_watch();
+    let mut tmp_pages: Vec<usize> = Vec::new();
+    let mut need_hold: Vec<usize> = Vec::new();
+    {
+        let j = journal();
+        for (idx, &(_ab, start, end, since)) in regions.iter().enumerate() {
+            if start >= end {
+                results[idx] = Some((since, Vec::new()));
+                continue;
+            }
+            let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+            if ahead_holds(&j.ahead, first, last) {
+                tmp_pages.clear();
+                j.written.range_since_into(first, last, since, &mut tmp_pages);
+                let out = tmp_pages
+                    .iter()
+                    .filter_map(|&pg| {
+                        let parts = j.parts_since(pg, since);
+                        (parts != 0).then_some((pg, parts))
+                    })
+                    .collect();
+                results[idx] = Some((j.ahead_asked, out));
+                continue;
+            }
+            if owned(first, last) {
+                tmp_pages.clear();
+                j.written.range_since_into(first, last, since, &mut tmp_pages);
+                let out = tmp_pages
+                    .iter()
+                    .filter_map(|&pg| {
+                        let parts = j.parts_since(pg, since);
+                        (parts != 0).then_some((pg, parts))
+                    })
+                    .collect();
+                results[idx] = Some((next_asking(), out));
+                continue;
+            }
+            need_hold.push(idx);
+        }
+    }
+    if need_hold.is_empty() {
+        return results;
+    }
+    let page_ranges: Vec<(usize, usize)> = need_hold
+        .iter()
+        .map(|&idx| {
+            let (_, start, end, _) = regions[idx];
+            (start / PAGE, end.div_ceil(PAGE))
+        })
+        .collect();
+    let _ranges = Askings::hold_or_all(merged(page_ranges));
+    let mut to_ask: Vec<usize> = Vec::new();
+    {
+        let j = journal();
+        for &idx in &need_hold {
+            let (_, start, end, since) = regions[idx];
+            let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+            if ahead_holds(&j.ahead, first, last) {
+                tmp_pages.clear();
+                j.written.range_since_into(first, last, since, &mut tmp_pages);
+                let out = tmp_pages
+                    .iter()
+                    .filter_map(|&pg| {
+                        let parts = j.parts_since(pg, since);
+                        (parts != 0).then_some((pg, parts))
+                    })
+                    .collect();
+                results[idx] = Some((j.ahead_asked, out));
+            } else {
+                to_ask.push(idx);
+            }
+        }
+    }
+    if to_ask.is_empty() {
+        return results;
+    }
+    let mut items: Vec<(usize, usize, usize, usize)> = to_ask
+        .iter()
+        .map(|&idx| {
+            let (ab, start, end, _) = regions[idx];
+            (ab, start / PAGE, end.div_ceil(PAGE), idx)
+        })
+        .collect();
+    items.sort_unstable();
+    let mut runs: Vec<(usize, usize, Vec<usize>)> = Vec::with_capacity(items.len());
+    let mut i = 0usize;
+    while i < items.len() {
+        let (ab, run_first, mut run_last, idx) = items[i];
+        let mut members = vec![idx];
+        let mut k = i + 1;
+        if ab != 0 {
+            while k < items.len()
+                && items[k].0 == ab
+                && items[k].1 <= run_last + AHEAD_GAP
+                && run_last.max(items[k].2) - run_first <= AHEAD_MAX
+            {
+                run_last = run_last.max(items[k].2);
+                members.push(items[k].3);
+                k += 1;
+            }
+        }
+        runs.push((run_first, run_last, members));
+        i = k;
+    }
+    let mut ok_mask = vec![false; regions.len()];
+    let mut all_written: Vec<(usize, u16)> = Vec::new();
+    let mut kw_us = 0u64;
+    let mut kw_calls = 0u64;
+    for (run_first, run_last, members) in runs {
+        let kw_t0 = std::time::Instant::now();
+        let kw = kernel_written(run_first, run_last);
+        kw_us += kw_t0.elapsed().as_micros() as u64;
+        kw_calls += 1;
+        match kw {
+            Some(pairs) => {
+                for &idx in &members {
+                    ok_mask[idx] = true;
+                }
+                all_written.extend(pairs);
+            }
+            None if members.len() > 1 => {
+                for &idx in &members {
+                    let (_, start, end, _) = regions[idx];
+                    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+                    let t0 = std::time::Instant::now();
+                    let sub = kernel_written(first, last);
+                    kw_us += t0.elapsed().as_micros() as u64;
+                    kw_calls += 1;
+                    if let Some(pairs) = sub {
+                        ok_mask[idx] = true;
+                        all_written.extend(pairs);
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    if kw_us > 0 {
+        VK_BATCH_STATS[1].fetch_add(kw_us, std::sync::atomic::Ordering::Relaxed);
+    }
+    if kw_calls > 0 {
+        VK_BATCH_STATS[4].fetch_add(kw_calls, std::sync::atomic::Ordering::Relaxed);
+    }
+    let now = next_asking();
+    if !all_written.is_empty() {
+        let mut j = journal_mut();
+        for &(page, parts) in &all_written {
+            j.note(page, parts, now);
+        }
+        for &idx in &to_ask {
+            if ok_mask[idx] {
+                let (_, start, end, since) = regions[idx];
+                let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+                tmp_pages.clear();
+                j.written.range_since_into(first, last, since, &mut tmp_pages);
+                let out = tmp_pages
+                    .iter()
+                    .filter_map(|&pg| {
+                        let parts = j.parts_since(pg, since);
+                        (parts != 0).then_some((pg, parts))
+                    })
+                    .collect();
+                results[idx] = Some((now, out));
+            }
+        }
+    } else {
+        let j = journal();
+        for &idx in &to_ask {
+            if ok_mask[idx] {
+                let (_, start, end, since) = regions[idx];
+                let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+                tmp_pages.clear();
+                j.written.range_since_into(first, last, since, &mut tmp_pages);
+                let out = tmp_pages
+                    .iter()
+                    .filter_map(|&pg| {
+                        let parts = j.parts_since(pg, since);
+                        (parts != 0).then_some((pg, parts))
+                    })
+                    .collect();
+                results[idx] = Some((now, out));
+            }
+        }
+    }
+    results
+}
+
 const UNPUB_RING_LEN: usize = 8192;
 static UNPUB_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static UNPUB_RING: [std::sync::atomic::AtomicU64; UNPUB_RING_LEN] =

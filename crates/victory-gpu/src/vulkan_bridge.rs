@@ -884,7 +884,7 @@ mod imp {
             }
             let count = self.next_q;
             if count > 0 && !self.spans.is_empty() {
-                let mut raw = vec![0u64; (count as usize) * 2];
+                let mut raw = vec![[0u64; 2]; count as usize];
                 let res = unsafe {
                     self.dev.device.get_query_pool_results(
                         self.pool,
@@ -895,29 +895,22 @@ mod imp {
                 };
                 if matches!(res, Ok(()) | Err(vk::Result::NOT_READY)) {
                     let tick_ms = (self.dev.caps.timestamp_period_ns as f64) / 1e6;
+                    let spans_total = self.spans.len();
+                    let mut spans_ok = 0usize;
                     let mut min_t = u64::MAX;
                     let mut max_t = 0u64;
                     let mut gpu_sum_ms = 0.0f64;
                     let mut by_cat: HashMap<&'static str, (f64, u32)> = HashMap::new();
                     let mut by_label: HashMap<(&'static str, String), (f64, u32)> = HashMap::new();
                     for (sq, eq, kind, label) in self.spans.drain(..) {
-                        let s_idx = (sq as usize) * 2;
-                        let e_idx = (eq as usize) * 2;
-                        if let (
-                            Some(&ts0),
-                            Some(&avail0),
-                            Some(&ts1),
-                            Some(&avail1),
-                        ) = (
-                            raw.get(s_idx),
-                            raw.get(s_idx + 1),
-                            raw.get(e_idx),
-                            raw.get(e_idx + 1),
-                        ) && avail0 != 0
+                        if let (Some(&[ts0, avail0]), Some(&[ts1, avail1])) =
+                            (raw.get(sq as usize), raw.get(eq as usize))
+                            && avail0 != 0
                             && avail1 != 0
                             && ts0 > 0
                             && ts1 >= ts0
                         {
+                            spans_ok += 1;
                             let dur_ms = ((ts1 - ts0) as f64) * tick_ms;
                             min_t = min_t.min(ts0);
                             max_t = max_t.max(ts1);
@@ -953,6 +946,7 @@ mod imp {
                     tracing::info!(
                         frame,
                         queries = count,
+                        spans = %format_args!("{spans_ok}/{spans_total}"),
                         gpu_wall_ms = format_args!("{gpu_wall_ms:.2}"),
                         gpu_sum_ms = format_args!("{gpu_sum_ms:.2}"),
                         cats = %cat_summary.join(" "),
@@ -1207,6 +1201,8 @@ mod imp {
         slab_off: usize,
         dirty: bool,
         asking: u64,
+        is_private_ww: bool,
+        alloc_base: usize,
     }
 
     #[derive(Copy, Clone)]
@@ -1263,6 +1259,9 @@ mod imp {
         last_written_max: u64,
         dirty_list: Vec<(usize, usize, usize, usize, u64)>,
         clean_list: Vec<(usize, usize, usize, usize, u64)>,
+        dirty_priv_list: Vec<(usize, usize, usize, usize, usize, u64)>,
+        private_list: Vec<(usize, usize, usize, usize, usize, u64)>,
+        private_query: Vec<(usize, usize, usize, u64)>,
         pending_need_watch: Vec<usize>,
         dirty_pages_buf: Vec<usize>,
         unpub_blocks_buf: Vec<usize>,
@@ -1347,6 +1346,7 @@ mod imp {
         slab_uploads_pending: AtomicBool,
         /// Guest base -> non-overlapping slice inside `mapped_slabs`.
         mapped_shadows: RwLock<BTreeMap<usize, MappedShadow>>,
+        has_private_shadows: AtomicBool,
         new_or_dirty_shadows: Mutex<Vec<usize>>,
         new_or_dirty_pending: AtomicBool,
         /// Cross-boundary / wider slices inside `mapped_slabs`
@@ -1630,7 +1630,7 @@ mod imp {
                             })
                             .sum();
                         let vram_slab_default_mb = if dev_local_bytes >= (7u64 << 30) {
-                            1024usize
+                            1792usize
                         } else {
                             0usize
                         };
@@ -1642,7 +1642,7 @@ mod imp {
                         let vram_slab_chunk_mb: usize = std::env::var("VICTORY_VK_VRAM_SLAB_CHUNK_MB")
                             .ok()
                             .and_then(|s| s.trim().parse().ok())
-                            .unwrap_or(128)
+                            .unwrap_or(132)
                             .clamp(64, 512);
                         let slab_chunk_mb: usize = std::env::var("VICTORY_VK_MAPPED_SLAB_CHUNK_MB")
                             .ok()
@@ -1789,6 +1789,7 @@ mod imp {
                             slab_uploads: Mutex::new(SlabUploadQueue::default()),
                             slab_uploads_pending: AtomicBool::new(false),
                             mapped_shadows: RwLock::new(BTreeMap::new()),
+                            has_private_shadows: AtomicBool::new(false),
                             new_or_dirty_shadows: Mutex::new(Vec::with_capacity(64)),
                             new_or_dirty_pending: AtomicBool::new(false),
                             wide_shadows: RwLock::new(Vec::new()),
@@ -2133,6 +2134,14 @@ mod imp {
                             (src_va + done) as *const u8,
                             piece,
                         ) {
+                            static SC_FB_WARN: AtomicU64 = AtomicU64::new(0);
+                            if SC_FB_WARN.fetch_add(1, Ordering::Relaxed) < 8 {
+                                tracing::warn!(
+                                    src_va = format_args!("{:#x}", src_va + done),
+                                    piece,
+                                    "[victory-vulkan] safecopy fallback to copy_guest_or_zero in write_slab_from_guest_locked"
+                                );
+                            }
                             copy_guest_or_zero(src_va + done, chunk.mapped.add(off), piece);
                         }
                     } else {
@@ -2414,13 +2423,14 @@ mod imp {
         unsafe { copy_guest_or_zero(src_va, dst, len) };
     }
 
-    fn alloc_mapped_slab_slice(
+    fn alloc_mapped_slab_slice_ex(
         st: &BridgeState,
         alloc_bytes: usize,
         prefer_vram: bool,
+        vram_only: bool,
     ) -> Option<(usize, usize, Arc<MappedBdaBuffer>)> {
         let mut alloc = st.mapped_slab_alloc.lock().unwrap_or_else(|e| e.into_inner());
-        let reserve_bytes = (64usize << 20).min(alloc.vram_max_bytes / 4);
+        let reserve_bytes = alloc.vram_max_bytes / 2;
         let vram_budget = if prefer_vram {
             alloc.vram_max_bytes
         } else {
@@ -2487,6 +2497,9 @@ mod imp {
                     return Some((new_idx, 0, new_arc));
                 }
             }
+        }
+        if vram_only {
+            return None;
         }
         if let Some(hidx) = alloc.host_idx {
             let hbuf = {
@@ -2630,9 +2643,180 @@ mod imp {
         }
     }
 
-    /// Synchronizes all `watch`-tracked `mapped_slabs` regions with exact 64 KiB CPU-written pages
-    /// reported by `crate::watch::scan_published_batch` / `writes_since`. Must only be called
-    /// with ZERO BridgeState locks held.
+    fn sync_copy_guest_run<'a>(
+        st: &'a BridgeState,
+        slab: &MappedBdaBuffer,
+        slab_off: usize,
+        base: usize,
+        run_lo: usize,
+        run_hi: usize,
+        use_queue: bool,
+        safecopy_on: bool,
+        q_guard: &mut Option<std::sync::MutexGuard<'a, SlabUploadQueue>>,
+        queued_any: &mut bool,
+    ) {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+            PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, VirtualQuery,
+        };
+        const READABLE: u32 =
+            PAGE_READONLY | PAGE_READWRITE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE;
+        if run_hi <= run_lo {
+            return;
+        }
+        let dst_off = slab_off + (run_lo - base);
+        let nbytes = run_hi - run_lo;
+        if dst_off.saturating_add(nbytes) > slab.capacity {
+            return;
+        }
+        let mut cur = run_lo;
+        while cur < run_hi {
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            let q = unsafe {
+                VirtualQuery(
+                    cur as *const c_void,
+                    &mut info,
+                    std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+                )
+            };
+            if q == 0 || info.RegionSize == 0 {
+                break;
+            }
+            let m_end = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+            let step = m_end.saturating_sub(cur).min(run_hi - cur);
+            if step == 0 {
+                break;
+            }
+            let ok = info.State == MEM_COMMIT
+                && (info.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0
+                && (info.Protect & READABLE) != 0;
+            if ok {
+                let write_off = dst_off + (cur - run_lo);
+                if use_queue {
+                    if q_guard.is_none() {
+                        *q_guard = st.slab_uploads.lock().ok();
+                    }
+                    if let Some(q) = q_guard.as_mut() {
+                        *queued_any |=
+                            write_slab_from_guest_locked(st, q, slab, write_off, cur, step, true);
+                    }
+                } else {
+                    unsafe {
+                        if safecopy_on {
+                            let _ = crate::safecopy::copy(
+                                slab.mapped.add(write_off),
+                                cur as *const u8,
+                                step,
+                            );
+                        } else {
+                            std::ptr::copy_nonoverlapping(
+                                cur as *const u8,
+                                slab.mapped.add(write_off),
+                                step,
+                            );
+                        }
+                    }
+                }
+            }
+            cur += step;
+        }
+    }
+
+    fn sync_copy_private_run<'a>(
+        st: &'a BridgeState,
+        slab: &MappedBdaBuffer,
+        slab_off: usize,
+        base: usize,
+        run_lo: usize,
+        run_hi: usize,
+        use_queue: bool,
+        safecopy_on: bool,
+        q_guard: &mut Option<std::sync::MutexGuard<'a, SlabUploadQueue>>,
+        queued_any: &mut bool,
+    ) {
+        if run_hi <= run_lo {
+            return;
+        }
+        let dst_off = slab_off + (run_lo - base);
+        let nbytes = run_hi - run_lo;
+        if dst_off.saturating_add(nbytes) > slab.capacity {
+            return;
+        }
+        if use_queue {
+            if q_guard.is_none() {
+                *q_guard = st.slab_uploads.lock().ok();
+            }
+            if let Some(q) = q_guard.as_mut() {
+                *queued_any |=
+                    write_slab_from_guest_locked(st, q, slab, dst_off, run_lo, nbytes, true);
+            }
+        } else if safecopy_on {
+            let _ =
+                unsafe { crate::safecopy::copy(slab.mapped.add(dst_off), run_lo as *const u8, nbytes) };
+        } else {
+            unsafe {
+                std::ptr::copy_nonoverlapping(run_lo as *const u8, slab.mapped.add(dst_off), nbytes);
+            }
+        }
+    }
+
+    fn sync_refresh_dirty_slice(
+        st: &BridgeState,
+        slab: &MappedBdaBuffer,
+        base: usize,
+        cap: usize,
+        slab_off: usize,
+        gw: Option<&HashSet<usize>>,
+    ) {
+        let end = base.saturating_add(cap);
+        let use_queue = slab.is_device_local || is_pipelined();
+        let mut q_guard: Option<std::sync::MutexGuard<'_, SlabUploadQueue>> = None;
+        let mut queued_any = false;
+        let mut p = base;
+        while p < end {
+            if gw.is_some_and(|s| s.contains(&(p >> 16))) {
+                p = end.min(((p >> 16) + 1) << 16);
+                continue;
+            }
+            let span_lo = p;
+            while p < end && !gw.is_some_and(|s| s.contains(&(p >> 16))) {
+                p = end.min(((p >> 16) + 1) << 16);
+            }
+            let span_hi = p;
+            let nbytes = span_hi - span_lo;
+            let span_dst_off = slab_off + (span_lo - base);
+            if nbytes > 0 && span_dst_off.saturating_add(nbytes) <= slab.capacity {
+                if use_queue {
+                    if q_guard.is_none() {
+                        q_guard = st.slab_uploads.lock().ok();
+                    }
+                    if let Some(q) = q_guard.as_mut() {
+                        queued_any |= write_slab_from_guest_locked(
+                            st,
+                            q,
+                            slab,
+                            span_dst_off,
+                            span_lo,
+                            nbytes,
+                            false,
+                        );
+                    }
+                } else {
+                    unsafe {
+                        copy_guest_or_zero(span_lo, slab.mapped.add(span_dst_off), nbytes);
+                    }
+                }
+            }
+        }
+        if queued_any {
+            st.slab_uploads_pending.store(true, Ordering::Release);
+        }
+    }
+
+    /// Synchronizes all `watch`-tracked `mapped_slabs` regions with exact CPU-written pages
+    /// reported by `crate::watch::scan_published_batch` / `writes_since_views_batch` (`MEM_MAPPED`)
+    /// and direct 4 KiB `kernel_writes_batch_4k` (`MEM_PRIVATE | MEM_WRITE_WATCH`). Must only be
+    /// called with ZERO BridgeState locks held.
     fn sync_mapped_shadows_from_watch(st: &BridgeState) {
         if st.mapped_shadow_bytes.load(Ordering::Relaxed) == 0 {
             return;
@@ -2643,12 +2827,14 @@ mod imp {
         };
         let written_max = crate::watch::written_max_w();
         let has_shadow_events = st.new_or_dirty_pending.load(Ordering::Acquire);
+        let has_priv = st.has_private_shadows.load(Ordering::Acquire);
         let (new_unpub_seq, unpub_ok) = crate::watch::drain_unpub_blocks_since(
             scratch.last_unpub_seq,
             &mut scratch.unpub_blocks_buf,
         );
         let fast_unchanged = scratch.initialized
             && !has_shadow_events
+            && !has_priv
             && scratch.pending_need_watch.is_empty()
             && unpub_ok
             && scratch.unpub_blocks_buf.is_empty()
@@ -2666,6 +2852,9 @@ mod imp {
             last_written_max,
             dirty_list,
             clean_list,
+            dirty_priv_list,
+            private_list,
+            private_query,
             pending_need_watch,
             dirty_pages_buf,
             unpub_blocks_buf,
@@ -2677,6 +2866,9 @@ mod imp {
         } = &mut *scratch;
         dirty_list.clear();
         clean_list.clear();
+        dirty_priv_list.clear();
+        private_list.clear();
+        private_query.clear();
         dirty_bases_tmp.clear();
         query.clear();
         gpu_clear_pages.clear();
@@ -2694,14 +2886,17 @@ mod imp {
         let mut unwatched_cnt = 0u64;
         if incremental {
             *last_unpub_seq = new_unpub_seq;
-            let mut need_map_read = !dirty_bases_tmp.is_empty()
+            let need_map_read = has_priv
+                || !dirty_bases_tmp.is_empty()
                 || !unpub_blocks_buf.is_empty()
                 || !pending_need_watch.is_empty();
             if need_map_read {
                 match st.mapped_shadows.read() {
                     Ok(map) => {
                         for &base in dirty_bases_tmp.iter() {
-                            if let Some(e) = map.get(&base) {
+                            if let Some(e) = map.get(&base)
+                                && !e.is_private_ww
+                            {
                                 if e.dirty {
                                     dirty_list.push((
                                         base,
@@ -2719,6 +2914,7 @@ mod imp {
                             let pg_va = block * crate::watch::PAGE;
                             if let Some((&base, e)) = map.range(..=pg_va).next_back()
                                 && pg_va < base.saturating_add(e.cap)
+                                && !e.is_private_ww
                                 && !e.dirty
                                 && e.asking != u64::MAX
                             {
@@ -2730,6 +2926,7 @@ mod imp {
                             pending_need_watch.dedup();
                             for &base in pending_need_watch.iter() {
                                 if let Some(e) = map.get(&base)
+                                    && !e.is_private_ww
                                     && !e.dirty
                                     && e.asking != u64::MAX
                                 {
@@ -2743,17 +2940,65 @@ mod imp {
                                 }
                             }
                         }
+                        if has_priv {
+                            for (&base, e) in map.iter() {
+                                if !e.is_private_ww {
+                                    continue;
+                                }
+                                if e.dirty {
+                                    dirty_priv_list.push((
+                                        base,
+                                        e.cap,
+                                        e.slab_idx,
+                                        e.slab_off,
+                                        e.alloc_base,
+                                        e.asking,
+                                    ));
+                                } else if e.asking == u64::MAX {
+                                    unwatched_cnt += 1;
+                                } else {
+                                    private_list.push((
+                                        base,
+                                        e.cap,
+                                        e.slab_idx,
+                                        e.slab_off,
+                                        e.alloc_base,
+                                        e.asking,
+                                    ));
+                                }
+                            }
+                        }
                     }
                     Err(_) => return,
                 }
             }
-            need_map_read = false;
-            let _ = need_map_read;
         } else {
             match st.mapped_shadows.read() {
                 Ok(map) => {
                     for (&base, e) in map.iter() {
-                        if e.dirty {
+                        if e.is_private_ww {
+                            if e.dirty {
+                                dirty_priv_list.push((
+                                    base,
+                                    e.cap,
+                                    e.slab_idx,
+                                    e.slab_off,
+                                    e.alloc_base,
+                                    e.asking,
+                                ));
+                            } else if e.asking == u64::MAX {
+                                unwatched_cnt += 1;
+                            } else {
+                                private_list.push((
+                                    base,
+                                    e.cap,
+                                    e.slab_idx,
+                                    e.slab_off,
+                                    e.alloc_base,
+                                    e.asking,
+                                ));
+                            }
+                        } else if e.dirty {
                             dirty_list.push((base, e.cap, e.slab_idx, e.slab_off, e.asking));
                         } else if e.asking == u64::MAX {
                             unwatched_cnt += 1;
@@ -2780,6 +3025,7 @@ mod imp {
             let dirty_watch_res = crate::watch::writes_since_views_batch(query);
             query.clear();
             let gw = st.gpu_written_mapped.read().ok();
+            let gw_ref = gw.as_deref();
             for (&(base, cap, slab_idx, slab_off, last_asking), wres) in
                 dirty_list.iter().zip(dirty_watch_res)
             {
@@ -2793,62 +3039,46 @@ mod imp {
                 if still_unpub {
                     dirty_unpub.push(base);
                 }
-                let end = base.saturating_add(cap);
-                let use_queue = slab.is_device_local || is_pipelined();
-                let mut q_guard: Option<std::sync::MutexGuard<'_, SlabUploadQueue>> = None;
-                let mut queued_any = false;
-                let mut p = base;
-                while p < end {
-                    if gw.as_ref().is_some_and(|s| s.contains(&(p >> 16))) {
-                        p = end.min(((p >> 16) + 1) << 16);
-                        continue;
-                    }
-                    let span_lo = p;
-                    while p < end && !gw.as_ref().is_some_and(|s| s.contains(&(p >> 16))) {
-                        p = end.min(((p >> 16) + 1) << 16);
-                    }
-                    let span_hi = p;
-                    let nbytes = span_hi - span_lo;
-                    let span_dst_off = slab_off + (span_lo - base);
-                    if nbytes > 0 && span_dst_off.saturating_add(nbytes) <= slab.capacity {
-                        if use_queue {
-                            if q_guard.is_none() {
-                                q_guard = st.slab_uploads.lock().ok();
-                            }
-                            if let Some(q) = q_guard.as_mut() {
-                                queued_any |= write_slab_from_guest_locked(
-                                    st,
-                                    q,
-                                    slab,
-                                    span_dst_off,
-                                    span_lo,
-                                    nbytes,
-                                    false,
-                                );
-                            }
-                        } else {
-                            unsafe {
-                                copy_guest_or_zero(span_lo, slab.mapped.add(span_dst_off), nbytes);
-                            }
-                        }
-                    }
-                }
-                if queued_any {
-                    st.slab_uploads_pending.store(true, Ordering::Release);
-                }
-                drop(q_guard);
+                sync_refresh_dirty_slice(st, slab, base, cap, slab_off, gw_ref);
+                dirty_updates.push((base, slab_idx, slab_off, new_asking));
+            }
+        }
+        if !dirty_priv_list.is_empty() {
+            private_query.clear();
+            for &(base, cap, _, _, alloc_base, _) in dirty_priv_list.iter() {
+                private_query.push((alloc_base, base, base.saturating_add(cap), 0));
+            }
+            let dirty_priv_res = crate::watch::kernel_writes_batch_4k(private_query);
+            private_query.clear();
+            let gw = st.gpu_written_mapped.read().ok();
+            let gw_ref = gw.as_deref();
+            for (&(base, cap, slab_idx, slab_off, _, last_asking), wres) in
+                dirty_priv_list.iter().zip(dirty_priv_res)
+            {
+                let Some(slab) = slabs_snap.get(slab_idx) else {
+                    continue;
+                };
+                let new_asking = match wres {
+                    Some((a, _)) => a,
+                    None => last_asking,
+                };
+                sync_refresh_dirty_slice(st, slab, base, cap, slab_off, gw_ref);
                 dirty_updates.push((base, slab_idx, slab_off, new_asking));
             }
         }
 
         let mut copy_us = 0u64;
-        let mut copy_pages = |base: usize, end: usize, slab: &MappedBdaBuffer, slab_off: usize, pages: &[usize]| {
-            use windows_sys::Win32::System::Memory::{
-                MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
-                PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, VirtualQuery,
-            };
-            const READABLE: u32 =
-                PAGE_READONLY | PAGE_READWRITE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE;
+        fn copy_pages_fn(
+            st: &BridgeState,
+            base: usize,
+            end: usize,
+            slab: &MappedBdaBuffer,
+            slab_off: usize,
+            pages: &[usize],
+            copy_us: &mut u64,
+            updated_pages: &mut u64,
+            gpu_clear_pages: &mut Vec<usize>,
+        ) {
             let cp_t0 = Instant::now();
             let use_queue = slab.is_device_local || is_pipelined();
             let safecopy_on = crate::safecopy::on();
@@ -2865,63 +3095,19 @@ mod imp {
                 let run_lo = (first_pg * crate::watch::PAGE).max(base);
                 let run_hi = ((last_pg + 1) * crate::watch::PAGE).min(end);
                 if run_hi > run_lo {
-                    let dst_off = slab_off + (run_lo - base);
-                    let nbytes = run_hi - run_lo;
-                    if dst_off + nbytes <= slab.capacity {
-                        let mut cur = run_lo;
-                        while cur < run_hi {
-                            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-                            let q = unsafe {
-                                VirtualQuery(
-                                    cur as *const c_void,
-                                    &mut info,
-                                    std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
-                                )
-                            };
-                            if q == 0 || info.RegionSize == 0 {
-                                break;
-                            }
-                            let m_end = (info.BaseAddress as usize).saturating_add(info.RegionSize);
-                            let step = m_end.saturating_sub(cur).min(run_hi - cur);
-                            if step == 0 {
-                                break;
-                            }
-                            let ok = info.State == MEM_COMMIT
-                                && (info.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0
-                                && (info.Protect & READABLE) != 0;
-                            if ok {
-                                let write_off = dst_off + (cur - run_lo);
-                                if use_queue {
-                                    if q_guard.is_none() {
-                                        q_guard = st.slab_uploads.lock().ok();
-                                    }
-                                    if let Some(q) = q_guard.as_mut() {
-                                        queued_any |= write_slab_from_guest_locked(
-                                            st, q, slab, write_off, cur, step, true,
-                                        );
-                                    }
-                                } else {
-                                    unsafe {
-                                        if safecopy_on {
-                                            let _ = crate::safecopy::copy(
-                                                slab.mapped.add(write_off),
-                                                cur as *const u8,
-                                                step,
-                                            );
-                                        } else {
-                                            std::ptr::copy_nonoverlapping(
-                                                cur as *const u8,
-                                                slab.mapped.add(write_off),
-                                                step,
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                            cur += step;
-                        }
-                        updated_pages += (last_pg - first_pg + 1) as u64;
-                    }
+                    sync_copy_guest_run(
+                        st,
+                        slab,
+                        slab_off,
+                        base,
+                        run_lo,
+                        run_hi,
+                        use_queue,
+                        safecopy_on,
+                        &mut q_guard,
+                        &mut queued_any,
+                    );
+                    *updated_pages += (last_pg - first_pg + 1) as u64;
                 }
                 i += 1;
             }
@@ -2929,12 +3115,89 @@ mod imp {
                 st.slab_uploads_pending.store(true, Ordering::Release);
             }
             drop(q_guard);
-            copy_us += cp_t0.elapsed().as_micros() as u64;
+            *copy_us += cp_t0.elapsed().as_micros() as u64;
             gpu_clear_pages.extend_from_slice(pages);
-        };
+        }
+        fn copy_pages_4k_fn(
+            st: &BridgeState,
+            base: usize,
+            end: usize,
+            slab: &MappedBdaBuffer,
+            slab_off: usize,
+            pages: &[(usize, u16)],
+            copy_us: &mut u64,
+            updated_pages: &mut u64,
+            gpu_clear_pages: &mut Vec<usize>,
+        ) {
+            let cp_t0 = Instant::now();
+            let use_queue = slab.is_device_local || is_pipelined();
+            let safecopy_on = crate::safecopy::on();
+            let mut q_guard: Option<std::sync::MutexGuard<'_, SlabUploadQueue>> = None;
+            let mut queued_any = false;
+            let mut cur_run: Option<(usize, usize)> = None;
+            for &(pg, parts) in pages {
+                let mut m = parts;
+                while m != 0 {
+                    let start_bit = m.trailing_zeros() as usize;
+                    let run_bits = (m >> start_bit).trailing_ones() as usize;
+                    if start_bit + run_bits >= 16 {
+                        m = 0;
+                    } else {
+                        m &= !(((1u16 << run_bits) - 1) << start_bit);
+                    }
+                    let seg_lo = (pg * crate::watch::PAGE + start_bit * 4096).max(base);
+                    let seg_hi =
+                        (pg * crate::watch::PAGE + (start_bit + run_bits) * 4096).min(end);
+                    if seg_hi > seg_lo {
+                        match cur_run {
+                            Some((r_lo, r_hi)) if seg_lo == r_hi => {
+                                cur_run = Some((r_lo, seg_hi));
+                            }
+                            Some((r_lo, r_hi)) => {
+                                sync_copy_private_run(
+                                    st,
+                                    slab,
+                                    slab_off,
+                                    base,
+                                    r_lo,
+                                    r_hi,
+                                    use_queue,
+                                    safecopy_on,
+                                    &mut q_guard,
+                                    &mut queued_any,
+                                );
+                                cur_run = Some((seg_lo, seg_hi));
+                            }
+                            None => cur_run = Some((seg_lo, seg_hi)),
+                        }
+                    }
+                }
+            }
+            if let Some((r_lo, r_hi)) = cur_run {
+                sync_copy_private_run(
+                    st,
+                    slab,
+                    slab_off,
+                    base,
+                    r_lo,
+                    r_hi,
+                    use_queue,
+                    safecopy_on,
+                    &mut q_guard,
+                    &mut queued_any,
+                );
+            }
+            if queued_any {
+                st.slab_uploads_pending.store(true, Ordering::Release);
+            }
+            drop(q_guard);
+            *copy_us += cp_t0.elapsed().as_micros() as u64;
+            *updated_pages += pages.len() as u64;
+            gpu_clear_pages.extend(pages.iter().map(|&(pg, _)| pg));
+        }
 
         if incremental {
-            let mut reg_checks = (dirty_list.len() + clean_list.len()) as u64;
+            let mut reg_checks = (dirty_list.len() + dirty_priv_list.len() + clean_list.len()) as u64;
             if written_max > *last_written_max {
                 let new_max =
                     crate::watch::dirty_pages_since(*last_written_max, dirty_pages_buf);
@@ -2947,6 +3210,7 @@ mod imp {
                         let pg_va = first_pg * crate::watch::PAGE;
                         if let Some((&base, e)) = map.range(..=pg_va).next_back()
                             && pg_va < base.saturating_add(e.cap)
+                            && !e.is_private_ww
                             && !e.dirty
                             && e.asking > 0
                             && e.asking != u64::MAX
@@ -2962,12 +3226,16 @@ mod imp {
                                 && let Some(slab) = slabs_snap.get(e.slab_idx)
                             {
                                 reg_checks += 1;
-                                copy_pages(
+                                copy_pages_fn(
+                                    st,
                                     base,
                                     end,
                                     slab,
                                     e.slab_off,
                                     &dirty_pages_buf[i..j],
+                                    &mut copy_us,
+                                    &mut updated_pages,
+                                    gpu_clear_pages,
                                 );
                                 if new_max > e.asking {
                                     asking_updates.push((base, e.slab_idx, e.slab_off, new_max));
@@ -2982,6 +3250,10 @@ mod imp {
                 *last_written_max = new_max;
             }
             st.vk_wsync_regions.fetch_add(reg_checks, Ordering::Relaxed);
+            if unwatched_cnt > 0 {
+                st.vk_wsync_unwatched
+                    .fetch_add(unwatched_cnt, Ordering::Relaxed);
+            }
             pending_need_watch.clear();
             if !dirty_unpub.is_empty() {
                 pending_need_watch.extend_from_slice(&dirty_unpub);
@@ -3000,7 +3272,17 @@ mod imp {
                 for (idx, new_asking, pages) in updated {
                     let (base, cap, slab_idx, slab_off, last_asking) = clean_list[idx];
                     if let Some(slab) = slabs_snap.get(slab_idx) {
-                        copy_pages(base, base.saturating_add(cap), slab, slab_off, &pages);
+                        copy_pages_fn(
+                            st,
+                            base,
+                            base.saturating_add(cap),
+                            slab,
+                            slab_off,
+                            &pages,
+                            &mut copy_us,
+                            &mut updated_pages,
+                            gpu_clear_pages,
+                        );
                     }
                     if new_asking > last_asking {
                         asking_updates.push((base, slab_idx, slab_off, new_asking));
@@ -3021,7 +3303,17 @@ mod imp {
                         let end = base.saturating_add(cap);
                         if let Some((new_asking, pages, still_unpublished)) = res {
                             if !pages.is_empty() {
-                                copy_pages(base, end, slab, slab_off, &pages);
+                                copy_pages_fn(
+                                    st,
+                                    base,
+                                    end,
+                                    slab,
+                                    slab_off,
+                                    &pages,
+                                    &mut copy_us,
+                                    &mut updated_pages,
+                                    gpu_clear_pages,
+                                );
                             }
                             if new_asking > last_asking {
                                 asking_updates.push((base, slab_idx, slab_off, new_asking));
@@ -3036,7 +3328,7 @@ mod imp {
                 }
             }
         } else {
-            let total_regs = (dirty_list.len() + clean_list.len()) as u64;
+            let total_regs = (dirty_list.len() + dirty_priv_list.len() + clean_list.len()) as u64;
             st.vk_wsync_regions.fetch_add(total_regs, Ordering::Relaxed);
             st.vk_wsync_unwatched
                 .fetch_add(unwatched_cnt, Ordering::Relaxed);
@@ -3060,7 +3352,17 @@ mod imp {
                     let Some(slab) = slabs_snap.get(slab_idx) else {
                         continue;
                     };
-                    copy_pages(base, base.saturating_add(cap), slab, slab_off, &pages);
+                    copy_pages_fn(
+                        st,
+                        base,
+                        base.saturating_add(cap),
+                        slab,
+                        slab_off,
+                        &pages,
+                        &mut copy_us,
+                        &mut updated_pages,
+                        gpu_clear_pages,
+                    );
                     if new_asking > last_asking {
                         asking_updates.push((base, slab_idx, slab_off, new_asking));
                     }
@@ -3080,7 +3382,17 @@ mod imp {
                         let end = base.saturating_add(cap);
                         if let Some((new_asking, pages, still_unpublished)) = res {
                             if !pages.is_empty() {
-                                copy_pages(base, end, slab, slab_off, &pages);
+                                copy_pages_fn(
+                                    st,
+                                    base,
+                                    end,
+                                    slab,
+                                    slab_off,
+                                    &pages,
+                                    &mut copy_us,
+                                    &mut updated_pages,
+                                    gpu_clear_pages,
+                                );
                             }
                             if new_asking > last_asking {
                                 asking_updates.push((base, slab_idx, slab_off, new_asking));
@@ -3098,6 +3410,54 @@ mod imp {
             *last_unpub_seq = new_unpub_seq;
             *last_written_max = written_max;
         }
+        let mut demote_priv: Vec<(usize, usize, usize)> = Vec::new();
+        if !private_list.is_empty() {
+            private_query.clear();
+            for &(base, cap, _, _, alloc_base, last_asking) in private_list.iter() {
+                private_query.push((alloc_base, base, base.saturating_add(cap), last_asking));
+            }
+            let priv_results = crate::watch::kernel_writes_batch_4k(private_query);
+            st.vk_wsync_regions
+                .fetch_add(private_list.len() as u64, Ordering::Relaxed);
+            for (&(base, cap, slab_idx, slab_off, _ab, last_asking), res) in
+                private_list.iter().zip(priv_results)
+            {
+                let Some(slab) = slabs_snap.get(slab_idx) else {
+                    continue;
+                };
+                match res {
+                    Some((new_asking, pages_4k)) => {
+                        if !pages_4k.is_empty() {
+                            copy_pages_4k_fn(
+                                st,
+                                base,
+                                base.saturating_add(cap),
+                                slab,
+                                slab_off,
+                                &pages_4k,
+                                &mut copy_us,
+                                &mut updated_pages,
+                                gpu_clear_pages,
+                            );
+                        }
+                        if new_asking > last_asking {
+                            asking_updates.push((base, slab_idx, slab_off, new_asking));
+                        }
+                    }
+                    None => {
+                        static PRIV_DEMOTE_WARN: AtomicU64 = AtomicU64::new(0);
+                        if PRIV_DEMOTE_WARN.fetch_add(1, Ordering::Relaxed) < 8 {
+                            tracing::warn!(
+                                base = format_args!("{base:#x}"),
+                                cap,
+                                "[victory-vulkan] kernel_writes_batch_4k returned None; demoting slice from is_private_ww"
+                            );
+                        }
+                        demote_priv.push((base, slab_idx, slab_off));
+                    }
+                }
+            }
+        }
 
         if !gpu_clear_pages.is_empty()
             && let Ok(mut gw) = st.gpu_written_mapped.write()
@@ -3106,7 +3466,7 @@ mod imp {
                 gw.remove(pg);
             }
         }
-        if (!dirty_updates.is_empty() || !asking_updates.is_empty())
+        if (!dirty_updates.is_empty() || !asking_updates.is_empty() || !demote_priv.is_empty())
             && let Ok(mut map) = st.mapped_shadows.write()
         {
             for &(base, slab_idx, slab_off, new_asking) in dirty_updates.iter() {
@@ -3129,6 +3489,26 @@ mod imp {
                     entry.asking = new_asking;
                 }
             }
+            for &(base, slab_idx, slab_off) in demote_priv.iter() {
+                if let Some(entry) = map.get_mut(&base)
+                    && entry.slab_idx == slab_idx
+                    && entry.slab_off == slab_off
+                {
+                    entry.is_private_ww = false;
+                    entry.dirty = true;
+                    if entry.asking == u64::MAX {
+                        entry.asking = 0;
+                    }
+                }
+            }
+        }
+        if !demote_priv.is_empty()
+            && let Ok(mut v) = st.new_or_dirty_shadows.lock()
+        {
+            for &(base, _, _) in demote_priv.iter() {
+                v.push(base);
+            }
+            st.new_or_dirty_pending.store(true, Ordering::Release);
         }
 
         st.vk_watch_sync_us
@@ -3297,6 +3677,10 @@ mod imp {
                 .ok()
                 .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         });
+        static VRAM_PRIVATE: OnceLock<bool> = OnceLock::new();
+        let vram_private = *VRAM_PRIVATE.get_or_init(|| {
+            std::env::var_os("VICTORY_VK_VRAM_PRIVATE").is_none_or(|v| v != "0")
+        });
         let is_valid_mbi = |m: &MEMORY_BASIC_INFORMATION| -> bool {
             // `MEM_MAPPED` (including low `< 4 GiB` `PAGE_READONLY` watch-protected title
             // graphics heaps) is safely copied into `mapped_slab` via `safe_copy_committed`,
@@ -3348,8 +3732,8 @@ mod imp {
                     .then_some((s_lo, s_hi))
             })
         } else if first_type == MEM_PRIVATE {
-            const MAX_PRIV_REGION: usize = 1024 << 20;
-            const TILE: usize = 128 << 20;
+            let max_priv_region: usize = if vram_private { 64 << 20 } else { 1024 << 20 };
+            let tile: usize = if vram_private { 64 << 20 } else { 128 << 20 };
             let alloc_base = info.AllocationBase;
             let mut lo = info.BaseAddress as usize;
             let mut hi = lo.saturating_add(info.RegionSize);
@@ -3375,13 +3759,13 @@ mod imp {
                     break;
                 }
                 let pbase = m.BaseAddress as usize;
-                if pbase >= lo || hi.saturating_sub(pbase) > MAX_PRIV_REGION {
+                if pbase >= lo || hi.saturating_sub(pbase) > max_priv_region {
                     break;
                 }
                 lo = pbase;
             }
             let mut steps = 0usize;
-            while hi.saturating_sub(lo) < MAX_PRIV_REGION && steps < 4096 {
+            while hi.saturating_sub(lo) < max_priv_region && steps < 4096 {
                 steps += 1;
                 let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
                 let q = unsafe {
@@ -3402,14 +3786,14 @@ mod imp {
                     break;
                 }
                 let mend = (m.BaseAddress as usize).saturating_add(m.RegionSize);
-                if mend <= hi || (mend.saturating_sub(lo) > MAX_PRIV_REGION && hi >= req_end) {
+                if mend <= hi || (mend.saturating_sub(lo) > max_priv_region && hi >= req_end) {
                     break;
                 }
                 hi = mend;
             }
-            if hi.saturating_sub(lo) > MAX_PRIV_REGION {
-                lo = (va & !(TILE - 1)).max(lo);
-                hi = req_end.checked_next_multiple_of(TILE).unwrap_or(hi).min(hi);
+            if hi.saturating_sub(lo) > max_priv_region {
+                lo = (va & !(tile - 1)).max(lo);
+                hi = req_end.checked_next_multiple_of(tile).unwrap_or(hi).min(hi);
             }
             lo.checked_next_multiple_of(align).and_then(|lo| {
                 let hi = hi & !(align - 1);
@@ -3417,12 +3801,17 @@ mod imp {
                     && lo <= va
                     && hi >= req_end
                     && hi > lo
-                    && (hi - lo) <= MAX_PRIV_REGION)
+                    && (hi - lo) <= max_priv_region)
                     .then_some((lo, hi))
             })
         } else {
             None
         };
+        let is_priv_shadow = first_type == MEM_PRIVATE
+            && allow_watch
+            && vram_private
+            && whole_ext.is_some()
+            && crate::shadow::widest_extent(va as u64).is_some();
         let window: usize = if first_type == MEM_MAPPED { 1 << 20 } else { 8 << 20 };
         let mut saw_ro_mapped =
             info.Type == MEM_MAPPED && (info.Protect & WRITABLE) == 0;
@@ -3533,10 +3922,19 @@ mod imp {
         // Helper that caches `[req_lo, req_hi)` into append-only `mapped_slabs` (handling both
         // whole-extent single allocation for `MEM_MAPPED` title heaps and sparse/uncommitted
         // tails via zero-padded `safe_copy_committed`, never freeing previous slab offsets).
-        let cache_in_slab = |req_lo: usize, req_hi: usize, is_whole_ext: bool| -> ImportStatus {
+        let cache_in_slab = |req_lo: usize,
+                             req_hi: usize,
+                             is_whole_ext: bool,
+                             vram_only: bool,
+                             pre_asking: Option<u64>,
+                             is_private_ww: bool,
+                             alloc_base: usize|
+         -> ImportStatus {
             // Arm `watch::writes` BEFORE acquiring `smap.write()` (lock ordering: never call
             // into `watch` while holding BridgeState locks) so `init_asking` precedes our copy.
-            let init_asking = if allow_watch {
+            let init_asking = if let Some(a) = pre_asking {
+                a
+            } else if allow_watch {
                 crate::watch::writes(req_lo, req_hi, true)
                     .map(|(a, _)| a)
                     .unwrap_or(0)
@@ -3673,7 +4071,7 @@ mod imp {
                 return ImportStatus::Failed;
             }
             let final_bytes = hi - lo;
-            if final_bytes > (256 << 20) {
+            if final_bytes > (256 << 20) || (vram_only && crosses) {
                 return ImportStatus::Failed;
             }
             let alloc_bytes = final_bytes.next_multiple_of(256);
@@ -3682,7 +4080,7 @@ mod imp {
                     .iter()
                     .any(|&(_, _, o_idx, _)| slabs_snap.get(o_idx).is_some_and(|s| s.is_device_local));
             let Some((slab_idx, slab_off, slab)) =
-                alloc_mapped_slab_slice(st, alloc_bytes, prefer_vram_final)
+                alloc_mapped_slab_slice_ex(st, alloc_bytes, prefer_vram_final || vram_only, vram_only)
             else {
                 return ImportStatus::Failed;
             };
@@ -3765,9 +4163,14 @@ mod imp {
                         slab_off,
                         dirty: false,
                         asking: init_asking,
+                        is_private_ww,
+                        alloc_base,
                     },
                 );
                 drop(smap);
+                if is_private_ww {
+                    st.has_private_shadows.store(true, Ordering::Release);
+                }
                 if let Ok(mut v) = st.new_or_dirty_shadows.lock() {
                     v.push(lo);
                     st.new_or_dirty_pending.store(true, Ordering::Release);
@@ -3794,23 +4197,129 @@ mod imp {
             }
         };
 
+        if !needs_slab
+            && first_type == MEM_PRIVATE
+            && allow_watch
+            && vram_private
+            && whole_ext.is_some()
+            && (prefer_vram || is_priv_shadow)
+        {
+            let mut p_lo = at;
+            let mut p_hi = target_end;
+            let mut overlaps_req = false;
+            if let Ok(map) = st.regions.lock() {
+                for (&r_at, &(r_len, _)) in map.iter() {
+                    let r_end = r_at.saturating_add(r_len);
+                    if r_at < req_end && r_end > va {
+                        overlaps_req = true;
+                        break;
+                    }
+                    if r_end <= va && r_end > p_lo {
+                        p_lo = r_end;
+                    }
+                    if r_at >= req_end && r_at < p_hi {
+                        p_hi = r_at;
+                    }
+                }
+            } else {
+                overlaps_req = true;
+            }
+            p_lo = p_lo.next_multiple_of(align);
+            p_hi &= !(align - 1);
+            if !overlaps_req
+                && p_lo <= va
+                && p_hi >= req_end
+                && p_hi > p_lo
+                && (p_hi - p_lo) <= (64 << 20)
+                && let Some((init_asking, _)) = crate::watch::writes(p_lo, p_hi, false)
+            {
+                let status = cache_in_slab(
+                    p_lo,
+                    p_hi,
+                    false,
+                    true,
+                    Some(init_asking),
+                    true,
+                    info.AllocationBase as usize,
+                );
+                if status != ImportStatus::Failed {
+                    static PROMO_LOG: AtomicU64 = AtomicU64::new(0);
+                    if PROMO_LOG.fetch_add(1, Ordering::Relaxed) < 12 {
+                        tracing::info!(
+                            lo = format_args!("{p_lo:#x}"),
+                            bytes = p_hi - p_lo,
+                            prefer_vram,
+                            vram_used_mb = st.vram_shadow_bytes.load(Ordering::Relaxed) >> 20,
+                            "[victory-vulkan] promoted MEM_PRIVATE region to DEVICE_LOCAL VRAM slab"
+                        );
+                    }
+                    return status;
+                }
+            }
+        }
+
         if needs_slab {
-            return cache_in_slab(at, target_end, whole_ext.is_some());
+            return cache_in_slab(at, target_end, whole_ext.is_some(), false, None, false, 0);
         }
         let _ = saw_ro_mapped;
+
+        let mut lo = at;
+        let mut hi = target_end;
+        let mut smap_partial_overlap = false;
+        if vram_private
+            && let Ok(smap) = st.mapped_shadows.read()
+        {
+            for (&s_at, entry) in smap.iter() {
+                let s_end = s_at.saturating_add(entry.cap);
+                if s_end <= va && s_end > lo {
+                    lo = s_end;
+                }
+                if s_at >= req_end && s_at < hi {
+                    hi = s_at;
+                }
+                if s_at <= va && req_end <= s_end && !entry.dirty {
+                    return if entry.asking > 0 && entry.asking != u64::MAX {
+                        ImportStatus::MappedWatched
+                    } else {
+                        ImportStatus::MappedUnwatched
+                    };
+                }
+                if s_at < req_end && s_end > va {
+                    smap_partial_overlap = true;
+                    break;
+                }
+            }
+        }
+        if smap_partial_overlap {
+            static SMAP_OV_WARN: AtomicU64 = AtomicU64::new(0);
+            if SMAP_OV_WARN.fetch_add(1, Ordering::Relaxed) < 8 {
+                tracing::warn!(
+                    va = format_args!("{va:#x}"),
+                    len,
+                    "[victory-vulkan] MEM_PRIVATE partial overlap with mapped_shadows routed to cache_in_slab"
+                );
+            }
+            return cache_in_slab(
+                va & !(align - 1),
+                req_end_aligned,
+                false,
+                false,
+                None,
+                false,
+                0,
+            );
+        }
 
         let mut map = st.regions.lock().unwrap_or_else(|e| e.into_inner());
         if map.len() >= 8192 {
             drop(map);
-            return cache_in_slab(at, target_end, false);
+            return cache_in_slab(at, target_end, false, false, None, false, 0);
         }
         if st.backend.translate_gpu_address(va, len).is_some() {
             return ImportStatus::HostZeroCopy;
         }
         // Clip against any adjacent imported region so there is never an overlap;
         // if a wider view genuinely overlaps an already-imported region, promote to `mapped_slabs`.
-        let mut lo = at;
-        let mut hi = target_end;
         for (&r_at, &(r_len, _)) in map.iter() {
             let r_end = r_at.saturating_add(r_len);
             if r_end <= va && r_end > lo {
@@ -3832,7 +4341,23 @@ mod imp {
                     );
                 }
                 drop(map);
-                return cache_in_slab(va & !(align - 1), req_end_aligned, false);
+                let ov_lo = va & !(align - 1);
+                let ov_hi = req_end_aligned;
+                if first_type == MEM_PRIVATE
+                    && allow_watch
+                    && let Some((init_asking, _)) = crate::watch::writes(ov_lo, ov_hi, false)
+                {
+                    return cache_in_slab(
+                        ov_lo,
+                        ov_hi,
+                        false,
+                        false,
+                        Some(init_asking),
+                        true,
+                        info.AllocationBase as usize,
+                    );
+                }
+                return cache_in_slab(ov_lo, ov_hi, false, false, None, false, 0);
             }
         }
         lo = lo.next_multiple_of(align);
@@ -8737,6 +9262,7 @@ mod imp {
         rec: &mut CommandRecorder<'_>,
         batch_slab_staging: &mut Vec<Arc<MappedBdaBuffer>>,
         recorded_gpu_work: &mut bool,
+        mut profiler: Option<&mut GpuProfiler>,
     ) {
         if !st.slab_uploads_pending.load(Ordering::Acquire) {
             return;
@@ -8754,6 +9280,7 @@ mod imp {
                 std::mem::take(&mut q.pending_dev),
             )
         };
+        let ssq = profiler.as_deref_mut().and_then(|p| p.begin_span(rec));
         if is_pipelined() {
             rec.memory_barrier(
                 vk::PipelineStageFlags2::ALL_COMMANDS,
@@ -8791,6 +9318,9 @@ mod imp {
             vk::PipelineStageFlags2::ALL_COMMANDS,
             vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
         );
+        if let Some(p) = profiler {
+            p.end_span(rec, ssq, "slab_up", "flush_slab_uploads");
+        }
         *recorded_gpu_work = true;
     }
 
@@ -8893,6 +9423,7 @@ mod imp {
             &mut rec,
             &mut batch_slab_staging,
             &mut recorded_gpu_work,
+            profiler.as_deref_mut(),
         );
         if !pending_uploads.is_empty()
             && let Some(sbuf) = staging_buf
@@ -9104,6 +9635,7 @@ mod imp {
                             &mut rec,
                             &mut batch_slab_staging,
                             &mut recorded_gpu_work,
+                            profiler.as_deref_mut(),
                         );
                     }
                 }
@@ -10910,6 +11442,7 @@ mod imp {
                                     &mut rec,
                                     &mut batch_slab_staging,
                                     &mut recorded_gpu_work,
+                                    profiler.as_deref_mut(),
                                 );
                             }
                             push_dirty_compute_to_graphics(
