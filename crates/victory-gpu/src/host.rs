@@ -12916,6 +12916,14 @@ impl HostList {
         Some(source)
     }
 
+    /// Pure-Vulkan bypass movie-plane upload: queues the submission-time fill without
+    /// allocating an unused ~24 MiB/frame D3D12 upload heap chunk.
+    pub(crate) fn plane_upload_vk(&self, read: (usize, usize), fill: impl Fn() + Send + 'static) {
+        crate::streamline::note_plane_upload();
+        let mut deferred = self.deferred();
+        deferred.copies.push(Step::Plane(read, Box::new(fill)));
+    }
+
     /// Runs the list's submission-time steps; refreshes go into `batch`
     /// (the title's big buffers, a 174 MB one among them, are read by most
     /// lists of a submission, through many ranges). Copies and fills that

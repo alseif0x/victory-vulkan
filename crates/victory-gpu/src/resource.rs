@@ -101,6 +101,10 @@ pub(crate) struct ResourceDesc {
 
 #[cfg(windows)]
 impl ResourceDesc {
+    pub(crate) fn format(&self) -> u32 {
+        self.format
+    }
+
     /// The texture of this one's levels from `base` on.
     fn levels_from(&self, base: u32) -> ResourceDesc {
         let mut d = *self;
@@ -4559,6 +4563,33 @@ pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
     }
     let r = resource(this);
     (r.desc.dimension != BUFFER).then(|| (r.data().cast_const(), r.desc))
+}
+
+/// The coarsest safe base mip level (`base_level`) currently needed for a
+/// placed/streamed 2D texture, matching D3D12's `held_only` `levels_from(base)`.
+#[cfg(windows)]
+pub(crate) fn texture_base_mip(this: This) -> u32 {
+    use std::sync::atomic::Ordering::Relaxed;
+    if this.is_null() || !held_only() {
+        return 0;
+    }
+    let r = resource(this);
+    if !r.host.placed.load(Relaxed) || !fills(&r.desc) || is_aliased(this) {
+        return 0;
+    }
+    let wanted = r.host.wanted.load(Relaxed);
+    let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
+    let first = wanted.min(viewed);
+    if first != u32::MAX {
+        base_level(&r.desc, first)
+    } else {
+        0
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn texture_base_mip(_this: This) -> u32 {
+    0
 }
 
 /// Whether resource `this` lies in memory the title mapped itself (made at

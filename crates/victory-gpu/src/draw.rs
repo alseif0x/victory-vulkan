@@ -1431,6 +1431,9 @@ mod first_upload_window_tests {
 /// ([`painted_every`]): looked at again every so many frames for good,
 /// not by [`RECHECK_FRAMES`].
 const PAINTED: u8 = u8::MAX;
+/// Sentinel look count for linear CPU-written Bink video planes: always rechecked
+/// on the very next frame (never parked on the 576-frame `RECHECK_FRAMES` schedule).
+const MOVIE_PLANE: u8 = u8::MAX - 1;
 
 /// How many frames apart a texture picked by index is looked at once a look
 /// found it changed with nothing to tell of it (`VICTORY_PAINTED_EVERY=<frames>`;
@@ -4983,11 +4986,19 @@ impl State {
                     };
                     tells.rechecks.push(claim);
                 }
-                let looked = timed(0, || crate::texture::fingerprint(at, len));
+                let looked = timed(0, || {
+                    if looks == MOVIE_PLANE {
+                        crate::texture::fingerprint_movie(at, len)
+                    } else {
+                        crate::texture::fingerprint(at, len)
+                    }
+                });
                 if looked == print {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
                     outcome(slot_outcome::UNCHANGED);
-                    let next = if looks == PAINTED && painted_every() > 0 {
+                    let next = if looks == MOVIE_PLANE {
+                        Some((1, MOVIE_PLANE))
+                    } else if looks == PAINTED && painted_every() > 0 {
                         Some((painted_every(), PAINTED))
                     } else {
                         RECHECK_FRAMES.get(usize::from(looks) + 1).map(|&wait| (wait, looks + 1))
@@ -4998,15 +5009,20 @@ impl State {
                     });
                     continue;
                 }
-                if recheck_soon() {
+                if looks == MOVIE_PLANE {
                     again_in = 1;
-                }
-                if painted_every() > 0 {
-                    (again_in, looks_next) = (painted_every(), PAINTED);
-                    painted_at(at);
+                    looks_next = MOVIE_PLANE;
+                } else {
+                    if recheck_soon() {
+                        again_in = 1;
+                    }
+                    if painted_every() > 0 {
+                        (again_in, looks_next) = (painted_every(), PAINTED);
+                        painted_at(at);
+                    }
                 }
                 let n = HEAP_TEXTURES_RECHECKED[1].fetch_add(1, Ordering::Relaxed);
-                if n < 200 || n.is_multiple_of(1000) {
+                if looks != MOVIE_PLANE && (n < 200 || n.is_multiple_of(1000)) {
                     // Whether its pages are the title's at other addresses
                     // too: what is written there is told of there alone.
                     let elsewhere = crate::inplace::shown_elsewhere(at as usize & !0xffff, (at + len) as usize);
@@ -5299,14 +5315,26 @@ impl State {
                     }
                 }
                 let again = partly.map(|mapped| (frame + 1, mapped));
+                let is_movie = crate::texture::is_movie_plane(resource);
                 let memory = rest(2, || {
                     let memory = if again.is_none() && heap_recheck() { crate::texture::title_span(resource, first) } else { None };
-                    memory.map(|(at, len)| (at, len, crate::texture::fingerprint(at, len)))
+                    memory.map(|(at, len)| {
+                        let fp = if is_movie {
+                            crate::texture::fingerprint_movie(at, len)
+                        } else {
+                            crate::texture::fingerprint(at, len)
+                        };
+                        (at, len, fp)
+                    })
                 });
                 tells.tell(index, write, match memory {
                     Some((at, len, print)) => {
-                        let (wait, looks) = first_look(at, again_in, looks_next);
-                        Told::Recheck(frame + wait, (at, len), print, looks, frame)
+                        if is_movie {
+                            Told::Recheck(frame + 1, (at, len), print, MOVIE_PLANE, frame)
+                        } else {
+                            let (wait, looks) = first_look(at, again_in, looks_next);
+                            Told::Recheck(frame + wait, (at, len), print, looks, frame)
+                        }
                     }
                     None => Told::Done(again),
                 });
@@ -5428,9 +5456,17 @@ impl State {
             // streamed texture of the heap held a staging buffer of its full
             // size for good.)
             outcome(if ahead.is_some() { slot_outcome::AHEAD } else { slot_outcome::LISTED });
+            let is_movie = crate::texture::is_movie_plane(resource);
             let staged_fingerprint = rest(2, || {
                 let memory = if again.is_none() && heap_recheck() { crate::texture::staged_memory(resource) } else { None };
-                memory.map(|(at, len)| (at, len, crate::texture::fingerprint(at, len)))
+                memory.map(|(at, len)| {
+                    let fp = if is_movie {
+                        crate::texture::fingerprint_movie(at, len)
+                    } else {
+                        crate::texture::fingerprint(at, len)
+                    };
+                    (at, len, fp)
+                })
             });
             let staged = rest(6, || crate::texture::unstage(resource));
             // Read by threads of ours from here, after the fingerprint for
@@ -5438,6 +5474,7 @@ impl State {
             // bake's, not one taken ahead, not one looked at again by
             // mapped bytes alone.
             if let Some(staging) = staged
+                && !is_movie
                 && crate::texture::ahead::read_ahead()
                 && ahead.is_none()
                 && sync.is_none()
@@ -5461,8 +5498,12 @@ impl State {
             tells.tell(index, write, match staged_fingerprint {
                 // Whole and uploaded: looked at again (see above).
                 Some((at, len, print)) => {
-                    let (wait, looks) = first_look(at, again_in, looks_next);
-                    Told::Recheck(frame + wait, (at, len), print, looks, frame)
+                    if is_movie {
+                        Told::Recheck(frame + 1, (at, len), print, MOVIE_PLANE, frame)
+                    } else {
+                        let (wait, looks) = first_look(at, again_in, looks_next);
+                        Told::Recheck(frame + wait, (at, len), print, looks, frame)
+                    }
                 }
                 None => Told::Done(again),
             });

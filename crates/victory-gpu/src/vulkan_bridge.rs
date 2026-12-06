@@ -125,6 +125,8 @@ mod imp {
         last_used_frame: Arc<AtomicU64>,
         evicted: Arc<AtomicBool>,
         bytes: u64,
+        base_mip: u32,
+        full_mip_levels: u32,
         is_gpu_target: bool,
         is_a8_unorm: bool,
         can_sample: bool,
@@ -1310,6 +1312,22 @@ mod imp {
         chunk_bytes: usize,
     }
 
+    static VK_DEVICE_LOST: AtomicBool = AtomicBool::new(false);
+
+    fn mark_device_lost(st: &BridgeState, err: &str) {
+        if err.contains("device has been lost") || err.contains("DEVICE_LOST") {
+            if !VK_DEVICE_LOST.swap(true, Ordering::AcqRel) {
+                if let Ok(mut q) = st.slab_uploads.lock() {
+                    q.pending_host.clear();
+                    q.pending_dev.clear();
+                    q.active = None;
+                    q.free.clear();
+                }
+                st.slab_uploads_pending.store(false, Ordering::Release);
+            }
+        }
+    }
+
     #[derive(Default)]
     struct SlabUploadQueue {
         active: Option<Arc<MappedBdaBuffer>>,
@@ -1783,6 +1801,19 @@ mod imp {
             && st.buf_srv_writes_ok.load(Ordering::Relaxed) == 0
             && th.tex.width == 1920
             && th.tex.height == 1080;
+        let is_postfx_1080 = depth == 1
+            && th.tex.width == 1920
+            && th.tex.height == 1080
+            && matches!(
+                th.tex.format,
+                vk::Format::R16G16B16A16_SFLOAT
+                    | vk::Format::A2B10G10R10_UNORM_PACK32
+                    | vk::Format::R8G8B8A8_UNORM
+            );
+        let is_postfx_540 = depth == 1
+            && th.tex.width == 960
+            && th.tex.height == 540
+            && th.tex.format == vk::Format::B10G11R11_UFLOAT_PACK32;
         let is_tiny = depth == 1 && th.tex.width <= 64 && th.tex.height <= 64;
         if !force
             && !is_3d_vol
@@ -1790,6 +1821,8 @@ mod imp {
             && !is_refl_rad
             && !is_ambient_light
             && !is_preintro_rt
+            && !is_postfx_1080
+            && !is_postfx_540
             && !is_tiny
         {
             diag.note_frame_target(res_id, label);
@@ -1800,7 +1833,7 @@ mod imp {
                 12
             } else if is_3d_vol {
                 8
-            } else if is_refl_rad || is_preintro_rt {
+            } else if is_refl_rad || is_preintro_rt || is_postfx_1080 || is_postfx_540 {
                 4
             } else {
                 2
@@ -1954,21 +1987,7 @@ mod imp {
         };
         for (idx, (res_id, lbl, is_bake)) in list.into_iter().enumerate() {
             let th_opt = st.textures.read().ok().and_then(|m| {
-                m.get(&res_id).map(|mt| TexHandle {
-                    tex: Arc::clone(&mt.tex),
-                    alt_views: Arc::clone(&mt.alt_views),
-                    min_uploaded_mip: Arc::clone(&mt.min_uploaded_mip),
-                    last_used_frame: Arc::clone(&mt.last_used_frame),
-                    evicted: Arc::clone(&mt.evicted),
-                    is_gpu_target: mt.is_gpu_target,
-                    is_a8_unorm: mt.is_a8_unorm,
-                    can_sample: mt.can_sample,
-                    can_storage: mt.can_storage,
-                    can_rt: mt.can_rt,
-                    can_ds: mt.can_ds,
-                    has_stencil: mt.has_stencil,
-                    mutable_format: mt.mutable_format,
-                })
+                m.get(&res_id).map(TexHandle::from_mirrored)
             });
             let Some(th) = th_opt else {
                 summary.push(format!("[{idx}] res={res_id:#x} bake={is_bake} {lbl} -> NOT_LIVE"));
@@ -3047,6 +3066,9 @@ mod imp {
         already_verified: bool,
     ) -> bool {
         if nbytes == 0 || dst_off.saturating_add(nbytes) > slab.capacity {
+            return false;
+        }
+        if VK_DEVICE_LOST.load(Ordering::Acquire) {
             return false;
         }
         let mut queued = false;
@@ -5595,9 +5617,13 @@ mod imp {
                         if !retired_old.is_empty()
                             && let Ok(mut retire) = st.retire_regions.lock()
                         {
-                            let seq = st.last_submit_seq.load(Ordering::Relaxed);
+                            // Keep subsumed zero-copy aliases mapped (`seq = u64::MAX`) until
+                            // `on_host_memory_freeing` actually frees the guest VA: existing
+                            // bindless descriptors in `desc_heap` and `aux_memory_dir` still hold
+                            // `old_reg.device_address` and dropping `old_reg` early causes an
+                            // immediate GPU MMU fault (`Xid 13`). Costs 0 VRAM and 0 host RAM.
                             for old_reg in retired_old {
-                                retire.push((seq, old_reg));
+                                retire.push((u64::MAX, old_reg));
                             }
                         }
                         static MERGE_LOG: AtomicU64 = AtomicU64::new(0);
@@ -5781,10 +5807,65 @@ mod imp {
                             ensure_range(*dst_va as usize, len, true, len);
                         }
                         VkCmd::CopyBufferToTexture {
-                            src_va, src_bytes, ..
+                            src_va,
+                            src_bytes,
+                            dst_res,
+                            ..
                         } => {
                             let len = (*src_bytes as usize).max(16);
                             ensure_range(*src_va as usize, len, false, len);
+                            if *dst_res != 0 {
+                                let need_promote = st
+                                    .textures
+                                    .read()
+                                    .ok()
+                                    .and_then(|t| t.get(dst_res).map(|m| m.base_mip > 0))
+                                    .unwrap_or(true);
+                                if need_promote {
+                                    let _ = materialize_texture_at(st, *dst_res, false, 0, true);
+                                }
+                            }
+                        }
+                        VkCmd::CopyTextureRegion { dst_res, .. } => {
+                            // Promote coarse-mip copy destinations (e.g. baked ped head/skin BC7
+                            // textures that were first seen via an SRV hint) to full `base_mip=0`
+                            // BEFORE taking `st.cmd_ring` lock so mip 0 copies never drop.
+                            if *dst_res != 0 {
+                                let need_promote = st
+                                    .textures
+                                    .read()
+                                    .ok()
+                                    .and_then(|t| t.get(dst_res).map(|m| m.base_mip > 0))
+                                    .unwrap_or(true);
+                                if need_promote {
+                                    let _ = materialize_texture_at(st, *dst_res, false, 0, true);
+                                }
+                            }
+                        }
+                        VkCmd::CopyResource { src_res, dst_res } => {
+                            if *dst_res != 0 {
+                                let target_base = st
+                                    .textures
+                                    .read()
+                                    .ok()
+                                    .and_then(|t| t.get(src_res).map(|m| m.base_mip))
+                                    .unwrap_or(0);
+                                let need_promote = st
+                                    .textures
+                                    .read()
+                                    .ok()
+                                    .and_then(|t| t.get(dst_res).map(|m| m.base_mip > target_base))
+                                    .unwrap_or(true);
+                                if need_promote {
+                                    let _ = materialize_texture_at(
+                                        st,
+                                        *dst_res,
+                                        false,
+                                        target_base,
+                                        true,
+                                    );
+                                }
+                            }
                         }
                         VkCmd::Dispatch { root_sources, .. } => {
                             for &src in root_sources.slice(&arena.root_sources) {
@@ -6159,10 +6240,12 @@ mod imp {
                             st.cmd_submits_ok.fetch_add(1, Ordering::Relaxed);
                         }
                         Err(e) => {
+                            let es = format!("{e:#}");
+                            mark_device_lost(st, &es);
                             static UP_ERR: AtomicU64 = AtomicU64::new(0);
                             if UP_ERR.fetch_add(1, Ordering::Relaxed) < 8 {
                                 tracing::warn!(
-                                    error = %format!("{e:#}"),
+                                    error = %es,
                                     "[victory-vulkan] staged texture upload flush failed"
                                 );
                             }
@@ -6170,12 +6253,14 @@ mod imp {
                     }
                 }
                 Err(e) => {
+                    let es = format!("{e:#}");
+                    mark_device_lost(st, &es);
                     if let Some(bc) = rs.breadcrumbs.as_mut() {
                         bc.dump_on_hang(st, "staging CommandRing::begin");
                     }
                     static ERR: AtomicU64 = AtomicU64::new(0);
                     if ERR.fetch_add(1, Ordering::Relaxed) < 8 {
-                        tracing::warn!(error = %format!("{e:#}"), "[victory-vulkan] CommandRing::begin failed");
+                        tracing::warn!(error = %es, "[victory-vulkan] CommandRing::begin failed");
                     }
                     rs.pending_uploads.clear();
                 }
@@ -6266,10 +6351,19 @@ mod imp {
         if mode() != Mode::Vulkan || width == 0 || height == 0 || rows == 0 {
             return true;
         }
+        if VK_DEVICE_LOST.load(Ordering::Acquire) {
+            return false;
+        }
         let up_t0 = Instant::now();
-        let Some(th) = materialize_texture(st, res_id, false) else {
+        let Some(th) = materialize_texture_at(st, res_id, false, mip_level, true) else {
             return false;
         };
+        if mip_level < th.base_mip {
+            // Promotion to a finer base mip was refused at the VRAM cap; keep the
+            // existing coarse mip intact without failing or blacking out the texture.
+            return true;
+        }
+        let local_mip = mip_level - th.base_mip;
         let tex = th.tex.clone();
         if tex.format == vk::Format::R8_UNORM && width >= 512 {
             if let Some(diag) = &st.diag
@@ -6292,14 +6386,14 @@ mod imp {
             }
         }
         if is_depth_format(tex.format)
-            || mip_level >= tex.mip_levels
+            || local_mip >= tex.mip_levels
             || array_layer >= tex.array_layers
         {
             return true;
         }
-        let mip_w = (tex.width >> mip_level).max(1);
-        let mip_h = (tex.height >> mip_level).max(1);
-        let mip_d = (tex.depth >> mip_level).max(1);
+        let mip_w = (tex.width >> local_mip).max(1);
+        let mip_h = (tex.height >> local_mip).max(1);
+        let mip_d = (tex.depth >> local_mip).max(1);
         let copy_w = width.min(mip_w);
         let copy_h = height.min(mip_h);
         let copy_d = depth.max(1).min(mip_d);
@@ -6377,7 +6471,7 @@ mod imp {
             buffer_offset: aligned as u64,
             row_texels,
             img_height,
-            mip_level,
+            mip_level: local_mip,
             array_layer,
             copy_w,
             copy_h,
@@ -7871,7 +7965,7 @@ mod imp {
                     }
                 }
             }
-            let seq = st.last_submit_seq.load(Ordering::Relaxed);
+            let seq = st.last_submit_seq.load(Ordering::Acquire).saturating_add(16);
             if let Ok(mut retire) = st.retire_texs.lock() {
                 retire.push((seq, removed));
             }
@@ -8027,6 +8121,8 @@ mod imp {
         min_uploaded_mip: Arc<AtomicU32>,
         last_used_frame: Arc<AtomicU64>,
         evicted: Arc<AtomicBool>,
+        base_mip: u32,
+        full_mip_levels: u32,
         is_gpu_target: bool,
         is_a8_unorm: bool,
         can_sample: bool,
@@ -8039,18 +8135,41 @@ mod imp {
 
     impl TexHandle {
         #[inline]
-        fn is_srv_clamped_tex(&self) -> bool {
-            !self.can_rt && !self.can_ds && !self.can_storage && self.tex.mip_levels > 1
+        fn from_mirrored(m: &MirroredTex) -> Self {
+            Self {
+                tex: m.tex.clone(),
+                alt_views: m.alt_views.clone(),
+                min_uploaded_mip: m.min_uploaded_mip.clone(),
+                last_used_frame: m.last_used_frame.clone(),
+                evicted: m.evicted.clone(),
+                base_mip: m.base_mip,
+                full_mip_levels: m.full_mip_levels,
+                is_gpu_target: m.is_gpu_target,
+                is_a8_unorm: m.is_a8_unorm,
+                can_sample: m.can_sample,
+                can_storage: m.can_storage,
+                can_rt: m.can_rt,
+                can_ds: m.can_ds,
+                has_stencil: m.has_stencil,
+                mutable_format: m.mutable_format,
+            }
         }
 
         #[inline]
+        fn is_srv_clamped_tex(&self) -> bool {
+            !self.can_rt && !self.can_ds && !self.can_storage && self.full_mip_levels > 1
+        }
+
+        /// Returns the minimum uploaded mip in **full-texture mip space** (`>= self.base_mip`).
+        #[inline]
         fn srv_clamp_mip(&self) -> u32 {
             if !self.is_srv_clamped_tex() {
-                return 0;
+                return self.base_mip;
             }
-            let max_mips = self.tex.mip_levels.max(1);
+            let full_mips = self.full_mip_levels.max(self.tex.mip_levels).max(1);
             let m = self.min_uploaded_mip.load(Ordering::Acquire);
-            if m < max_mips { m } else { 0 }
+            let clamped = if m < full_mips { m } else { self.base_mip };
+            clamped.max(self.base_mip).min(full_mips - 1)
         }
 
         fn default_view_type(&self) -> vk::ImageViewType {
@@ -8197,10 +8316,14 @@ mod imp {
         /// Returns an SRV `VkImageView` matching a D3D12 `D3D12_SHADER_RESOURCE_VIEW_DESC`
         /// (dimension, mip range, array/cube slices, format alias, and depth vs stencil aspect).
         fn view_for_srv(&self, desc: Option<&[u32; 10]>) -> vk::ImageView {
-            let max_mips = self.tex.mip_levels.max(1);
+            let local_mips = self.tex.mip_levels.max(1);
+            let full_mips = self.full_mip_levels.max(local_mips).max(1);
             let clamp_up = self.srv_clamp_mip();
+            let local_clamp = clamp_up
+                .saturating_sub(self.base_mip)
+                .min(local_mips - 1);
             let Some(d) = desc else {
-                if self.is_a8_unorm || clamp_up > 0 {
+                if self.is_a8_unorm || local_clamp > 0 {
                     // DXGI_FORMAT_A8_UNORM is backed by R8_UNORM: expose channel R on A
                     // and ZERO on R/G/B (`0x1000 | (4<<0) | (4<<3) | (4<<6) | (0<<9)`).
                     let swizzle = if self.is_a8_unorm {
@@ -8216,8 +8339,8 @@ mod imp {
                         } else {
                             vk::ImageAspectFlags::COLOR.as_raw()
                         },
-                        base_mip: clamp_up,
-                        mip_count: (max_mips - clamp_up).max(1),
+                        base_mip: local_clamp,
+                        mip_count: (local_mips - local_clamp).max(1),
                         base_layer: 0,
                         layer_count: self.tex.array_layers.max(1),
                         swizzle,
@@ -8256,27 +8379,29 @@ mod imp {
             //   d[0] = Format, d[1] = ViewDimension, d[2] = Shader4ComponentMapping,
             //   d[3] = 4-byte alignment padding before the 8-byte-aligned union at d[4]!
             let mip_range = |most_detailed: u32, mip_levels: u32, min_lod_bits: u32| -> (u32, u32) {
-                let mut bm = most_detailed.min(max_mips - 1);
+                let mut bm = most_detailed.min(full_mips - 1);
                 let mut mc = if mip_levels == u32::MAX || mip_levels == 0 {
-                    max_mips - bm
+                    full_mips - bm
                 } else {
-                    mip_levels.min(max_mips - bm)
+                    mip_levels.min(full_mips - bm)
                 };
                 let min_lod = f32::from_bits(min_lod_bits);
                 if min_lod.is_finite() && min_lod > 0.0 {
-                    let clamp_mip = (min_lod.ceil() as u32).min(max_mips - 1);
+                    let clamp_mip = (min_lod.ceil() as u32).min(full_mips - 1);
                     if clamp_mip > bm {
                         let lost = clamp_mip - bm;
                         bm = clamp_mip;
-                        mc = mc.saturating_sub(lost).min(max_mips - bm).max(1);
+                        mc = mc.saturating_sub(lost).min(full_mips - bm).max(1);
                     }
                 }
                 if clamp_up > bm {
                     let lost = clamp_up - bm;
                     bm = clamp_up;
-                    mc = mc.saturating_sub(lost).min(max_mips - bm).max(1);
+                    mc = mc.saturating_sub(lost).min(full_mips - bm).max(1);
                 }
-                (bm, mc.max(1))
+                let local_bm = bm.saturating_sub(self.base_mip).min(local_mips - 1);
+                let local_mc = mc.min(local_mips - local_bm).max(1);
+                (local_bm, local_mc)
             };
             let is_1d = matches!(self.tex.kind, TextureKind::Tex1D | TextureKind::Tex1DArray);
             let (view_type, base_mip, mip_count, base_layer, layer_count) = match d[1] {
@@ -8356,7 +8481,13 @@ mod imp {
                     let cubes = d[7].max(1).min((max_layers - bl) / 6).max(1);
                     (vk::ImageViewType::CUBE_ARRAY, bm, mc, bl, cubes * 6)
                 }
-                _ => (self.default_view_type(), clamp_up, (max_mips - clamp_up).max(1), 0, max_layers),
+                _ => (
+                    self.default_view_type(),
+                    local_clamp,
+                    (local_mips - local_clamp).max(1),
+                    0,
+                    max_layers,
+                ),
             };
             // D3D12 `X32_TYPELESS_G8X24_UINT` (22) and `X24_TYPELESS_G8_UINT` (47) (and
             // default-format plane-1 stencil SRVs) deliver the 8-bit stencil value in channel
@@ -8658,7 +8789,7 @@ mod imp {
             return 0;
         }
         let evicted_ids: Vec<usize> = removed_list.iter().map(|&(res_id, _)| res_id).collect();
-        let seq = st.last_submit_seq.load(Ordering::Relaxed);
+        let seq = st.last_submit_seq.load(Ordering::Acquire).saturating_add(16);
         let count = removed_list.len() as u64;
         if let Ok(mut retire) = st.retire_texs.lock() {
             for (_, removed) in removed_list {
@@ -8694,9 +8825,44 @@ mod imp {
         freed
     }
 
+    /// Clamps a requested coarse `base_mip` so the resulting `VkImage` mip-0 extent
+    /// stays block-aligned for BC1–BC7 compressed formats.
+    #[inline]
+    fn clamp_base_mip(width: u32, height: u32, full_mips: u32, vk_fmt: vk::Format, want_base: u32) -> u32 {
+        if want_base == 0 || full_mips <= 1 {
+            return 0;
+        }
+        let (block, _) = format_block_dim(vk_fmt);
+        let block = block.max(1);
+        let mut base = want_base.min(full_mips - 1);
+        while base > 0 {
+            let w = width >> base;
+            let h = height >> base;
+            if w >= block && h >= block && w.is_multiple_of(block) && h.is_multiple_of(block) {
+                break;
+            }
+            base -= 1;
+        }
+        base
+    }
+
     /// Lazily materializes a real `VulkanTexture` on first shader view, clear, draw, or present,
     /// bounded by `VICTORY_VK_MAX_TEX_MB` (with `+256 MiB` priority headroom for render/depth targets).
     fn materialize_texture(st: &BridgeState, res_id: usize, priority_rt: bool) -> Option<TexHandle> {
+        materialize_texture_at(st, res_id, priority_rt, 0, false)
+    }
+
+    /// Coarse-mip-aware materializer (Plan A Fase 3B): for streamed `non_rt` 2D single-layer
+    /// textures, allocates the `VkImage` starting at `hint_base_mip` (`16x–64x` VRAM savings when
+    /// only coarse mips are resident) and promotes cleanly to a finer `base_mip` when `promote`
+    /// is true (during `on_texture_uploaded_with`) and a finer mip arrives.
+    fn materialize_texture_at(
+        st: &BridgeState,
+        res_id: usize,
+        priority_rt: bool,
+        hint_base_mip: u32,
+        promote: bool,
+    ) -> Option<TexHandle> {
         if res_id == 0 {
             return None;
         }
@@ -8707,21 +8873,9 @@ mod imp {
             if m.last_used_frame.load(Ordering::Relaxed) != cur_frame {
                 m.last_used_frame.store(cur_frame, Ordering::Relaxed);
             }
-            return Some(TexHandle {
-                tex: m.tex.clone(),
-                alt_views: m.alt_views.clone(),
-                min_uploaded_mip: m.min_uploaded_mip.clone(),
-                last_used_frame: m.last_used_frame.clone(),
-                evicted: m.evicted.clone(),
-                is_gpu_target: m.is_gpu_target,
-                is_a8_unorm: m.is_a8_unorm,
-                can_sample: m.can_sample,
-                can_storage: m.can_storage,
-                can_rt: m.can_rt,
-                can_ds: m.can_ds,
-                has_stencil: m.has_stencil,
-                mutable_format: m.mutable_format,
-            });
+            if !promote || m.base_mip <= hint_base_mip {
+                return Some(TexHandle::from_mirrored(m));
+            }
         }
         let meta = st.tex_meta.read().ok()?.get(&res_id).copied()?;
         // Apply console format stand-ins (`118..=120 -> 45..=47` depth, and `86/115/67` RT/UAV stand-ins).
@@ -8754,7 +8908,7 @@ mod imp {
         let max_dim = meta.width.max(meta.height).max(depth).max(1);
         let max_mips = 32 - max_dim.leading_zeros();
         // D3D12 `MipLevels == 0` requests the full mip chain down to 1x1.
-        let mip_levels = if meta.mip_levels == 0 {
+        let full_mips = if meta.mip_levels == 0 {
             max_mips
         } else {
             meta.mip_levels.clamp(1, max_mips)
@@ -8765,15 +8919,47 @@ mod imp {
             || meta.dimension == 2
             || meta.dimension == 4
             || layers > 1;
-        let est_bytes = estimate_tex_bytes(meta.width, meta.height, depth, layers, mip_levels, vk_fmt);
+        let base_mip = if !is_gpu_target
+            && kind == TextureKind::Tex2D
+            && layers == 1
+            && full_mips > 1
+            && meta.sample_count <= 1
+        {
+            clamp_base_mip(meta.width, meta.height, full_mips, vk_fmt, hint_base_mip)
+        } else {
+            0
+        };
+        let alloc_w = (meta.width >> base_mip).max(1);
+        let alloc_h = (meta.height >> base_mip).max(1);
+        let alloc_mips = (full_mips - base_mip).max(1);
+        let est_bytes = estimate_tex_bytes(alloc_w, alloc_h, depth, layers, alloc_mips, vk_fmt);
+        let existing_bytes = if promote {
+            st.textures
+                .read()
+                .ok()
+                .and_then(|t| t.get(&res_id).map(|m| (m.base_mip, m.bytes)))
+        } else {
+            None
+        };
+        if let Some((old_base, _)) = existing_bytes
+            && old_base <= base_mip
+        {
+            return st
+                .textures
+                .read()
+                .ok()
+                .and_then(|t| t.get(&res_id).map(TexHandle::from_mirrored));
+        }
+        let delta_bytes = existing_bytes.map_or(est_bytes, |(_, old_b)| est_bytes.saturating_sub(old_b));
         let log_cap_drop = |kind: &'static str, used_bytes: u64, cap_bytes: u64| {
             let n = st.tex_cap_drops.fetch_add(1, Ordering::Relaxed) + 1;
             if n <= 8 || n.is_power_of_two() {
                 tracing::warn!(
                     n,
                     kind,
-                    w = meta.width,
-                    h = meta.height,
+                    w = alloc_w,
+                    h = alloc_h,
+                    base_mip,
                     dxgi = meta.dxgi_format,
                     est_mb = est_bytes >> 20,
                     live_mb = st.tex_bytes_live.load(Ordering::Relaxed) >> 20,
@@ -8786,24 +8972,32 @@ mod imp {
         if priority_rt {
             let live = st.tex_bytes_live.load(Ordering::Relaxed);
             let cap = st.max_tex_bytes.saturating_add(2560 << 20).max(3584 << 20);
-            if live.saturating_add(est_bytes) > cap {
+            if live.saturating_add(delta_bytes) > cap {
                 log_cap_drop("priority_rt", st.non_rt_tex_bytes_live.load(Ordering::Relaxed), cap);
                 return None;
             }
         } else if is_gpu_target {
             let live = st.tex_bytes_live.load(Ordering::Relaxed);
             let cap = st.max_tex_bytes.saturating_add(2048 << 20).max(3072 << 20);
-            if live.saturating_add(est_bytes) > cap {
+            if live.saturating_add(delta_bytes) > cap {
                 log_cap_drop("gpu_target", st.non_rt_tex_bytes_live.load(Ordering::Relaxed), cap);
                 return None;
             }
         } else {
             let mut non_rt = st.non_rt_tex_bytes_live.load(Ordering::Relaxed);
-            if non_rt.saturating_add(est_bytes) > st.max_tex_bytes {
-                let need = non_rt.saturating_add(est_bytes) - st.max_tex_bytes;
+            if non_rt.saturating_add(delta_bytes) > st.max_tex_bytes {
+                let need = non_rt.saturating_add(delta_bytes) - st.max_tex_bytes;
                 evict_lru_non_rt_textures(st, need);
                 non_rt = st.non_rt_tex_bytes_live.load(Ordering::Relaxed);
-                if non_rt.saturating_add(est_bytes) > st.max_tex_bytes {
+                if non_rt.saturating_add(delta_bytes) > st.max_tex_bytes {
+                    if existing_bytes.is_some() {
+                        // Promotion refused under cap: keep existing coarse texture intact!
+                        return st
+                            .textures
+                            .read()
+                            .ok()
+                            .and_then(|t| t.get(&res_id).map(TexHandle::from_mirrored));
+                    }
                     log_cap_drop("non_rt", non_rt, st.max_tex_bytes);
                     return None;
                 }
@@ -8860,10 +9054,10 @@ mod imp {
         let mutable_format = !is_depth_format(vk_fmt) && format_compat_class(vk_fmt) != 0;
         let desc = TextureDesc {
             kind,
-            width: meta.width,
-            height: meta.height,
+            width: alloc_w,
+            height: alloc_h,
             depth,
-            mip_levels,
+            mip_levels: alloc_mips,
             array_layers: layers,
             format: vk_fmt,
             usage,
@@ -8871,25 +9065,15 @@ mod imp {
             mutable_format,
         };
         let mut texs = st.textures.write().ok()?;
+        let mut promoting_old: Option<(Arc<VulkanTexture>, u64, u32)> = None;
         if let Some(existing) = texs.get(&res_id) {
             if existing.last_used_frame.load(Ordering::Relaxed) != cur_frame {
                 existing.last_used_frame.store(cur_frame, Ordering::Relaxed);
             }
-            return Some(TexHandle {
-                tex: existing.tex.clone(),
-                alt_views: existing.alt_views.clone(),
-                min_uploaded_mip: existing.min_uploaded_mip.clone(),
-                last_used_frame: existing.last_used_frame.clone(),
-                evicted: existing.evicted.clone(),
-                is_gpu_target: existing.is_gpu_target,
-                is_a8_unorm: existing.is_a8_unorm,
-                can_sample: existing.can_sample,
-                can_storage: existing.can_storage,
-                can_rt: existing.can_rt,
-                can_ds: existing.can_ds,
-                has_stencil: existing.has_stencil,
-                mutable_format: existing.mutable_format,
-            });
+            if !promote || existing.base_mip <= base_mip {
+                return Some(TexHandle::from_mirrored(existing));
+            }
+            promoting_old = Some((existing.tex.clone(), existing.bytes, existing.base_mip));
         }
         match VulkanTexture::new(st.backend.device.clone(), &desc) {
             Ok(tex) => {
@@ -8900,7 +9084,7 @@ mod imp {
                     default_srv_desc: OnceLock::new(),
                     desc_cache: RwLock::new(HashMap::new()),
                 });
-                let init_min_mip = if !can_rt && !can_ds && !can_storage && mip_levels > 1 {
+                let init_min_mip = if !can_rt && !can_ds && !can_storage && full_mips > 1 {
                     u32::MAX
                 } else {
                     0
@@ -8908,46 +9092,37 @@ mod imp {
                 let min_uploaded_mip = Arc::new(AtomicU32::new(init_min_mip));
                 let last_used_frame = Arc::new(AtomicU64::new(cur_frame));
                 let evicted = Arc::new(AtomicBool::new(false));
-                st.tex_created_ok.fetch_add(1, Ordering::Relaxed);
-                st.tex_bytes_live.fetch_add(est_bytes, Ordering::Relaxed);
-                if !is_gpu_target {
-                    st.non_rt_tex_bytes_live
-                        .fetch_add(est_bytes, Ordering::Relaxed);
+                if let Some((_, old_bytes, _)) = &promoting_old {
+                    if est_bytes >= *old_bytes {
+                        let inc = est_bytes - *old_bytes;
+                        st.tex_bytes_live.fetch_add(inc, Ordering::Relaxed);
+                        if !is_gpu_target {
+                            st.non_rt_tex_bytes_live.fetch_add(inc, Ordering::Relaxed);
+                        }
+                    } else {
+                        let dec = *old_bytes - est_bytes;
+                        st.tex_bytes_live.fetch_sub(dec, Ordering::Relaxed);
+                        if !is_gpu_target {
+                            st.non_rt_tex_bytes_live.fetch_sub(dec, Ordering::Relaxed);
+                        }
+                    }
+                } else {
+                    st.tex_created_ok.fetch_add(1, Ordering::Relaxed);
+                    st.tex_bytes_live.fetch_add(est_bytes, Ordering::Relaxed);
+                    if !is_gpu_target {
+                        st.non_rt_tex_bytes_live
+                            .fetch_add(est_bytes, Ordering::Relaxed);
+                    }
                 }
-                texs.insert(
-                    res_id,
-                    MirroredTex {
-                        tex: arc.clone(),
-                        alt_views: alt_views.clone(),
-                        min_uploaded_mip: min_uploaded_mip.clone(),
-                        last_used_frame: last_used_frame.clone(),
-                        evicted: evicted.clone(),
-                        bytes: est_bytes,
-                        is_gpu_target,
-                        is_a8_unorm,
-                        can_sample,
-                        can_storage,
-                        can_rt,
-                        can_ds,
-                        has_stencil,
-                        mutable_format,
-                    },
-                );
-                // Drop `texs` write lock before acquiring `pending_uav_inits` (consistent lock order).
-                drop(texs);
-                if can_storage
-                    && !is_depth_format(vk_fmt)
-                    && let Ok(mut pend) = st.pending_uav_inits.lock()
-                {
-                    pend.push(res_id);
-                    st.pending_uav_inits_flag.store(true, Ordering::Release);
-                }
-                Some(TexHandle {
+                let mirrored = MirroredTex {
                     tex: arc,
                     alt_views,
                     min_uploaded_mip,
                     last_used_frame,
                     evicted,
+                    bytes: est_bytes,
+                    base_mip,
+                    full_mip_levels: full_mips,
                     is_gpu_target,
                     is_a8_unorm,
                     can_sample,
@@ -8956,7 +9131,68 @@ mod imp {
                     can_ds,
                     has_stencil,
                     mutable_format,
-                })
+                };
+                let handle = TexHandle::from_mirrored(&mirrored);
+                texs.insert(res_id, mirrored);
+                // Drop `texs` write lock before acquiring `cmd_ring` or `pending_uav_inits` (consistent lock order).
+                drop(texs);
+                if let Some((old_tex, _old_bytes, old_base)) = promoting_old {
+                    let seq = st.last_submit_seq.load(Ordering::Acquire).saturating_add(16);
+                    if let Ok(mut guard) = st.cmd_ring.lock()
+                        && let Some(rs) = guard.as_mut()
+                    {
+                        rs.in_flight_upload_texs.push((seq, old_tex));
+                        let mut kept = Vec::with_capacity(rs.pending_uploads.len());
+                        for u in rs.pending_uploads.drain(..) {
+                            if u.res_id == res_id {
+                                rs.in_flight_upload_texs.push((seq, u.tex));
+                            } else {
+                                kept.push(u);
+                            }
+                        }
+                        rs.pending_uploads = kept;
+                        rs.tex_layouts.remove(&res_id);
+                    }
+                    refresh_tex_srv_slots(st, res_id, &handle);
+                    static PROMOTED: AtomicU64 = AtomicU64::new(0);
+                    let pn = PROMOTED.fetch_add(1, Ordering::Relaxed) + 1;
+                    if pn <= 8 || pn.is_power_of_two() {
+                        tracing::info!(
+                            pn,
+                            res_id = format_args!("{res_id:#x}"),
+                            old_base,
+                            new_base = base_mip,
+                            alloc_w,
+                            alloc_h,
+                            non_rt_mb = st.non_rt_tex_bytes_live.load(Ordering::Relaxed) >> 20,
+                            "[victory-vulkan] promoted coarse-mip texture to finer VkImage"
+                        );
+                    }
+                } else if base_mip > 0 {
+                    static COARSE_ALLOC: AtomicU64 = AtomicU64::new(0);
+                    let cn = COARSE_ALLOC.fetch_add(1, Ordering::Relaxed) + 1;
+                    if cn <= 8 || cn.is_power_of_two() {
+                        tracing::info!(
+                            cn,
+                            res_id = format_args!("{res_id:#x}"),
+                            full_w = meta.width,
+                            full_h = meta.height,
+                            base_mip,
+                            alloc_w,
+                            alloc_h,
+                            non_rt_mb = st.non_rt_tex_bytes_live.load(Ordering::Relaxed) >> 20,
+                            "[victory-vulkan] allocated coarse-mip VkImage (VRAM saved)"
+                        );
+                    }
+                }
+                if can_storage
+                    && !is_depth_format(vk_fmt)
+                    && let Ok(mut pend) = st.pending_uav_inits.lock()
+                {
+                    pend.push(res_id);
+                    st.pending_uav_inits_flag.store(true, Ordering::Release);
+                }
+                Some(handle)
             }
             Err(e) => {
                 let errs = st.tex_created_err.fetch_add(1, Ordering::Relaxed);
@@ -8964,11 +9200,16 @@ mod imp {
                     tracing::warn!(
                         dxgi = meta.dxgi_format,
                         ?vk_fmt,
-                        w = meta.width,
-                        h = meta.height,
+                        w = alloc_w,
+                        h = alloc_h,
+                        base_mip,
                         error = %format!("{e:#}"),
                         "[victory-vulkan] VulkanTexture::new failed"
                     );
+                }
+                if promoting_old.is_some() {
+                    // Keep the existing coarse texture on transient allocation failure.
+                    return texs.get(&res_id).map(TexHandle::from_mirrored);
                 }
                 // Drop `texs` write lock before acquiring `tex_meta` write lock (consistent lock order).
                 drop(texs);
@@ -9020,6 +9261,8 @@ mod imp {
             min_uploaded_mip: Arc::new(AtomicU32::new(0)),
             last_used_frame: Arc::new(AtomicU64::new(0)),
             evicted: Arc::new(AtomicBool::new(false)),
+            base_mip: 0,
+            full_mip_levels: mip_levels.max(1),
             is_gpu_target: true,
             is_a8_unorm: false,
             can_sample: true,
@@ -9823,7 +10066,28 @@ mod imp {
                     } else {
                         (*res_id, false)
                     };
-                    if let Some(th) = materialize_texture(st, target_id, is_alias)
+                    let hint_base = if is_alias {
+                        0
+                    } else {
+                        let srv_base = desc
+                            .filter(|d| d[1] == 4)
+                            .map(|d| {
+                                let min_lod = f32::from_bits(d[7]);
+                                let lod_mip = if min_lod.is_finite() && min_lod > 0.0 {
+                                    min_lod.ceil() as u32
+                                } else {
+                                    0
+                                };
+                                d[4].max(lod_mip)
+                            })
+                            .unwrap_or(0);
+                        if srv_base > 0 {
+                            srv_base
+                        } else {
+                            crate::resource::texture_base_mip(target_id as _)
+                        }
+                    };
+                    if let Some(th) = materialize_texture_at(st, target_id, is_alias, hint_base, false)
                         && th.can_sample
                     {
                         let mut adj = desc.unwrap_or([0u32; 10]);
@@ -11368,12 +11632,14 @@ mod imp {
         let mut rec = match rs.ring.begin() {
             Ok(r) => r,
             Err(e) => {
+                let es = format!("{e:#}");
+                mark_device_lost(st, &es);
                 if let Some(bc) = rs.breadcrumbs.as_mut() {
                     bc.dump_on_hang(st, "CommandRing::begin");
                 }
                 static ERR: AtomicU64 = AtomicU64::new(0);
                 if ERR.fetch_add(1, Ordering::Relaxed) < 8 {
-                    tracing::warn!(error = %format!("{e:#}"), "[victory-vulkan] CommandRing::begin failed");
+                    tracing::warn!(error = %es, "[victory-vulkan] CommandRing::begin failed");
                 }
                 return (false, false);
             }
@@ -12268,16 +12534,22 @@ mod imp {
                         let (db, d_bpe) = format_block_dim(dst.tex.format);
                         let src_is_depth = is_depth_format(src.tex.format);
                         let dst_is_depth = is_depth_format(dst.tex.format);
-                        let same_texel_dims = src.tex.width == dst.tex.width
-                            && src.tex.height == dst.tex.height
-                            && src.tex.depth == dst.tex.depth;
-                        let same_block_dims = !src_is_depth
+                        let mip_delta = src.base_mip.saturating_sub(dst.base_mip);
+                        let dst_at_src_w = (dst.tex.width >> mip_delta).max(1);
+                        let dst_at_src_h = (dst.tex.height >> mip_delta).max(1);
+                        let dst_at_src_d = (dst.tex.depth >> mip_delta).max(1);
+                        let same_texel_dims = src.base_mip >= dst.base_mip
+                            && src.tex.width == dst_at_src_w
+                            && src.tex.height == dst_at_src_h
+                            && src.tex.depth == dst_at_src_d;
+                        let same_block_dims = src.base_mip >= dst.base_mip
+                            && !src_is_depth
                             && !dst_is_depth
                             && s_bpe == d_bpe
                             && s_bpe > 0
-                            && src.tex.depth == dst.tex.depth
-                            && src.tex.width.div_ceil(sb) == dst.tex.width.div_ceil(db)
-                            && src.tex.height.div_ceil(sb) == dst.tex.height.div_ceil(db);
+                            && src.tex.depth == dst_at_src_d
+                            && src.tex.width.div_ceil(sb) == dst_at_src_w.div_ceil(db)
+                            && src.tex.height.div_ceil(sb) == dst_at_src_h.div_ceil(db);
                         let fmt_ok = src.tex.format == dst.tex.format
                             || (format_compat_class(src.tex.format) != 0
                                 && format_compat_class(src.tex.format)
@@ -12316,14 +12588,19 @@ mod imp {
                             } else {
                                 vk::ImageAspectFlags::COLOR
                             };
-                            let mips = src.tex.mip_levels.min(dst.tex.mip_levels).max(1);
+                            let mips = src
+                                .tex
+                                .mip_levels
+                                .min(dst.tex.mip_levels.saturating_sub(mip_delta))
+                                .max(1);
                             let layers = src.tex.array_layers.min(dst.tex.array_layers).max(1);
                             let mut regions = Vec::with_capacity(mips as usize);
                             for mip in 0..mips {
+                                let d_mip = mip + mip_delta;
                                 let sw = (src.tex.width >> mip).max(1);
                                 let sh = (src.tex.height >> mip).max(1);
-                                let dw = (dst.tex.width >> mip).max(1);
-                                let dh = (dst.tex.height >> mip).max(1);
+                                let dw = (dst.tex.width >> d_mip).max(1);
+                                let dh = (dst.tex.height >> d_mip).max(1);
                                 if sb != db
                                     && (sw.div_ceil(sb) > dw.div_ceil(db)
                                         || sh.div_ceil(sb) > dh.div_ceil(db))
@@ -12342,7 +12619,7 @@ mod imp {
                                         .dst_subresource(
                                             vk::ImageSubresourceLayers::default()
                                                 .aspect_mask(aspect)
-                                                .mip_level(mip)
+                                                .mip_level(d_mip)
                                                 .base_array_layer(0)
                                                 .layer_count(layers),
                                         )
@@ -12387,8 +12664,9 @@ mod imp {
                                 );
                             }
                             if dst.is_srv_clamped_tex() {
-                                let prev = dst.min_uploaded_mip.swap(0, Ordering::AcqRel);
-                                if prev > 0 && prev != u32::MAX {
+                                let new_min = src.base_mip;
+                                let prev = dst.min_uploaded_mip.fetch_min(new_min, Ordering::AcqRel);
+                                if new_min < prev && (prev != u32::MAX || new_min > dst.base_mip) {
                                     refresh_tex_srv_slots(st, dst_res, &dst);
                                 }
                             }
@@ -12456,26 +12734,30 @@ mod imp {
                             && (sb == db || !s_is_depth);
                         if compat_block
                             && let (
-                                Some((s_mip, s_layer, s_aspect)),
-                                Some((d_mip, d_layer, d_aspect)),
+                                Some((s_mip_full, s_layer, s_aspect)),
+                                Some((d_mip_full, d_layer, d_aspect)),
                             ) = (
                                 decode_d3d12_subresource(
                                     src_sub,
-                                    src.tex.mip_levels,
+                                    src.full_mip_levels,
                                     src.tex.array_layers,
                                     s_is_depth,
                                     src.has_stencil,
                                 ),
                                 decode_d3d12_subresource(
                                     dst_sub,
-                                    dst.tex.mip_levels,
+                                    dst.full_mip_levels,
                                     dst.tex.array_layers,
                                     d_is_depth,
                                     dst.has_stencil,
                                 ),
                             )
                             && s_aspect == d_aspect
+                            && s_mip_full >= src.base_mip
+                            && d_mip_full >= dst.base_mip
                         {
+                            let s_mip = s_mip_full - src.base_mip;
+                            let d_mip = d_mip_full - dst.base_mip;
                             let sw = (src.tex.width >> s_mip).max(1);
                             let sh = (src.tex.height >> s_mip).max(1);
                             let sd = (src.tex.depth >> s_mip).max(1);
@@ -12593,8 +12875,12 @@ mod imp {
                                     );
                                 }
                                 if dst.is_srv_clamped_tex() {
-                                    let prev = dst.min_uploaded_mip.fetch_min(d_mip, Ordering::AcqRel);
-                                    if d_mip < prev && (prev != u32::MAX || d_mip > 0) {
+                                    let prev = dst
+                                        .min_uploaded_mip
+                                        .fetch_min(d_mip_full, Ordering::AcqRel);
+                                    if d_mip_full < prev
+                                        && (prev != u32::MAX || d_mip_full > dst.base_mip)
+                                    {
                                         refresh_tex_srv_slots(st, dst_res, &dst);
                                     }
                                 }
@@ -12663,9 +12949,13 @@ mod imp {
                     if let Some(dst) = materialize_tex_cached(dst_res, true)
                         && !is_depth_format(dst.tex.format)
                     {
-                        let d_mips = dst.tex.mip_levels.max(1);
-                        let (d_mip, d_layer) = (dst_sub % d_mips, dst_sub / d_mips);
-                        if d_mip < d_mips && d_layer < dst.tex.array_layers.max(1) {
+                        let d_full_mips = dst.full_mip_levels.max(dst.tex.mip_levels).max(1);
+                        let (d_mip_full, d_layer) = (dst_sub % d_full_mips, dst_sub / d_full_mips);
+                        if d_mip_full >= dst.base_mip
+                            && d_mip_full < d_full_mips
+                            && d_layer < dst.tex.array_layers.max(1)
+                        {
+                            let d_mip = d_mip_full - dst.base_mip;
                             let dw = (dst.tex.width >> d_mip).max(1);
                             let dh = (dst.tex.height >> d_mip).max(1);
                             let dd = (dst.tex.depth >> d_mip).max(1);
@@ -12748,8 +13038,12 @@ mod imp {
                                     );
                                 }
                                 if dst.is_srv_clamped_tex() {
-                                    let prev = dst.min_uploaded_mip.fetch_min(d_mip, Ordering::AcqRel);
-                                    if d_mip < prev && (prev != u32::MAX || d_mip > 0) {
+                                    let prev = dst
+                                        .min_uploaded_mip
+                                        .fetch_min(d_mip_full, Ordering::AcqRel);
+                                    if d_mip_full < prev
+                                        && (prev != u32::MAX || d_mip_full > dst.base_mip)
+                                    {
                                         refresh_tex_srv_slots(st, dst_res, &dst);
                                     }
                                 }
@@ -15860,6 +16154,11 @@ mod imp {
             .level_count(1)
             .layer_count(1);
 
+        // Plan A Fase 3 (Pre-Intro Bug C): never sample an unwritten `UNDEFINED` plane
+        // (e.g. `base_res_id` before the first 3D frame), which would bleed recycled VRAM
+        // garbage under translucent overlay pixels; passing `None` renders solid black.
+        let base_tex = base_tex.filter(|_| rs.tex_layouts.contains_key(&src_id));
+        let over_tex = over_tex.filter(|_| rs.tex_layouts.contains_key(&overlay_res_id));
         if let Some(comp) = comp_guard.as_mut()
             && (base_tex.is_some() || over_tex.is_some())
         {

@@ -1411,13 +1411,12 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         let plane = staging.clone();
         let vk_res = resource as usize;
         let vk_rows = staging.rows[0];
-        let vk_ok = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let vk_ok_cl = vk_ok.clone();
-        let Some(source) = list.plane_upload(bytes as u64, (at, len), move |dst| {
-            if crate::vulkan_bridge::is_native_vulkan() && crate::vulkan_bridge::bypass_d3d12() {
-                // D3D12 skips CopyTextureRegion in native Vulkan bypass mode: stream straight
-                // into Vulkan's async staging ring without reading back from D3D12's uncached
-                // Write-Combined upload heap (`dst`).
+        if crate::vulkan_bridge::is_native_vulkan() && crate::vulkan_bridge::bypass_d3d12() {
+            // Plan A Fase 3 (Pre-Intro Bug A): stream directly into Vulkan staging inside the
+            // deferred `Step::Plane` closure without allocating a dead D3D12 upload chunk, and
+            // update `plane.uploaded` / `plane.dirty` AFTER `on_texture_uploaded_with` actually
+            // runs (never prematurely before submission!).
+            list.plane_upload_vk((at, len), move || {
                 let ok = crate::vulkan_bridge::on_texture_uploaded_with(
                     vk_res,
                     0,
@@ -1436,40 +1435,43 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
                         }
                     },
                 );
-                if !ok {
-                    vk_ok_cl.store(false, Relaxed);
+                if ok {
+                    plane.uploaded.store(true, Relaxed);
+                    plane.dirty.store(false, Relaxed);
+                } else {
+                    plane.uploaded.store(false, Relaxed);
+                    plane.dirty.store(true, Relaxed);
                 }
+            });
+            return;
+        }
+        let Some(source) = list.plane_upload(bytes as u64, (at, len), move |dst| {
+            fill_plane(&plane.layout, at, len, dst, bytes, pitch);
+            let ok = !crate::vulkan_bridge::is_native_vulkan()
+                || crate::vulkan_bridge::on_texture_uploaded(
+                    vk_res,
+                    dst as *const u8,
+                    0,
+                    0,
+                    0,
+                    footprint.Width,
+                    footprint.Height,
+                    footprint.Depth.max(1),
+                    footprint.RowPitch,
+                    vk_rows,
+                    bytes as u64,
+                );
+            if ok {
+                plane.uploaded.store(true, Relaxed);
             } else {
-                fill_plane(&plane.layout, at, len, dst, bytes, pitch);
-                if crate::vulkan_bridge::is_native_vulkan()
-                    && !crate::vulkan_bridge::on_texture_uploaded(
-                        vk_res,
-                        dst as *const u8,
-                        0,
-                        0,
-                        0,
-                        footprint.Width,
-                        footprint.Height,
-                        footprint.Depth.max(1),
-                        footprint.RowPitch,
-                        vk_rows,
-                        bytes as u64,
-                    )
-                {
-                    vk_ok_cl.store(false, Relaxed);
-                }
+                plane.uploaded.store(false, Relaxed);
+                plane.dirty.store(true, Relaxed);
             }
         }) else {
             once!("no upload buffer for a CPU-written movie plane");
             return;
         };
         record_upload(list, resource, texture, &staging, &source, 0);
-        if vk_ok.load(Relaxed) {
-            staging.uploaded.store(true, Relaxed);
-        } else {
-            staging.uploaded.store(false, Relaxed);
-            staging.dirty.store(true, Relaxed);
-        }
         return;
     }
     // With `VICTORY_PRELUDE_UPLOADS=1`: whether to upload is decided when
@@ -2473,7 +2475,7 @@ impl Staging {
         self.once.load(Relaxed) && !self.exact.load(Relaxed) && last.hash.is_some()
     }
 
-    fn movie_plane(&self) -> bool {
+    pub(super) fn movie_plane(&self) -> bool {
         use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8_UNORM;
         let desc = &self.layout.desc;
         let first = self.footprints.first();
@@ -3148,6 +3150,39 @@ pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
     u64::from_le_bytes(first) | 1
 }
 
+/// Multi-band vertical fingerprint (9 × 4 KiB across 5%..95%) for linear Bink
+/// movie planes so letterboxed / title-card / fade-in video frames are always
+/// detected on the very next frame.
+pub(crate) fn fingerprint_movie(at: u64, len: u64) -> u64 {
+    const WINDOW: usize = 4 << 10;
+    const BANDS: usize = 9;
+    thread_local! {
+        static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let len = len as usize;
+    let mut print = 0u128;
+    READ.with(|read| {
+        let mut read = read.borrow_mut();
+        read.resize(WINDOW, 0);
+        let mut take = |from: usize, bytes: usize| {
+            read[..bytes].fill(0);
+            crate::host::copy_mapped(read.as_mut_ptr(), (at as usize + from) as *const u8, bytes, false);
+            print = print.rotate_left(37) ^ digest(&read[..bytes]).0;
+        };
+        if len <= WINDOW {
+            take(0, len);
+        } else {
+            let span = len - WINDOW;
+            for i in 0..BANDS {
+                let off = ((span * (i * 2 + 1)) / (BANDS * 2)) & !0x3ff;
+                take(off.min(span), WINDOW);
+            }
+        }
+    });
+    let first = (print as u64 ^ (print >> 64) as u64).to_le_bytes();
+    u64::from_le_bytes(first) | 1
+}
+
 /// Whether a title texture has a staging buffer: a list recorded its
 /// upload, and the lists that sample it check it at submission.
 /// For the frame listing: whether a list has uploaded `resource`'s staging
@@ -3216,6 +3251,30 @@ pub(crate) fn title_span(resource: This, first: u32) -> Option<(u64, u64)> {
 pub(crate) fn is_staged(resource: This) -> bool {
     let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     map.as_ref().is_some_and(|map| map.contains_key(&(resource as usize)))
+}
+
+/// Whether `resource` is a linear CPU-written single-mip `R8_UNORM` movie plane (Bink).
+pub(crate) fn is_movie_plane(resource: This) -> bool {
+    {
+        let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = map.as_ref().and_then(|m| m.get(&(resource as usize))) {
+            return s.movie_plane();
+        }
+    }
+    crate::resource::texture_memory(resource)
+        .and_then(|(_, desc)| {
+            let fmt = crate::resource::pc_format(desc.format());
+            crate::resource::texture_layout(&desc).map(|l| (fmt, l))
+        })
+        .is_some_and(|(fmt, l)| {
+            let d = &l.planes[0].layout.desc;
+            d.dimension == victory_formats::texture::Dimension::Tex2d
+                && d.swizzle.0 == 0
+                && d.depth == 1
+                && d.mips == 1
+                && d.samples == 1
+                && fmt == 61 // DXGI_FORMAT_R8_UNORM
+        })
 }
 
 /// The bytes of a title texture's memory, and whether all of it is mapped,
