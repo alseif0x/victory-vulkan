@@ -7792,7 +7792,14 @@ mod imp {
             if !fault_pages.is_empty() {
                 let flt_t0 = Instant::now();
                 for pg in fault_pages {
-                    let st_res = ensure_range((pg as usize) << 16, 65_536, false, 65_536);
+                    let pg_va = (pg as u64) << 16;
+                    // Mirror D3D12 `memory.rs::hold()`: faulted pages in plain title memory
+                    // (outside named read-only shadow buffers) must be writable in `aux_memory_dir`
+                    // so `XboxBvhBuilder` & `SLOT_MEMORY` stores are not silently dropped.
+                    if crate::shadow::in_buffer(pg_va, 65_536).is_none() {
+                        mark_mem_dir_writable(st, pg_va, 65_536);
+                    }
+                    let st_res = ensure_range(pg_va as usize, 65_536, false, 65_536);
                     if matches!(st_res, ImportStatus::Unmapped | ImportStatus::Failed) {
                         note_fault_page_failed(st, pg);
                     }
@@ -7889,48 +7896,108 @@ mod imp {
                                 }
                             }
                         }
-                        VkCmd::Dispatch { root_sources, .. } => {
-                            for &src in root_sources.slice(&arena.root_sources) {
-                                match src {
-                                    VkRootSource::GuestVa(va) => {
-                                        if seen_root.insert((va, false)) {
-                                            let req = root_va_req_len(va);
-                                            let _ = ensure_range(va as usize, req, false, req.min(65_536));
-                                        }
-                                    }
-                                    VkRootSource::GuestUav(va) => {
-                                        if seen_root.insert((va, true)) {
-                                            let req = root_va_req_len(va);
-                                            let _ = ensure_range(va as usize, req, true, req.min(1 << 20));
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                        VkCmd::DispatchIndirect {
+                        VkCmd::Dispatch {
                             root_sources,
-                            args_va,
+                            user_data,
+                            ..
+                        }
+                        | VkCmd::DispatchIndirect {
+                            root_sources,
+                            user_data,
                             ..
                         } => {
-                            for &src in root_sources.slice(&arena.root_sources) {
+                            let srcs = root_sources.slice(&arena.root_sources);
+                            let uses_raw_mem = srcs
+                                .iter()
+                                .any(|s| matches!(s, VkRootSource::MemoryDirectory));
+                            for &src in srcs {
                                 match src {
                                     VkRootSource::GuestVa(va) => {
                                         if seen_root.insert((va, false)) {
-                                            let req = root_va_req_len(va);
-                                            let _ = ensure_range(va as usize, req, false, req.min(65_536));
+                                            if uses_raw_mem
+                                                && va >= (1u64 << 32)
+                                                && crate::shadow::extent(va).is_none()
+                                            {
+                                                let ext_or_packed = crate::memory::packed_structure_len(va)
+                                                    .or_else(|| crate::memory::structure_extent_from(va));
+                                                let wlen = ext_or_packed
+                                                    .unwrap_or(256 << 10)
+                                                    .clamp(65_536, 64 << 20);
+                                                mark_mem_dir_writable(st, va, wlen);
+                                                let want = ext_or_packed
+                                                    .map_or(65_536, |l| (l as usize).clamp(65_536, 64 << 20));
+                                                let r = ensure_range(va as usize, want, false, 65_536);
+                                                if want > 65_536
+                                                    && matches!(r, ImportStatus::Unmapped | ImportStatus::Failed)
+                                                {
+                                                    let _ = ensure_range(va as usize, 65_536, false, 65_536);
+                                                }
+                                            } else {
+                                                let req = root_va_req_len(va);
+                                                let _ = ensure_range(va as usize, req, false, req.min(65_536));
+                                            }
                                         }
                                     }
                                     VkRootSource::GuestUav(va) => {
                                         if seen_root.insert((va, true)) {
-                                            let req = root_va_req_len(va);
-                                            let _ = ensure_range(va as usize, req, true, req.min(1 << 20));
+                                            if let Some((start, blen)) = crate::shadow::extent(va) {
+                                                // Mirror D3D12 `memory.rs::opens()`: once a buffer is
+                                                // given as a UAV, open its entire range for `SLOT_MEMORY` writes.
+                                                mark_mem_dir_writable(st, start, blen);
+                                                let req = (start + blen)
+                                                    .saturating_sub(va)
+                                                    .clamp(16, 64 << 20)
+                                                    as usize;
+                                                let _ = ensure_range(va as usize, req, true, req.min(1 << 20));
+                                            } else {
+                                                // Plain title memory UAV (BVH dest, scratch, rehydration):
+                                                // mirror D3D12 `memory.rs::ready()` (`structure_extent_from`
+                                                // or `packed_structure_len` or `BUILT = 4 MiB`).
+                                                let ext_or_packed = crate::memory::structure_extent_from(va)
+                                                    .or_else(|| crate::memory::packed_structure_len(va));
+                                                let wlen = ext_or_packed
+                                                    .unwrap_or(4 << 20)
+                                                    .clamp(65_536, 64 << 20);
+                                                mark_mem_dir_writable(st, va, wlen);
+                                                let want = ext_or_packed
+                                                    .map_or(65_536, |l| (l as usize).clamp(65_536, 64 << 20));
+                                                let r = ensure_range(va as usize, want, true, want.min(1 << 20));
+                                                if want > 65_536
+                                                    && matches!(r, ImportStatus::Unmapped | ImportStatus::Failed)
+                                                {
+                                                    let _ = ensure_range(va as usize, 65_536, true, 65_536);
+                                                }
+                                            }
                                         }
                                     }
                                     _ => {}
                                 }
                             }
-                            let _ = ensure_range(*args_va as usize, 12, false, 12);
+                            if uses_raw_mem {
+                                // Mirror D3D12 `memory.rs::constant_addresses()`: unlock non-buffer
+                                // pages referenced via 64-bit or 256B-unit root constants.
+                                let ud = user_data.slice(&arena.user_data);
+                                for (i, &c) in ud.iter().enumerate() {
+                                    if let Some(&high) = ud.get(i + 1)
+                                        && (1..=0x1F).contains(&high)
+                                        && c >= 0x1_0000
+                                    {
+                                        let addr = u64::from(c) | (u64::from(high) << 32);
+                                        if crate::shadow::in_buffer(addr, 1).is_none() {
+                                            mark_mem_dir_writable(st, addr, 65_536);
+                                        }
+                                    }
+                                    if (0x0100_0000..0x2000_0000).contains(&c) {
+                                        let addr = u64::from(c) << 8;
+                                        if crate::shadow::in_buffer(addr, 1).is_none() {
+                                            mark_mem_dir_writable(st, addr, 65_536);
+                                        }
+                                    }
+                                }
+                            }
+                            if let VkCmd::DispatchIndirect { args_va, .. } = cmd {
+                                let _ = ensure_range(*args_va as usize, 12, false, 12);
+                            }
                         }
                         VkCmd::Draw(d) => {
                             for &src in d.root_sources.slice(&arena.root_sources) {
@@ -14857,8 +14924,17 @@ mod imp {
                         batch_bda_cache.insert((va, true), None);
                         return None;
                     }
-                    let req_len = root_va_req_len(va);
-                    mark_mem_dir_writable(st, va, req_len as u64);
+                    let req_len = if let Some((start, blen)) = crate::shadow::extent(va) {
+                        mark_mem_dir_writable(st, start, blen);
+                        (start + blen).saturating_sub(va).clamp(16, 64 << 20) as usize
+                    } else {
+                        let wlen = crate::memory::structure_extent_from(va)
+                            .or_else(|| crate::memory::packed_structure_len(va))
+                            .unwrap_or(4 << 20)
+                            .clamp(65_536, 64 << 20);
+                        mark_mem_dir_writable(st, va, wlen);
+                        16
+                    };
                     let res = translate_bda_or_import(st, va as usize, req_len);
                     batch_bda_cache.insert((va, true), res);
                     res
