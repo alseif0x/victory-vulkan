@@ -8536,17 +8536,24 @@ mod imp {
         }
     }
 
-    /// Evicts oldest idle `non_rt` Vulkan textures to free at least `need_bytes`
-    /// (batched to >= 64 MiB), strictly preferring textures with zero bound descriptor
-    /// slots first: Tier 1 (unbound, age >= 16 frames), Tier 2 (unbound, age >= 2),
-    /// Tier 3 (bound, age >= 30 frames), and emergency Tier 4 (bound, age >= 8 frames),
-    /// each sorted strictly oldest-first so cutscene transitions never stall with
-    /// `tex_cap_drops` while active current-scene textures are not thrashed.
-    /// GPU-safe via NULL-ing any descriptor slots + retiring into `st.retire_texs` until
-    /// the GPU timeline semaphore completes.
+    /// Evicts oldest idle **unbound** `non_rt` Vulkan textures to free at least `need_bytes`
+    /// (batched to >= 64 MiB): Tier 1 (unbound, age >= 16 frames) and Tier 2 (unbound, age >= 2).
+    ///
+    /// Plan A Fase 1: NEVER evict textures that still have live bindless descriptor slots!
+    /// Under `VICTORY_VK_BYPASS_D3D12=1`, `crate::sampled` (`u251`) is not active, so writing
+    /// NULL to a bound descriptor slot permanently blacks out active character skin and posters.
+    /// Instead, VRAM residency of streamed textures is governed natively by the title via
+    /// `VICTORY_STREAM_BUDGET_MB` (`stream_budget.rs`), while this function stays as an
+    /// unbound-only backstop.
     fn evict_lru_non_rt_textures(st: &BridgeState, need_bytes: u64) -> u64 {
         let target = need_bytes.max(64 << 20);
         let cur_frame = st.vk_presents_ok.load(Ordering::Relaxed);
+        // Backoff: if a scan in this same frame already freed 0 bytes, avoid re-scanning
+        // 15k+ textures on every subsequent texture creation in the same frame.
+        static LAST_EMPTY_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+        if LAST_EMPTY_FRAME.load(Ordering::Relaxed) == cur_frame {
+            return 0;
+        }
         let mut candidates: Vec<(usize, u64, u64)> = Vec::new();
         if let Ok(texs) = st.textures.read() {
             candidates.reserve(texs.len() / 2);
@@ -8564,18 +8571,13 @@ mod imp {
         }
         let mut tier1: Vec<(usize, u64, u64)> = Vec::new();
         let mut tier2: Vec<(usize, u64, u64)> = Vec::new();
-        let mut tier3: Vec<(usize, u64, u64)> = Vec::new();
-        let mut tier4: Vec<(usize, u64, u64)> = Vec::new();
         if let Ok(ix) = st.tex_slot_index.lock() {
             for c in candidates {
-                let age = cur_frame.saturating_sub(c.1);
                 if ix.tex_to_slots.contains_key(&c.0) {
-                    if age >= 30 {
-                        tier3.push(c);
-                    } else if age >= 8 {
-                        tier4.push(c);
-                    }
-                } else if age >= 16 {
+                    continue;
+                }
+                let age = cur_frame.saturating_sub(c.1);
+                if age >= 16 {
                     tier1.push(c);
                 } else if age >= 2 {
                     tier2.push(c);
@@ -8586,18 +8588,11 @@ mod imp {
         }
         tier1.sort_unstable_by_key(|&(_, last, _)| last);
         tier2.sort_unstable_by_key(|&(_, last, _)| last);
-        tier3.sort_unstable_by_key(|&(_, last, _)| last);
-        tier4.sort_unstable_by_key(|&(_, last, _)| last);
 
         let mut removed_list: Vec<(usize, MirroredTex)> = Vec::new();
         let mut freed = 0u64;
         if let Ok(mut texs) = st.textures.write() {
-            for (min_age, list) in [
-                (16u64, &tier1),
-                (2u64, &tier2),
-                (30u64, &tier3),
-                (8u64, &tier4),
-            ] {
+            for (min_age, list) in [(16u64, &tier1), (2u64, &tier2)] {
                 if freed >= target {
                     break;
                 }
@@ -8623,30 +8618,10 @@ mod imp {
             }
         }
         if removed_list.is_empty() {
+            LAST_EMPTY_FRAME.store(cur_frame, Ordering::Relaxed);
             return 0;
         }
-        let mut evicted_bound: Vec<(usize, Vec<u32>)> = Vec::new();
-        let mut evicted_ids: Vec<usize> = Vec::with_capacity(removed_list.len());
-        if let Ok(mut ix) = st.tex_slot_index.lock() {
-            for &(res_id, _) in &removed_list {
-                evicted_ids.push(res_id);
-                let slots = ix.take_tex_slots(res_id, &st.tex_slot_bits);
-                if !slots.is_empty() {
-                    if let Some(heap) = &st.desc_heap {
-                        for &slot in &slots {
-                            if slot < heap.slot_count {
-                                let _ = heap.write_null(slot);
-                            }
-                        }
-                    }
-                    evicted_bound.push((res_id, slots));
-                }
-            }
-        } else {
-            for &(res_id, _) in &removed_list {
-                evicted_ids.push(res_id);
-            }
-        }
+        let evicted_ids: Vec<usize> = removed_list.iter().map(|&(res_id, _)| res_id).collect();
         let seq = st.last_submit_seq.load(Ordering::Relaxed);
         let count = removed_list.len() as u64;
         if let Ok(mut retire) = st.retire_texs.lock() {
@@ -8661,13 +8636,10 @@ mod imp {
                 rs.tex_layouts.remove(&res_id);
             }
         }
-        // All `BridgeState` locks released: notify `texture` and `descriptor` non-blockingly
-        // so any evicted texture re-uploads cleanly if the title ever binds it again.
+        // All `BridgeState` locks released: notify `texture` non-blockingly so any
+        // unbound evicted texture re-uploads cleanly if the title ever binds it again.
         for res_id in evicted_ids {
             crate::texture::try_mark_vk_evicted(res_id);
-        }
-        for (res_id, slots) in &evicted_bound {
-            crate::descriptor::try_evict_vk_slots(*res_id, slots);
         }
         let total = st.tex_evictions.fetch_add(count, Ordering::Relaxed) + count;
         static EVICT_LOG: AtomicU64 = AtomicU64::new(0);
@@ -8676,11 +8648,11 @@ mod imp {
             tracing::info!(
                 batch_n,
                 count,
-                bound_evicted = evicted_bound.len(),
+                bound_evicted = 0usize,
                 freed_mb = freed >> 20,
                 total_evicted = total,
                 non_rt_mb = st.non_rt_tex_bytes_live.load(Ordering::Relaxed) >> 20,
-                "[victory-vulkan] LRU evicted idle non_rt textures"
+                "[victory-vulkan] LRU evicted idle unbound non_rt textures"
             );
         }
         freed
@@ -8925,6 +8897,15 @@ mod imp {
                         mutable_format,
                     },
                 );
+                // Drop `texs` write lock before acquiring `pending_uav_inits` (consistent lock order).
+                drop(texs);
+                if can_storage
+                    && !is_depth_format(vk_fmt)
+                    && let Ok(mut pend) = st.pending_uav_inits.lock()
+                {
+                    pend.push(res_id);
+                    st.pending_uav_inits_flag.store(true, Ordering::Release);
+                }
                 Some(TexHandle {
                     tex: arc,
                     alt_views,
@@ -11407,33 +11388,87 @@ mod imp {
             }
             recorded_gpu_work |= ok;
         }
-        // Transition any newly UAV-bound storage images from UNDEFINED -> GENERAL so
-        // bindless `OpImageWrite` dispatches (not listed in descriptor-table `uav_textures`)
-        // never write to an UNDEFINED layout image.
+        // Zero-initialize and transition newly created / UAV-bound storage images from
+        // UNDEFINED -> TRANSFER_DST_OPTIMAL (clear to 0) -> GENERAL so bindless `OpImageWrite`
+        // dispatches and early SRV reads (e.g. ped sun-tan 256x256 R10G10B10A2 UAVs,
+        // matching D3D12's zero-initialized committed/placed memory) never observe UNDEFINED
+        // layout or uninitialized VRAM garbage.
         if st.pending_uav_inits_flag.swap(false, Ordering::AcqRel)
             && let Ok(mut pend) = st.pending_uav_inits.lock()
             && !pend.is_empty()
         {
             let ids: Vec<usize> = pend.drain(..).collect();
             drop(pend);
+            let mut to_clear: Vec<(usize, TexHandle)> = Vec::new();
+            let mut seen_ids = HashSet::with_capacity(ids.len());
             for tid in ids {
-                if !layouts.contains_key(&tid)
-                    && let Some(th) = materialize_texture(st, tid, false)
+                if !seen_ids.insert(tid) || layouts.contains_key(&tid) {
+                    continue;
+                }
+                if let Some(th) = materialize_texture(st, tid, false)
                     && th.can_storage
                 {
+                    if !is_depth_format(th.tex.format) {
+                        queue_tex_transition(
+                            &mut rec,
+                            layouts,
+                            mem_bars,
+                            img_bars,
+                            tid,
+                            &th.tex,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            st,
+                        );
+                        to_clear.push((tid, th));
+                    } else {
+                        queue_tex_transition(
+                            &mut rec,
+                            layouts,
+                            mem_bars,
+                            img_bars,
+                            tid,
+                            &th.tex,
+                            vk::ImageLayout::GENERAL,
+                            st,
+                        );
+                    }
+                }
+            }
+            flush_barriers(&mut rec, mem_bars, img_bars, st);
+            if !to_clear.is_empty() {
+                let zero = vk::ClearColorValue { uint32: [0; 4] };
+                for (tid, th) in &to_clear {
+                    let sub = vk::ImageSubresourceRange::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .base_mip_level(0)
+                        .level_count(th.tex.mip_levels)
+                        .base_array_layer(0)
+                        .layer_count(th.tex.array_layers);
+                    // SAFETY: image is in TRANSFER_DST_OPTIMAL, has TRANSFER_DST usage,
+                    // and is a non-depth uncompressed storage color format.
+                    unsafe {
+                        st.backend.device.device.cmd_clear_color_image(
+                            rec.raw(),
+                            th.tex.image,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            &zero,
+                            &[sub],
+                        );
+                    }
                     queue_tex_transition(
                         &mut rec,
                         layouts,
                         mem_bars,
                         img_bars,
-                        tid,
+                        *tid,
                         &th.tex,
                         vk::ImageLayout::GENERAL,
                         st,
                     );
                 }
+                flush_barriers(&mut rec, mem_bars, img_bars, st);
+                recorded_gpu_work = true;
             }
-            flush_barriers(&mut rec, mem_bars, img_bars, st);
         }
         static BARRIER_PER_DISPATCH: OnceLock<bool> = OnceLock::new();
         let barrier_per_dispatch = *BARRIER_PER_DISPATCH.get_or_init(|| {

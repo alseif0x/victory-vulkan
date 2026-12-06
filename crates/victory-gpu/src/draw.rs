@@ -3138,15 +3138,17 @@ impl State {
             }
             // By host object: a title pipeline released and another made at its
             // address is another host pipeline (the list keeps the old one).
-            if self.host_pipeline != p.pso.as_raw() as usize {
+            if let Some(pso) = &p.pso
+                && self.host_pipeline != p.pso_id()
+            {
                 // SAFETY: an open list and a live pipeline.
-                unsafe { l.SetPipelineState(&p.pso) };
-                self.host_pipeline = p.pso.as_raw() as usize;
+                unsafe { l.SetPipelineState(pso) };
+                self.host_pipeline = p.pso_id();
                 if p.mesh {
                     list.mesh_bound();
                 }
                 // The title may release the pipeline before it submits the list.
-                list.bind_pipeline(&p.name, &p.pso, &p.root);
+                list.bind_pipeline(&p.name, pso, &p.root);
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -5721,7 +5723,7 @@ impl State {
                 }
                 crate::vulkan_bridge::record_dispatch(
                     list.vk_id(),
-                    p.pso.as_raw() as usize,
+                    p.pso_id(),
                     &p.name,
                     &self.vk_root_sources,
                     &self.vk_user_data,
@@ -6028,8 +6030,10 @@ impl State {
         dispatch_ours(list);
         crate::ours::check::uav_barrier(&list.list);
         // SAFETY: an open list; the title's own pipeline state, over the root signature it was bound with.
-        unsafe { list.list.SetPipelineState(&p.pso) };
-        self.host_pipeline = p.pso.as_raw() as usize;
+        if let Some(pso) = &p.pso {
+            unsafe { list.list.SetPipelineState(pso) };
+            self.host_pipeline = p.pso_id();
+        }
         // the title's dispatch is timed under its own program, not the last pass of ours
         list.used_pipeline(&p.name);
         crate::ours::check::note_checked(c.entry);
@@ -6925,7 +6929,7 @@ impl State {
             if vk_bypass_draw() {
                 #[cfg(feature = "diagnostics")]
                 if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
-                    list.ran_indirect(p.pso.as_raw() as usize, &p.name, crate::host::indirects::DIRECT, _total, &self.user);
+                    list.ran_indirect(p.pso_id(), &p.name, crate::host::indirects::DIRECT, _total, &self.user);
                 }
                 if crate::vulkan_bridge::is_active() {
                     self.vk_record_draw(
@@ -6946,7 +6950,7 @@ impl State {
                     self.mesh_scissor(list, true);
                     #[cfg(feature = "diagnostics")]
                     if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
-                        list.ran_indirect(p.pso.as_raw() as usize, &p.name, crate::host::indirects::DIRECT, _total, &self.user);
+                        list.ran_indirect(p.pso_id(), &p.name, crate::host::indirects::DIRECT, _total, &self.user);
                     }
                     self.program_draw(list);
                     // SAFETY: an open list with the pipeline bound and a grid within host limits.
@@ -8285,7 +8289,7 @@ impl State {
                 self.vk_collect_root_vas(p, true);
                 crate::vulkan_bridge::record_dispatch_indirect(
                     list.vk_id(),
-                    p.pso.as_raw() as usize,
+                    p.pso_id(),
                     &p.name,
                     &self.vk_root_sources,
                     &self.vk_user_data,
@@ -8429,7 +8433,7 @@ impl State {
         crate::vulkan_bridge::record_draw(
             list.vk_id(),
             crate::vulkan_bridge::VkDrawRecord {
-                pso_id: p.pso.as_raw() as usize,
+                pso_id: p.pso_id(),
                 pso_key: &p.name,
                 is_mesh,
                 topology: self.topology,
@@ -8785,7 +8789,7 @@ impl State {
                 self.vk_record_indirect(list, p, kind, stride, max, arguments, count);
             }
             #[cfg(feature = "diagnostics")]
-            list.ran_indirect(p.pso.as_raw() as usize, &p.name, kind, max, &self.user);
+            list.ran_indirect(p.pso_id(), &p.name, kind, max, &self.user);
             if kind == DISPATCH {
                 if crate::barstat::on() {
                     let access = self.barstat_access(p, true).map(|mut a| {
@@ -8944,7 +8948,7 @@ impl State {
             calls: list.title_calls(),
             rebinds: self.rebinds(),
             kind,
-            pipeline: p.pso.as_raw() as usize,
+            pipeline: p.pso_id(),
             single: max == 1 && count.is_none(),
             alone: crate::pipeline::is_builder(self.pipeline as This) || kind == MESH && mesh_test() == 2,
             clamped,
@@ -9102,7 +9106,7 @@ impl State {
             }
         }
         #[cfg(feature = "diagnostics")]
-        list.ran_indirect(p.pso.as_raw() as usize, &p.name, kind, max, &self.user);
+        list.ran_indirect(p.pso_id(), &p.name, kind, max, &self.user);
         if kind == DISPATCH {
             if crate::barstat::on() {
                 let access = self.barstat_access(p, true).map(|mut a| {

@@ -660,6 +660,12 @@ const EARLY_FILE: &str = "early-pipelines.txt";
 const EARLY_MAX: usize = 100_000;
 
 fn library() -> Option<&'static Library> {
+    if crate::vulkan_bridge::bypass_d3d12() {
+        // Under pure-Vulkan bypass, D3D12 PSOs are not created and loading the 574 MiB
+        // `host-pipelines.bin` into vkd3d-proton only wastes VRAM and host RAM.
+        OPENED.store(2, Ordering::Relaxed);
+        return None;
+    }
     static LIBRARY: OnceLock<Option<Library>> = OnceLock::new();
     LIBRARY
         .get_or_init(|| {
@@ -752,7 +758,7 @@ static OPENED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0)
 /// the library is open (at the first pipeline a worker makes); it does not
 /// open it.
 pub(crate) fn warm() -> bool {
-    OPENED.load(Ordering::Relaxed) == 2
+    crate::vulkan_bridge::bypass_d3d12() || OPENED.load(Ordering::Relaxed) == 2
 }
 
 /// `VICTORY_LIBRARY_SHARDS=n` (2 to 16): loads spread over `n` host
