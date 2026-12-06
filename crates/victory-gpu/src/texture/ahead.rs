@@ -277,6 +277,23 @@ impl Worker {
                     jobs.push(job);
                 }
             }
+            if crate::vulkan_bridge::bypass_d3d12() {
+                for job in &jobs {
+                    job.staging.refresh();
+                    // (A piece handed out without its zeros that the refresh did
+                    // not detile whole: zeros before the copy reads it.)
+                    job.staging.zero_if_unwritten();
+                    if !(super::prelude_recheck() && super::is_host_written(job.resource)) {
+                        job.staging.upload_to_vulkan(job.resource);
+                    }
+                }
+                if let Some(seq) = crate::vulkan_bridge::flush_pending_uploads_async() {
+                    crate::vulkan_bridge::defer_on_upload(seq, Box::new(move || finish(jobs)));
+                } else {
+                    finish(jobs);
+                }
+                continue;
+            }
             value += 1;
             if let Err(e) = self.copy(&jobs, value) {
                 tracing::warn!(error = %e, "uploads ahead did not run");
@@ -291,11 +308,9 @@ impl Worker {
             // (A piece handed out without its zeros that the refresh did
             // not detile whole: zeros before the copy reads it.)
             job.staging.zero_if_unwritten();
-            job.staging.upload_to_vulkan(job.resource);
-        }
-        if crate::vulkan_bridge::bypass_d3d12() {
-            crate::vulkan_bridge::flush_pending_uploads_blocking();
-            return Ok(());
+            if !(super::prelude_recheck() && super::is_host_written(job.resource)) {
+                job.staging.upload_to_vulkan(job.resource);
+            }
         }
         // SAFETY: this worker's allocator and list, whose last submission has
         // run; the jobs hold what the list names until after the wait.

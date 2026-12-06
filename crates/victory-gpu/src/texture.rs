@@ -1555,7 +1555,9 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         // `noted.data`, so upload to Vulkan right here at submission time).
         list.defer_host(move || {
             noted.note_held();
-            noted.upload_to_vulkan(vk_res);
+            if !(prelude_recheck() && is_host_written(vk_res)) {
+                noted.upload_to_vulkan(vk_res);
+            }
         });
         return;
     };
@@ -1568,7 +1570,9 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         if waiting {
             crate::descriptor::host::levels_waiting(staging.memory as u64);
         }
-        staging.upload_to_vulkan(vk_res);
+        if !(prelude_recheck() && is_host_written(vk_res)) {
+            staging.upload_to_vulkan(vk_res);
+        }
     });
 }
 
@@ -1641,13 +1645,13 @@ pub(crate) struct PreludeUpload {
 }
 
 /// Whether a host copy or resolve has written the title's texture `resource`.
-fn is_host_written(resource: usize) -> bool {
+pub(super) fn is_host_written(resource: usize) -> bool {
     HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|set| set.contains(&resource))
 }
 
 /// `VICTORY_PRELUDE_RECHECK=0`: a prelude upload is not checked again at
 /// submission for a host write made after its list was recorded (as before).
-fn prelude_recheck() -> bool {
+pub(super) fn prelude_recheck() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_PRELUDE_RECHECK").is_none_or(|v| v != "0"))
 }

@@ -526,6 +526,32 @@ fn neutral() -> Option<&'static ID3D12Resource> {
         .as_ref()
 }
 
+/// Returns `Some(is_array)` when `view` is a 2D (`false`) or 2DArray (`true`)
+/// texture view that uses the 1×1 neutral grey stand-in while deferred/in-flight,
+/// or `None` for buffers, CBVs, and non-2D views that stay NULL.
+fn neutral_2d_kind(view: &View) -> Option<bool> {
+    const TEXTURE2D: u32 = 4;
+    const TEXTURE2D_ARRAY: u32 = 5;
+    let dimension = match view {
+        View::Shader(_, Some(desc)) => desc[1],
+        View::Placed(false, resource, desc) if resource[0] != 1 => desc[1],
+        _ => 0,
+    };
+    match dimension {
+        TEXTURE2D => Some(false),
+        TEXTURE2D_ARRAY => Some(true),
+        _ => None,
+    }
+}
+
+fn clear_vk_slot_for(slot: u32, raw_slot: Option<u32>, view: Option<&View>) {
+    if let Some(is_array) = view.and_then(neutral_2d_kind) {
+        crate::vulkan_bridge::on_descriptor_neutral_2d(slot, raw_slot, is_array);
+    } else {
+        crate::vulkan_bridge::on_descriptor_cleared(slot, raw_slot);
+    }
+}
+
 /// Makes the descriptor of [`neutral`] for a slot of `view` at `at`, if the
 /// view is a 2D texture's or an array's; else a null one of its kind.
 fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
@@ -4214,7 +4240,7 @@ impl HostHeap {
                 self.quick_is(index, 0);
                 self.made.set(index, 0);
                 if !self.sampler {
-                    crate::vulkan_bridge::on_descriptor_cleared(index, self.raw_twin_slot(index));
+                    clear_vk_slot_for(index, self.raw_twin_slot(index), Some(&view));
                 }
                 let kept = neutral_for(&view, self.at(index));
                 self.put(index);
@@ -4587,10 +4613,11 @@ impl HostHeap {
         if key == 0 {
             return;
         }
+        let old_view = view_at(key as u32, (key >> 32) as u32);
         if !self.sampler {
-            crate::vulkan_bridge::on_descriptor_cleared(index, self.raw_twin_slot(index));
+            clear_vk_slot_for(index, self.raw_twin_slot(index), old_view.as_ref());
         }
-        let kept = match view_at(key as u32, (key >> 32) as u32) {
+        let kept = match old_view {
             Some(view) => neutral_for(&view, self.at(index)),
             None => {
                 null_view(self.at(index));
@@ -4615,10 +4642,11 @@ impl HostHeap {
         if key == 0 {
             return;
         }
+        let old_view = view_at(key as u32, (key >> 32) as u32);
         if !self.sampler {
-            crate::vulkan_bridge::on_descriptor_cleared(index, self.raw_twin_slot(index));
+            clear_vk_slot_for(index, self.raw_twin_slot(index), old_view.as_ref());
         }
-        let kept = match view_at(key as u32, (key >> 32) as u32) {
+        let kept = match old_view {
             Some(view) => neutral_for(&view, self.at(index)),
             None => {
                 null_view(self.at(index));
@@ -5951,7 +5979,7 @@ impl HostHeap {
                     self.quick_is(index, 0);
                     self.made.set(index, 0);
                     if !self.sampler {
-                        crate::vulkan_bridge::on_descriptor_cleared(index, self.raw_twin_slot(index));
+                        clear_vk_slot_for(index, self.raw_twin_slot(index), Some(&view));
                     }
                     let kept = neutral_for(&view, self.at(index));
                     self.put(index);
@@ -5974,7 +6002,7 @@ impl HostHeap {
             self.made.set(index, if later { 0 } else { key });
             let kept = if later {
                 if !self.sampler {
-                    crate::vulkan_bridge::on_descriptor_cleared(index, self.raw_twin_slot(index));
+                    clear_vk_slot_for(index, self.raw_twin_slot(index), Some(&view));
                 }
                 None
             } else {

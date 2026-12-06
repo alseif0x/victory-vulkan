@@ -1657,7 +1657,12 @@ extern "system" fn copy_texture_region(
                 if let Some(host) = crate::host::host() {
                     ensure_state(list, dst.resource, COPY_DEST);
                     let _ = list.first_use(dst.resource as usize);
-                    crate::texture::zeros(list, host, to);
+                    if crate::vulkan_bridge::is_active() {
+                        crate::vulkan_bridge::record_clear_texture_zeros(list.vk_id(), dst.resource as usize);
+                    }
+                    if !crate::vulkan_bridge::bypass_d3d12() {
+                        crate::texture::zeros(list, host, to);
+                    }
                 }
             } else {
                 crate::texture::upload(list, dst.resource, to);

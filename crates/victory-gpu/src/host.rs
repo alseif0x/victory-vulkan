@@ -11520,6 +11520,7 @@ impl HostList {
     pub(crate) fn has_recorded_work(&self) -> bool {
         !self.deferred().copies.is_empty()
             || !self.states.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+            || crate::vulkan_bridge::has_recorded_cmds(self.vk_id())
     }
 
     /// Moves a title texture's host copy to `wanted` (a host state) in this
