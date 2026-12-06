@@ -724,7 +724,7 @@ pub(crate) fn picked(map: &StructureMap, said: &mut Said, records: &[u8], at: u6
 /// [`picked`] of the mirror as it stands (its lock held by the caller), with
 /// the statics waiting over each target; what is said is noted, and once
 /// all is, the records are not looked at again.
-pub(super) fn targets(mirror: &Mirror, records: &[u8], at: u64, frame: u64) -> Vec<Target> {
+pub(crate) fn targets(mirror: &Mirror, records: &[u8], at: u64, frame: u64) -> Vec<Target> {
     if !wanted() {
         return Vec::new();
     }

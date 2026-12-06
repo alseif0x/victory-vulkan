@@ -672,20 +672,24 @@ fn a_descriptor_of_numbers_is_title_memory_read_through_the_directory() {
     }
 }
 
-/// Pure env policy check for `VICTORY_BVH_NO_HIT` / `VICTORY_BVH_BUILDER`.
+/// Pure env policy check for `VICTORY_BVH_NO_HIT` / `VICTORY_BVH_BUILDER` /
+/// `VICTORY_RT_NATIVE` / `VICTORY_RT_HW`.
 #[test]
 fn bvh_no_hit_policy_is_opt_in_and_blocked_when_builder_is_on() {
     use std::ffi::OsStr;
     let s = OsStr::new;
-    assert!(!super::bvh_no_hit_for(None, None));
-    assert!(!super::bvh_no_hit_for(None, Some(s("0"))));
-    assert!(!super::bvh_no_hit_for(Some(s("0")), None));
-    assert!(!super::bvh_no_hit_for(Some(s("0")), Some(s("0"))));
-    assert!(super::bvh_no_hit_for(Some(s("1")), None));
-    assert!(super::bvh_no_hit_for(Some(s("1")), Some(s("0"))));
-    assert!(!super::bvh_no_hit_for(None, Some(s("1"))));
-    assert!(!super::bvh_no_hit_for(Some(s("1")), Some(s("1"))));
-    assert!(!super::bvh_no_hit_for(Some(s("0")), Some(s("1"))));
+    assert!(!super::bvh_no_hit_for(None, None, None, None));
+    assert!(!super::bvh_no_hit_for(None, Some(s("0")), None, None));
+    assert!(!super::bvh_no_hit_for(Some(s("0")), None, None, None));
+    assert!(!super::bvh_no_hit_for(Some(s("0")), Some(s("0")), None, None));
+    assert!(super::bvh_no_hit_for(Some(s("1")), None, None, None));
+    assert!(super::bvh_no_hit_for(Some(s("1")), Some(s("0")), Some(s("0")), Some(s("off"))));
+    assert!(!super::bvh_no_hit_for(None, Some(s("1")), None, None));
+    assert!(!super::bvh_no_hit_for(Some(s("1")), Some(s("1")), None, None));
+    assert!(!super::bvh_no_hit_for(Some(s("0")), Some(s("1")), None, None));
+    assert!(!super::bvh_no_hit_for(Some(s("1")), None, Some(s("1")), None));
+    assert!(!super::bvh_no_hit_for(Some(s("1")), None, None, Some(s("on"))));
+    assert!(!super::bvh_no_hit_for(Some(s("1")), None, None, Some(s("native-card"))));
 }
 
 /// With `VICTORY_BVH_NO_HIT=1` a node test lowers and validates with zero

@@ -370,7 +370,7 @@ pub(crate) fn reference(seal: &mut [u32], verdicts: &[u32], items: &[Item]) {
 /// writes or reads (the same id, a copy beside its source, a row beside a row
 /// of its slot). Returns the items in that order and each dispatch's range of
 /// them.
-fn plan(items: &[Item]) -> (Vec<Item>, Vec<std::ops::Range<usize>>) {
+pub(crate) fn plan(items: &[Item]) -> (Vec<Item>, Vec<std::ops::Range<usize>>) {
     let ordered: Vec<Item> = items
         .iter()
         .copied()

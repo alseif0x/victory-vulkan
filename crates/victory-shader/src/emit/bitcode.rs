@@ -381,6 +381,22 @@ impl Module {
         })
     }
 
+    /// If `v` is a `dx.op.binary.i32` UMin (opcode 40) clamp with a constant
+    /// upper bound, returns that bound.
+    #[cfg(test)]
+    pub(super) fn umin_const_bound(&self, v: V) -> Option<u32> {
+        let V::Inst(i) = v else { return None };
+        let Op::Call(f, args) = &self.insts[i as usize].op else {
+            return None;
+        };
+        if self.funcs[*f as usize].name != "dx.op.binary.i32" || self.int_value(args[0]) != Some(40) {
+            return None;
+        }
+        self.int_value(args[2])
+            .or_else(|| self.int_value(args[1]))
+            .map(|n| n as u32)
+    }
+
     /// Evaluate the integer address arithmetic of a synthetic test shader with known user data.
     #[cfg(test)]
     pub(super) fn address_value(&self, v: V, user: &[u32]) -> Option<u32> {

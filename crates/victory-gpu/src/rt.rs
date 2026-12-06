@@ -49,12 +49,12 @@ use std::sync::{LazyLock, Mutex, MutexGuard, OnceLock};
 // of the title's structure each of its triangles lies in, filled on the card
 // after each build and named by our instance records.
 #[path = "rt_leaves.rs"]
-mod leaves;
+pub(crate) mod leaves;
 
 // The seal: which top levels the card may trace, written and read by passes
 // on the card alone, in the leaf tables' buffer (`rt_seal.rs`).
 #[path = "rt_seal.rs"]
-mod seal;
+pub(crate) mod seal;
 
 // (The translator's walks read the seal where the leaf tables' buffer ends,
 // a slot word every `RT_SEAL_SLOT_BYTES`: the same bytes the passes write.)
@@ -73,7 +73,7 @@ pub(crate) mod decode;
 // of ours, the runs the records are read in, the pass that patches them and
 // what its counts say of the top level built from them.
 #[path = "rt_records.rs"]
-mod records;
+pub(crate) mod records;
 
 // The trace of what the veto's causes count (`VICTORY_RT_MISSING_TRACE=1`):
 // the history of the title's builder calls and memory, and the lines said
@@ -342,11 +342,11 @@ const _: () = assert!(size_of::<InstanceRecord>() == size_of::<windows::Win32::G
 
 // Direct3D 12's build flags (`D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS`).
 // (0x02, allow compaction, is never passed on: see `dxr_flags`.)
-const ALLOW_UPDATE: u32 = 0x01;
-const PREFER_FAST_TRACE: u32 = 0x04;
-const PREFER_FAST_BUILD: u32 = 0x08;
-const MINIMIZE_MEMORY: u32 = 0x10;
-const PERFORM_UPDATE: u32 = 0x20;
+pub(crate) const ALLOW_UPDATE: u32 = 0x01;
+pub(crate) const PREFER_FAST_TRACE: u32 = 0x04;
+pub(crate) const PREFER_FAST_BUILD: u32 = 0x08;
+pub(crate) const MINIMIZE_MEMORY: u32 = 0x10;
+pub(crate) const PERFORM_UPDATE: u32 = 0x20;
 
 /// The build flags our DXR build is given for the title's `title` flags:
 /// allow update, prefer fast trace, prefer fast build and minimise memory are
@@ -563,7 +563,7 @@ const TRANSFORM_ALIGN: u64 = 16;
 /// placed so; a host copy keeps the title's alignment only when it is
 /// placed so: [`geometry_fill`]). The title's own addresses are checked
 /// for what reads them where they lie ([`geometry_plan`]).
-fn aligned(plan: &Plan, indices: u64, vertices: u64, transform: u64) -> bool {
+pub(crate) fn aligned(plan: &Plan, indices: u64, vertices: u64, transform: u64) -> bool {
     // (`geometry_plan` only makes plans of formats that have sizes.)
     let Some((component, _)) = vertex_bytes(plan.vertex_format) else {
         return false;
@@ -2199,7 +2199,7 @@ impl StaticRetry {
 /// Refused statics taken into one build call at most ([`StaticRetry`]): the
 /// title records its builds 16 to a batch, so a list is never made much
 /// longer by those waiting.
-const RETRIES_A_CALL: usize = 32;
+pub(crate) const RETRIES_A_CALL: usize = 32;
 
 /// One bottom level the title's builder is asked to build, update or unpack,
 /// as the interposer (victory-hle's `bvh_builder`) hands it over: where the
@@ -2417,44 +2417,44 @@ pub(crate) fn kept_title_len(held: Option<&Entry>, title_flags: u32, dest: u64, 
 
 /// What became of the bottom levels mirrored and the copies of them since
 /// the last line ([`Tally`] adds a call's counts at once).
-struct Mirrored {
-    built: AtomicU64,
-    updated: AtomicU64,
-    rebuilt: AtomicU64,
+pub(crate) struct Mirrored {
+    pub(crate) built: AtomicU64,
+    pub(crate) updated: AtomicU64,
+    pub(crate) rebuilt: AtomicU64,
     /// The title's updates that found nothing of ours at their address.
-    over_nothing: AtomicU64,
+    pub(crate) over_nothing: AtomicU64,
     /// Builds refused for room, by what ran short: scratch, or pool memory.
-    short_scratch: AtomicU64,
-    short_pool: AtomicU64,
+    pub(crate) short_scratch: AtomicU64,
+    pub(crate) short_pool: AtomicU64,
     /// The title's own builds (not updates) that waited for room.
-    built_waited: AtomicU64,
+    pub(crate) built_waited: AtomicU64,
     /// Compactions of a size that did not read: ours at both ends let go
     /// (nothing of ours at the source), and ours at the source moved by its
     /// own length.
-    unsized_: AtomicU64,
-    unsized_moved: AtomicU64,
+    pub(crate) unsized_: AtomicU64,
+    pub(crate) unsized_moved: AtomicU64,
     /// Compactions whose source held nothing of ours, by what was known of
     /// it: a build waiting there, a refusal noted there, or neither.
-    from_waiting: AtomicU64,
-    from_refused: AtomicU64,
-    from_none: AtomicU64,
+    pub(crate) from_waiting: AtomicU64,
+    pub(crate) from_refused: AtomicU64,
+    pub(crate) from_none: AtomicU64,
     /// Statics built when the title unpacked them, built later from the
     /// queue, lost (the queue full, or refused for good when tried again),
     /// and structures of ours let go for room.
-    statics: AtomicU64,
-    retried: AtomicU64,
-    lost: AtomicU64,
-    evicted: AtomicU64,
+    pub(crate) statics: AtomicU64,
+    pub(crate) retried: AtomicU64,
+    pub(crate) lost: AtomicU64,
+    pub(crate) evicted: AtomicU64,
     /// By [`Refused::index`].
-    refused: [AtomicU64; Refused::ALL.len()],
+    pub(crate) refused: [AtomicU64; Refused::ALL.len()],
     /// The title's copies: compactions that moved ours, clones built of ours,
     /// and copies that left nothing of ours at the copy's address.
-    aliased: AtomicU64,
-    cloned: AtomicU64,
-    dropped: AtomicU64,
+    pub(crate) aliased: AtomicU64,
+    pub(crate) cloned: AtomicU64,
+    pub(crate) dropped: AtomicU64,
 }
 
-static MIRRORED: Mirrored = Mirrored {
+pub(crate) static MIRRORED: Mirrored = Mirrored {
     built: AtomicU64::new(0),
     updated: AtomicU64::new(0),
     rebuilt: AtomicU64::new(0),
@@ -2480,20 +2480,20 @@ static MIRRORED: Mirrored = Mirrored {
 /// One call's counts, added to [`MIRRORED`] once the call's builds are
 /// recorded (a call whose list records nowhere counts its builds refused).
 #[derive(Default, Debug, PartialEq, Eq)]
-struct Tally {
-    built: u64,
-    updated: u64,
-    rebuilt: u64,
-    statics: u64,
-    retried: u64,
-    lost: u64,
-    refused: [u64; Refused::ALL.len()],
+pub(crate) struct Tally {
+    pub(crate) built: u64,
+    pub(crate) updated: u64,
+    pub(crate) rebuilt: u64,
+    pub(crate) statics: u64,
+    pub(crate) retried: u64,
+    pub(crate) lost: u64,
+    pub(crate) refused: [u64; Refused::ALL.len()],
 }
 
 impl Tally {
     /// A bottom level built over what stood there (`over`); a static's
     /// first build counts as a static, whatever stood there.
-    fn made(&mut self, over: Over, static_: bool) {
+    pub(crate) fn made(&mut self, over: Over, static_: bool) {
         match (static_, over) {
             (true, _) => self.statics += 1,
             (false, Over::Fresh) => self.built += 1,
@@ -2502,19 +2502,19 @@ impl Tally {
         }
     }
 
-    fn refused(&mut self, why: Refused) {
+    pub(crate) fn refused(&mut self, why: Refused) {
         self.refused[why.index()] += 1;
     }
 
     /// The builds were not recorded after all: `jobs` of them, refused for
     /// room (their counts as built are taken back).
-    fn unrecorded(&mut self, jobs: u64) {
+    pub(crate) fn unrecorded(&mut self, jobs: u64) {
         *self = Tally { lost: self.lost, refused: self.refused, ..Tally::default() };
         self.refused[Refused::NoRoom.index()] += jobs;
     }
 
     /// Added to [`MIRRORED`].
-    fn add(&self) {
+    pub(crate) fn add(&self) {
         let m = &MIRRORED;
         for (sum, n) in [
             (&m.built, self.built),
@@ -2766,21 +2766,21 @@ fn walk_bound(slotted: bool, left_out: bool) {
 /// One call's counts of top levels, added to [`TOPPED`] once its builds
 /// were recorded or not.
 #[derive(Default, Debug, PartialEq, Eq)]
-struct TopTally {
-    whole: u64,
-    instances: u64,
-    vetoed: [u64; Refused::ALL.len()],
-    missing: u64,
-    missing_instances: u64,
-    missing_by: [u64; MISSING_CAUSES],
-    card: u64,
-    card_instances: u64,
-    unslotted: u64,
+pub(crate) struct TopTally {
+    pub(crate) whole: u64,
+    pub(crate) instances: u64,
+    pub(crate) vetoed: [u64; Refused::ALL.len()],
+    pub(crate) missing: u64,
+    pub(crate) missing_instances: u64,
+    pub(crate) missing_by: [u64; MISSING_CAUSES],
+    pub(crate) card: u64,
+    pub(crate) card_instances: u64,
+    pub(crate) unslotted: u64,
 }
 
 impl TopTally {
     /// A top level of ours made as `as_`, to be recorded.
-    fn made(&mut self, as_: TopAs) {
+    pub(crate) fn made(&mut self, as_: TopAs) {
         match as_ {
             TopAs::Whole(count) => {
                 self.whole += 1;
@@ -2809,7 +2809,7 @@ impl TopTally {
 
     /// Added to [`TOPPED`]: as built when `recorded`, else only as not
     /// recorded (those that found no slot counted either way).
-    fn add(&self, recorded: bool) {
+    pub(crate) fn add(&self, recorded: bool) {
         let t = &TOPPED;
         if self.unslotted != 0 {
             t.unslotted.fetch_add(self.unslotted, Relaxed);
@@ -2850,7 +2850,7 @@ impl TopTally {
 /// nothing or whose records had no copy are counted by themselves (the
 /// latter also as a veto for no copy), and a list that was not recorded is
 /// counted nowhere (its build was counted as not recorded when it was made).
-fn card_verdict(v: records::Verdict, count: u32) {
+pub(crate) fn card_verdict(v: records::Verdict, count: u32) {
     let t = &TOPPED;
     let add = |sum: &AtomicU64, n: u64| {
         if n != 0 {
@@ -2965,7 +2965,7 @@ const COUNTS: usize = victory_shader::emit::RT_COUNTS as usize;
 pub(crate) const CHECK_PROGRAMS: usize = 256;
 
 /// Bytes of the check counts on the card: every place's 64-bit counts.
-const CHECK_BYTES: u64 = CHECK_PROGRAMS as u64 * victory_shader::emit::RT_PROGRAM_BYTES as u64;
+pub(crate) const CHECK_BYTES: u64 = CHECK_PROGRAMS as u64 * victory_shader::emit::RT_PROGRAM_BYTES as u64;
 
 /// What one program's walks counted in check mode since the last look
 /// (`rt_check_taken`), for the builder's stats line: how the traces of
@@ -3185,20 +3185,20 @@ static CHECK: LazyLock<Mutex<Check>> =
 /// Ours by title address, the statics waiting for room, the top levels'
 /// slots, and the slot table as it was last written for the walks.
 #[derive(Default, Debug)]
-struct Mirror {
-    map: StructureMap,
-    retry: StaticRetry,
-    slots: TopSlots,
-    table: [[u32; 4]; TOP_SLOTS],
+pub(crate) struct Mirror {
+    pub(crate) map: StructureMap,
+    pub(crate) retry: StaticRetry,
+    pub(crate) slots: TopSlots,
+    pub(crate) table: [[u32; 4]; TOP_SLOTS],
     /// The ids and generations of the seal (native modes alone: nothing is
     /// taken in the others).
-    seals: seal::Ids,
+    pub(crate) seals: seal::Ids,
     /// Seal items that no list carries yet (a bottom level let go: its word
     /// goes to generation 0 and the slots that named it are taken back),
     /// recorded by the next builder call's seal pass or the next copy's
     /// ([`card::structures_hw`], [`card::seal_hw`]), ahead of that call's own
     /// items so a call that gives the id out again seals it last.
-    sealing: Vec<seal::Item>,
+    pub(crate) sealing: Vec<seal::Item>,
 }
 
 impl Mirror {
@@ -3208,7 +3208,7 @@ impl Mirror {
     /// other build; else a new id and its first generation. (0, 0) when all
     /// 65,535 ids are out: such a bottom level is never sealed and its
     /// records read as not ours.
-    fn seal_built(&mut self, carried: Option<(u16, u16)>, update: bool, frame: u64) -> (u16, u16) {
+    pub(crate) fn seal_built(&mut self, carried: Option<(u16, u16)>, update: bool, frame: u64) -> (u16, u16) {
         match carried {
             Some((id, generation)) if id != 0 && update && generation != 0 => (id, generation),
             Some((id, _)) if id != 0 => (id, self.seals.next(id)),
@@ -3223,7 +3223,7 @@ impl Mirror {
     /// seal item that sets its word to generation 0 (and takes back every
     /// slot that named it) is queued, and the id is free again [`HOLD`]
     /// frames on. No id: nothing.
-    fn seal_gone(&mut self, id: u16, frame: u64) {
+    pub(crate) fn seal_gone(&mut self, id: u16, frame: u64) {
         if id == 0 {
             return;
         }
@@ -3233,7 +3233,7 @@ impl Mirror {
 
     /// [`Mirror::seal_gone`] for each entry of `gone` that has an id, in the
     /// native modes (`sealing`) alone: one that has none queues nothing.
-    fn gone_items(&mut self, gone: &[Entry], sealing: bool, frame: u64) {
+    pub(crate) fn gone_items(&mut self, gone: &[Entry], sealing: bool, frame: u64) {
         if !sealing {
             return;
         }
@@ -3246,21 +3246,21 @@ impl Mirror {
 /// The id and generation the replaced entry `held` carries into its
 /// replacement, taken out of it so that whatever lets go of it lets go of no
 /// id; None outside the native modes (`sealing` false) or when it has none.
-fn carried_seal(held: &mut Option<Entry>, sealing: bool) -> Option<(u16, u16)> {
+pub(crate) fn carried_seal(held: &mut Option<Entry>, sealing: bool) -> Option<(u16, u16)> {
     held.as_mut().filter(|_| sealing).and_then(|e| (e.seal != 0).then(|| (std::mem::take(&mut e.seal), e.generation)))
 }
 
 /// The bottom item that seals a bottom level built with `id` and
 /// `generation`: its decode cell's byte (a dword each in the decode cells)
 /// or [`seal::NO_CELL`]. None for no id: never sealed.
-fn bottom_item(id: u16, generation: u16, cell: Option<decode::Cell>) -> Option<seal::Item> {
+pub(crate) fn bottom_item(id: u16, generation: u16, cell: Option<decode::Cell>) -> Option<seal::Item> {
     (id != 0).then(|| seal::Item::Bottom { id, generation, cell: cell.map_or(seal::NO_CELL, |c| c.index.saturating_mul(4)) })
 }
 
 /// The copy item of a bottom level of ours moved (a compaction put it where
 /// it stands): its own word onto itself, which the pass writes only if it is
 /// sealed now. None for one with no id or no generation: never sealed.
-fn moved_item(entry: &Entry) -> Option<seal::Item> {
+pub(crate) fn moved_item(entry: &Entry) -> Option<seal::Item> {
     (entry.seal != 0 && entry.generation != 0).then(|| seal::Item::Copy { id: entry.seal, generation: entry.generation, from: entry.seal, from_generation: entry.generation })
 }
 
@@ -3270,13 +3270,13 @@ static MIRROR: LazyLock<Mutex<Mirror>> = LazyLock::new(Default::default);
 /// bound to the table can be bounded by the card (the stats line's
 /// `hardware` for its program, `walk_binding`'s `slotted`). Read at every
 /// walking dispatch, so kept apart from the mirror's lock.
-static ASSISTING: AtomicBool = AtomicBool::new(false);
+pub(crate) static ASSISTING: AtomicBool = AtomicBool::new(false);
 
 /// Whether, as of the slot table last published, some slot traced but
 /// holding no whole build had its row left out of the table
 /// ([`TopSlots::rows_left_out`]). Only the stats line reads it, through
 /// [`walk_bound`].
-static ROWS_LEFT_OUT: AtomicBool = AtomicBool::new(false);
+pub(crate) static ROWS_LEFT_OUT: AtomicBool = AtomicBool::new(false);
 
 /// Whether the native modes are on for the run (`VICTORY_RT_HW=native`,
 /// `native-card` or `check-native`, on a card of tier 1.1): false until the
@@ -3294,7 +3294,7 @@ pub fn seal_said(frames: f64) -> String {
 
 /// The mirror's state, locked (held for map work only, never across a call
 /// of the driver's).
-fn mirror() -> MutexGuard<'static, Mirror> {
+pub(crate) fn mirror() -> MutexGuard<'static, Mirror> {
     MIRROR.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -3370,13 +3370,13 @@ const DECODE_FIRST: u64 = 16 << 20;
 const DECODE_MOST: u64 = 256 << 20;
 /// What the decode pass's output is aligned to in its ring (DXR wants an
 /// index or a component's bytes; a dword store wants 4).
-const DECODE_ALIGN: u64 = 16;
+pub(crate) const DECODE_ALIGN: u64 = 16;
 /// Bytes of one region of the instance ring: 65,536 records, two whole top
 /// levels of [`TOP_CAPACITY`] (run F: 4,768 instances a frame).
 const INSTANCES_BYTES: u64 = 4 << 20;
 /// What DXR wants instance records aligned to
 /// (`D3D12_RAYTRACING_INSTANCE_DESCS_BYTE_ALIGNMENT`).
-const INSTANCE_ALIGN: u64 = 16;
+pub(crate) const INSTANCE_ALIGN: u64 = 16;
 /// Regions of each ring: one a frame, used again [`HOLD`] frames later.
 const RING: usize = HOLD as usize;
 
@@ -3688,6 +3688,54 @@ mod card {
         }
     }
 
+    /// Initializes hardware ray tracing under native Vulkan bypass (`VICTORY_VK_BYPASS_D3D12=1`),
+    /// allocating **0 bytes** of D3D12 RT pools/rings and delegating all RT storage, builds,
+    /// helper compute passes, and async compaction to `vk_rt`.
+    pub(crate) fn note_vulkan_device() {
+        let inline = crate::vulkan_bridge::has_hardware_rt();
+        if TIER.set(inline).is_err() {
+            return;
+        }
+        let m = super::mode();
+        let walks = on();
+        tracing::info!(
+            mode = ?m,
+            inline,
+            walks,
+            "host ray tracing (Vulkan): hardware RT capabilities probed (0 B D3D12 RT)"
+        );
+        if !inline && m != super::Mode::Off {
+            tracing::warn!(
+                "host ray tracing (Vulkan): VICTORY_RT_HW needs VK_KHR_acceleration_structure + VK_KHR_ray_query + rayTraversalPrimitiveCulling; walks stay emulated"
+            );
+        }
+        let no_memory = NO_MEMORY.load(Relaxed);
+        let ready_or_no_slots = if walks {
+            if no_memory {
+                true
+            } else {
+                #[cfg(feature = "vulkan")]
+                {
+                    crate::vk_rt::init(m, super::places_asked())
+                }
+                #[cfg(not(feature = "vulkan"))]
+                {
+                    false
+                }
+            }
+        } else {
+            false
+        };
+        let masked = super::native(m) && crate::asked_for!("VICTORY_RT_HW_MASK");
+        victory_shader::emit::set_host_ray_query(walks_asked(
+            m,
+            inline,
+            ready_or_no_slots,
+            masked,
+            super::places_asked(),
+        ));
+    }
+
     /// Set by a process that only makes pipelines ([`without_memory`]).
     static NO_MEMORY: AtomicBool = AtomicBool::new(false);
 
@@ -3797,6 +3845,9 @@ mod card {
     /// the tier, the memory made and nothing failed since. Until then every
     /// build is refused for room, and statics wait to be built later.
     pub(crate) fn working() -> bool {
+        if crate::vulkan_bridge::bypass_d3d12() {
+            return crate::vulkan_bridge::rt_is_working();
+        }
         hw().is_some()
     }
 
@@ -4863,9 +4914,13 @@ mod card {
     /// cannot be had, and the draw must be dropped: its program adds to
     /// `u251` whatever it is bound to.
     pub(crate) fn check_counts(key: u64) -> Option<CountsAt> {
-        let memory = check_memory()?;
+        let va = if crate::vulkan_bridge::bypass_d3d12() {
+            crate::vulkan_bridge::vk_rt_counts_info()?.0
+        } else {
+            check_memory()?.va
+        };
         let at = CHECK.lock().unwrap_or_else(|e| e.into_inner()).places.place(key);
-        Some(CountsAt { va: memory.va, byte: at * victory_shader::emit::RT_PROGRAM_BYTES })
+        Some(CountsAt { va, byte: at * victory_shader::emit::RT_PROGRAM_BYTES })
     }
 
     /// What each program's walks counted in check mode since the last call,
@@ -4874,12 +4929,23 @@ mod card {
     /// (what lists still running add is in the next look), and the last
     /// read is taken away. Empty when nothing was bound in check mode.
     pub fn rt_check_taken() -> Vec<RtCheck> {
-        let Some(memory) = CHECK_MEMORY.get().and_then(Option::as_ref) else {
-            return Vec::new();
+        let data = if crate::vulkan_bridge::bypass_d3d12() {
+            let Some((_, ptr)) = crate::vulkan_bridge::vk_rt_counts_info() else {
+                return Vec::new();
+            };
+            ptr
+        } else {
+            let Some(memory) = CHECK_MEMORY.get().and_then(Option::as_ref) else {
+                return Vec::new();
+            };
+            memory.data
         };
+        if data == 0 {
+            return Vec::new();
+        }
         let mut check = CHECK.lock().unwrap_or_else(|e| e.into_inner());
         let Check { places, last } = &mut *check;
-        let words = memory.data as *const u32;
+        let words = data as *const u32;
         // Dword `w` of the mapping.
         let read = |w: usize| {
             // SAFETY: inside the mapping (a place below CHECK_PROGRAMS and a
@@ -4917,6 +4983,22 @@ mod card {
     /// views. None only when not even the table of no slots was made, which
     /// no program translated to ask the hardware runs without.
     pub(crate) fn walk_binding(heap: Option<&crate::descriptor::host::HostHeap>) -> Option<WalkBinding> {
+        if crate::vulkan_bridge::bypass_d3d12() {
+            let table = crate::vulkan_bridge::vk_rt_table_bda();
+            if table == 0 {
+                return None;
+            }
+            let mine = crate::vulkan_bridge::rt_is_working();
+            let binding = WalkBinding {
+                table,
+                views: if mine { crate::vulkan_bridge::vk_rt_views_base() } else { 0 },
+                slotted: mine && super::ASSISTING.load(Relaxed),
+                counts: None,
+            };
+            let left_out = mine && super::ROWS_LEFT_OUT.load(Relaxed);
+            walk_bound(binding.slotted, left_out);
+            return Some(binding);
+        }
         // Ours: the table, then the heap's run of views (made on first ask).
         let ours = slot_table().and_then(|table| Some((table, views_base(heap?)?)));
         // (Given ours, it is `slotted` only while some row is traced: only a
@@ -6667,6 +6749,11 @@ mod mirror {
         if !on() {
             return;
         }
+        #[cfg(feature = "vulkan")]
+        if crate::vulkan_bridge::bypass_d3d12() {
+            crate::vk_rt::structures_built_hw(list, builds, tops);
+            return;
+        }
         slots_now();
         let mut tally = Tally::default();
         let mut jobs = Vec::with_capacity(builds.len());
@@ -6802,6 +6889,11 @@ mod mirror {
         if !on() {
             return;
         }
+        #[cfg(feature = "vulkan")]
+        if crate::vulkan_bridge::bypass_d3d12() {
+            crate::vk_rt::structures_static_hw(list, builds);
+            return;
+        }
         slots_now();
         let mut tally = Tally::default();
         let mut jobs = Vec::with_capacity(builds.len());
@@ -6849,6 +6941,11 @@ mod mirror {
     /// hardware's structures off.
     pub fn structure_copied_hw(list: *const c_void, dest: u64, dest_len: Option<u64>, source: u64, mode: i32) {
         if !on() {
+            return;
+        }
+        #[cfg(feature = "vulkan")]
+        if crate::vulkan_bridge::bypass_d3d12() {
+            crate::vk_rt::structure_copied_hw(list, dest, dest_len, source, mode);
             return;
         }
         let dest_len = dest_len.filter(|&len| len != 0);

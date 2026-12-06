@@ -2647,7 +2647,13 @@ impl State {
         use victory_shader::emit::{USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_RT_COUNTS, USER_RT_VIEWS, USER_VIEW_ADDRESS, USER_VIEW_BIAS};
         if kind == USER_MEMORY_BASE {
             return memory.map_or_else(
-                || if crate::vulkan_bridge::bypass_d3d12() { 999_999 } else { 0 },
+                || {
+                    if crate::vulkan_bridge::bypass_d3d12() {
+                        crate::vulkan_bridge::vk_memory_views_base()
+                    } else {
+                        0
+                    }
+                },
                 |m| m.base,
             );
         }
@@ -3218,29 +3224,42 @@ impl State {
             // slot table and the bound view heap's run of the slots' views,
             // or the table of no slots, with which they walk as the
             // console's. (The root view is never left unset.)
-            let walks = if !vk_bypass && t.host.root_srvs.contains(&victory_shader::emit::SLOT_RT_TABLE) {
-                let heap = self
-                    .heaps
-                    .iter()
-                    .filter(|&&h| h != 0)
-                    .map(|&h| crate::descriptor::heap(h as This))
-                    .find(|h| !h.samplers())
-                    .and_then(|h| h.host());
-                let Some(mut walks) = crate::rt::walk_binding(heap) else {
-                    once!("a shader whose walks ask the card's ray tracing cores has no slot table to read: the draw is dropped");
-                    return false;
-                };
-                // Check mode: where the program adds its counts (its root
-                // view u251 is never left unset).
-                if t.host.root_uavs.contains(&victory_shader::emit::SLOT_RT_COUNTS) {
-                    let Some(counts) = crate::rt::check_counts(stage.shader.key) else {
-                        once!("a shader whose walks count in check mode has no counts to add to: the draw is dropped");
+            let walks = if t.host.root_srvs.contains(&victory_shader::emit::SLOT_RT_TABLE) {
+                if vk_bypass {
+                    let mut walks = crate::rt::walk_binding(None);
+                    if let Some(w) = walks.as_mut()
+                        && t.host.root_uavs.contains(&victory_shader::emit::SLOT_RT_COUNTS)
+                    {
+                        w.counts = crate::rt::check_counts(stage.shader.key);
+                    }
+                    if let Some(w) = walks {
+                        self.rt_slotted |= w.slotted;
+                    }
+                    walks
+                } else {
+                    let heap = self
+                        .heaps
+                        .iter()
+                        .filter(|&&h| h != 0)
+                        .map(|&h| crate::descriptor::heap(h as This))
+                        .find(|h| !h.samplers())
+                        .and_then(|h| h.host());
+                    let Some(mut walks) = crate::rt::walk_binding(heap) else {
+                        once!("a shader whose walks ask the card's ray tracing cores has no slot table to read: the draw is dropped");
                         return false;
                     };
-                    walks.counts = Some(counts);
+                    // Check mode: where the program adds its counts (its root
+                    // view u251 is never left unset).
+                    if t.host.root_uavs.contains(&victory_shader::emit::SLOT_RT_COUNTS) {
+                        let Some(counts) = crate::rt::check_counts(stage.shader.key) else {
+                            once!("a shader whose walks count in check mode has no counts to add to: the draw is dropped");
+                            return false;
+                        };
+                        walks.counts = Some(counts);
+                    }
+                    self.rt_slotted |= walks.slotted;
+                    Some(walks)
                 }
-                self.rt_slotted |= walks.slotted;
-                Some(walks)
             } else {
                 None
             };
@@ -5665,8 +5684,13 @@ impl State {
                 once!(pipeline = p.name, "a dispatch counted in threads that is not the structure builder's");
             }
             if let Some((param, word)) = compute_word(p, victory_shader::emit::USER_DISPATCH_THREADS_X) {
-                // SAFETY: an open list; the root signature has the word.
-                unsafe { list.list.SetComputeRoot32BitConstant(param, threads[0], word) };
+                if !crate::vulkan_bridge::bypass_d3d12() {
+                    // SAFETY: an open list; the root signature has the word.
+                    unsafe { list.list.SetComputeRoot32BitConstant(param, threads[0], word) };
+                }
+                if let Some(dst) = self.vk_user_data.get_mut(word as usize) {
+                    *dst = threads[0];
+                }
             }
         }
         // With `VICTORY_BVH_STATS`: the card's time for a dispatch that walks
@@ -8231,9 +8255,13 @@ impl State {
     fn vk_collect_root_vas(&mut self, p: &HostPipeline, compute: bool) {
         use crate::vulkan_bridge::VkRootSource;
         use victory_shader::emit::{
-            SLOT_CODE_TABLE, SLOT_CODE_TABLE_PS, SLOT_MEMORY, SLOT_RT_TABLE, SLOT_STRIDES,
-            SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES,
+            SLOT_CODE_TABLE, SLOT_CODE_TABLE_PS, SLOT_FAULTS, SLOT_MEMORY, SLOT_RT_COUNTS,
+            SLOT_RT_TABLE, SLOT_STRIDES, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES,
         };
+        let has_rt_table = p
+            .stages
+            .iter()
+            .any(|s| s.translated().host.root_srvs.contains(&SLOT_RT_TABLE));
         let mut keys: Few<(u32, u8), 16> = Few::default();
         for s in &p.stages {
             let h = &s.translated().host;
@@ -8266,7 +8294,7 @@ impl State {
                         break 'src VkRootSource::MemoryDirectory;
                     }
                     if slot == u32::from(SLOT_RT_TABLE) {
-                        break 'src VkRootSource::ScratchNull;
+                        break 'src VkRootSource::RtTable;
                     }
                     if slot == u32::from(SLOT_CODE_TABLE) {
                         let bda = p
@@ -8300,8 +8328,13 @@ impl State {
                     }
                 }
                 if class == 2 && slot >= 250 {
-                    // Synthetic host diagnostic/fault UAVs (SLOT_FAULTS, SLOT_SAMPLED,
-                    // SLOT_MEET, SLOT_PAIR_MISSES, SLOT_RT_COUNTS).
+                    // Synthetic host diagnostic/fault/RT UAVs.
+                    if slot == u32::from(SLOT_FAULTS) {
+                        break 'src VkRootSource::MemoryFaults;
+                    }
+                    if slot == u32::from(SLOT_RT_COUNTS) && has_rt_table {
+                        break 'src VkRootSource::RtCounts;
+                    }
                     break 'src VkRootSource::ScratchNull;
                 }
                 match roots.get(slot as usize) {

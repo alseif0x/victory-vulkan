@@ -345,8 +345,9 @@ pub fn builder_bounds() -> bool {
 }
 
 /// Whether ray-tracing node tests answer "no hit" and read nothing
-/// (opt-in via `VICTORY_BVH_NO_HIT=1`; off by default; never active with
-/// `VICTORY_BVH_BUILDER=1`).
+/// (opt-in via `VICTORY_BVH_NO_HIT=1`; off by default; never active when
+/// `VICTORY_BVH_BUILDER=1`, `VICTORY_RT_NATIVE=1`, or `VICTORY_RT_HW` is
+/// enabled and not `off`/`0`/empty).
 /// Part of the translation: the shader cache keys on it (`victory-gpu`'s does).
 pub fn bvh_no_hit() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -354,13 +355,16 @@ pub fn bvh_no_hit() -> bool {
         bvh_no_hit_for(
             std::env::var_os("VICTORY_BVH_NO_HIT").as_deref(),
             std::env::var_os("VICTORY_BVH_BUILDER").as_deref(),
+            std::env::var_os("VICTORY_RT_NATIVE").as_deref(),
+            std::env::var_os("VICTORY_RT_HW").as_deref(),
         )
     })
 }
 
 /// Whether a ray's node test misses every node: `VICTORY_BVH_MISS=1`, and the
-/// title's structure builder off (`VICTORY_BVH_BUILDER=1`, the F1 menu's ray
-/// tracing: then the structures are real and the walk is the title's).
+/// title's structure builder / native RT / hardware RT are all off
+/// (`VICTORY_BVH_BUILDER=1`, `VICTORY_RT_NATIVE=1`, or active `VICTORY_RT_HW`:
+/// then the structures are real and the walk is the title's).
 /// Part of the translation: the shader cache keys on it (`victory-gpu`'s
 /// does), and on this, not on the switch's value alone, which stays what it
 /// was when the builder is turned on.
@@ -368,12 +372,35 @@ pub fn bvh_miss() -> bool {
     lower::intersect::bvh_miss()
 }
 
+/// Whether `VICTORY_RT_HW` asks for an active hardware RT mode (any trimmed
+/// non-empty value other than `"0"` or `"off"`, case-insensitive).
+fn rt_hw_enabled(hw_env: Option<&std::ffi::OsStr>) -> bool {
+    let Some(v) = hw_env.and_then(|v| v.to_str()).map(str::trim) else {
+        return false;
+    };
+    !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("off")
+}
+
+/// Whether any real ray-tracing path is enabled by environment variables
+/// (`VICTORY_BVH_BUILDER=1`, `VICTORY_RT_NATIVE=1`, or an active `VICTORY_RT_HW`).
+pub(crate) fn rt_active_for(
+    builder_env: Option<&std::ffi::OsStr>,
+    rt_native_env: Option<&std::ffi::OsStr>,
+    rt_hw_env: Option<&std::ffi::OsStr>,
+) -> bool {
+    builder_env.is_some_and(|v| v == "1")
+        || rt_native_env.is_some_and(|v| v == "1")
+        || rt_hw_enabled(rt_hw_env)
+}
+
 /// Pure decision for [`bvh_no_hit`], for testing.
 pub(crate) fn bvh_no_hit_for(
     no_hit_env: Option<&std::ffi::OsStr>,
     builder_env: Option<&std::ffi::OsStr>,
+    rt_native_env: Option<&std::ffi::OsStr>,
+    rt_hw_env: Option<&std::ffi::OsStr>,
 ) -> bool {
-    no_hit_env.is_some_and(|v| v == "1") && builder_env.is_none_or(|v| v != "1")
+    no_hit_env.is_some_and(|v| v == "1") && !rt_active_for(builder_env, rt_native_env, rt_hw_env)
 }
 
 /// The clean-up passes that run over a translated program before it is
@@ -4461,6 +4488,39 @@ mod tests {
         assert_eq!(code_table_start(&p, &[&computed, &fixed_inside], 0), 0);
         // Loads past the instructions only: from the lowest of them.
         assert_eq!(code_table_start(&p, &[&fixed_after], 12), 12);
+    }
+
+    #[test]
+    fn bvh_no_hit_and_miss_respect_builder_rt_native_and_rt_hw() {
+        use std::ffi::OsStr;
+        let s = OsStr::new;
+        // Opt-in only via =1; off by default or with =0.
+        assert!(!super::bvh_no_hit_for(None, None, None, None));
+        assert!(!super::bvh_no_hit_for(Some(s("0")), None, None, None));
+        assert!(super::bvh_no_hit_for(Some(s("1")), None, None, None));
+        assert!(super::bvh_no_hit_for(Some(s("1")), Some(s("0")), Some(s("0")), None));
+        assert!(super::bvh_no_hit_for(Some(s("1")), None, None, Some(s(""))));
+        assert!(super::bvh_no_hit_for(Some(s("1")), None, None, Some(s("  "))));
+        assert!(super::bvh_no_hit_for(Some(s("1")), None, None, Some(s("0"))));
+        assert!(super::bvh_no_hit_for(Some(s("1")), None, None, Some(s("off"))));
+        assert!(super::bvh_no_hit_for(Some(s("1")), None, None, Some(s(" OFF "))));
+
+        // Disabled whenever builder, native RT, or active HW RT is set.
+        assert!(!super::bvh_no_hit_for(Some(s("1")), Some(s("1")), None, None));
+        assert!(!super::bvh_no_hit_for(Some(s("1")), None, Some(s("1")), None));
+        for mode in ["1", "on", "ON", "bound", "check", "check-guided", "native", "native-card", "check-native"] {
+            assert!(
+                !super::bvh_no_hit_for(Some(s("1")), None, None, Some(s(mode))),
+                "VICTORY_RT_HW={mode} must disable bvh_no_hit"
+            );
+            assert!(
+                !super::lower::intersect::bvh_miss_for(Some(s("1")), None, None, Some(s(mode))),
+                "VICTORY_RT_HW={mode} must disable bvh_miss"
+            );
+        }
+        assert!(super::lower::intersect::bvh_miss_for(Some(s("1")), None, None, Some(s("off"))));
+        assert!(!super::lower::intersect::bvh_miss_for(Some(s("1")), Some(s("1")), None, None));
+        assert!(!super::lower::intersect::bvh_miss_for(Some(s("1")), None, Some(s("1")), None));
     }
 }
 

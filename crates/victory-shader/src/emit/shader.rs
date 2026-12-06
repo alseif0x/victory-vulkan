@@ -238,7 +238,7 @@ pub const RT_PLACES_STEP: u32 = RT_PLACES_COUNT * 4;
 /// `RootType::Other` code of a user-data dword the host computes: the byte
 /// in the [`SLOT_RT_COUNTS`] buffer at which the counts of the dispatch's
 /// program begin (check mode only).
-pub const USER_RT_COUNTS: u32 = 0x108;
+pub const USER_RT_COUNTS: u32 = 0x109;
 
 /// The check counts of one program in the [`SLOT_RT_COUNTS`] buffer: one
 /// 64-bit count for each of [`rt_count`], its low dword first, added to as
@@ -603,6 +603,27 @@ pub(crate) struct Geometry {
 /// RDNA3 took a page fault and removed the device.
 static VIEW_LIMIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+#[cfg(test)]
+thread_local! {
+    /// For a test's thread alone.
+    static VIEW_LIMIT_HERE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with [`view_heap_limit`] overridden to `null_slot` on the current
+/// thread (tests only; restores the previous override on unwind).
+#[cfg(test)]
+pub(crate) fn with_view_heap_limit<R>(null_slot: u32, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<u32>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            VIEW_LIMIT_HERE.with(|c| c.set(self.0));
+        }
+    }
+    let prev = VIEW_LIMIT_HERE.with(|c| c.replace(Some(null_slot)));
+    let _reset = Reset(prev);
+    f()
+}
+
 /// See [`VIEW_LIMIT`]: `null_slot` is the last slot of the host's view heap, kept null.
 pub fn set_view_heap_limit(null_slot: u32) {
     VIEW_LIMIT.store(null_slot, std::sync::atomic::Ordering::Relaxed);
@@ -610,6 +631,10 @@ pub fn set_view_heap_limit(null_slot: u32) {
 
 /// See [`VIEW_LIMIT`]: the null slot shaders translated now clamp view indices to (0: none).
 pub fn view_heap_limit() -> u32 {
+    #[cfg(test)]
+    if let Some(limit) = VIEW_LIMIT_HERE.with(std::cell::Cell::get) {
+        return limit;
+    }
     VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -936,6 +961,7 @@ impl Shader {
 
     /// A descriptor heap handle, annotated with `props`; `nonuniform` when
     /// the index may differ between lanes (`NonUniformResourceIndex`).
+    #[cfg(test)]
     pub fn heap_handle(
         &mut self,
         block: usize,
@@ -960,7 +986,7 @@ impl Shader {
     ) -> V {
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         // (the raw twins of buffer views lie past it: such an index comes bounded)
-        let limit = if bounded { 0 } else { VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed) };
+        let limit = if bounded { 0 } else { view_heap_limit() };
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
         let index = if !sampler && limit != 0 {
             let null = self.m.i32(limit);
@@ -1674,5 +1700,58 @@ mod tests {
         assert_eq!(elems[1].interp, 1);
         assert_eq!(elems[2].interp, 3);
         assert_eq!(elems[3].interp, 3);
+    }
+
+    #[test]
+    fn user_data_codes_are_distinct() {
+        assert_ne!(USER_RT_COUNTS, USER_PIXEL_MASK);
+        assert_eq!(USER_RT_COUNTS, 0x109);
+        let codes: &[(&str, u32)] = &[
+            ("USER_MEMORY_BASE", USER_MEMORY_BASE),
+            ("USER_VIEW_ADDRESS_LO", USER_VIEW_ADDRESS),
+            ("USER_VIEW_ADDRESS_HI", USER_VIEW_ADDRESS + 1),
+            ("USER_VIEW_BIAS", USER_VIEW_BIAS),
+            ("USER_ROOT_ADDRESS_LO", USER_ROOT_ADDRESS),
+            ("USER_ROOT_ADDRESS_HI", USER_ROOT_ADDRESS + 1),
+            ("USER_DISPATCH_THREADS_X", USER_DISPATCH_THREADS_X),
+            ("USER_RT_VIEWS", USER_RT_VIEWS),
+            ("USER_PIXEL_MASK", USER_PIXEL_MASK),
+            ("USER_RT_COUNTS", USER_RT_COUNTS),
+            ("VERTEX_BUFFERS", crate::native::VERTEX_BUFFERS),
+            ("PIXEL_PIECES", crate::native::PIXEL_PIECES),
+            ("COMPUTE_PIECES", crate::native::COMPUTE_PIECES),
+        ];
+        for (i, &(name_a, code_a)) in codes.iter().enumerate() {
+            for &(name_b, code_b) in &codes[i + 1..] {
+                assert_ne!(
+                    code_a, code_b,
+                    "{name_a} ({code_a:#x}) collides with {name_b} ({code_b:#x})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_heap_handle_does_not_clamp_past_view_heap_limit() {
+        with_view_heap_limit(999_999, || {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let ud = s.user_data_handle();
+            let row0 = s.m.i32(0);
+            let loaded = s.op(b, "cbufferLoadLegacy.i32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[ud, row0]);
+            let base = s.m.extract(b, loaded, 0);
+            let copy = s.m.i32(42);
+            let slot = s.m.bin(b, super::super::bitcode::Bin::Add, base, copy);
+            let _clamped = s.heap_handle(b, slot, false, true, (11 | 0x1000, 0));
+            let _unclamped = s.heap_handle_at(b, slot, false, true, (11 | 0x1000, 0), true);
+            let calls: Vec<_> = s.m.call_args("dx.op.createHandleFromHeap").collect();
+            assert_eq!(calls.len(), 2);
+            // Bounded = false clamps VK_MEMORY_VIEWS_BASE + 42 to VIEW_LIMIT (999_999).
+            assert_eq!(s.m.umin_const_bound(calls[0][1]), Some(999_999));
+            assert_eq!(s.m.address_value(calls[0][1], &[1_000_032]), Some(999_999));
+            // Bounded = true preserves VK_MEMORY_VIEWS_BASE + 42 unclamped.
+            assert_eq!(s.m.umin_const_bound(calls[1][1]), None);
+            assert_eq!(s.m.address_value(calls[1][1], &[1_000_032]), Some(1_000_074));
+        });
     }
 }

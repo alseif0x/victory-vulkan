@@ -1707,7 +1707,13 @@ fn create() -> anyhow::Result<Host> {
         // with `VICTORY_RT_HW` the structures' memory is begun on a worker
         // here, before the world loads. Given the device, never `host()`:
         // this runs inside the host's own making.
-        crate::rt::note_device(&device);
+        // Under Vulkan bypass (`VICTORY_VK_BYPASS_D3D12=1`), D3D12 allocates
+        // 0 bytes of RT pools/rings and Vulkan owns hardware RT initialization.
+        if crate::vulkan_bridge::bypass_d3d12() {
+            crate::rt::note_vulkan_device();
+        } else {
+            crate::rt::note_device(&device);
+        }
         // Every translated shader is SM 6.6: below it each pipeline is refused (E_INVALIDARG),
         // and the title falls over within seconds (Windows 10's own D3D12, 2026-11-27).
         match crate::streamline::device_shader_model(&device) {

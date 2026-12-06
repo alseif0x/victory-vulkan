@@ -3458,10 +3458,7 @@ impl<'a> Lower<'a> {
     /// ([`Lower::memory_entry`]).
     fn memory_view(&mut self, slot: V, start: V, lo: V) -> (V, V) {
         let c = self.cur;
-        // The builder's threads read what others of the dispatch wrote (a
-        // refit climbs from children to parents): globally coherent.
-        let coherent = if crate::spill::is_spilled(self.x.native) { 0x4000 } else { 0 };
-        let h = self.s.heap_handle(c, slot, false, true, (11 | 0x1000 | coherent, 0));
+        let h = self.memory_handle(c, slot);
         let k64k = self.s.m.i32(Self::MEMORY_PAGE_BYTES - 1);
         let within = self.s.m.bin(c, Bin::And, lo, k64k);
         let byte = self.s.m.bin(c, Bin::Add, start, within);
@@ -3751,10 +3748,17 @@ impl<'a> Lower<'a> {
     }
 
     /// The handle of the raw view of title memory at heap slot `slot`, made
-    /// in `block`.
+    /// in `block`. `slot` is the host word [`super::shader::USER_MEMORY_BASE`]
+    /// plus a copy id from the host's directory (0 for the null view at the
+    /// base), inside the host's heap already: it is not clamped to
+    /// [`super::shader::set_view_heap_limit`], so a host may reserve memory
+    /// copy views past the title view limit (as it does for
+    /// [`super::shader::USER_RT_VIEWS`]).
     fn memory_handle(&mut self, block: usize, slot: V) -> V {
+        // The builder's threads read what others of the dispatch wrote (a
+        // refit climbs from children to parents): globally coherent.
         let coherent = if crate::spill::is_spilled(self.x.native) { 0x4000 } else { 0 };
-        self.s.heap_handle(block, slot, false, true, (11 | 0x1000 | coherent, 0))
+        self.s.heap_handle_at(block, slot, false, true, (11 | 0x1000 | coherent, 0), true)
     }
 
     /// The earlier look (its place in `looks`) a read from `base` in the

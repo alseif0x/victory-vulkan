@@ -1585,6 +1585,7 @@ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
 pub fn save_pipeline_cache() {
     refused::summary(true);
     library::finish();
+    crate::vulkan_bridge::flush_pipeline_cache_sync();
 }
 
 #[cfg(test)]

@@ -1310,3 +1310,122 @@ fn the_thread_ticket_hook_answers_for_its_thread_and_restores() {
         assert!(std::thread::spawn(ticket_on).join().expect("thread"));
     });
 }
+
+/// `SLOT_MEMORY` (`USER_MEMORY_BASE + copy_id`) handles are emitted with
+/// `bounded = true` so host memory copy views placed past `VIEW_LIMIT`
+/// (e.g. Vulkan's `VK_MEMORY_VIEWS_BASE = 1_000_032`) are never clamped to
+/// `999_999`, while ordinary title descriptor-table views remain clamped.
+#[test]
+fn memory_base_handles_are_not_clamped_at_view_heap_limit() {
+    use super::super::shader::{SLOT_MEMORY, USER_MEMORY_BASE, with_view_heap_limit};
+
+    with_view_heap_limit(999_999, || {
+        // Control: an ordinary title descriptor-table handle IS clamped to 999_999.
+        INSPECT_OFFSETS.set(Some(|m| {
+            let bounds: Vec<_> = m
+                .call_args("dx.op.createHandleFromHeap")
+                .map(|args| m.umin_const_bound(args[1]))
+                .collect();
+            assert!(!bounds.is_empty());
+            assert!(
+                bounds.iter().all(|&b| b == Some(999_999)),
+                "title table handles must remain clamped to VIEW_LIMIT: {bounds:?}"
+            );
+        }));
+        lower_with(
+            &resource::tests::TWO_TERM_TABLE_LOAD,
+            vec![
+                root(RootType::Table, 0, 0),
+                RootParam {
+                    sgprs: 2,
+                    ..root(RootType::Constants, 1, 1)
+                },
+            ],
+            vec![UsedResource {
+                kind: ResourceType::Srv,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 0,
+                slot: 0,
+            }],
+        )
+        .unwrap();
+        assert!(INSPECT_OFFSETS.get().is_none());
+
+        // Path 1 (`Lower::memory_view`): spilled root UAV accessed via `SLOT_MEMORY`.
+        INSPECT_OFFSETS.set(Some(|m| {
+            let calls: Vec<_> = m.call_args("dx.op.createHandleFromHeap").collect();
+            assert!(!calls.is_empty(), "expected SLOT_MEMORY heap handle");
+            for args in calls {
+                assert_eq!(
+                    m.umin_const_bound(args[1]),
+                    None,
+                    "USER_MEMORY_BASE handle must not be clamped to VIEW_LIMIT"
+                );
+            }
+        }));
+        let spilled = lower_spilled_root_buffer(4, 0, false).unwrap();
+        assert!(INSPECT_OFFSETS.get().is_none());
+        assert!(spilled.root_srvs.contains(&SLOT_MEMORY));
+        assert!(
+            spilled
+                .user_data
+                .iter()
+                .any(|u| u.root == RootType::Other(USER_MEMORY_BASE))
+        );
+
+        // Path 2 (`Lower::memory_near_words` -> BOTH `memory_view` AND `memory_handle`
+        // on a joined `Look` whose `view` is `None`): three VGPR-pair global loads.
+        let words = [
+            0x7E04_0200, // v_mov_b32 v2, s0
+            0x7E06_0201, // v_mov_b32 v3, s1
+            0x7E10_0202, // v_mov_b32 v8, s2
+            0x7E12_0203, // v_mov_b32 v9, s3
+            0xDC30_8000,
+            0x047D_0002, // global_load_dword v4, v[2:3], off
+            0xDC30_8000,
+            0x057D_0008, // global_load_dword v5, v[8:9], off
+            0xDC30_8004,
+            0x067D_0008, // global_load_dword v6, v[8:9], off offset:4
+            0x4A08_0B04, // v_add_nc_u32 v4, v4, v5
+            0x4A08_0D04, // v_add_nc_u32 v4, v4, v6
+            0xD834_0000,
+            0x0000_0400, // ds_write_b32 v0, v4
+            S_ENDPGM,
+        ];
+        INSPECT_OFFSETS.set(Some(|m| {
+            let calls: Vec<_> = m.call_args("dx.op.createHandleFromHeap").collect();
+            assert!(
+                calls.len() >= 3,
+                "expected heap handles from both memory_view and memory_handle, got {}",
+                calls.len()
+            );
+            for args in calls {
+                assert_eq!(
+                    m.umin_const_bound(args[1]),
+                    None,
+                    "USER_MEMORY_BASE near/reused handle must not be clamped to VIEW_LIMIT"
+                );
+            }
+        }));
+        let near = lower_with(
+            &words,
+            vec![RootParam {
+                sgprs: 4,
+                ..root(RootType::Constants, 0, 0)
+            }],
+            vec![],
+        )
+        .unwrap();
+        assert!(INSPECT_OFFSETS.get().is_none());
+        assert!(near.root_srvs.contains(&SLOT_MEMORY));
+        assert!(
+            near.user_data
+                .iter()
+                .any(|u| u.root == RootType::Other(USER_MEMORY_BASE))
+        );
+    });
+}

@@ -2405,6 +2405,7 @@ pub fn structure_extent(start: u64, len: u64) {
     // (With the ray tracing trace on: noted once the lock is let go, as a
     // new or changed extent.)
     drop(extents);
+    crate::vulkan_bridge::on_structure_extent(start, len);
     crate::rt::missing_trace::note(crate::rt::missing_trace::Kind::Extent, 0, start, len, 0, 0);
 }
 

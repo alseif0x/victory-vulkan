@@ -527,12 +527,27 @@ pub(in crate::emit) fn bvh_miss() -> bool {
         return true;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    // Never while the title's own builder runs (VICTORY_BVH_BUILDER=1, the F1
-    // menu's ray tracing): then the structures are real.
+    // Never while the title's own builder or native/hardware RT runs
+    // (`VICTORY_BVH_BUILDER=1`, `VICTORY_RT_NATIVE=1`, or active `VICTORY_RT_HW`):
+    // then the structures are real.
     *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_BVH_MISS").is_some_and(|v| v == "1")
-            && !std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")
+        bvh_miss_for(
+            std::env::var_os("VICTORY_BVH_MISS").as_deref(),
+            std::env::var_os("VICTORY_BVH_BUILDER").as_deref(),
+            std::env::var_os("VICTORY_RT_NATIVE").as_deref(),
+            std::env::var_os("VICTORY_RT_HW").as_deref(),
+        )
     })
+}
+
+/// Pure decision for [`bvh_miss`], for testing.
+pub(in crate::emit) fn bvh_miss_for(
+    miss_env: Option<&std::ffi::OsStr>,
+    builder_env: Option<&std::ffi::OsStr>,
+    rt_native_env: Option<&std::ffi::OsStr>,
+    rt_hw_env: Option<&std::ffi::OsStr>,
+) -> bool {
+    miss_env.is_some_and(|v| v == "1") && !crate::emit::rt_active_for(builder_env, rt_native_env, rt_hw_env)
 }
 
 impl<'a> Lower<'a> {

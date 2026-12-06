@@ -1388,9 +1388,11 @@ mod tests {
         // From upstream: the node tests' no-hit and the title's builder are
         // keyed by what `bvh_no_hit` and `bvh_miss` answer, and the
         // constants port only when it is on.
-        const OWN_READER: [&str; 8] = [
+        const OWN_READER: [&str; 10] = [
             "VICTORY_BVH_BUILDER",
             "VICTORY_BVH_NO_HIT",
+            "VICTORY_RT_NATIVE",
+            "VICTORY_RT_HW",
             "VICTORY_PORT_CBV",
             "VICTORY_EARLY_DEPTH",
             "VICTORY_GROUP_SYNC",
@@ -1581,6 +1583,8 @@ mod tests {
             "VICTORY_SHADER_OPT",
             "VICTORY_BVH_NO_HIT",
             "VICTORY_BVH_BUILDER",
+            "VICTORY_RT_NATIVE",
+            "VICTORY_RT_HW",
             "VICTORY_RDNA_FLOAT",
             // #404: keyed only when on, beside VICTORY_BVH_NO_HIT.
             "VICTORY_PORT_CBV",

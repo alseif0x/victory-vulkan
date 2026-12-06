@@ -71,6 +71,8 @@ pub mod heap_hooks;
 mod host;
 #[cfg(windows)]
 mod vulkan_bridge;
+#[cfg(all(windows, feature = "vulkan"))]
+mod vk_rt;
 #[cfg(windows)]
 pub use host::{settings_pad_capture, settings_pad_key};
 /// Controller access to the in-process settings menu.
