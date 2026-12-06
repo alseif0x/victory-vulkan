@@ -12,9 +12,11 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use victory_vulkan::{
-    AS_STORAGE_ALIGN, AabbGeometryDesc, CommandRing, ComputePipelineCreate, DescriptorBufferHeap,
-    RtBuffer, RtCompactionQueryPool, RtScratchRing, TriangleGeometryDesc, VulkanBackend,
-    VulkanPipeline, VulkanRtEngine, pack_instance_desc, vk,
+    AS_STORAGE_ALIGN, AabbGeometryDesc, CommandRing, ComputePipelineCreate, DecodeParams,
+    DescriptorBufferHeap, LeavesParams, PipelineCache, RecordsParams, RtBuffer,
+    RtCompactionQueryPool, RtScratchRing, SealParams, TriangleGeometryDesc, VulkanBackend,
+    VulkanPipeline, VulkanRtEngine, VulkanRtHelpers, pack_instance_desc, pack_seal_bottom,
+    pack_seal_copy, pack_seal_row, rt_helpers, vk,
 };
 
 const RAY_QUERY_GLSL: &str = r#"#version 460
@@ -1102,4 +1104,742 @@ fn m14_pooled_as_async_compaction_and_primitive_culling() {
     // Cleanly detach imported host region before `_host_guard` frees host_ptr.
     let _ = backend.host_memory.forget(host_ptr as usize);
     drop(host_region);
+}
+
+#[test]
+fn m14_rt_helpers_decode_records_leaves_and_seal() {
+    let backend = match VulkanBackend::new(64) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("Skipping M14 RT helpers test (no Vulkan GPU): {e:#}");
+            return;
+        }
+    };
+    let dev = backend.device.clone();
+    let cache = PipelineCache::new(dev.clone(), None).expect("PipelineCache::new");
+    let helpers =
+        VulkanRtHelpers::with_cache(dev.clone(), Some(&cache)).expect("VulkanRtHelpers::with_cache");
+    // Also verify default constructor without cache creates all pipelines cleanly.
+    let _helpers_nocache = VulkanRtHelpers::new(dev.clone()).expect("VulkanRtHelpers::new");
+    let mut ring = CommandRing::with_slots(dev.clone(), 4).expect("CommandRing");
+
+    let host_buf = |size: u64| {
+        RtBuffer::new_host_visible(
+            dev.clone(),
+            size,
+            vk::BufferUsageFlags::STORAGE_BUFFER
+                | vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR,
+        )
+        .expect("RtBuffer::new_host_visible")
+    };
+    let write_u32s = |buf: &RtBuffer, byte_off: usize, words: &[u32]| {
+        let bytes =
+            unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 4) };
+        buf.write_bytes(byte_off, bytes).unwrap();
+    };
+    let read_u32s = |buf: &RtBuffer, byte_off: usize, count: usize| -> Vec<u32> {
+        unsafe {
+            std::slice::from_raw_parts(buf.mapped.add(byte_off).cast::<u32>(), count).to_vec()
+        }
+    };
+
+    // =========================================================================
+    // 1. rt_decode: cluster stream (bit-16 base, flip, BAD_STREAM, BAD_INDEX),
+    //    plain 16-bit (at 2-byte-aligned src=2) & 32-bit indices, and quantized
+    //    positions (all axis orders + exact NoContraction non-fused rounding).
+    // =========================================================================
+    {
+        // Build cluster stream at title byte 0:
+        //   2 groups: group 0 base=0, group 1 base=0x1_0005 (bit 16 in dword 0 bit 14)
+        //   5 triangles, entries = 0x1_0005 + 10
+        let base1 = 0x1_0005u32;
+        let num_entries = base1 + 10;
+        let mut entries = vec![0u16; num_entries as usize];
+        entries[0] = 10;
+        entries[1] = 20;
+        entries[2] = 30;
+        entries[5] = 999; // >= vertex_count(500) -> BAD_INDEX
+        entries[(base1 + 1) as usize] = 60;
+        entries[(base1 + 2) as usize] = 50;
+        entries[(base1 + 4) as usize] = 40;
+
+        let tris: [(u32, [u32; 3]); 5] = [
+            (0, [0, 1, 2]),   // valid -> [10, 20, 30] (flipped: [30, 20, 10])
+            (1, [4, 2, 1]),   // valid group 1 -> [40, 50, 60] (flipped: [60, 50, 40])
+            (2, [0, 1, 2]),   // invalid group >= 2 -> BAD_STREAM
+            (1, [0, 1, 10]),  // entry base1+10 >= num_entries -> BAD_STREAM
+            (0, [0, 1, 5]),   // vertex 999 >= 500 -> BAD_INDEX
+        ];
+
+        let mut stream_bytes = Vec::new();
+        let mut put_u32 = |w: u32| stream_bytes.extend_from_slice(&w.to_le_bytes());
+        put_u32(0x8000_0002); // 2 groups, bit 31 set
+        put_u32(tris.len() as u32);
+        put_u32(num_entries);
+        for base in [0u32, base1] {
+            put_u32(0x00AB_0000 | (((base >> 16) & 1) << 14) | 0x0123);
+            put_u32(0x0077_0000 | (base & 0xFFFF));
+            put_u32(0x007F_F7FF);
+            put_u32(0x0000_0802);
+        }
+        for &(g, [a, b, c]) in &tris {
+            put_u32((g << 21) | (c << 14) | (b << 7) | a);
+        }
+        for &e in &entries {
+            stream_bytes.extend_from_slice(&e.to_le_bytes());
+        }
+        while !stream_bytes.len().is_multiple_of(4) {
+            stream_bytes.push(0);
+        }
+
+        let plain16_off = stream_bytes.len() + 2; // intentionally 2-byte aligned (mod 4 == 2)!
+        let plain32_off = (plain16_off + 16).next_multiple_of(4);
+        let quant_base_off = (plain32_off + 32).next_multiple_of(4);
+        let title_size = (quant_base_off + 4 * 64 + 256) as u64;
+
+        let title_buf = host_buf(title_size);
+        let jobs_buf = host_buf(4096);
+        let decoded_buf = host_buf(4096);
+        let verdicts_buf = host_buf(256);
+        unsafe {
+            std::ptr::write_bytes(title_buf.mapped, 0, title_size as usize);
+            std::ptr::write_bytes(decoded_buf.mapped, 0xEE, 4096);
+            std::ptr::write_bytes(verdicts_buf.mapped, 0, 256);
+        }
+
+        title_buf.write_bytes(0, &stream_bytes).unwrap();
+        // Plain 16-bit indices at plain16_off (2 tris = 6 u16s)
+        let p16: [u16; 6] = [3, 7, 11, 4, 20, 1]; // 20 >= vertex_count(20) -> BAD_INDEX
+        let p16_bytes: Vec<u8> = p16.iter().flat_map(|v| v.to_le_bytes()).collect();
+        title_buf.write_bytes(plain16_off, &p16_bytes).unwrap();
+        // Plain 32-bit indices at plain32_off (1 tri)
+        write_u32s(&title_buf, plain32_off, &[100, 200, 300]);
+
+        // 4 quantized headers + 1 vertex each (stride 8):
+        // orders 0, 1, 2 with d0=0x1234_5678, d1=0x0102_ABCD; plus order 2 non-fused rounding check.
+        let write_quant = |slot: usize, base: [f32; 3], order: u32, scale: [f32; 3], d0: u32, d1: u32| {
+            let off = quant_base_off + slot * 64;
+            let words = [
+                base[0].to_bits(),
+                base[1].to_bits(),
+                base[2].to_bits(),
+                order,
+                scale[0].to_bits(),
+                scale[1].to_bits(),
+                scale[2].to_bits(),
+                0,
+                d0,
+                d1,
+            ];
+            write_u32s(&title_buf, off, &words);
+        };
+        let q_base = [10.0f32, -20.0, 0.5];
+        let q_scale = [0.25f32, 1.0 / 1024.0, 3.0];
+        let (q_d0, q_d1) = (0x1234_5678u32, 0x0102_ABCDu32);
+        write_quant(0, q_base, 0, q_scale, q_d0, q_d1);
+        write_quant(1, q_base, 1, q_scale, q_d0, q_d1);
+        write_quant(2, q_base, 2, q_scale, q_d0, q_d1);
+        // Exact non-fused rounding case from rt_decode.rs:1597-1603:
+        let odd_base = [-(0x10_0001 as f32), 0.0, 0.0];
+        let odd_scale = [1.0 + f32::EPSILON, 1.0, 1.0];
+        write_quant(3, odd_base, 2, odd_scale, 0x10_0001 << 8, 0);
+
+        let items: [[u32; rt_helpers::DECODE_ITEM_WORDS]; 8] = [
+            // 0: clusters unflipped -> dst 0, cell 0
+            [
+                rt_helpers::DECODE_MODE_CLUSTERS,
+                0,
+                0,
+                0,
+                0,
+                5,
+                500,
+                2,
+                num_entries,
+                5,
+                0,
+                0,
+            ],
+            // 1: clusters flipped -> dst 64, cell 1
+            [
+                rt_helpers::DECODE_MODE_CLUSTERS | (1 << 8),
+                0,
+                64,
+                1,
+                0,
+                5,
+                500,
+                2,
+                num_entries,
+                5,
+                0,
+                0,
+            ],
+            // 2: plain 16-bit at 2-byte aligned offset -> dst 128, cell 2
+            [
+                rt_helpers::DECODE_MODE_PLAIN | (2 << 16),
+                plain16_off as u32,
+                128,
+                2,
+                0,
+                2,
+                20,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ],
+            // 3: plain 32-bit -> dst 160, cell 3
+            [
+                rt_helpers::DECODE_MODE_PLAIN | (4 << 16),
+                plain32_off as u32,
+                160,
+                3,
+                0,
+                1,
+                400,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ],
+            // 4..7: quantized positions -> dst 192, 204, 216, 228
+            [rt_helpers::DECODE_MODE_POSITIONS, quant_base_off as u32, 192, 0, 0, 1, 1, 8, 0, 0, 0, 0],
+            [rt_helpers::DECODE_MODE_POSITIONS, (quant_base_off + 64) as u32, 204, 0, 0, 1, 1, 8, 0, 0, 0, 0],
+            [rt_helpers::DECODE_MODE_POSITIONS, (quant_base_off + 128) as u32, 216, 0, 0, 1, 1, 8, 0, 0, 0, 0],
+            [rt_helpers::DECODE_MODE_POSITIONS, (quant_base_off + 192) as u32, 228, 0, 0, 1, 1, 8, 0, 0, 0, 0],
+        ];
+        for (i, item) in items.iter().enumerate() {
+            write_u32s(&jobs_buf, i * rt_helpers::DECODE_ITEM_BYTES, item);
+        }
+
+        {
+            let mut rec = ring.begin().expect("begin rt_decode");
+            assert!(helpers.cmd_decode(
+                &mut rec,
+                &DecodeParams {
+                    jobs_bda: jobs_buf.device_address,
+                    decoded_bda: decoded_buf.device_address,
+                    title_bda: title_buf.device_address,
+                    verdicts_bda: verdicts_buf.device_address,
+                    first: 0,
+                    end: items.len() as u32,
+                },
+            ));
+            rec.memory_barrier(
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_WRITE,
+                vk::PipelineStageFlags2::HOST,
+                vk::AccessFlags2::HOST_READ,
+            );
+            rec.submit_and_wait().expect("submit rt_decode");
+        }
+
+        assert_eq!(
+            read_u32s(&decoded_buf, 0, 15),
+            vec![10, 20, 30, 40, 50, 60, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            read_u32s(&decoded_buf, 64, 15),
+            vec![30, 20, 10, 60, 50, 40, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(read_u32s(&decoded_buf, 128, 6), vec![3, 7, 11, 0, 0, 0]);
+        assert_eq!(read_u32s(&decoded_buf, 160, 3), vec![100, 200, 300]);
+
+        let expected_x = (0x12_3456 as f32 * 0.25) + 10.0;
+        let expected_y = (0xAB_CD78 as f32 * (1.0 / 1024.0)) - 20.0;
+        let expected_z = (0x0102 as f32 * 3.0) + 0.5;
+        assert_eq!(
+            read_u32s(&decoded_buf, 192, 3),
+            vec![expected_z.to_bits(), expected_y.to_bits(), expected_x.to_bits()],
+            "quantized order 0 (z, y, x)"
+        );
+        assert_eq!(
+            read_u32s(&decoded_buf, 204, 3),
+            vec![expected_y.to_bits(), expected_z.to_bits(), expected_x.to_bits()],
+            "quantized order 1 (y, z, x)"
+        );
+        assert_eq!(
+            read_u32s(&decoded_buf, 216, 3),
+            vec![expected_x.to_bits(), expected_y.to_bits(), expected_z.to_bits()],
+            "quantized order 2 (x, y, z)"
+        );
+
+        let expected_non_fused =
+            ((0x10_0001 as f32) * (1.0 + f32::EPSILON)) + -(0x10_0001 as f32);
+        let fused = (0x10_0001 as f32).mul_add(1.0 + f32::EPSILON, -(0x10_0001 as f32));
+        assert_ne!(expected_non_fused.to_bits(), fused.to_bits());
+        let got_odd = read_u32s(&decoded_buf, 228, 3);
+        assert_eq!(
+            got_odd[0],
+            expected_non_fused.to_bits(),
+            "rt_decode must preserve non-fused IEEE-754 rounding (NoContraction)"
+        );
+
+        let verdicts = read_u32s(&verdicts_buf, 0, 4);
+        assert_eq!(
+            verdicts,
+            vec![
+                rt_helpers::DECODE_BAD_INDEX | rt_helpers::DECODE_BAD_STREAM,
+                rt_helpers::DECODE_BAD_INDEX | rt_helpers::DECODE_BAD_STREAM,
+                rt_helpers::DECODE_BAD_INDEX,
+                0,
+            ]
+        );
+    }
+
+    // =========================================================================
+    // 2. rt_seal: BOTTOM (clean, flagged, NO_CELL + slot invalidation), COPY
+    //    (matching & mismatched source gen), and ROW (valid + out-of-range slot).
+    // =========================================================================
+    {
+        let seals_buf = host_buf(rt_helpers::SEAL_BYTES);
+        let verdicts_buf = host_buf(256);
+        let items_buf = host_buf(4096);
+        unsafe {
+            std::ptr::write_bytes(seals_buf.mapped, 0, rt_helpers::SEAL_BYTES as usize);
+            std::ptr::write_bytes(verdicts_buf.mapped, 0, 256);
+        }
+        write_u32s(&verdicts_buf, 0, &[0, 7]); // byte 0 clean, byte 4 flagged
+
+        // Pre-seed bottom 1 (gen=7), bottom 2 (gen=4, named_by=slots 0,5,7), bottom 3 (gen=4, named_by=slot 6)
+        for s in [0u32, 5, 6, 7] {
+            write_u32s(&seals_buf, (s * rt_helpers::SEAL_SLOT_BYTES) as usize, &[1]);
+        }
+        let b_at = |id: u32| (rt_helpers::SEAL_BOTTOMS_AT + id * rt_helpers::SEAL_BOTTOM_BYTES) as usize;
+        write_u32s(&seals_buf, b_at(1), &[7, 0]);
+        write_u32s(&seals_buf, b_at(2), &[4, 0b1010_0001]);
+        write_u32s(&seals_buf, b_at(3), &[4, 0b0100_0000]);
+
+        let batch1: [[u32; 4]; 6] = [
+            pack_seal_bottom(2, 4, rt_helpers::SEAL_NO_CELL), // clears slots 0,5,7 & named_by
+            pack_seal_bottom(3, 0, rt_helpers::SEAL_NO_CELL), // lets go -> gen=0, clears slot 6
+            pack_seal_bottom(4, 5, 0),                        // clean cell -> gen=5
+            pack_seal_bottom(5, 6, 4),                        // flagged cell -> gen=0
+            pack_seal_copy(6, 13, 1, 7),                      // source matches -> gen=13
+            pack_seal_copy(7, 14, 1, 8),                      // source mismatch -> gen=0
+        ];
+        let batch2: [[u32; 4]; 2] = [
+            pack_seal_row(2, true, 0x1_2345_6780, 9),
+            pack_seal_row(16, true, 0x9999, 10), // slot >= 16 ignored
+        ];
+        for (i, w) in batch1.iter().chain(batch2.iter()).enumerate() {
+            write_u32s(&items_buf, i * 16, w);
+        }
+
+        {
+            let mut rec = ring.begin().expect("begin rt_seal");
+            assert!(helpers.cmd_seal(
+                &mut rec,
+                &SealParams::new(
+                    seals_buf.device_address,
+                    verdicts_buf.device_address,
+                    items_buf.device_address,
+                    batch1.len() as u32,
+                ),
+            ));
+            VulkanRtHelpers::cmd_barrier_compute_to_compute(&mut rec);
+            assert!(helpers.cmd_seal(
+                &mut rec,
+                &SealParams {
+                    seals_bda: seals_buf.device_address,
+                    verdicts_bda: 0,
+                    items_bda: items_buf.device_address,
+                    count: batch2.len() as u32,
+                    first: batch1.len() as u32,
+                },
+            ));
+            rec.memory_barrier(
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_WRITE,
+                vk::PipelineStageFlags2::HOST,
+                vk::AccessFlags2::HOST_READ,
+            );
+            rec.submit_and_wait().expect("submit rt_seal");
+        }
+
+        for s in [0u32, 5, 6, 7] {
+            assert_eq!(
+                read_u32s(&seals_buf, (s * rt_helpers::SEAL_SLOT_BYTES) as usize, 1)[0],
+                0,
+                "slot {s} whole must be cleared"
+            );
+        }
+        assert_eq!(
+            read_u32s(&seals_buf, (2 * rt_helpers::SEAL_SLOT_BYTES) as usize, 4),
+            vec![1, 0x2345_6780, 1, 9]
+        );
+        assert_eq!(read_u32s(&seals_buf, b_at(2), 2), vec![4, 0]);
+        assert_eq!(read_u32s(&seals_buf, b_at(3), 2), vec![0, 0]);
+        assert_eq!(read_u32s(&seals_buf, b_at(4), 2), vec![5, 0]);
+        assert_eq!(read_u32s(&seals_buf, b_at(5), 2), vec![0, 0]);
+        assert_eq!(read_u32s(&seals_buf, b_at(6), 2), vec![13, 0]);
+        assert_eq!(read_u32s(&seals_buf, b_at(7), 2), vec![0, 0]);
+    }
+
+    // =========================================================================
+    // 3. rt_records: Veto mode (with cross-run straddling record!) + Native
+    //    seal mode (valid sealed bottom sets named_by, stale bottom clears slot).
+    // =========================================================================
+    {
+        let lookup_buf = host_buf(4096);
+        let run_a_buf = host_buf(4096);
+        let run_b_buf = host_buf(4096);
+        let out_veto_buf = host_buf(4096);
+        let out_native_buf = host_buf(4096);
+        let verdict_veto_buf = host_buf(4096);
+        let verdict_native_buf = host_buf(4096);
+        let seals_buf = host_buf(rt_helpers::SEAL_BYTES);
+        unsafe {
+            std::ptr::write_bytes(verdict_veto_buf.mapped, 0, 4096);
+            std::ptr::write_bytes(verdict_native_buf.mapped, 0, 4096);
+            std::ptr::write_bytes(seals_buf.mapped, 0, rt_helpers::SEAL_BYTES as usize);
+        }
+
+        // Lookup table: 3 sorted rows (8 u32s each) + 1 refused entry (4 u32s).
+        let row = |start: u64, len: u32, status: u32, va: u64, contrib: u32, tag: u32| -> [u32; 8] {
+            [
+                start as u32,
+                (start >> 32) as u32,
+                len,
+                status,
+                va as u32,
+                (va >> 32) as u32,
+                contrib,
+                tag,
+            ]
+        };
+        let rows: [[u32; 8]; 3] = [
+            row(0x100, 0x80, rt_helpers::RECORDS_OURS, 0x7_0000_1000, 5, 5 | (11 << 16)),
+            row(0x200, 0x40, rt_helpers::RECORDS_OURS, 0x7_0000_2000, 7, 6 | (2 << 16)),
+            row(0x300, 0x40, rt_helpers::RECORDS_MISSING_NOT_YET, 0, 0, 0),
+        ];
+        let refused_cause = 10u32; // Missing::Refused(NoCopy)
+        let refused: [[u32; 4]; 1] = [[0x150, 0, refused_cause, 0]];
+        for (i, r) in rows.iter().enumerate() {
+            write_u32s(&lookup_buf, i * 32, r);
+        }
+        write_u32s(&lookup_buf, rows.len() * 32, &refused[0]);
+
+        let make_rec = |mask_id: u32, contrib_flags: u32, structure: u64| -> [u32; 16] {
+            [
+                2.0f32.to_bits(), 0, 0, 1.0f32.to_bits(),
+                0, 2.0f32.to_bits(), 0, 2.0f32.to_bits(),
+                0, 0, 2.0f32.to_bits(), 3.0f32.to_bits(),
+                mask_id,
+                contrib_flags,
+                structure as u32,
+                (structure >> 32) as u32,
+            ]
+        };
+
+        // 6 records (384 bytes), split at byte 272 so record 4 (bytes 256..320) straddles run_a/run_b!
+        let src_recs: [[u32; 16]; 6] = [
+            make_rec(0x0800_0000, 0x0900_0003, 0),     // 0: structure 0 -> passthrough, inactive
+            make_rec(0x0800_0000, 0x0900_0003, 0x100), // 1: ours + active -> patched
+            make_rec(0x0000_0007, 0x0900_0003, 0x100), // 2: ours + mask 0 -> patched, inactive
+            make_rec(0x1000_0000, 0x0000_0000, 0x150), // 3: refused + active -> veto
+            make_rec(0x1000_0000, 0x0000_0000, 0x17F), // 4 (straddling!): inside 0x100..0x180 + active -> veto
+            make_rec(0x0000_0001, 0x0800_0002, 0x9999), // 5: never + mask 0 -> structure 0, keep contrib, inactive
+        ];
+        let src_bytes: Vec<u8> = src_recs
+            .iter()
+            .flat_map(|r| r.iter().flat_map(|w| w.to_le_bytes()))
+            .collect();
+        run_a_buf.write_bytes(0, &src_bytes[..272]).unwrap();
+        run_b_buf.write_bytes(0, &src_bytes[272..]).unwrap();
+
+        let veto_bottom = 0x9_0000_BEEFu64;
+        // Native test records: 4 records at run_a[512..]
+        let native_slot = 3u32;
+        write_u32s(&seals_buf, (native_slot * rt_helpers::SEAL_SLOT_BYTES) as usize, &[1]);
+        let b_at = |id: u32| (rt_helpers::SEAL_BOTTOMS_AT + id * rt_helpers::SEAL_BOTTOM_BYTES) as usize;
+        write_u32s(&seals_buf, b_at(5), &[11, 0]); // matches row 0 tag (5, 11)
+        write_u32s(&seals_buf, b_at(6), &[1, 0]); // stale vs row 1 tag (6, 2)
+
+        let native_recs: [[u32; 16]; 4] = [
+            make_rec(0xFF00_0001, 0x0500_0099, 0x100), // 0: valid sealed -> patched, sets named_by bit 3
+            make_rec(0xFF00_0002, 0x0500_0099, 0x200), // 1: stale gen + active -> struct 0, clears slot 3 whole!
+            make_rec(0xFF00_0003, 0x0500_0099, 0),     // 2: null struct -> passthrough, inactive
+            make_rec(0x0000_0004, 0x0500_0099, 0x200), // 3: stale gen + mask 0 -> struct 0, inactive
+        ];
+        for (i, r) in native_recs.iter().enumerate() {
+            write_u32s(&run_a_buf, 512 + i * 64, r);
+        }
+
+        {
+            let mut rec = ring.begin().expect("begin rt_records");
+            // Veto run 0: records 0..5 (record 4 straddles run_a..run_b)
+            assert!(helpers.cmd_records(
+                &mut rec,
+                &RecordsParams::veto(
+                    lookup_buf.device_address,
+                    out_veto_buf.device_address,
+                    run_a_buf.device_address,
+                    run_b_buf.device_address,
+                    verdict_veto_buf.device_address,
+                    veto_bottom,
+                    0,
+                    5,
+                    0,
+                    272,
+                    rows.len() as u32,
+                    refused.len() as u32,
+                ),
+            ));
+            // Veto run 1: records 5..6 (run_b_bda = 0 tests auto-alias to run_a_bda)
+            assert!(helpers.cmd_records(
+                &mut rec,
+                &RecordsParams::veto(
+                    lookup_buf.device_address,
+                    out_veto_buf.device_address,
+                    run_b_buf.device_address,
+                    0,
+                    verdict_veto_buf.device_address,
+                    veto_bottom,
+                    5,
+                    6,
+                    272,
+                    384,
+                    rows.len() as u32,
+                    refused.len() as u32,
+                ),
+            ));
+            // Native mode rejects out-of-range slot >= 16
+            assert!(!helpers.cmd_records(
+                &mut rec,
+                &RecordsParams::native(
+                    lookup_buf.device_address,
+                    out_native_buf.device_address,
+                    run_a_buf.device_address + 512,
+                    0,
+                    verdict_native_buf.device_address,
+                    seals_buf.device_address,
+                    0,
+                    4,
+                    0,
+                    256,
+                    rows.len() as u32,
+                    refused.len() as u32,
+                    rt_helpers::SEAL_SLOTS,
+                ),
+            ));
+            // Native mode valid dispatch
+            assert!(helpers.cmd_records(
+                &mut rec,
+                &RecordsParams::native(
+                    lookup_buf.device_address,
+                    out_native_buf.device_address,
+                    run_a_buf.device_address + 512,
+                    0,
+                    verdict_native_buf.device_address,
+                    seals_buf.device_address,
+                    0,
+                    4,
+                    0,
+                    256,
+                    rows.len() as u32,
+                    refused.len() as u32,
+                    native_slot,
+                ),
+            ));
+            rec.memory_barrier(
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_WRITE,
+                vk::PipelineStageFlags2::HOST,
+                vk::AccessFlags2::HOST_READ,
+            );
+            rec.submit_and_wait().expect("submit rt_records");
+        }
+
+        // Verify veto records
+        let vr0 = read_u32s(&out_veto_buf, 0, 16);
+        assert_eq!(vr0.as_slice(), &src_recs[0]);
+        let vr1 = read_u32s(&out_veto_buf, 64, 16);
+        assert_eq!(vr1[13], 0x0900_0005); // flags kept, contrib replaced with 5
+        assert_eq!(vr1[14], 0x0000_1000);
+        assert_eq!(vr1[15], 0x0000_0007);
+        let vr3 = read_u32s(&out_veto_buf, 3 * 64, 16);
+        let vr4 = read_u32s(&out_veto_buf, 4 * 64, 16);
+        let expected_veto = [
+            0x3F80_0000, 0, 0, 0,
+            0, 0x3F80_0000, 0, 0,
+            0, 0, 0x3F80_0000, 0,
+            0xFF00_0000, 0, veto_bottom as u32, (veto_bottom >> 32) as u32,
+        ];
+        assert_eq!(vr3.as_slice(), &expected_veto);
+        assert_eq!(vr4.as_slice(), &expected_veto, "straddling record 4 must decode cleanly");
+        let vr5 = read_u32s(&out_veto_buf, 5 * 64, 16);
+        assert_eq!((vr5[13], vr5[14], vr5[15]), (0x0800_0002, 0, 0));
+
+        let vv = read_u32s(&verdict_veto_buf, 0, rt_helpers::RECORDS_NAMED_AT + 1);
+        assert_eq!(vv[rt_helpers::RECORDS_WRITTEN], 6);
+        assert_eq!(vv[rt_helpers::RECORDS_INACTIVE], 3);
+        assert_eq!(vv[rt_helpers::RECORDS_MISSING], 2);
+        assert_eq!(vv[rt_helpers::RECORDS_BY + refused_cause as usize], 1);
+        assert_eq!(
+            vv[rt_helpers::RECORDS_BY + rt_helpers::RECORDS_MISSING_INSIDE as usize],
+            1
+        );
+        assert_eq!(vv[rt_helpers::RECORDS_NAMED_AT], 1); // row 0 named
+
+        // Verify native records & seal updates
+        let nr0 = read_u32s(&out_native_buf, 0, 16);
+        assert_eq!(nr0[13], 0x0500_0005);
+        assert_eq!((nr0[14], nr0[15]), (0x0000_1000, 0x0000_0007));
+        let nr1 = read_u32s(&out_native_buf, 64, 16);
+        assert_eq!((nr1[12], nr1[13], nr1[14], nr1[15]), (0xFF00_0002, 0x0500_0099, 0, 0));
+        assert_eq!(
+            read_u32s(&seals_buf, (native_slot * rt_helpers::SEAL_SLOT_BYTES) as usize, 1)[0],
+            0,
+            "missing active native record must clear slot whole word"
+        );
+        assert_eq!(
+            read_u32s(&seals_buf, b_at(5), 2),
+            vec![11, 1 << native_slot],
+            "sealed bottom must record slot bit in named_by"
+        );
+        let vn = read_u32s(&verdict_native_buf, 0, rt_helpers::RECORDS_NAMED_AT + 1);
+        assert_eq!(vn[rt_helpers::RECORDS_WRITTEN], 4);
+        assert_eq!(vn[rt_helpers::RECORDS_INACTIVE], 2);
+        assert_eq!(vn[rt_helpers::RECORDS_MISSING], 1);
+        assert_eq!(
+            vn[rt_helpers::RECORDS_BY + rt_helpers::RECORDS_MISSING_NOT_YET as usize],
+            1
+        );
+        assert_eq!(vn[rt_helpers::RECORDS_NAMED_AT], 0b11); // rows 0 and 1 named
+    }
+
+    // =========================================================================
+    // 4. rt_leaves: Mode 0 fill (leaf table + places table) + Mode 1 scatter
+    //    (AMD BLAS single/pair leaves + AMD TLAS instance places & conflict).
+    // =========================================================================
+    {
+        let jobs_buf = host_buf(4096);
+        let tables_buf = host_buf(4096);
+        let blas_src_buf = host_buf(4096);
+        let tlas_src_buf = host_buf(4096);
+        unsafe {
+            std::ptr::write_bytes(tables_buf.mapped, 0, 4096);
+            std::ptr::write_bytes(blas_src_buf.mapped, 0, 4096);
+            std::ptr::write_bytes(tlas_src_buf.mapped, 0, 4096);
+        }
+
+        // Fill items:
+        //   0: BLAS table at dword 0, words=9 (g=2, prefix=[0, 2, 5], 5 entries), prefix at job dword 16
+        //   1: Places table at dword 64, words=16, places=1
+        // Prefix at job dword 16..19: [0, 2, 5]
+        // Scatter items start at job byte 128 (aligned cleanly):
+        //   0: BLAS scatter (table=0, words=9, head_byte=0, page_byte=0, rel=0, nodes=6, places=0)
+        //   1: Places scatter (table=64, words=16, head_byte=0, page_byte=0, rel=0, nodes=10, places=1)
+        let fill0 = [0u32, 9, 2, 16, 0, 0, 0, 0];
+        let fill1 = [64u32, 16, 0, 0, 0, 1, 0, 0];
+        write_u32s(&jobs_buf, 0, &fill0);
+        write_u32s(&jobs_buf, 32, &fill1);
+        write_u32s(&jobs_buf, 64, &[0, 2, 5]); // dword 16 = byte 64
+
+        let scatter_off = 128usize;
+        let scatter_blas = [0u32, 9, 0, 0, 0, 6, 0, 0];
+        let scatter_places = [64u32, 16, 0, 0, 0, 10, 1, 0];
+        write_u32s(&jobs_buf, scatter_off, &scatter_blas);
+        write_u32s(&jobs_buf, scatter_off + 32, &scatter_places);
+
+        // AMD BLAS header: dword 3 (byte 12) = count(3), dword 13 (byte 52) = elements(128)
+        write_u32s(&blas_src_buf, 12, &[3]);
+        write_u32s(&blas_src_buf, 52, &[128]);
+        // Node j=0 at byte 128: dword 12 (byte 128+48) = geom 0, p0 = 1, p1 = 0
+        write_u32s(&blas_src_buf, 128 + 48, &[0u32 << 8, 1, 0]);
+        // Node j=1 at byte 192: dword 12 (byte 192+48) = geom 1 | PAIR, p0 = 0, p1 = 2
+        write_u32s(
+            &blas_src_buf,
+            192 + 48,
+            &[(1u32 << 8) | rt_helpers::LEAVES_PAIR, 0, 2],
+        );
+        // Node j=2 at byte 256: out-of-range geom 99 -> ignored
+        write_u32s(&blas_src_buf, 256 + 48, &[99u32 << 8, 0, 0]);
+
+        // AMD TLAS header: dword 3 (byte 12) = count(4), dword 13 (byte 52) = elements(64)
+        write_u32s(&tlas_src_buf, 12, &[4]);
+        write_u32s(&tlas_src_buf, 52, &[64]);
+        // 4 x 128-byte instance nodes starting at byte 64; second half of node j is at 64 + j*128 + 64,
+        // and dword 12 of second half (node dword 28) is at +48.
+        let place_qs = [2u32, 5, 5, 9]; // j=1 and j=2 collide on q=5 -> PLACE_CONFLICT
+        for (j, &q) in place_qs.iter().enumerate() {
+            let second_half = 64 + j * 128 + 64;
+            write_u32s(&tlas_src_buf, second_half + 48, &[0xABCD_0000 | q]);
+        }
+
+        {
+            let mut rec = ring.begin().expect("begin rt_leaves");
+            assert!(helpers.cmd_leaves(
+                &mut rec,
+                &LeavesParams::fill(jobs_buf.device_address, tables_buf.device_address, 0, 2),
+            ));
+            VulkanRtHelpers::cmd_barrier_compute_to_compute(&mut rec);
+            assert!(helpers.cmd_leaves(
+                &mut rec,
+                &LeavesParams::scatter(
+                    jobs_buf.device_address + scatter_off as u64,
+                    tables_buf.device_address,
+                    blas_src_buf.device_address,
+                    blas_src_buf.device_address,
+                    0,
+                    1,
+                ),
+            ));
+            assert!(helpers.cmd_leaves(
+                &mut rec,
+                &LeavesParams::scatter(
+                    jobs_buf.device_address + scatter_off as u64,
+                    tables_buf.device_address,
+                    tlas_src_buf.device_address,
+                    tlas_src_buf.device_address,
+                    1,
+                    2,
+                ),
+            ));
+            rec.memory_barrier(
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_WRITE,
+                vk::PipelineStageFlags2::HOST,
+                vk::AccessFlags2::HOST_READ,
+            );
+            rec.submit_and_wait().expect("submit rt_leaves");
+        }
+
+        // entry(128, j) = ((128 + j*64) >> 6) << 3 -> j=0 => 16, j=1 => 24
+        let leaf_table = read_u32s(&tables_buf, 0, 9);
+        assert_eq!(
+            leaf_table,
+            vec![
+                2,
+                0,
+                2,
+                5,
+                rt_helpers::LEAVES_NO_LEAF, // geom 0 prim 0
+                16,                         // geom 0 prim 1 -> j=0
+                24,                         // geom 1 prim 0 -> j=1 (pair)
+                rt_helpers::LEAVES_NO_LEAF, // geom 1 prim 1
+                24,                         // geom 1 prim 2 -> j=1 (pair)
+            ]
+        );
+
+        let places = read_u32s(&tables_buf, 64 * 4, 16);
+        for (q, &got) in places.iter().enumerate() {
+            let expected = match q {
+                2 => 0,
+                5 => rt_helpers::LEAVES_PLACE_CONFLICT,
+                9 => 3,
+                _ => rt_helpers::LEAVES_NO_LEAF,
+            };
+            assert_eq!(got, expected, "places[{q}] mismatch");
+        }
+    }
+
+    eprintln!(
+        "M14 RT helpers (decode, records veto+native, leaves+places, seal) passed on '{}'",
+        dev.caps.device_name
+    );
 }

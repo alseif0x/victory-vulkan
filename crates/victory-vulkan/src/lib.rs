@@ -17,6 +17,7 @@ mod indirect_clamp_spv;
 pub mod memory;
 pub mod pipeline;
 pub mod rt;
+pub mod rt_helpers;
 pub mod shader;
 pub mod swapchain;
 pub mod sync;
@@ -41,6 +42,10 @@ pub use rt::{
     AS_STORAGE_ALIGN, AabbGeometryDesc, AccelerationStructure, BuildSizes,
     PooledAccelerationStructure, RtBuffer, RtCompactionQueryPool, RtScratchRing,
     TriangleGeometryDesc, VulkanRtEngine, pack_instance_desc,
+};
+pub use rt_helpers::{
+    DecodeParams, LeavesParams, RecordsParams, SealParams, VulkanRtHelpers, pack_seal_bottom,
+    pack_seal_copy, pack_seal_row,
 };
 pub use shader::{
     CompileOptions, CompiledSpirv, DxilConverter, MeshPipelineDesc, ResourceClass, ShaderStage,
