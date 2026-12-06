@@ -16,6 +16,7 @@ pub mod indirect_clamp;
 mod indirect_clamp_spv;
 pub mod memory;
 pub mod pipeline;
+pub mod rt;
 pub mod shader;
 pub mod swapchain;
 pub mod sync;
@@ -35,6 +36,10 @@ pub use memory::{HostImportRegion, HostMemoryPool};
 pub use pipeline::{
     ComputePipelineCreate, GeometryStage, GraphicsPipelineCreate, GraphicsPipelineState,
     PipelineCache, StaticSamplerDesc, VulkanPipeline,
+};
+pub use rt::{
+    AS_STORAGE_ALIGN, AabbGeometryDesc, AccelerationStructure, BuildSizes, RtBuffer,
+    RtScratchRing, TriangleGeometryDesc, VulkanRtEngine, pack_instance_desc,
 };
 pub use shader::{
     CompileOptions, CompiledSpirv, DxilConverter, MeshPipelineDesc, ResourceClass, ShaderStage,

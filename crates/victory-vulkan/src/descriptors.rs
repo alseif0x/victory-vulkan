@@ -206,7 +206,7 @@ impl DescriptorBufferHeap {
             .stage_flags(vk::ShaderStageFlags::ALL);
         let bindings = [binding];
 
-        let mutable_types = [
+        let mut mutable_types = vec![
             vk::DescriptorType::STORAGE_BUFFER,
             vk::DescriptorType::UNIFORM_BUFFER,
             vk::DescriptorType::SAMPLED_IMAGE,
@@ -214,6 +214,9 @@ impl DescriptorBufferHeap {
             vk::DescriptorType::UNIFORM_TEXEL_BUFFER,
             vk::DescriptorType::STORAGE_TEXEL_BUFFER,
         ];
+        if dev.caps.has_acceleration_structure {
+            mutable_types.push(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR);
+        }
         let mutable_lists = [vk::MutableDescriptorTypeListEXT::default()
             .descriptor_types(&mutable_types)];
         let mut mutable_info = vk::MutableDescriptorTypeCreateInfoEXT::default()
@@ -402,6 +405,36 @@ impl DescriptorBufferHeap {
         format: vk::Format,
     ) -> Result<()> {
         self.write_buffer_desc(slot, vk::DescriptorType::STORAGE_TEXEL_BUFFER, address, range, format)
+    }
+
+    /// Writes an `ACCELERATION_STRUCTURE_KHR` (TLAS) descriptor directly into `slot`
+    /// inside this `VK_EXT_descriptor_buffer` heap (`as_bda == 0` writes a null slot).
+    pub fn write_acceleration_structure(
+        &self,
+        slot: u32,
+        as_bda: vk::DeviceAddress,
+    ) -> Result<()> {
+        if slot >= self.slot_count {
+            bail!("Descriptor slot {slot} out of bounds (max {})", self.slot_count);
+        }
+        if !self.dev.caps.has_acceleration_structure {
+            bail!("Device does not support VK_KHR_acceleration_structure");
+        }
+        if as_bda == 0 {
+            return self.write_null(slot);
+        }
+        let ext_db = self
+            .dev
+            .ext_descriptor_buffer
+            .as_ref()
+            .context("VK_EXT_descriptor_buffer unavailable")?;
+        let get_info = vk::DescriptorGetInfoEXT::default()
+            .ty(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
+            .data(vk::DescriptorDataEXT {
+                acceleration_structure: as_bda,
+            });
+        let desc_len = self.dev.caps.acceleration_structure_descriptor_size;
+        self.write_raw_descriptor(ext_db, slot, desc_len, &get_info)
     }
 
     /// Writes a `STORAGE_BUFFER` descriptor into `slot` and optionally mirrors the

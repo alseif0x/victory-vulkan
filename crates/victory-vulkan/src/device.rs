@@ -24,7 +24,9 @@ pub struct DeviceCapabilities {
     pub storage_image_descriptor_size: usize,
     pub uniform_texel_buffer_descriptor_size: usize,
     pub storage_texel_buffer_descriptor_size: usize,
+    pub acceleration_structure_descriptor_size: usize,
     pub sampler_descriptor_size: usize,
+    pub min_acceleration_structure_scratch_offset_alignment: u32,
     pub has_external_memory_host: bool,
     pub has_buffer_device_address: bool,
     pub has_descriptor_buffer: bool,
@@ -34,6 +36,7 @@ pub struct DeviceCapabilities {
     pub has_timeline_semaphore: bool,
     pub has_mesh_shader: bool,
     pub has_fragment_shader_barycentric: bool,
+    pub has_acceleration_structure: bool,
     pub has_ray_query: bool,
     pub has_push_descriptor: bool,
     pub has_swapchain: bool,
@@ -51,6 +54,7 @@ pub struct VulkanDevice {
     pub ext_memory_host: ash::ext::external_memory_host::Device,
     pub ext_descriptor_buffer: Option<ash::ext::descriptor_buffer::Device>,
     pub ext_mesh_shader: Option<ash::ext::mesh_shader::Device>,
+    pub ext_acceleration_structure: Option<ash::khr::acceleration_structure::Device>,
     pub compute_queue_family: u32,
     pub compute_queue: vk::Queue,
     pub graphics_queue_family: u32,
@@ -150,6 +154,8 @@ impl VulkanDevice {
         let has_mesh_shader = has_ext(ash::ext::mesh_shader::NAME);
         let has_fragment_shader_barycentric = has_ext(ash::khr::fragment_shader_barycentric::NAME);
         let has_robustness2 = has_ext(ash::ext::robustness2::NAME);
+        let has_deferred_host_ops = has_ext(ash::khr::deferred_host_operations::NAME);
+        let has_accel_struct = has_ext(ash::khr::acceleration_structure::NAME);
         let has_ray_query = has_ext(ash::khr::ray_query::NAME);
         let has_push_descriptor = has_ext(ash::khr::push_descriptor::NAME);
         let has_swapchain = has_surface && has_ext(ash::khr::swapchain::NAME);
@@ -158,23 +164,29 @@ impl VulkanDevice {
             bail!("GPU '{device_name}' lacks required VK_EXT_external_memory_host");
         }
 
-        // Query host-pointer alignment and descriptor buffer properties.
+        // Query host-pointer alignment, descriptor buffer, and acceleration structure properties.
         let mut host_mem_props = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
         let mut desc_buf_props = vk::PhysicalDeviceDescriptorBufferPropertiesEXT::default();
+        let mut accel_props = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
         let mut props2 = vk::PhysicalDeviceProperties2::default()
             .push_next(&mut host_mem_props);
         if has_descriptor_buffer {
             props2 = props2.push_next(&mut desc_buf_props);
         }
+        if has_accel_struct {
+            props2 = props2.push_next(&mut accel_props);
+        }
         unsafe { instance.get_physical_device_properties2(physical_device, &mut props2) };
 
-        // Query Vulkan 1.0 + 1.1 + 1.2 + 1.3 + Mesh Shader features.
+        // Query Vulkan 1.0 + 1.1 + 1.2 + 1.3 + Mesh Shader + Ray Tracing features.
         let mut feat11 = vk::PhysicalDeviceVulkan11Features::default();
         let mut feat12 = vk::PhysicalDeviceVulkan12Features::default();
         let mut feat13 = vk::PhysicalDeviceVulkan13Features::default();
         let mut feat_mesh = vk::PhysicalDeviceMeshShaderFeaturesEXT::default();
         let mut feat_bary = vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR::default();
         let mut feat_robust2 = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
+        let mut feat_accel = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();
+        let mut feat_ray_query = vk::PhysicalDeviceRayQueryFeaturesKHR::default();
         let supported_base = {
             let mut feat2 = vk::PhysicalDeviceFeatures2::default()
                 .push_next(&mut feat11)
@@ -189,6 +201,12 @@ impl VulkanDevice {
             if has_robustness2 {
                 feat2 = feat2.push_next(&mut feat_robust2);
             }
+            if has_accel_struct {
+                feat2 = feat2.push_next(&mut feat_accel);
+            }
+            if has_ray_query {
+                feat2 = feat2.push_next(&mut feat_ray_query);
+            }
             unsafe { instance.get_physical_device_features2(physical_device, &mut feat2) };
             feat2.features
         };
@@ -199,6 +217,11 @@ impl VulkanDevice {
             && (feat_robust2.robust_buffer_access2 == vk::TRUE
                 || feat_robust2.robust_image_access2 == vk::TRUE
                 || feat_robust2.null_descriptor == vk::TRUE);
+        let enable_accel_struct = has_deferred_host_ops
+            && has_accel_struct
+            && feat_accel.acceleration_structure == vk::TRUE;
+        let enable_ray_query =
+            enable_accel_struct && has_ray_query && feat_ray_query.ray_query == vk::TRUE;
 
         if feat12.buffer_device_address == vk::FALSE {
             bail!("GPU '{device_name}' lacks required bufferDeviceAddress");
@@ -244,6 +267,13 @@ impl VulkanDevice {
         }
         if enable_robustness2 {
             enabled_exts.push(ash::ext::robustness2::NAME.as_ptr());
+        }
+        if enable_accel_struct {
+            enabled_exts.push(ash::khr::deferred_host_operations::NAME.as_ptr());
+            enabled_exts.push(ash::khr::acceleration_structure::NAME.as_ptr());
+        }
+        if enable_ray_query {
+            enabled_exts.push(ash::khr::ray_query::NAME.as_ptr());
         }
 
         let mut enable11 = vk::PhysicalDeviceVulkan11Features::default()
@@ -314,6 +344,12 @@ impl VulkanDevice {
             .robust_buffer_access2(feat_robust2.robust_buffer_access2 == vk::TRUE)
             .robust_image_access2(feat_robust2.robust_image_access2 == vk::TRUE)
             .null_descriptor(feat_robust2.null_descriptor == vk::TRUE);
+        let mut enable_accel = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default()
+            .acceleration_structure(true)
+            .descriptor_binding_acceleration_structure_update_after_bind(
+                feat_accel.descriptor_binding_acceleration_structure_update_after_bind == vk::TRUE,
+            );
+        let mut enable_rq = vk::PhysicalDeviceRayQueryFeaturesKHR::default().ray_query(true);
         let base_features = vk::PhysicalDeviceFeatures::default()
             .robust_buffer_access(supported_base.robust_buffer_access == vk::TRUE)
             .multi_draw_indirect(supported_base.multi_draw_indirect == vk::TRUE)
@@ -367,6 +403,12 @@ impl VulkanDevice {
         if enable_robustness2 {
             dev_info = dev_info.push_next(&mut enable_robust2);
         }
+        if enable_accel_struct {
+            dev_info = dev_info.push_next(&mut enable_accel);
+        }
+        if enable_ray_query {
+            dev_info = dev_info.push_next(&mut enable_rq);
+        }
 
         let device = unsafe {
             instance
@@ -378,11 +420,18 @@ impl VulkanDevice {
             .then(|| ash::ext::descriptor_buffer::Device::new(&instance, &device));
         let ext_mesh_shader = enable_mesh_shader
             .then(|| ash::ext::mesh_shader::Device::new(&instance, &device));
+        let ext_acceleration_structure = enable_accel_struct
+            .then(|| ash::khr::acceleration_structure::Device::new(&instance, &device));
         let graphics_queue = unsafe { device.get_device_queue(graphics_queue_family, 0) };
         let compute_queue = graphics_queue;
         let memory_properties =
             unsafe { instance.get_physical_device_memory_properties(physical_device) };
 
+        let accel_desc_size = if enable_accel_struct {
+            desc_buf_props.acceleration_structure_descriptor_size
+        } else {
+            0
+        };
         let max_resource_descriptor_size = [
             desc_buf_props.storage_buffer_descriptor_size,
             desc_buf_props.uniform_buffer_descriptor_size,
@@ -390,6 +439,7 @@ impl VulkanDevice {
             desc_buf_props.storage_image_descriptor_size,
             desc_buf_props.uniform_texel_buffer_descriptor_size,
             desc_buf_props.storage_texel_buffer_descriptor_size,
+            accel_desc_size,
         ]
         .into_iter()
         .max()
@@ -411,7 +461,11 @@ impl VulkanDevice {
                 .uniform_texel_buffer_descriptor_size,
             storage_texel_buffer_descriptor_size: desc_buf_props
                 .storage_texel_buffer_descriptor_size,
+            acceleration_structure_descriptor_size: accel_desc_size,
             sampler_descriptor_size: desc_buf_props.sampler_descriptor_size,
+            min_acceleration_structure_scratch_offset_alignment: accel_props
+                .min_acceleration_structure_scratch_offset_alignment
+                .max(256),
             has_external_memory_host,
             has_buffer_device_address: true,
             has_descriptor_buffer,
@@ -421,7 +475,8 @@ impl VulkanDevice {
             has_timeline_semaphore: true,
             has_mesh_shader: enable_mesh_shader,
             has_fragment_shader_barycentric: enable_barycentric,
-            has_ray_query,
+            has_acceleration_structure: enable_accel_struct,
+            has_ray_query: enable_ray_query,
             has_push_descriptor,
             has_swapchain,
             has_xlib_surface,
@@ -439,6 +494,7 @@ impl VulkanDevice {
             ext_memory_host,
             ext_descriptor_buffer,
             ext_mesh_shader,
+            ext_acceleration_structure,
             compute_queue_family,
             compute_queue,
             graphics_queue_family,
