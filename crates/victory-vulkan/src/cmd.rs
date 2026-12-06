@@ -457,6 +457,13 @@ impl<'a> CommandRecorder<'a> {
         self.last_graphics_embedded_layout = vk::PipelineLayout::null();
     }
 
+    /// Invalidates cached compute descriptor-buffer layout state after pushing
+    /// constants with an internal descriptor-free compute pipeline layout.
+    pub(crate) fn invalidate_compute_descriptor_layout(&mut self) {
+        self.last_compute_desc_layout = vk::PipelineLayout::null();
+        self.last_compute_embedded_layout = vk::PipelineLayout::null();
+    }
+
     pub fn bind_pipeline(&mut self, bind_point: vk::PipelineBindPoint, pipeline: vk::Pipeline) {
         match bind_point {
             vk::PipelineBindPoint::COMPUTE => {

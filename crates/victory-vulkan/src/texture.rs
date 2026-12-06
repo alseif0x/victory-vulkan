@@ -385,7 +385,7 @@ impl VulkanTexture {
                 .image_extent(vk::Extent3D {
                     width: self.width,
                     height: self.height,
-                    depth: 1,
+                    depth: self.depth.max(1),
                 });
             d.cmd_copy_buffer_to_image(
                 cmd,

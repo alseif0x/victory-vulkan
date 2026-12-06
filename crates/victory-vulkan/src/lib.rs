@@ -12,6 +12,8 @@ pub mod compose;
 pub mod descriptors;
 pub mod device;
 pub mod formats;
+pub mod indirect_clamp;
+mod indirect_clamp_spv;
 pub mod memory;
 pub mod pipeline;
 pub mod shader;
@@ -28,6 +30,7 @@ pub use compose::{DepthPlaneBlitter, PlaneCompositor};
 pub use descriptors::DescriptorBufferHeap;
 pub use device::{DeviceCapabilities, VulkanDevice};
 pub use formats::{dxgi_to_vk_format, has_stencil_aspect, is_depth_format};
+pub use indirect_clamp::{IndirectClamper, IndirectKind};
 pub use memory::{HostImportRegion, HostMemoryPool};
 pub use pipeline::{
     ComputePipelineCreate, GeometryStage, GraphicsPipelineCreate, GraphicsPipelineState,
