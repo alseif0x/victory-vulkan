@@ -222,6 +222,7 @@ fn block_until(this: This, value: u64) -> HRESULT {
     });
     let fence = fence(this);
     let reached = || fence.value.load(Ordering::Acquire) >= value;
+    let vk_bypass = crate::vulkan_bridge::bypass_d3d12();
     let settle = || {
         if crate::host::late() {
             crate::host::settle_for_fence();
@@ -229,7 +230,18 @@ fn block_until(this: This, value: u64) -> HRESULT {
     };
     // What the title gave its queues before goes to the card first.
     crate::queue::before_sync();
-    settle();
+    // On native Vulkan (`bypass_d3d12`), `CompletionHub` already signals each fence at its
+    // exact timeline `seq` (strictly after all prior `ReadBack` and `MemoryWrite` actions)
+    // and wakes `WaitOnAddress` below. Calling `settle_for_fence()` (`wait_for_completions`)
+    // eagerly would stall for the latest pipelined Frame N+1 `last_submit_seq` instead of
+    // this fence's own `seq`, defeating `VICTORY_VK_PIPELINED=1` 2-frame overlap.
+    // Still keep `settle()` in the 250 ms `FORCE_AFTER` safety path below.
+    if !vk_bypass {
+        settle();
+    }
+    if reached() {
+        return S_OK;
+    }
     crate::queue::release_held(false);
     let start = Instant::now();
     let mut forced = false;
@@ -276,7 +288,9 @@ fn block_until(this: This, value: u64) -> HRESULT {
         }
         drop(waiting);
         if !reached() {
-            settle();
+            if !vk_bypass {
+                settle();
+            }
             crate::queue::release_held(false);
         }
     }

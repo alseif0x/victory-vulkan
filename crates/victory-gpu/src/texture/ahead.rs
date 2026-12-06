@@ -82,8 +82,60 @@ static QUEUE: (Mutex<VecDeque<Arc<Job>>>, Condvar) = (Mutex::new(VecDeque::new()
 /// Those on their way, by host copy ([`HostTexture::serial`]).
 static ON_THEIR_WAY: Mutex<Vec<(u64, Arc<Job>)>> = Mutex::new(Vec::new());
 static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+static WAITING_CALLERS: AtomicUsize = AtomicUsize::new(0);
 static LANDED: Condvar = Condvar::new();
 static BYTES: AtomicU64 = AtomicU64::new(0);
+static FLIP_WAKE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+
+/// Schedules `descriptor::host::flip_now()` on a dedicated coalescing worker thread
+/// so `CompletionHub` (`vk-complete`) NEVER executes descriptor builds, texture
+/// materialization, or `self.made` / `watch` locks inline while holding `executing = true`.
+fn schedule_flip_now() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    static THREAD_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    STARTED.call_once(|| {
+        let made = std::thread::Builder::new().name("vk-flip".into()).spawn(|| {
+            crate::cores::keep_off_the_frames_cores("vk-flip");
+            loop {
+                {
+                    let mut pending = FLIP_WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
+                    while !*pending {
+                        pending = FLIP_WAKE.1.wait(pending).unwrap_or_else(|e| e.into_inner());
+                    }
+                    *pending = false;
+                }
+                crate::descriptor::host::flip_now();
+            }
+        });
+        THREAD_OK.store(made.is_ok(), std::sync::atomic::Ordering::Release);
+    });
+    if THREAD_OK.load(std::sync::atomic::Ordering::Acquire) {
+        let mut pending = FLIP_WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !*pending {
+            *pending = true;
+            FLIP_WAKE.1.notify_one();
+        }
+    }
+}
+
+/// Signals `ahead` workers to skip opportunistic Vulkan batch coalescing and flush
+/// immediately whenever `drain()` or `listed()` is waiting for in-flight jobs.
+struct WaitingGuard;
+
+impl WaitingGuard {
+    fn enter() -> Self {
+        WAITING_CALLERS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let _q = QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
+        QUEUE.1.notify_all();
+        Self
+    }
+}
+
+impl Drop for WaitingGuard {
+    fn drop(&mut self) {
+        WAITING_CALLERS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
 
 /// Uploads on their way on the copy queue now (zero unless `VICTORY_UPLOAD_AHEAD`
 /// is on), for the lines under the frame rate (`crate::loading`).
@@ -175,6 +227,7 @@ pub(crate) fn drain() -> usize {
     if IN_FLIGHT.load(std::sync::atomic::Ordering::Acquire) == 0 {
         return 0;
     }
+    let _waiting = WaitingGuard::enter();
     let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
     let waiting = way.len();
     let started = std::time::Instant::now();
@@ -194,6 +247,7 @@ pub(crate) fn listed(copy: &HostTexture) {
         return;
     }
     STATS[5].fetch_add(1, Relaxed);
+    let _waiting = WaitingGuard::enter();
     let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
     let started = std::time::Instant::now();
     while way.iter().any(|(serial, _)| *serial == copy.serial) && started.elapsed().as_millis() < 1000 {
@@ -261,6 +315,7 @@ impl Worker {
     }
 
     fn work(self) {
+        crate::vulkan_bridge::mark_thread_ahead_worker();
         let mut value = 0;
         loop {
             let mut jobs = Vec::new();
@@ -278,19 +333,67 @@ impl Worker {
                 }
             }
             if crate::vulkan_bridge::bypass_d3d12() {
-                for job in &jobs {
-                    job.staging.refresh();
-                    // (A piece handed out without its zeros that the refresh did
-                    // not detile whole: zeros before the copy reads it.)
-                    job.staging.zero_if_unwritten();
-                    if !(super::prelude_recheck() && super::is_host_written(job.resource)) {
-                        job.staging.upload_to_vulkan(job.resource);
+                const VK_COALESCE_MAX_JOBS: usize = BATCH.1;
+                const VK_COALESCE_MAX_BYTES: u64 = BATCH.0;
+                const VK_COALESCE_IDLE_WAIT: std::time::Duration =
+                    std::time::Duration::from_millis(1);
+                const VK_COALESCE_MAX_IDLE: std::time::Duration =
+                    std::time::Duration::from_millis(4);
+                let mut idle_waited = std::time::Duration::ZERO;
+                let mut staged_bytes: u64 = jobs.iter().map(|j| j.staging.read as u64).sum();
+                let mut next_idx = 0usize;
+                loop {
+                    for job in &jobs[next_idx..] {
+                        job.staging.refresh();
+                        // (A piece handed out without its zeros that the refresh did
+                        // not detile whole: zeros before the copy reads it.)
+                        job.staging.zero_if_unwritten();
+                        if !(super::prelude_recheck() && super::is_host_written(job.resource)) {
+                            job.staging.upload_to_vulkan(job.resource);
+                        }
+                    }
+                    next_idx = jobs.len();
+                    if jobs.len() >= VK_COALESCE_MAX_JOBS
+                        || staged_bytes >= VK_COALESCE_MAX_BYTES
+                        || WAITING_CALLERS.load(std::sync::atomic::Ordering::Acquire) > 0
+                    {
+                        break;
+                    }
+                    let mut queue = QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
+                    if queue.is_empty()
+                        && WAITING_CALLERS.load(std::sync::atomic::Ordering::Acquire) == 0
+                        && idle_waited < VK_COALESCE_MAX_IDLE
+                    {
+                        let wait_for = VK_COALESCE_IDLE_WAIT.min(VK_COALESCE_MAX_IDLE - idle_waited);
+                        let wt0 = std::time::Instant::now();
+                        let (q2, _) = QUEUE
+                            .1
+                            .wait_timeout(queue, wait_for)
+                            .unwrap_or_else(|e| e.into_inner());
+                        idle_waited += wt0.elapsed();
+                        queue = q2;
+                    }
+                    let mut pulled = false;
+                    while staged_bytes < VK_COALESCE_MAX_BYTES
+                        && jobs.len() < VK_COALESCE_MAX_JOBS
+                        && let Some(job) = queue.pop_front()
+                    {
+                        staged_bytes += job.staging.read as u64;
+                        jobs.push(job);
+                        pulled = true;
+                    }
+                    drop(queue);
+                    if !pulled {
+                        break;
                     }
                 }
                 if let Some(seq) = crate::vulkan_bridge::flush_pending_uploads_async() {
-                    crate::vulkan_bridge::defer_on_upload(seq, Box::new(move || finish(jobs)));
+                    crate::vulkan_bridge::defer_on_upload(
+                        seq,
+                        Box::new(move || finish_inner(jobs, true)),
+                    );
                 } else {
-                    finish(jobs);
+                    finish_inner(jobs, true);
                 }
                 continue;
             }
@@ -362,6 +465,10 @@ impl Job {
 
 /// The jobs' copies have run.
 fn finish(jobs: Vec<Arc<Job>>) {
+    finish_inner(jobs, false);
+}
+
+fn finish_inner(jobs: Vec<Arc<Job>>, defer_flip: bool) {
     for job in &jobs {
         job.staging.uploaded.store(true, Relaxed);
         job.staging.dirty.store(false, Relaxed);
@@ -398,7 +505,11 @@ fn finish(jobs: Vec<Arc<Job>>) {
         IN_FLIGHT.store(way.len(), std::sync::atomic::Ordering::Release);
         LANDED.notify_all();
     }
-    crate::descriptor::host::flip_now();
+    if defer_flip {
+        schedule_flip_now();
+    } else {
+        crate::descriptor::host::flip_now();
+    }
 }
 
 /// Whether `resource`'s host copy was filled here: no list still brings what

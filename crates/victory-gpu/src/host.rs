@@ -942,6 +942,12 @@ pub(crate) fn submissions() -> (u64, u64) {
     (STARTED.load(Ordering::Acquire), FINISHED.load(Ordering::Acquire))
 }
 
+/// Monotonically advances [`FINISHED`] to at least `submission` once its GPU
+/// commands have actually completed (invoked by `vulkan_bridge::CompletionHub`).
+pub(crate) fn advance_finished(submission: u64) {
+    FINISHED.fetch_max(submission, Ordering::Release);
+}
+
 /// Drops `object` once every submission running now has finished: at once
 /// if none is.
 pub(crate) fn retire<T: 'static>(object: T) {
@@ -9319,10 +9325,10 @@ impl Host {
         }
         crate::vulkan_bridge::defer_memory_writes(&deferred_writes);
         batch.give_back();
-        FINISHED.store(this_submission, Ordering::Release);
+        crate::vulkan_bridge::defer_submission_finished(this_submission);
         drop(_submitted);
         if this_submission & 15 == 0 {
-            bury(this_submission.saturating_sub(48));
+            bury(FINISHED.load(Ordering::Acquire));
         }
         static LAST_SWEEP_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let now = coarse_ms();
@@ -17295,6 +17301,9 @@ impl Host {
     /// sent has run (`victory upscaler-check`: before Streamline is shut
     /// down; nothing presents afterwards).
     pub(crate) fn drop_presenter(&self) {
+        if crate::vulkan_bridge::bypass_d3d12() {
+            crate::vulkan_bridge::wait_for_completions();
+        }
         settle_now(WHY_SYNC);
         *self.presenter.lock().unwrap_or_else(|e| e.into_inner()) = Presentation::default();
     }
