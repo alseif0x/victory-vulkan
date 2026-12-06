@@ -6132,6 +6132,7 @@ pub(crate) fn late_met_known(wait: &crate::list::ValueWait) -> Option<bool> {
             }
             match what {
                 crate::queue::Written::Value(v) if *at == address && *n >= bytes => {
+                    // Apply the same predicate (and 32-bit guest mask) as for the word in guest memory.
                     if wait.holds_for(*v) {
                         LATE_STATS[13].fetch_add(1, Ordering::Relaxed);
                         return Some(true);
@@ -14731,6 +14732,20 @@ fn zero(to: *mut u8, n: usize) {
     }
     // SAFETY: inside the destination, which is mapped.
     unsafe { to.write_bytes(0, n) };
+}
+
+/// Whether we run under Wine (`ntdll.dll` exports `wine_get_version`).
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn on_wine() -> bool {
+    static WINE: OnceLock<bool> = OnceLock::new();
+    *WINE.get_or_init(|| {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        // SAFETY: plain lookups in ntdll, always loaded.
+        unsafe {
+            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+            !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+        }
+    })
 }
 
 /// Reads title memory at `src` into `dst`; false if a page of it is not

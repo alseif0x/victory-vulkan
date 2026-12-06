@@ -235,6 +235,14 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
         let Some((name, display, blobs)) = load(&version)? else {
             continue;
         };
+        let expected = container_dir(Path::new(""), &name);
+        if !dir
+            .file_name()
+            .zip(expected.file_name())
+            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+        {
+            continue;
+        }
         // Older versions go as far as they can. The newest readable one is
         // the container whatever is left below it, and a file another
         // program holds without letting it be deleted fails the removal:
@@ -1872,6 +1880,28 @@ mod tests {
             // Read again: the new version stays the container.
             assert_eq!(state(root), after, "{what}: second read");
         }
+    }
+
+    /// A newer version whose manifest belongs to a different save slot is
+    /// ignored rather than displacing or retiring the slot's last good version.
+    #[test]
+    fn a_wrong_slot_newer_version_does_not_retire_the_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert_eq!(update(root, "one", &[("a", Some("old a")), ("b", Some("old b"))]), S_OK);
+        let slot = container_dir(root, "Slot");
+        let wrong = slot.join("v2");
+        std::fs::create_dir(&wrong).unwrap();
+        std::fs::write(wrong.join(MANIFEST), manifest("another slot", "", &["a"])).unwrap();
+        std::fs::write(wrong.join("0"), b"wrong slot").unwrap();
+
+        assert_eq!(state(root), old_state());
+        assert!(slot.join("v1").is_dir(), "v1 must not be retired by a wrong-slot v2");
+
+        assert_eq!(update(root, "two", &[("a", Some("new a"))]), S_OK);
+        let blobs = vec![("a".into(), "new a".into()), ("b".into(), "old b".into())];
+        assert_eq!(state(root), Some(("two".into(), blobs)));
+        assert!(slot.join("v3").is_dir(), "next update must commit above v2");
     }
 
     /// With no readable version at all, reads and updates fail and nothing

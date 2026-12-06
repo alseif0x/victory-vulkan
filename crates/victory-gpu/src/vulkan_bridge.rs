@@ -23,7 +23,8 @@ mod imp {
     use victory_vulkan::{
         ColorAttachment, CommandRecorder, CommandRing, ComputePipelineCreate, DepthAttachment,
         DepthPlaneBlitter, DescriptorBufferHeap, DxilConverter, GeometryStage, GpuBackend,
-        GraphicsPipelineCreate, GraphicsPipelineState, HostImportRegion, IndirectLightFilter,
+        GraphicsPipelineCreate, GraphicsPipelineState, HostImportRegion, IndirectClamper,
+        IndirectKind, IndirectLightFilter,
         PipelineCache, PlaneCompositor, ResourceClass, StageIoLinkage, StageIoSlot,
         StaticSamplerDesc, TextureDesc, TextureKind, VictoryAbiSpec, VictoryRootDescriptor,
         VulkanBackend, VulkanPipeline, VulkanSwapchain, VulkanTexture, dxgi_to_vk_format,
@@ -1361,6 +1362,9 @@ mod imp {
         vb_staging: Option<StagingBuffer>,
         readback: Option<Arc<StagingBuffer>>,
         stencil_scratch: Option<StagingBuffer>,
+        indirect_scratch: Option<MappedBdaBuffer>,
+        indirect_cursor: usize,
+        indirect_half: usize,
         rb_cursor: usize,
         vb_cursor: usize,
         vb_half: usize,
@@ -2170,6 +2174,7 @@ mod imp {
         compositor: Mutex<Option<PlaneCompositor>>,
         depth_blitter: Mutex<Option<DepthPlaneBlitter>>,
         ambient_filter: Mutex<Option<IndirectLightFilter>>,
+        indirect_clamper: Option<IndirectClamper>,
         aux_strides: Option<MappedBdaBuffer>,
         aux_memory_dir: Option<MappedBdaBuffer>,
         aux_scratch: Option<MappedBdaBuffer>,
@@ -2435,6 +2440,26 @@ mod imp {
                         } else {
                             None
                         };
+                        let indirect_scratch = if m == Mode::Vulkan {
+                            create_device_local_bda_buffer(backend.device.clone(), 8 << 20)
+                                .or_else(|| create_mapped_bda_buffer(backend.device.clone(), 8 << 20))
+                        } else {
+                            None
+                        };
+                        let indirect_clamper = if m == Mode::Vulkan {
+                            match IndirectClamper::new(backend.device.clone()) {
+                                Ok(c) => Some(c),
+                                Err(e) => {
+                                    tracing::warn!(
+                                        error = %format!("{e:#}"),
+                                        "[victory-vulkan] IndirectClamper init failed; indirect draws unclamped"
+                                    );
+                                    None
+                                }
+                            }
+                        } else {
+                            None
+                        };
                         let cmd_ring = CommandRing::with_slots(backend.device.clone(), 96).ok().map(
                             |ring| RingState {
                                 ring,
@@ -2443,6 +2468,9 @@ mod imp {
                                 vb_staging,
                                 readback,
                                 stencil_scratch,
+                                indirect_scratch,
+                                indirect_cursor: 0,
+                                indirect_half: 0,
                                 rb_cursor: 0,
                                 vb_cursor: 0,
                                 vb_half: 0,
@@ -2568,12 +2596,20 @@ mod imp {
                         let (pso_fast_tx, pso_fast_rx) = sync_channel::<PsoJob>(2048);
                         let (pso_gfx_tx, pso_gfx_rx) = sync_channel::<PsoJob>(4096);
                         let (pso_slow_tx, pso_slow_rx) = sync_channel::<PsoJob>(2048);
+                        let worker_stack = std::env::var("VICTORY_WORKER_STACK_MB")
+                            .ok()
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(64)
+                            .saturating_mul(1 << 20);
                         let pso_fast_rx = Arc::new(Mutex::new(pso_fast_rx));
                         for idx in 0..2 {
                             let rx = pso_fast_rx.clone();
-                            let _ = std::thread::Builder::new()
-                                .name(format!("victory-vk-pso-cs-{idx}"))
-                                .spawn(move || {
+                            let mut b = std::thread::Builder::new()
+                                .name(format!("victory-vk-pso-cs-{idx}"));
+                            if worker_stack > 0 {
+                                b = b.stack_size(worker_stack);
+                            }
+                            let _ = b.spawn(move || {
                                     loop {
                                         let job = rx.lock().ok().and_then(|r| r.recv().ok());
                                         let Some(job) = job else { break };
@@ -2584,9 +2620,12 @@ mod imp {
                         let pso_gfx_rx = Arc::new(Mutex::new(pso_gfx_rx));
                         for idx in 0..3 {
                             let rx = pso_gfx_rx.clone();
-                            let _ = std::thread::Builder::new()
-                                .name(format!("victory-vk-pso-gfx-{idx}"))
-                                .spawn(move || {
+                            let mut b = std::thread::Builder::new()
+                                .name(format!("victory-vk-pso-gfx-{idx}"));
+                            if worker_stack > 0 {
+                                b = b.stack_size(worker_stack);
+                            }
+                            let _ = b.spawn(move || {
                                     loop {
                                         let job = rx.lock().ok().and_then(|r| r.recv().ok());
                                         let Some(job) = job else { break };
@@ -2597,9 +2636,12 @@ mod imp {
                         let pso_slow_rx = Arc::new(Mutex::new(pso_slow_rx));
                         for idx in 0..4 {
                             let rx = pso_slow_rx.clone();
-                            let _ = std::thread::Builder::new()
-                                .name(format!("victory-vk-pso-slow-{idx}"))
-                                .spawn(move || {
+                            let mut b = std::thread::Builder::new()
+                                .name(format!("victory-vk-pso-slow-{idx}"));
+                            if worker_stack > 0 {
+                                b = b.stack_size(worker_stack);
+                            }
+                            let _ = b.spawn(move || {
                                     loop {
                                         let job = rx.lock().ok().and_then(|r| r.recv().ok());
                                         let Some(job) = job else { break };
@@ -2632,6 +2674,7 @@ mod imp {
                             compositor: Mutex::new(None),
                             depth_blitter: Mutex::new(None),
                             ambient_filter: Mutex::new(None),
+                            indirect_clamper,
                             aux_strides,
                             aux_memory_dir,
                             aux_scratch,
@@ -3099,12 +3142,12 @@ mod imp {
         if nbytes == 0 || dst_off.saturating_add(nbytes) > slab.capacity {
             return;
         }
-        if !slab.is_device_local && !is_pipelined() {
-            unsafe {
-                copy_guest_or_zero(src_va, slab.mapped.add(dst_off), nbytes);
-            }
-            return;
-        }
+        // Plan A Fase 2: ALWAYS stage slab updates through `SlabUploadQueue` (`vkCmdCopyBuffer`
+        // after an `ALL_COMMANDS -> TRANSFER` barrier) even on host-mapped slabs and when
+        // `!is_pipelined()`. Within a frame, `on_lists_submitted` submits batches asynchronously
+        // without waiting, so direct CPU `memcpy` into `slab.mapped` overwrites vertex/skinning/
+        // bone buffers while an earlier batch in the same frame is still reading them on the GPU
+        // (root cause of exploding vertices in `s03`).
         let Ok(mut q) = st.slab_uploads.lock() else {
             return;
         };
@@ -3113,8 +3156,8 @@ mod imp {
         }
     }
 
-    /// Leaf helper: copies between two slab slices (direct `memcpy` if both are host-mapped, or
-    /// queued into `st.slab_uploads.pending_dev` for `vkCmdCopyBuffer` if either is `DEVICE_LOCAL`).
+    /// Leaf helper: copies between two slab slices via `st.slab_uploads.pending_dev`
+    /// (`vkCmdCopyBuffer` ordered on the GPU queue, avoiding CPU/GPU races on in-flight slabs).
     fn copy_slab_to_slab(
         st: &BridgeState,
         src_slab: &MappedBdaBuffer,
@@ -3127,16 +3170,6 @@ mod imp {
             || src_off.saturating_add(nbytes) > src_slab.capacity
             || dst_off.saturating_add(nbytes) > dst_slab.capacity
         {
-            return;
-        }
-        if !src_slab.is_device_local && !dst_slab.is_device_local && !is_pipelined() {
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    src_slab.mapped.add(src_off),
-                    dst_slab.mapped.add(dst_off),
-                    nbytes,
-                );
-            }
             return;
         }
         if let Ok(mut q) = st.slab_uploads.lock() {
@@ -3678,7 +3711,8 @@ mod imp {
         gw: Option<&HashSet<usize>>,
     ) {
         let end = base.saturating_add(cap);
-        let use_queue = slab.is_device_local || is_pipelined();
+        // Always stage via SlabUploadQueue so live GPU draws never observe mid-flight CPU overwrites.
+        let use_queue = true;
         let mut q_guard: Option<std::sync::MutexGuard<'_, SlabUploadQueue>> = None;
         let mut queued_any = false;
         let mut p = base;
@@ -3994,7 +4028,8 @@ mod imp {
             gpu_clear_pages: &mut Vec<usize>,
         ) {
             let cp_t0 = Instant::now();
-            let use_queue = slab.is_device_local || is_pipelined();
+            // Always stage via SlabUploadQueue (fixes host-slab CPU/GPU race on in-flight batches).
+            let use_queue = true;
             let safecopy_on = crate::safecopy::on();
             let mut q_guard: Option<std::sync::MutexGuard<'_, SlabUploadQueue>> = None;
             let mut queued_any = false;
@@ -4044,7 +4079,8 @@ mod imp {
             gpu_clear_pages: &mut Vec<usize>,
         ) {
             let cp_t0 = Instant::now();
-            let use_queue = slab.is_device_local || is_pipelined();
+            // Always stage via SlabUploadQueue (fixes host-slab CPU/GPU race on in-flight batches).
+            let use_queue = true;
             let safecopy_on = crate::safecopy::on();
             let mut q_guard: Option<std::sync::MutexGuard<'_, SlabUploadQueue>> = None;
             let mut queued_any = false;
@@ -10937,6 +10973,7 @@ mod imp {
     fn flush_dirty_transfers(
         mem_bars: &mut Vec<vk::MemoryBarrier2<'static>>,
         dirty_transfer_dsts: &mut Vec<(u64, u64)>,
+        dirty_transfer_srcs: &mut Vec<(u64, u64)>,
     ) {
         if !dirty_transfer_dsts.is_empty() {
             push_mem_barrier(
@@ -10947,6 +10984,9 @@ mod imp {
                 vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
             );
             dirty_transfer_dsts.clear();
+            dirty_transfer_srcs.clear();
+        } else if !dirty_transfer_srcs.is_empty() {
+            dirty_transfer_srcs.clear();
         }
     }
 
@@ -11126,6 +11166,17 @@ mod imp {
         pso_key: &str,
     ) {
         rec.end_rendering();
+        // Plan A Fase 2: drain graphics SSBO/image UAV writes across pass splits so draw 33+
+        // never observes stale UAV memory (previously masked by `VICTORY_VK_BREADCRUMBS=1`).
+        if ap.wrote_uav {
+            rec.memory_barrier(
+                vk::PipelineStageFlags2::ALL_GRAPHICS,
+                vk::AccessFlags2::MEMORY_WRITE,
+                vk::PipelineStageFlags2::ALL_COMMANDS,
+                vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+            );
+            ap.wrote_uav = false;
+        }
         if let Some(bc) = breadcrumbs {
             if let Some(id) = ap.bc_id.take() {
                 bc.end(rec, id);
@@ -11225,14 +11276,14 @@ mod imp {
             )
         };
         let ssq = profiler.as_deref_mut().and_then(|p| p.begin_span(rec));
-        if is_pipelined() {
-            rec.memory_barrier(
-                vk::PipelineStageFlags2::ALL_COMMANDS,
-                vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
-                vk::PipelineStageFlags2::TRANSFER,
-                vk::AccessFlags2::TRANSFER_WRITE,
-            );
-        }
+        // Plan A Fase 2: unconditionally guard slab copies against prior in-flight GPU reads/
+        // writes (even when `!is_pipelined()`, intra-frame batches execute asynchronously).
+        rec.memory_barrier(
+            vk::PipelineStageFlags2::ALL_COMMANDS,
+            vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+            vk::PipelineStageFlags2::TRANSFER,
+            vk::AccessFlags2::TRANSFER_WRITE,
+        );
         let had_host = !pending_host.is_empty();
         for (src_chunk, src_off, dst_buf, dst_off, len) in pending_host {
             rec.copy_buffer(src_chunk.buffer, src_off, dst_buf, dst_off, len);
@@ -11355,6 +11406,9 @@ mod imp {
         let rb_buf_info = rb_arc.as_ref().map(|r| (r.buffer, r.mapped, r.capacity));
         let rb_cursor = &mut rs.rb_cursor;
         let stencil_scratch = rs.stencil_scratch.as_ref().map(|s| (s.buffer, s.capacity));
+        let indirect_scratch = rs.indirect_scratch.as_ref();
+        let indirect_cursor = &mut rs.indirect_cursor;
+        let indirect_half = rs.indirect_half;
         let mut batch_slab_staging: Vec<Arc<MappedBdaBuffer>> = Vec::new();
         let mut pending_readbacks: Vec<(usize, usize, usize, usize, usize, usize)> = Vec::new();
         let mut batch_upload_texs: Vec<Arc<VulkanTexture>> = Vec::new();
@@ -11510,6 +11564,7 @@ mod imp {
         let mut draw_uav_handles: Vec<(usize, TexHandle)> = Vec::with_capacity(4);
         let mut dirty_uav_reads: Vec<(usize, TexHandle)> = Vec::with_capacity(8);
         let mut dirty_transfer_dsts: Vec<(u64, u64)> = Vec::with_capacity(8);
+        let mut dirty_transfer_srcs: Vec<(u64, u64)> = Vec::with_capacity(8);
         let mut resolve_root_cached = |src: VkRootSource| -> Option<vk::DeviceAddress> {
             match src {
                 VkRootSource::GuestVa(va) => {
@@ -11612,9 +11667,141 @@ mod imp {
         let mut tail_keys: [usize; 8] = [0; 8];
         let mut tail_idx = 0usize;
 
+        #[derive(Clone, Copy)]
+        enum ScanCmd {
+            NonDraw,
+            Draw {
+                writes: bool,
+            },
+            IndirectDraw {
+                kind: IndirectKind,
+                args_va: u64,
+                stride: u32,
+                max_count: u32,
+                count_va: Option<u64>,
+                writes: bool,
+            },
+        }
+        let clamp_indirect_one = |rec: &mut CommandRecorder<'_>,
+                                  clamper: &IndirectClamper,
+                                  scratch: &MappedBdaBuffer,
+                                  cursor: &mut usize,
+                                  args_va: u64,
+                                  count_va: Option<u64>,
+                                  kind: IndirectKind,
+                                  src_stride: u32,
+                                  max_count: u32|
+         -> Option<(vk::Buffer, u64, u32)> {
+            if max_count == 0 {
+                return None;
+            }
+            let dst_stride = kind.min_stride();
+            let src_req = (src_stride as usize)
+                .saturating_mul(max_count as usize)
+                .max(dst_stride as usize);
+            let src_bda = translate_bda_or_import(st, args_va as usize, src_req)?;
+            let count_bda = match count_va {
+                Some(cva) => translate_bda_or_import(st, cva as usize, 4)?,
+                None => 0,
+            };
+            let dst_bytes = (dst_stride as usize).saturating_mul(max_count as usize);
+            let half_cap = scratch.capacity / 2;
+            if dst_bytes == 0 || dst_bytes > half_cap {
+                return None;
+            }
+            let half_base = (indirect_half & 1) * half_cap;
+            let half_end = half_base + half_cap;
+            let off = (*cursor).clamp(half_base, half_end).next_multiple_of(16);
+            if off.saturating_add(dst_bytes) > half_end {
+                return None;
+            }
+            *cursor = off + dst_bytes;
+            clamper.record_clamp(
+                rec,
+                src_bda,
+                scratch.bda + off as u64,
+                count_bda,
+                kind,
+                src_stride,
+                dst_stride,
+                max_count,
+            );
+            Some((scratch.buffer, off as u64, dst_stride))
+        };
+        let mut scan_cmds: Vec<ScanCmd> = Vec::new();
+        let mut preclamped_indirect: HashMap<usize, (vk::Buffer, u64, u32)> = HashMap::new();
+
         for list in lists.iter_mut() {
             let arena = &list.arena;
-            for cmd in list.cmds.drain(..) {
+            scan_cmds.clear();
+            preclamped_indirect.clear();
+            if st.indirect_clamper.is_some()
+                && indirect_scratch.is_some()
+                && list.cmds.iter().any(|c| {
+                    matches!(
+                        c,
+                        VkCmd::Draw(d)
+                            if matches!(
+                                d.kind,
+                                VkDrawKind::Indirect { .. }
+                                    | VkDrawKind::IndexedIndirect { .. }
+                                    | VkDrawKind::MeshIndirect { .. }
+                            )
+                    )
+                })
+            {
+                scan_cmds.reserve(list.cmds.len());
+                for c in &list.cmds {
+                    match c {
+                        VkCmd::Draw(d) => match d.kind {
+                            VkDrawKind::Indirect {
+                                args_va,
+                                stride,
+                                max_count,
+                                count_va,
+                            } => scan_cmds.push(ScanCmd::IndirectDraw {
+                                kind: IndirectKind::Draw,
+                                args_va,
+                                stride,
+                                max_count,
+                                count_va,
+                                writes: d.shader_writes,
+                            }),
+                            VkDrawKind::IndexedIndirect {
+                                args_va,
+                                stride,
+                                max_count,
+                                count_va,
+                            } => scan_cmds.push(ScanCmd::IndirectDraw {
+                                kind: IndirectKind::Indexed,
+                                args_va,
+                                stride,
+                                max_count,
+                                count_va,
+                                writes: d.shader_writes,
+                            }),
+                            VkDrawKind::MeshIndirect {
+                                args_va,
+                                stride,
+                                max_count,
+                                count_va,
+                            } => scan_cmds.push(ScanCmd::IndirectDraw {
+                                kind: IndirectKind::Mesh,
+                                args_va,
+                                stride,
+                                max_count,
+                                count_va,
+                                writes: d.shader_writes,
+                            }),
+                            _ => scan_cmds.push(ScanCmd::Draw {
+                                writes: d.shader_writes,
+                            }),
+                        },
+                        _ => scan_cmds.push(ScanCmd::NonDraw),
+                    }
+                }
+            }
+            for (cmd_idx, cmd) in list.cmds.drain(..).enumerate() {
                 if filter_cmds {
                     let skip = match &cmd {
                         VkCmd::Dispatch { .. } | VkCmd::DispatchIndirect { .. } => st.skip_3d_compute,
@@ -11671,7 +11858,7 @@ mod imp {
                         diag_ctx.as_mut(),
                     );
                     if st.slab_uploads_pending.load(Ordering::Acquire) {
-                        flush_dirty_transfers(mem_bars, &mut dirty_transfer_dsts);
+                        flush_dirty_transfers(mem_bars, &mut dirty_transfer_dsts, &mut dirty_transfer_srcs);
                         push_dirty_compute_barrier(mem_bars, dirty_gpu_write, dirty_compute_sync);
                         flush_barriers(&mut rec, mem_bars, img_bars, st);
                         flush_slab_uploads(
@@ -11697,7 +11884,7 @@ mod imp {
                     );
                 }
                 if !matches!(cmd, VkCmd::CopyBuffer { .. }) {
-                    flush_dirty_transfers(mem_bars, &mut dirty_transfer_dsts);
+                    flush_dirty_transfers(mem_bars, &mut dirty_transfer_dsts, &mut dirty_transfer_srcs);
                 }
                 if matches!(cmd, VkCmd::Barrier) {
                     if *dirty_gpu_write {
@@ -12708,18 +12895,22 @@ mod imp {
                     {
                         let src_end = src_va.saturating_add(size);
                         let dst_end = dst_va.saturating_add(size);
-                        let overlaps = dirty_transfer_dsts.iter().any(|&(d0, d1)| {
+                        let raw_waw = dirty_transfer_dsts.iter().any(|&(d0, d1)| {
                             (src_va < d1 && d0 < src_end) || (dst_va < d1 && d0 < dst_end)
                         });
-                        if overlaps {
+                        let war = dirty_transfer_srcs
+                            .iter()
+                            .any(|&(s0, s1)| dst_va < s1 && s0 < dst_end);
+                        if raw_waw || war {
                             push_mem_barrier(
                                 mem_bars,
                                 vk::PipelineStageFlags2::TRANSFER,
-                                vk::AccessFlags2::TRANSFER_WRITE,
+                                vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::TRANSFER_WRITE,
                                 vk::PipelineStageFlags2::TRANSFER,
                                 vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::TRANSFER_WRITE,
                             );
                             dirty_transfer_dsts.clear();
+                            dirty_transfer_srcs.clear();
                         }
                         flush_barriers(&mut rec, mem_bars, img_bars, st);
                         let csq = profiler.as_deref_mut().and_then(|p| p.begin_span(&mut rec));
@@ -12736,6 +12927,7 @@ mod imp {
                         });
                         rec.copy_buffer(sb, so, db, doff, size);
                         dirty_transfer_dsts.push((dst_va, dst_end));
+                        dirty_transfer_srcs.push((src_va, src_end));
                         if let (Some(bc), Some(id)) = (breadcrumbs.as_deref_mut(), bc_id) {
                             bc.end(&mut rec, id);
                         }
@@ -13323,6 +13515,24 @@ mod imp {
                             dirty_compute_sync,
                         );
                         flush_barriers(&mut rec, mem_bars, img_bars, st);
+                        let (eff_arg_buf, eff_arg_off) = if let (Some(clamper), Some(ind_scratch)) =
+                            (&st.indirect_clamper, indirect_scratch)
+                            && let Some((cbuf, coff, _)) = clamp_indirect_one(
+                                &mut rec,
+                                clamper,
+                                ind_scratch,
+                                indirect_cursor,
+                                args_va,
+                                None,
+                                IndirectKind::Dispatch,
+                                12,
+                                1,
+                            ) {
+                            IndirectClamper::barrier_after_clamp(&mut rec);
+                            (cbuf, coff)
+                        } else {
+                            (arg_buf, arg_off)
+                        };
                         rec.bind_compute_pipeline(&pso);
                         let mut ud_pad = [0u32; 64];
                         let ud = fit_user_data(&pso, bdas.len(), user_data, &mut ud_pad);
@@ -13366,7 +13576,7 @@ mod imp {
                                     0,
                                 )
                             });
-                            rec.dispatch_indirect(arg_buf, arg_off);
+                            rec.dispatch_indirect(eff_arg_buf, eff_arg_off);
                             if let (Some(bc), Some(id)) = (breadcrumbs.as_deref_mut(), bc_id) {
                                 bc.end(&mut rec, id);
                             }
@@ -13505,6 +13715,87 @@ mod imp {
                         continue;
                     }
                     let has_draw_uavs = !uav_textures.is_empty();
+                    let is_indirect_draw = matches!(
+                        d.kind,
+                        VkDrawKind::Indirect { .. }
+                            | VkDrawKind::IndexedIndirect { .. }
+                            | VkDrawKind::MeshIndirect { .. }
+                    );
+                    if is_indirect_draw
+                        && !preclamped_indirect.contains_key(&cmd_idx)
+                        && let (Some(clamper), Some(ind_scratch)) =
+                            (&st.indirect_clamper, indirect_scratch)
+                        && !scan_cmds.is_empty()
+                    {
+                        queue_close_active_pass(
+                            &mut rec,
+                            layouts,
+                            mem_bars,
+                            img_bars,
+                            &mut active_pass,
+                            st,
+                            profiler.as_deref_mut(),
+                            breadcrumbs.as_deref_mut(),
+                            diag_ctx.as_mut(),
+                        );
+                        flush_dirty_transfers(
+                            mem_bars,
+                            &mut dirty_transfer_dsts,
+                            &mut dirty_transfer_srcs,
+                        );
+                        push_dirty_compute_barrier(mem_bars, dirty_gpu_write, dirty_compute_sync);
+                        flush_barriers(&mut rec, mem_bars, img_bars, st);
+                        if st.slab_uploads_pending.load(Ordering::Acquire) {
+                            flush_slab_uploads(
+                                st,
+                                &mut rec,
+                                &mut batch_slab_staging,
+                                &mut recorded_gpu_work,
+                                profiler.as_deref_mut(),
+                            );
+                        }
+                        let mut clamped_any = false;
+                        for (j, &sc) in scan_cmds.iter().enumerate().skip(cmd_idx) {
+                            match sc {
+                                ScanCmd::NonDraw => break,
+                                ScanCmd::Draw { writes } => {
+                                    if writes {
+                                        break;
+                                    }
+                                }
+                                ScanCmd::IndirectDraw {
+                                    kind,
+                                    args_va,
+                                    stride,
+                                    max_count,
+                                    count_va,
+                                    writes,
+                                } => {
+                                    if let Some(clamped) = clamp_indirect_one(
+                                        &mut rec,
+                                        clamper,
+                                        ind_scratch,
+                                        indirect_cursor,
+                                        args_va,
+                                        count_va,
+                                        kind,
+                                        stride,
+                                        max_count,
+                                    ) {
+                                        preclamped_indirect.insert(j, clamped);
+                                        clamped_any = true;
+                                    }
+                                    if writes {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if clamped_any {
+                            IndirectClamper::barrier_after_clamp(&mut rec);
+                            recorded_gpu_work = true;
+                        }
+                    }
                     let bc_per_draw = breadcrumbs.as_deref().is_some_and(|bc| bc.per_draw);
                     let depth_read_only = want_depth && !depth_write && !stencil_write;
                     // Fast path: when targets, subresources, formats, and depth-write mode match
@@ -13513,7 +13804,8 @@ mod imp {
                         && !bc_per_draw
                         && !st.slab_uploads_pending.load(Ordering::Acquire)
                         && active_pass.as_ref().is_some_and(|ap| {
-                            ap.target_ids.len() == color_fmts.len()
+                            !(ap.wrote_uav && is_indirect_draw)
+                                && ap.target_ids.len() == color_fmts.len()
                                 && ap.depth_read_only == depth_read_only
                                 && !(ap.wrote_depth && !depth_write)
                                 && ap.target_ids.iter().enumerate().all(|(i, &(tid, sub, fmt))| {
@@ -13785,7 +14077,8 @@ mod imp {
                             && !bc_per_draw
                             && !st.slab_uploads_pending.load(Ordering::Acquire)
                             && active_pass.as_ref().is_some_and(|ap| {
-                                ap.area == area
+                                !(ap.wrote_uav && is_indirect_draw)
+                                    && ap.area == area
                                     && ap.color_keys == color_keys
                                     && ap.depth_key == depth_key
                                     && ap.depth_read_only == depth_read_only
@@ -14149,16 +14442,22 @@ mod imp {
                                 max_count,
                                 count_va,
                             } => {
-                                let req = (stride as usize).saturating_mul(max_count.max(1) as usize).max(16);
-                                if let Some((ab, ao)) = translate_buf_cached(args_va as usize, req) {
+                                let resolved = preclamped_indirect.get(&cmd_idx).copied().or_else(|| {
+                                    let req = (stride as usize)
+                                        .saturating_mul(max_count.max(1) as usize)
+                                        .max(16);
+                                    translate_buf_cached(args_va as usize, req)
+                                        .map(|(ab, ao)| (ab, ao, stride))
+                                });
+                                if let Some((ab, ao, eff_stride)) = resolved {
                                     if let Some(cva) = count_va {
                                         if let Some((cb, co)) = translate_buf_cached(cva as usize, 4) {
-                                            rec.draw_indirect_count(ab, ao, cb, co, max_count, stride);
+                                            rec.draw_indirect_count(ab, ao, cb, co, max_count, eff_stride);
                                             st.vk_draws_ok.fetch_add(1, Ordering::Relaxed);
                                             recorded_gpu_work = true;
                                         }
                                     } else {
-                                        rec.draw_indirect(ab, ao, max_count, stride);
+                                        rec.draw_indirect(ab, ao, max_count, eff_stride);
                                         st.vk_draws_ok.fetch_add(1, Ordering::Relaxed);
                                         recorded_gpu_work = true;
                                     }
@@ -14170,16 +14469,22 @@ mod imp {
                                 max_count,
                                 count_va,
                             } => {
-                                let req = (stride as usize).saturating_mul(max_count.max(1) as usize).max(20);
-                                if let Some((ab, ao)) = translate_buf_cached(args_va as usize, req) {
+                                let resolved = preclamped_indirect.get(&cmd_idx).copied().or_else(|| {
+                                    let req = (stride as usize)
+                                        .saturating_mul(max_count.max(1) as usize)
+                                        .max(20);
+                                    translate_buf_cached(args_va as usize, req)
+                                        .map(|(ab, ao)| (ab, ao, stride))
+                                });
+                                if let Some((ab, ao, eff_stride)) = resolved {
                                     if let Some(cva) = count_va {
                                         if let Some((cb, co)) = translate_buf_cached(cva as usize, 4) {
-                                            rec.draw_indexed_indirect_count(ab, ao, cb, co, max_count, stride);
+                                            rec.draw_indexed_indirect_count(ab, ao, cb, co, max_count, eff_stride);
                                             st.vk_draws_ok.fetch_add(1, Ordering::Relaxed);
                                             recorded_gpu_work = true;
                                         }
                                     } else {
-                                        rec.draw_indexed_indirect(ab, ao, max_count, stride);
+                                        rec.draw_indexed_indirect(ab, ao, max_count, eff_stride);
                                         st.vk_draws_ok.fetch_add(1, Ordering::Relaxed);
                                         recorded_gpu_work = true;
                                     }
@@ -14191,19 +14496,25 @@ mod imp {
                                 max_count,
                                 count_va,
                             } => {
-                                let req = (stride as usize).saturating_mul(max_count.max(1) as usize).max(12);
-                                if let Some((ab, ao)) = translate_buf_cached(args_va as usize, req) {
+                                let resolved = preclamped_indirect.get(&cmd_idx).copied().or_else(|| {
+                                    let req = (stride as usize)
+                                        .saturating_mul(max_count.max(1) as usize)
+                                        .max(12);
+                                    translate_buf_cached(args_va as usize, req)
+                                        .map(|(ab, ao)| (ab, ao, stride))
+                                });
+                                if let Some((ab, ao, eff_stride)) = resolved {
                                     let ok = if let Some(cva) = count_va {
                                         translate_buf_cached(cva as usize, 4).is_some_and(
                                             |(cb, co)| {
                                                 rec.draw_mesh_tasks_indirect_count(
-                                                    ab, ao, cb, co, max_count, stride,
+                                                    ab, ao, cb, co, max_count, eff_stride,
                                                 )
                                                 .is_ok()
                                             },
                                         )
                                     } else {
-                                        rec.draw_mesh_tasks_indirect(ab, ao, max_count, stride).is_ok()
+                                        rec.draw_mesh_tasks_indirect(ab, ao, max_count, eff_stride).is_ok()
                                     };
                                     if ok {
                                         st.vk_mesh_draws_ok.fetch_add(1, Ordering::Relaxed);
@@ -15029,7 +15340,7 @@ mod imp {
             &mut dirty_uav_reads,
             &[],
         );
-        flush_dirty_transfers(mem_bars, &mut dirty_transfer_dsts);
+        flush_dirty_transfers(mem_bars, &mut dirty_transfer_dsts, &mut dirty_transfer_srcs);
         if sync_wait {
             push_dirty_compute_barrier(mem_bars, dirty_gpu_write, dirty_compute_sync);
         }
@@ -15732,6 +16043,8 @@ mod imp {
                             rs.staging_cursor = 0;
                             rs.vb_half = 0;
                             rs.vb_cursor = 0;
+                            rs.indirect_half = 0;
+                            rs.indirect_cursor = 0;
                         } else {
                             rs.staging_half ^= 1;
                             if let Some(sb) = rs.staging.as_ref() {
@@ -15744,6 +16057,12 @@ mod imp {
                                 rs.vb_cursor = (rs.vb_half & 1) * (vb.capacity / 2);
                             } else {
                                 rs.vb_cursor = 0;
+                            }
+                            rs.indirect_half ^= 1;
+                            if let Some(ind) = rs.indirect_scratch.as_ref() {
+                                rs.indirect_cursor = (rs.indirect_half & 1) * (ind.capacity / 2);
+                            } else {
+                                rs.indirect_cursor = 0;
                             }
                         }
                     } else {

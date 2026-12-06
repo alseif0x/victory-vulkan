@@ -1095,6 +1095,9 @@ fn emit_strict(
             };
             Some((p, st, io, res))
         };
+        if !ir::stall_guard_off() {
+            ir::clear_cautious_held();
+        }
         let forms = [
             ("without early-outs", form("without early-outs", ir::without_early_outs(p))),
             ("without skips", form("without skips", ir::without_skips(p, false))),
@@ -1221,6 +1224,47 @@ fn emit_strict(
                         }
                     }
                 }
+                // Before falling through to APPROXIMATE local waves or `pair` widening,
+                // retry exact `without_skips` without the cautious half of its stall guard
+                // (`reads_lanes && any_cycle`; provably endless loops stay guarded via
+                // `decided_cycle`) whenever the cautious half actually held a skip. With
+                // the cautious half kept, `CS_CalcRasterClassificationListCounts`
+                // (`eae3498e6553afa8`) and its two variants (`67353810417f6c19`,
+                // `4e9b58cc637d9272`) keep the skip in front of the thread-0 prefix sum
+                // over the group's waves (`0xfb8` in `eae3...`), whose two loops are
+                // bounded by scalar counters and end on any wave.
+                if !ir::stall_guard_off() && ir::cautious_held() {
+                    let (relaxed_shallow, _) = ir::without_stall_guard(|| ir::without_skips(p, false));
+                    if let Some((p, st, io, res)) =
+                        form("without skips (strict stall guard)", relaxed_shallow)
+                    {
+                        let again = emit_program(c, native, &p, &st, &io, &res);
+                        report("without skips (strict stall guard)", &again);
+                        if done(&again) {
+                            return again.map(|(shader, _)| shader);
+                        }
+                        if local_on && !exact_only && idiom(&p, &st) {
+                            let local =
+                                lower::with_local_waves(|| emit_program(c, native, &p, &st, &io, &res));
+                            report("local waves (idiom), without skips (strict stall guard)", &local);
+                            if done(&local) {
+                                return local.map(|(shader, _)| shader);
+                            }
+                        }
+                    }
+                    if deep_on {
+                        let (relaxed_deep, _) = ir::without_stall_guard(|| ir::without_skips(p, true));
+                        if let Some((p, st, io, res)) =
+                            form("without skips, scalars followed (strict stall guard)", relaxed_deep)
+                        {
+                            let again = emit_program(c, native, &p, &st, &io, &res);
+                            report("without skips, scalars followed (strict stall guard)", &again);
+                            if done(&again) {
+                                return again.map(|(shader, _)| shader);
+                            }
+                        }
+                    }
+                }
                 if strict {
                     break;
                 }
@@ -1290,6 +1334,22 @@ fn emit_strict(
                 report("wave-wide branches, halves meeting on their own", &again);
                 if done(&again) {
                     return again.map(|(shader, _)| shader);
+                }
+            }
+        }
+        // Still at 64 lanes after every other form: retry `emit_strict` once without the
+        // cautious half of the stall guard of `ir::without_skips` (a skip kept in front of
+        // any region that reads lanes and has a loop; one in front of a loop that provably
+        // never ends for an empty wave stays), taking the result only if it came down to 32
+        // lanes instead of being refused (`NO_WAVE32_LOWERING`).
+        if matches!(&original, Ok((_, Some(64)))) {
+            if ir::stall_guard_off() {
+                ir::note_still_wide();
+            } else {
+                let (again, wide) =
+                    ir::without_stall_guard(|| emit_strict(c, native, p, st, io, res));
+                if again.is_ok() && !wide {
+                    return again;
                 }
             }
         }

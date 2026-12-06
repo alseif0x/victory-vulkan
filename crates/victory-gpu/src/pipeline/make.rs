@@ -2073,6 +2073,24 @@ fn worker_count_for(asked: Option<usize>, processors: usize, limited_ram: bool) 
     }
 }
 
+/// The pipeline workers' reserved stack size, if not Rust's default (2 MiB).
+///
+/// The host shader compiler (dxil-spirv / vkd3d-proton / GPU driver) compiles
+/// on these threads and can recurse past 2 MiB on large compute/mesh shaders.
+/// `VICTORY_WORKER_STACK_MB=<n>` overrides it (`0`: default; capped at 1024 MiB);
+/// unset defaults to 64 MiB. Reserved, not committed: it costs virtual address
+/// space, not physical RAM.
+fn worker_stack() -> Option<usize> {
+    let mb = std::env::var("VICTORY_WORKER_STACK_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok());
+    match mb {
+        Some(0) => None,
+        Some(mb) => Some(mb.min(1024) << 20),
+        None => Some(64 << 20),
+    }
+}
+
 /// Starts the workers ([`worker_count`]) on first use.
 fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
@@ -2093,12 +2111,16 @@ fn workers() -> bool {
             tracing::info!(cap, "workers for compute pipelines no draw asked for (VICTORY_COMPUTE_KEEP)");
             QUEUE.lock().unwrap_or_else(|e| e.into_inner()).early_compute_cap = cap;
         }
+        let stack = worker_stack();
         let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
         for i in 0..workers + screens + asked_workers() {
             let screens_only = (workers..workers + screens).contains(&i);
             let asked_only = i >= workers + screens;
-            let spawned = std::thread::Builder::new()
-                .name(format!("victory-pipelines-{i}"))
+            let mut builder = std::thread::Builder::new().name(format!("victory-pipelines-{i}"));
+            if let Some(stack) = stack {
+                builder = builder.stack_size(stack);
+            }
+            let spawned = builder
                 .spawn(move || {
                     use windows_sys::Win32::System::Threading::{
                         GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_NORMAL,
@@ -2185,7 +2207,11 @@ fn workers() -> bool {
         // workers count among the threads already making pipelines.
         let extras = if running { slow_extras(workers + screens, std::thread::available_parallelism().map_or(2, |n| n.get())) } else { 0 };
         for i in 0..extras {
-            let spawned = std::thread::Builder::new().name(format!("victory-pipelines-slow-{i}")).spawn(|| {
+            let mut builder = std::thread::Builder::new().name(format!("victory-pipelines-slow-{i}"));
+            if let Some(stack) = stack {
+                builder = builder.stack_size(stack);
+            }
+            let spawned = builder.spawn(|| {
                 let lowest = std::env::var_os("VICTORY_PIPELINE_LOWEST").is_none_or(|v| v != "0");
                 // SAFETY: a plain call on our own thread.
                 unsafe {

@@ -3122,13 +3122,14 @@ pub(crate) fn take_counts() -> (u64, u64) {
 }
 
 /// A GPU wait for a memory value: the list's commands after it run when
-/// the 32 or 64 bits at `address` compare as asked with `reference`.
+/// the value at `address` compares as asked with `reference`. Only
+/// 32-bit waits mask the observed word.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ValueWait {
     address: u64,
     comparison: u32,
     reference: u64,
-    wide: bool,
+    mask: Option<u32>,
 }
 
 impl ValueWait {
@@ -3163,38 +3164,33 @@ impl ValueWait {
     }
 
     fn holds(&self) -> bool {
-        let bytes = if self.wide { 8 } else { 4 };
-        if self.address == 0 {
+        let (address, bytes) = self.place();
+        if address == 0 {
             return true;
         }
         static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *ASK.get_or_init(|| std::env::var_os("VICTORY_WAIT_ASK").is_some_and(|v| v == "1"))
-            && !crate::texture::committed(self.address as *const u8, bytes)
+            && !crate::texture::committed(address as *const u8, bytes)
         {
             return true;
         }
         // The low `bytes` bytes; the rest stays zero.
         let mut raw = [0u8; 8];
-        if !crate::host::read_into(self.address as *const u8, &mut raw[..bytes]) {
+        if !crate::host::read_into(address as *const u8, &mut raw[..bytes]) {
             return true;
         }
         self.holds_for(u64::from_le_bytes(raw))
     }
 
     /// Where the value waited for is: address and bytes.
-    #[cfg(windows)]
     pub(crate) fn place(&self) -> (usize, usize) {
-        (self.address as usize, if self.wide { 8 } else { 4 })
+        (self.address as usize, if self.mask.is_some() { 4 } else { 8 })
     }
 
-    /// Whether the wait is met with `value` at its address (its low half
-    /// for a 32-bit wait).
+    /// Whether the wait is met with `value` at its address.
     pub(crate) fn holds_for(&self, value: u64) -> bool {
-        let (value, reference) = if self.wide {
-            (value, self.reference)
-        } else {
-            (value & 0xFFFF_FFFF, self.reference & 0xFFFF_FFFF)
-        };
+        let value = self.mask.map_or(value, |mask| u64::from(value as u32 & mask));
+        let reference = self.reference;
         match self.comparison {
             1 => false,
             2 => value < reference,
@@ -3252,12 +3248,12 @@ pub(crate) fn waits_by_list(lists: &[This]) -> Vec<Vec<ValueWait>> {
     by
 }
 
-fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: bool) {
+fn wait_for(this: This, address: u64, comparison: u32, reference: u64, mask: Option<u32>) {
     let wait = ValueWait {
         address,
         comparison,
         reference,
-        wide,
+        mask,
     };
     static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
@@ -3265,7 +3261,7 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
             address = format_args!("{address:#x}"),
             comparison,
             reference,
-            wide,
+            ?mask,
             met = wait.met(),
             "a list waits for a memory value"
         );
@@ -3274,7 +3270,7 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
     if let Some(host) = host_list(this) {
         crate::capture::op(std::ptr::from_ref(host) as usize, || {
             format!(
-                "WAIT VALUE at {address:#x} comparison {comparison} reference {reference:#x} wide {wide} met {}",
+                "WAIT VALUE at {address:#x} comparison {comparison} reference {reference:#x} mask {mask:#x?} met {}",
                 wait.met()
             )
         });
@@ -3290,11 +3286,24 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
         .unwrap_or_else(|e| e.into_inner())
         .push((this as usize, wait));
 }
-extern "system" fn wait_value(this: This, address: u64, comparison: u32, reference: u64) {
-    wait_for(this, address, comparison, reference, false);
+extern "system" fn wait_value(
+    this: This,
+    address: u64,
+    comparison: u32,
+    reference: u32,
+    mask: u32,
+    _flags: u32,
+) {
+    wait_for(this, address, comparison, u64::from(reference), Some(mask));
 }
-extern "system" fn wait_value64(this: This, address: u64, comparison: u32, reference: u64) {
-    wait_for(this, address, comparison, reference, true);
+extern "system" fn wait_value64(
+    this: This,
+    address: u64,
+    comparison: u32,
+    reference: u64,
+    _flags: u32,
+) {
+    wait_for(this, address, comparison, reference, None);
 }
 
 /// One of the title's barrier groups, laid out as the PC's
@@ -4839,5 +4848,37 @@ mod tests {
         // Split sync flag is stripped; unknown bits fall back to SYNC_ALL (1).
         assert_eq!(safe_sync(0x80 | 0x8000_0000), 0x80);
         assert_eq!(safe_sync(0x0001_0000), 1);
+    }
+
+    #[test]
+    fn value_wait_honors_32bit_guest_mask_and_64bit_width() {
+        let masked = ValueWait {
+            address: 0x1000,
+            comparison: 3, // EQUAL
+            reference: 0x0042,
+            mask: Some(0x00FF),
+        };
+        assert_eq!(masked.place(), (0x1000, 4));
+        assert!(masked.holds_for(0xDEAD_0042));
+        assert!(masked.holds_for(0x0001_0000_1234_0042));
+        assert!(!masked.holds_for(0xDEAD_0043));
+
+        let zero_mask = ValueWait {
+            address: 0x1000,
+            comparison: 3,
+            reference: 0,
+            mask: Some(0),
+        };
+        assert!(zero_mask.holds_for(0xFFFF_FFFF));
+
+        let wide = ValueWait {
+            address: 0x2000,
+            comparison: 3,
+            reference: 0x1_0000_0042,
+            mask: None,
+        };
+        assert_eq!(wide.place(), (0x2000, 8));
+        assert!(!wide.holds_for(0x0000_0042));
+        assert!(wide.holds_for(0x1_0000_0042));
     }
 }

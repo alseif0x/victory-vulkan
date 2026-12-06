@@ -13,6 +13,9 @@ mod heap_budget;
 #[path = "stream_budget.rs"]
 mod stream_budget;
 
+#[path = "stability_hooks.rs"]
+mod stability_hooks;
+
 /// The image folder `images` with `suffix` added to its name, made if it is
 /// missing: an image patched further goes beside the others.
 fn image_folder_with(images: &Path, suffix: &str) -> Result<std::path::PathBuf> {
@@ -824,6 +827,8 @@ pub fn run(
     unsafe { victory_hle::mousehook::install(image.base()) };
     // SAFETY: the title image is mapped and bound, and no title thread runs yet.
     unsafe { stream_budget::install(&hash, image.base()) };
+    // SAFETY: the title image is mapped and bound, and no title thread runs yet.
+    unsafe { stability_hooks::install(&hash, image.base()) };
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
     // In every build, so a release run can be timed on the game clock.

@@ -3311,17 +3311,20 @@ thread_local! {
 }
 
 /// How long a block the title writes again and again is left open
-/// (`VICTORY_GUARD_HOT=<milliseconds>`; off unless given, 50 when only
-/// `VICTORY_AB` names it, which turns it on and off): a block that a write
-/// fault opens within that time after its last rest ended rests that long.
+/// (`VICTORY_GUARD_HOT=<milliseconds>`; 20 under Wine unless set, off
+/// elsewhere, `0`: off, 50 when only `VICTORY_AB` names it, which turns it
+/// on and off): a block that a write fault opens within that time after its
+/// last rest ended rests that long.
 ///
 /// Nearly every block a frame makes read-only is written again and faults:
 /// 321 to 1,017 blocks made read-only and 323 to 331 guard faults a frame
 /// in play (logs coolfox-20261126-155824 and -172435), each fault a change
 /// of protection on a title thread and each guarding one on ours, with the
-/// guards' lock held. A block that rests counts as written at every asking,
-/// as for [`rest`], so nothing is missed: it is copied at each refresh that
-/// takes it while it rests, with no fault and no change of protection.
+/// guards' lock held. Under Wine both cost far more than on Windows (a fault
+/// is a signal, and each protection change waits for Wine's address-space
+/// lock). A block that rests counts as written at every asking, as for
+/// [`rest`], so nothing is missed: it is copied at each refresh that takes
+/// it while it rests, with no fault and no change of protection.
 fn hot() -> Option<std::time::Duration> {
     #[cfg(test)]
     {
@@ -3332,13 +3335,28 @@ fn hot() -> Option<std::time::Duration> {
     {
         static HOT: std::sync::OnceLock<(std::time::Duration, Option<u32>)> = std::sync::OnceLock::new();
         let &(keep, _bit) = HOT.get_or_init(|| {
-            let ms = std::env::var("VICTORY_GUARD_HOT").ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|ms| *ms > 0.0);
+            let given = std::env::var("VICTORY_GUARD_HOT")
+                .ok()
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .filter(|ms| ms.is_finite());
             #[cfg(any(feature = "diagnostics", feature = "ab"))]
             let bit = crate::ab::bit("VICTORY_GUARD_HOT");
             #[cfg(not(any(feature = "diagnostics", feature = "ab")))]
             let bit = None;
-            let ms = ms.or(bit.map(|_| 50.0)).unwrap_or(0.0);
-            (std::time::Duration::from_secs_f64(ms.min(1e6) / 1000.0), bit)
+            let wine = crate::host::on_wine();
+            let ms = match given {
+                Some(ms) => ms.max(0.0),
+                None if bit.is_some() => 50.0,
+                None if wine => 20.0,
+                None => 0.0,
+            };
+            let keep = std::time::Duration::from_secs_f64(ms.min(1e6) / 1000.0);
+            tracing::info!(
+                ms = keep.as_secs_f64() * 1000.0,
+                wine,
+                "guards: hot blocks rest unguarded"
+            );
+            (keep, bit)
         });
         #[cfg(any(feature = "diagnostics", feature = "ab"))]
         if _bit.is_some_and(|bit| !crate::ab::on(bit)) {

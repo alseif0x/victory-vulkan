@@ -776,6 +776,51 @@ pub(crate) fn thread_edges(
     Ok(rename(blocks, p.wave64, p.vgprs))
 }
 
+thread_local! {
+    /// See [`stall_guard_off`].
+    static STALL_GUARD_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`note_still_wide`].
+    static STILL_WIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether the cautious half of [`without_skips`]'s stall guard actually kept a skip
+    /// during the current guarded pass ([`cautious_held`]).
+    static CAUTIOUS_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether [`without_skips`] leaves out the cautious half of its stall guard (the skips kept
+/// in front of a region that reads lanes and has any loop): for a console wave64 compute
+/// program that the guard leaves at 64 lanes on a host of 32-lane waves, which refuses its
+/// pipeline, so the program would not run at all ([`without_stall_guard`]). A skip in front
+/// of a loop that provably never ends for a wave with no lane is kept either way.
+pub(crate) fn stall_guard_off() -> bool {
+    STALL_GUARD_OFF.get()
+}
+
+/// Runs `f` with [`stall_guard_off`]; says whether the program was still left at 64 lanes
+/// ([`note_still_wide`]).
+pub(crate) fn without_stall_guard<R>(f: impl FnOnce() -> R) -> (R, bool) {
+    let before = STALL_GUARD_OFF.replace(true);
+    let wide = STILL_WIDE.replace(false);
+    let r = f();
+    STALL_GUARD_OFF.set(before);
+    (r, STILL_WIDE.replace(wide))
+}
+
+/// The program translated under [`without_stall_guard`] is left at 64 lanes all the same.
+pub(crate) fn note_still_wide() {
+    STILL_WIDE.set(true);
+}
+
+/// Clears [`cautious_held`] before a guarded `without_skips` pass.
+pub(crate) fn clear_cautious_held() {
+    CAUTIOUS_HELD.set(false);
+}
+
+/// Whether the cautious half (`reads_lanes && any_cycle`) of [`without_skips`]'s stall guard
+/// actually kept at least one skip since [`clear_cautious_held`].
+pub(crate) fn cautious_held() -> bool {
+    CAUTIOUS_HELD.get()
+}
+
 /// The program without its early-outs: an `s_cbranch_execz` to a block that
 /// only ends the program (`if (!inBounds) return;`, the outermost branch of
 /// most compute programs) is left out, so the lanes that would have left
@@ -1088,7 +1133,18 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
             p.blocks[x].insts.iter().any(|i| i.name().starts_with("v_readfirstlane") || i.name().starts_with("v_readlane"))
         });
         let start: State = (first, b, facts);
-        decided_cycle(start.clone()) || reads_lanes && any_cycle(start)
+        // A loop that provably never ends for a wave with no lane is always guarded. The
+        // second test (a region that reads lanes and has any loop at all) is a cautious one
+        // that also holds for loops bounded by scalar counters, which end on any wave; it is
+        // left out under `stall_guard_off`.
+        if decided_cycle(start.clone()) {
+            return true;
+        }
+        if !stall_guard_off() && reads_lanes && any_cycle(start) {
+            CAUTIOUS_HELD.set(true);
+            return true;
+        }
+        false
     };
     // The region a skip of `b` to `target` leaves out, if it is a pure skip.
     let skipped = |b: usize, target: usize, first: usize| -> Option<Vec<bool>> {
@@ -2138,6 +2194,41 @@ mod tests {
         for deep in [false, true] {
             assert_eq!(skips(&without_skips(&counted, deep).expect("a counted loop ends")), 0);
         }
+    }
+
+    /// Under [`without_stall_guard`], only the cautious half (`reads_lanes && any_cycle`) is
+    /// lifted so scalar-counted loops in lane-reading regions (such as
+    /// `CS_CalcRasterClassificationListCounts`) can lower to Wave32, while a provably endless
+    /// empty-wave loop (`decided_cycle`) stays guarded.
+    #[test]
+    fn without_stall_guard_keeps_decided_cycle_and_lifts_cautious_half() {
+        let vcc = 0x7D88_0000; // v_cmp_gt_u32 vcc, s0, v0
+        let until_any_lane = skip(&[vcc, 0xBF86_FFFE], &[]); // s_cbranch_vccz to the compare
+        let scalar_loop_with_lane_read = skip(&[
+            0x7E0E_0500, // v_readfirstlane_b32 s7, v0
+            0xBE86_0380, // s_mov_b32 s6, 0
+            0x8106_8106, // s_add_i32 s6, s6, 1
+            0xBF03_0006, // s_cmp_ge_i32 s6, s0
+            0xBF84_FFFD, // s_cbranch_scc0 to the increment
+        ], &[]);
+        for deep in [false, true] {
+            clear_cautious_held();
+            assert!(without_skips(&until_any_lane, deep).is_none());
+            assert!(!cautious_held(), "decided_cycle must short-circuit before the cautious half");
+            let (still_guarded, wide) = without_stall_guard(|| without_skips(&until_any_lane, deep));
+            assert!(still_guarded.is_none(), "decided_cycle must stay guarded under stall_guard_off");
+            assert!(!wide);
+
+            clear_cautious_held();
+            assert!(without_skips(&scalar_loop_with_lane_read, deep).is_none());
+            assert!(cautious_held(), "cautious half should record holding the skip");
+            let (relaxed, wide) = without_stall_guard(|| without_skips(&scalar_loop_with_lane_read, deep));
+            assert_eq!(skips(&relaxed.expect("cautious half lifted")), 0);
+            assert!(!wide);
+        }
+        assert!(!stall_guard_off(), "without_stall_guard restores thread-local flag");
+        let ((), wide) = without_stall_guard(note_still_wide);
+        assert!(wide);
     }
 
     #[test]
