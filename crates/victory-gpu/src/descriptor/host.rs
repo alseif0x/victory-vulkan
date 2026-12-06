@@ -7770,6 +7770,50 @@ pub(crate) fn placed_texture(view: &View) -> Option<View> {
     Some(View::Shader(texture as usize, desc[..10].try_into().ok()))
 }
 
+/// An unordered-access view of a texture the title placed in memory itself,
+/// resolved to `View::Unordered` for the native Vulkan bridge.
+pub(crate) fn placed_texture_uav(view: &View) -> Option<View> {
+    const BUFFER: u32 = 1;
+    let View::Placed(true, resource, desc) = view else {
+        return None;
+    };
+    if resource[0] == BUFFER {
+        return None;
+    }
+    let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+    if address == 0 {
+        return None;
+    }
+    let existing = if crate::vulkan_bridge::diag_enabled() {
+        crate::resource::target_at_address(address)
+    } else {
+        None
+    };
+    let texture = crate::resource::texture_at(address, resource)?;
+    if crate::vulkan_bridge::diag_enabled() {
+        static SEEN: Mutex<std::collections::BTreeSet<(u64, usize)>> = Mutex::new(std::collections::BTreeSet::new());
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.len() < 128 && seen.insert((address, texture as usize)) {
+            let after = crate::resource::target_at_address(address);
+            tracing::info!(
+                address = format_args!("{address:#x}"),
+                existing_target = format_args!("{:#x}", existing.unwrap_or(0)),
+                new_tex = format_args!("{:#x}", texture as usize),
+                after_target = format_args!("{:#x}", after.unwrap_or(0)),
+                dim = resource[0],
+                w = resource[4],
+                h = resource[6],
+                fmt = resource[8],
+                flags = format_args!("{:#x}", resource[12]),
+                uav_fmt = desc[0],
+                uav_dim = desc[1],
+                "[vk-diag] placed_texture_uav"
+            );
+        }
+    }
+    Some(View::Unordered(texture as usize, 0, desc[..10].try_into().ok()))
+}
+
 /// A null view of the kind `view` is, for a slot whose view the host
 /// cannot make: unordered access (to a buffer or a 2D texture) or a shader
 /// view. Writes to it are dropped, reads give zeros.

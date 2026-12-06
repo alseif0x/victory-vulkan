@@ -4378,10 +4378,11 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let min = self.s.m.f32((-HDR_MAX).to_bits());
         let max = self.s.m.f32(HDR_MAX.to_bits());
+        let zero = self.s.m.f32(0);
         let lo = self.binary(35, f, min); // FMax
         let hi = self.binary(36, lo, max); // FMin
         let nan = self.is_nan_f32(f);
-        self.s.m.select(c, nan, max, hi)
+        self.s.m.select(c, nan, zero, hi)
     }
 
     /// Whether an f32 value is NaN, tested in integer arithmetic so host

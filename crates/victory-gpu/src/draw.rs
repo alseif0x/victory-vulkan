@@ -469,7 +469,7 @@ fn bake_shader(shader: &crate::pipeline::Shader) -> bool {
 /// title's call. The bakes [`State::is_bake_draw`] finds by their targets
 /// alone are not known at the bind.
 pub(crate) fn bake_pipeline(pipeline: This) -> bool {
-    early_budgets().1 > 0 && crate::pipeline::shaders_any(pipeline, bake_shader)
+    (early_budgets().1 > 0 || bake_sources_on()) && crate::pipeline::shaders_any(pipeline, bake_shader)
 }
 
 /// Since the start: early runs of the texture pass, and those of them
@@ -2643,7 +2643,10 @@ impl State {
     ) -> u32 {
         use victory_shader::emit::{USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_RT_COUNTS, USER_RT_VIEWS, USER_VIEW_ADDRESS, USER_VIEW_BIAS};
         if kind == USER_MEMORY_BASE {
-            return memory.map_or(0, |m| m.base);
+            return memory.map_or_else(
+                || if crate::vulkan_bridge::bypass_d3d12() { 999_999 } else { 0 },
+                |m| m.base,
+            );
         }
         // The view-heap slot of the first of the slots' structures (0 with
         // the table of no slots, which no walk reads it with).
@@ -4190,7 +4193,39 @@ impl State {
         }
         let mut n = [0u64; BAKE_SOURCE_COUNTS];
         n[0] = 1;
-        for index in self.bake_sources(p, heap) {
+        let diag_bake = crate::vulkan_bridge::diag_enabled()
+            && (p.name.contains("c0a7fe77b1862e10") || p.name.contains("280967ad158cee0b"));
+        let diag_frame = crate::frame::current();
+        let sources = self.bake_sources(p, heap);
+        if diag_bake {
+            let roots = self.roots_ref(false);
+            let mut cbv_dbg = Vec::new();
+            for stage in &p.stages {
+                let t = stage.translated();
+                for u in t.used.iter().filter(|u| u.root == RootType::Table && u.kind == ResourceType::Cbv) {
+                    if let Some(Root::Table(table)) = roots.get(usize::from(u.slot))
+                        && let Some(View::Constant(addr, sz)) = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)
+                    {
+                        let mut b = [0u8; 128];
+                        let ok = crate::host::read_into(addr as *const u8, &mut b);
+                        let w: Vec<u32> = b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                        cbv_dbg.push(format!(
+                            "cbv({},{})={addr:#x}/{sz} ok={ok} w[4]={:#x} w[8](skin0)={} w[24](skin1)={} w[30..32]=({},{})",
+                            u.slot, u.table_offset_dwords, w[4], w[8], w[24], w[30], w[31]
+                        ));
+                    }
+                }
+            }
+            crate::vulkan_bridge::diag_inspect_bake_slot(
+                diag_frame,
+                "cbv",
+                &p.name,
+                sources.first().copied().unwrap_or(0),
+                0,
+                &format!("n_sources={} first4={:?} {cbv_dbg:?}", sources.len(), &sources[..sources.len().min(4)]),
+            );
+        }
+        for (src_idx, index) in sources.into_iter().enumerate() {
             let Some(handle) = heap.handle(index) else { continue };
             let Some((view, key)) = host.prepare_bake_slot(index, handle) else { continue };
             n[1] += 1;
@@ -4207,12 +4242,22 @@ impl State {
                 if crate::texture::mapped_bytes(address as *const u8, len as usize) == 0 {
                     // Not there (yet): what the console reads there is no
                     // texture either.
+                    if diag_bake && src_idx < 4 {
+                        crate::vulkan_bridge::diag_inspect_bake_slot(
+                            diag_frame, "unmapped", &p.name, index, resource as usize,
+                            &format!("idx={src_idx} first={first} addr={address:#x} len={len}"),
+                        );
+                    }
                     n[6] += 1;
                     continue;
                 }
             }
             let shown = host.texture_slot_made_from(index, handle);
             let had_copy = crate::resource::made_copy(resource).is_some();
+            // A view placed over a texture the host copied into takes its levels
+            // from it first (`crate::texture::seed_later`), even when `host_wrote`
+            // is true (matching `heap_textures`).
+            crate::texture::seed_pending(list, resource);
             let Some(texture) = crate::resource::host_resource(resource) else {
                 // The host refused it (its creation failed).
                 n[8] += 1;
@@ -4230,6 +4275,12 @@ impl State {
                 if !shown {
                     sync.publish.push((index, handle, key));
                 }
+                if diag_bake && src_idx < 4 {
+                    crate::vulkan_bridge::diag_inspect_bake_slot(
+                        diag_frame, "aliased", &p.name, index, resource as usize,
+                        &format!("idx={src_idx} shown={shown} had_copy={had_copy}"),
+                    );
+                }
                 continue;
             }
             if !crate::texture::title_written(texture) || crate::texture::host_wrote(resource as usize) {
@@ -4241,9 +4292,25 @@ impl State {
                     n[5] += 1;
                     sync.publish.push((index, handle, key));
                 }
+                if diag_bake && src_idx < 4 {
+                    crate::vulkan_bridge::diag_inspect_bake_slot(
+                        diag_frame, "host_wrote", &p.name, index, resource as usize,
+                        &format!(
+                            "idx={src_idx} shown={shown} title_w={} host_w={}",
+                            crate::texture::title_written(texture),
+                            crate::texture::host_wrote(resource as usize),
+                        ),
+                    );
+                }
                 continue;
             }
             if shown && crate::texture::unchanged(resource, first) {
+                if diag_bake && src_idx < 4 {
+                    crate::vulkan_bridge::diag_inspect_bake_slot(
+                        diag_frame, "unchanged", &p.name, index, resource as usize,
+                        &format!("idx={src_idx} shown={shown} had_copy={had_copy} first={first} placed={}", placed.is_some()),
+                    );
+                }
                 n[2] += 1;
                 continue;
             }
@@ -4254,6 +4321,12 @@ impl State {
             // The pass recorded its upload on this list already (with
             // `BAKING`: read exactly at submission): nothing more to do.
             if crate::texture::upload_listed(list, resource, first) {
+                if diag_bake && src_idx < 4 {
+                    crate::vulkan_bridge::diag_inspect_bake_slot(
+                        diag_frame, "listed", &p.name, index, resource as usize,
+                        &format!("idx={src_idx} shown={shown} had_copy={had_copy} first={first}"),
+                    );
+                }
                 sync.publish.push((index, handle, key));
                 continue;
             }
@@ -4270,6 +4343,12 @@ impl State {
             } else {
                 None
             };
+            if diag_bake && src_idx < 4 {
+                crate::vulkan_bridge::diag_inspect_bake_slot(
+                    diag_frame, "upload", &p.name, index, resource as usize,
+                    &format!("idx={src_idx} shown={shown} had_copy={had_copy} first={first} was_staged={was_staged} why={why:?}"),
+                );
+            }
             if !was_staged {
                 crate::texture::unstage(resource);
             }
@@ -4395,8 +4474,15 @@ impl State {
                 } else if !sync.publish.is_empty() {
                     crate::host::settle_for_bake();
                 }
+                let diag_bake = crate::vulkan_bridge::diag_enabled()
+                    && (p.name.contains("c0a7fe77b1862e10") || p.name.contains("280967ad158cee0b"));
                 for (index, handle, key) in sync.publish {
-                    let _ = host.publish_uploaded_slot(index, handle, key);
+                    let ok = host.publish_uploaded_slot(index, handle, key);
+                    if diag_bake {
+                        crate::vulkan_bridge::diag_inspect_bake_slot(
+                            frame, "post_pub", &p.name, index, 0, &format!("published={ok}"),
+                        );
+                    }
                 }
                 host.texture_views_remade();
                 host.texture_slots_flip();
@@ -5226,7 +5312,10 @@ impl State {
             }
             // The first upload of a texture no list has used: on a queue of
             // its own, and the slot shows it as soon as that has run.
-            let ahead = if late && !tabled && texture.is_some_and(crate::pool::fresh) {
+            let ahead = if late
+                && !tabled
+                && (crate::vulkan_bridge::bypass_d3d12() || texture.is_some_and(crate::pool::fresh))
+            {
                 rest(3, || {
                     crate::texture::ahead::take(resource, first, there.filter(|_| partly.is_none()).unwrap_or(u64::MAX))
                 })
@@ -5586,6 +5675,50 @@ impl State {
             }
             if crate::vulkan_bridge::is_active() {
                 self.vk_collect_root_vas(p, true);
+                if crate::vulkan_bridge::diag_enabled()
+                    && p.name.contains("577248728544d74b")
+                    && self.heaps[0] != 0
+                {
+                    let heap = crate::descriptor::heap(self.heaps[0] as This);
+                    let ud4 = self.vk_user_data.get(4).copied().unwrap_or(0);
+                    let diag_f = crate::frame::current();
+                    let s_trans = (ud4.wrapping_add(1216)) >> 5;
+                    let s_inscat = (ud4.wrapping_add(2496)) >> 5;
+                    let s_exp = (ud4.wrapping_add(192)) >> 5;
+                    let exp_val = heap
+                        .handle(s_exp)
+                        .and_then(crate::descriptor::view)
+                        .and_then(|v| crate::descriptor::host::buffer_range(&v))
+                        .map(|(addr, len)| {
+                            let mut buf = [0u8; 16];
+                            let ok = crate::host::read_into(addr as *const u8, &mut buf);
+                            let w0 = f32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+                            let w1 = f32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
+                            format!("exp_buf={addr:#x}/{len} ok={ok} w0={w0:.6} w1={w1:.6}")
+                        })
+                        .unwrap_or_else(|| "exp_buf=None".to_owned());
+                    for (tag, slot) in [("fog_trans", s_trans), ("fog_inscat", s_inscat)] {
+                        let res_id = heap
+                            .handle(slot)
+                            .and_then(crate::descriptor::view)
+                            .and_then(|v| {
+                                let v = crate::descriptor::host::placed_texture(&v).unwrap_or(v);
+                                match v {
+                                    View::Shader(r, _) | View::Unordered(r, ..) => Some(r),
+                                    _ => None,
+                                }
+                            })
+                            .unwrap_or(0);
+                        crate::vulkan_bridge::diag_inspect_bake_slot(
+                            diag_f,
+                            tag,
+                            &p.name,
+                            slot,
+                            res_id,
+                            &format!("ud4={ud4} {exp_val}"),
+                        );
+                    }
+                }
                 crate::vulkan_bridge::record_dispatch(
                     list.vk_id(),
                     p.pso.as_raw() as usize,
@@ -5937,7 +6070,9 @@ impl State {
                 return None;
             };
             let view = crate::descriptor::view(table + u64::from(offset) * 4)?;
-            let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+            let view = crate::descriptor::host::placed_texture(&view)
+                .or_else(|| crate::descriptor::host::placed_texture_uav(&view))
+                .unwrap_or(view);
             match view {
                 View::Shader(r, _) | View::Unordered(r, ..) => Some(r),
                 _ => None,
@@ -5992,7 +6127,19 @@ impl State {
                 }
             }
             Role::Resolve => {
-                if let Some(light_res) = find_res(ResourceType::Uav, LIGHT) {
+                let light_res = find_res(ResourceType::Uav, LIGHT).or_else(|| {
+                    t.used
+                        .iter()
+                        .filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Table)
+                        .find_map(|u| {
+                            let r = find_res(ResourceType::Uav, (u.slot, u.table_offset_dwords))?;
+                            let h = crate::resource::host_resource(r as This)?;
+                            let d = unsafe { h.GetDesc() };
+                            (d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Format.0 == 42)
+                                .then_some(r)
+                        })
+                });
+                if let Some(light_res) = light_res {
                     static AMBIENT_LEVEL: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
                     static AMBIENT_SHADE: std::sync::OnceLock<(f32, f32)> = std::sync::OnceLock::new();
                     let level = *AMBIENT_LEVEL.get_or_init(|| {
@@ -6027,6 +6174,11 @@ impl State {
                         strength,
                         radius,
                     );
+                } else {
+                    static MISS_RES: std::sync::Once = std::sync::Once::new();
+                    MISS_RES.call_once(|| {
+                        tracing::warn!(pso = %p.name, "[victory-vulkan] vk_ambient(Resolve) could not locate LIGHT UAV");
+                    });
                 }
             }
             Role::Air => {
@@ -6052,6 +6204,11 @@ impl State {
                     });
                     if let Some(air_res) = air_res {
                         crate::vulkan_bridge::record_ambient_air(list.vk_id(), air_res, air_mult);
+                    } else {
+                        static MISS_AIR: std::sync::Once = std::sync::Once::new();
+                        MISS_AIR.call_once(|| {
+                            tracing::warn!(pso = %p.name, "[victory-vulkan] vk_ambient(Air) could not locate AIR 3D UAV");
+                        });
                     }
                 }
             }
@@ -8181,6 +8338,67 @@ impl State {
             return;
         };
         self.vk_collect_root_vas(p, false);
+        if crate::vulkan_bridge::diag_enabled()
+            && (p.name.contains("43e24028d4a1faef") || p.name.contains("63051e97862e7dad"))
+            && self.heaps[0] != 0
+        {
+            static MAT_SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if MAT_SEEN.load(Ordering::Relaxed) < 12 {
+                let heap = crate::descriptor::heap(self.heaps[0] as This);
+                let ud8 = self.vk_user_data.get(8).copied().unwrap_or(0);
+                let ud14 = self.vk_user_data.get(14).copied().unwrap_or(0);
+                let mat_slot = (ud8.wrapping_add(2752)) >> 5;
+                if let Some((addr, len)) = heap
+                    .handle(mat_slot)
+                    .and_then(crate::descriptor::view)
+                    .and_then(|v| crate::descriptor::host::buffer_range(&v))
+                {
+                    let mut raw = [0u8; 24];
+                    let ok = crate::host::read_into((addr + u64::from(ud14)) as *const u8, &mut raw);
+                    if ok && MAT_SEEN.fetch_add(1, Ordering::Relaxed) < 12 {
+                        let w: [u32; 6] = std::array::from_fn(|i| {
+                            u32::from_le_bytes([raw[4 * i], raw[4 * i + 1], raw[4 * i + 2], raw[4 * i + 3]])
+                        });
+                        let diag_f = crate::frame::current();
+                        for (k, &tslot) in [w[0], w[1], w[4]].iter().enumerate() {
+                            let view = heap.handle(tslot).and_then(crate::descriptor::view);
+                            let res_id = view
+                                .as_ref()
+                                .and_then(|v| {
+                                    let pv = crate::descriptor::host::placed_texture(v);
+                                    match pv.as_ref().unwrap_or(v) {
+                                        View::Shader(r, _) => Some(*r),
+                                        _ => None,
+                                    }
+                                })
+                                .unwrap_or(0);
+                            let vkind = match &view {
+                                Some(View::Placed(u, r, d)) => format!(
+                                    "Placed(u={u} dim={} {}x{} f={} mips={} addr={:#x})",
+                                    r[0],
+                                    r[4],
+                                    r[6],
+                                    r[8],
+                                    r[7] >> 16,
+                                    u64::from(d[10]) | (u64::from(d[11]) << 32)
+                                ),
+                                Some(View::Shader(r, d)) => format!("Shader({r:#x} d={:?})", d.map(|x| [x[0], x[1], x[4], x[5]])),
+                                Some(_) => "Other".to_owned(),
+                                None => "None".to_owned(),
+                            };
+                            crate::vulkan_bridge::diag_inspect_bake_slot(
+                                diag_f,
+                                if k == 0 { "mat_alb" } else if k == 1 { "mat_nrm" } else { "mat_met" },
+                                &p.name,
+                                tslot,
+                                res_id,
+                                &format!("ud8={ud8} ud14={ud14} mat_slot={mat_slot} buf={addr:#x}/{len} w={w:?} view={vkind}"),
+                            );
+                        }
+                    }
+                }
+            }
+        }
         let viewport = self
             .viewports
             .first()
@@ -8580,7 +8798,7 @@ impl State {
                     self.bar.dispatch(access, true);
                 }
                 self.buffers_written();
-                if let Some(role @ crate::ambient::Role::Miss) = p.stages.first().and_then(|s| s.shader.ambient)
+                if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
                     && crate::ambient::on(role)
                 {
                     self.vk_ambient(list, p, role);
@@ -9610,13 +9828,18 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
     let placed = crate::descriptor::host::placed_texture(view);
     let view = placed.as_ref().unwrap_or(view);
     if kind == ResourceType::Uav && crate::vulkan_bridge::is_active() {
-        let is_buf = crate::descriptor::host::buffer_range(view).is_some()
-            || matches!(view, View::Unordered(r, _, _) if crate::resource::buffer_bytes(*r as This).is_some())
-            || matches!(view, View::Placed(true, resource, _) if resource[0] == 1);
+        let placed_uav = placed
+            .is_none()
+            .then(|| crate::descriptor::host::placed_texture_uav(view))
+            .flatten();
+        let vk_view = placed_uav.as_ref().unwrap_or(view);
+        let is_buf = crate::descriptor::host::buffer_range(vk_view).is_some()
+            || matches!(vk_view, View::Unordered(r, _, _) if crate::resource::buffer_bytes(*r as This).is_some())
+            || matches!(vk_view, View::Placed(true, resource, _) if resource[0] == 1);
         VK_BIND_UAV.with_borrow_mut(|(texs, has_buf)| {
             if is_buf {
                 *has_buf = true;
-            } else if let View::Unordered(r, _, _) = view {
+            } else if let View::Unordered(r, _, _) = vk_view {
                 let id = *r;
                 if id != 0 && !texs.contains(&id) {
                     texs.push(id);

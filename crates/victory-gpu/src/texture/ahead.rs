@@ -120,7 +120,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         || copy.grown.load(Relaxed)
         || copy.tiled.is_some()
         || copy.holds.lock().unwrap_or_else(|e| e.into_inner()).is_some()
-        || !crate::pool::fresh(&copy.texture)
+        || (!crate::vulkan_bridge::bypass_d3d12() && !crate::pool::fresh(&copy.texture))
         || super::host_wrote(resource as usize)
         || crate::resource::is_aliased(resource)
     {
@@ -289,6 +289,7 @@ impl Worker {
             job.staging.upload_to_vulkan(job.resource);
         }
         if crate::vulkan_bridge::bypass_d3d12() {
+            crate::vulkan_bridge::flush_pending_uploads_blocking();
             return Ok(());
         }
         // SAFETY: this worker's allocator and list, whose last submission has
@@ -315,6 +316,9 @@ impl Job {
     /// `list` is an open copy list, and the job lives until it has run.
     unsafe fn record(&self, list: &ID3D12GraphicsCommandList) {
         let (s, texture) = (&self.staging, &self.copy.texture);
+        let Some(buf) = &s.buffer else {
+            return;
+        };
         for (i, footprint) in s.footprints.iter().enumerate() {
             let to = D3D12_TEXTURE_COPY_LOCATION {
                 // SAFETY: a borrowed pointer the location never releases.
@@ -324,7 +328,7 @@ impl Job {
             };
             let from = D3D12_TEXTURE_COPY_LOCATION {
                 // SAFETY: as above.
-                pResource: unsafe { std::mem::transmute_copy(&s.buffer) },
+                pResource: unsafe { std::mem::transmute_copy(buf) },
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                     PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: s.base + footprint.Offset, ..*footprint },
@@ -381,6 +385,12 @@ fn finish(jobs: Vec<Arc<Job>>) {
 /// it shows.
 pub(crate) fn there(resource: This) -> bool {
     crate::resource::made_copy(resource).is_some_and(|copy| copy.ahead.load(Relaxed) == DONE)
+}
+
+/// Resets `DONE` -> `LISTED` when Vulkan LRU evicts a texture so future draws
+/// re-upload it rather than assuming its ahead-upload is still resident.
+pub(crate) fn mark_vk_evicted(copy: &HostTexture) {
+    let _ = copy.ahead.compare_exchange(DONE, LISTED, Relaxed, Relaxed);
 }
 
 /// Whether a buffer staged for one upload of the texture pass is read by

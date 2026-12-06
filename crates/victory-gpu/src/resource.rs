@@ -1645,6 +1645,16 @@ pub(crate) fn is_aliased(this: This) -> bool {
     alias_with(this, crate::object::is_alive).unwrap_or(false)
 }
 
+/// Returns the current target resource recorded in `TARGETS_AT` for `address`, if any.
+#[cfg(windows)]
+pub(crate) fn target_at_address(address: u64) -> Option<usize> {
+    TARGETS_AT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&address)
+        .copied()
+}
+
 /// The lookup behind [`alias_of`]: `found` runs on the texture while the
 /// table's lock is still held.
 #[cfg(windows)]

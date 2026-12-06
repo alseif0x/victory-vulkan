@@ -1467,6 +1467,9 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
                 crate::texture::host_written(twin);
                 crate::texture::host_write_listed(list, twin);
                 ensure_state(list, twin, COPY_DEST);
+                if crate::vulkan_bridge::is_active() {
+                    crate::vulkan_bridge::record_copy_resource(list.vk_id(), src as usize, twin as usize);
+                }
                 // SAFETY: an open list; live textures laid out alike.
                 if !crate::vulkan_bridge::bypass_d3d12() {
                     unsafe { list.list.CopyResource(other, from) };

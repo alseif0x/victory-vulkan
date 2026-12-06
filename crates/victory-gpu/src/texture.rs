@@ -35,12 +35,16 @@ macro_rules! once {
 /// A texture's upload state: the staging buffer laid out as the host
 /// texture's subresources, and what was last detiled.
 pub(crate) struct Staging {
-    /// A buffer of its own, or the block [`Staging::piece`] is part of.
-    buffer: ID3D12Resource,
+    /// A buffer of its own, or the block [`Staging::piece`] is part of (`None`
+    /// when backed by cached CPU RAM under pure-Vulkan `bypass_d3d12()`).
+    buffer: Option<ID3D12Resource>,
     /// Where in `buffer` it begins (the footprints count from there).
     base: u64,
     /// Back in the pool with the last list that names it.
     _piece: Option<crate::pool::StagingPiece>,
+    /// Cached CPU staging buffer used under pure-Vulkan `bypass_d3d12()`,
+    /// avoiding D3D12 upload-heap allocation and slow uncached WC reads.
+    _cpu_buf: Option<Box<[u8]>>,
     /// Its bytes.
     #[cfg(feature = "diagnostics")]
     size: u64,
@@ -1067,16 +1071,6 @@ pub(crate) fn seed_pending(list: &HostList, view: This) -> bool {
             at += u64::from(fa.RowPitch) * u64::from(rows) * u64::from(fa.Depth.max(1));
         }
     }
-    let Some(buffer) = host.uav_buffer(at.max(512)) else { return false };
-    list.keep(&buffer);
-    crate::list::ensure_state(list, source, COPY_SOURCE);
-    crate::list::ensure_state(list, view, COPY_DEST);
-    let location = |r: &ID3D12Resource, kind: D3D12_TEXTURE_COPY_TYPE, any: D3D12_TEXTURE_COPY_LOCATION_0| D3D12_TEXTURE_COPY_LOCATION {
-        // SAFETY: a borrowed pointer the location never releases.
-        pResource: unsafe { std::mem::transmute_copy(r) },
-        Type: kind,
-        Anonymous: any,
-    };
     if crate::vulkan_bridge::is_active() {
         for &(sf, st, _, _) in &parts {
             crate::vulkan_bridge::record_copy_texture_region(
@@ -1090,6 +1084,19 @@ pub(crate) fn seed_pending(list: &HostList, view: This) -> bool {
             );
         }
     }
+    if crate::vulkan_bridge::bypass_d3d12() {
+        return true;
+    }
+    let Some(buffer) = host.uav_buffer(at.max(512)) else { return false };
+    list.keep(&buffer);
+    crate::list::ensure_state(list, source, COPY_SOURCE);
+    crate::list::ensure_state(list, view, COPY_DEST);
+    let location = |r: &ID3D12Resource, kind: D3D12_TEXTURE_COPY_TYPE, any: D3D12_TEXTURE_COPY_LOCATION_0| D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: a borrowed pointer the location never releases.
+        pResource: unsafe { std::mem::transmute_copy(r) },
+        Type: kind,
+        Anonymous: any,
+    };
     // SAFETY: an open list; live resources in the states set above; the
     // buffer (common, promoted to a copy destination) holds every part.
     unsafe {
@@ -1154,6 +1161,27 @@ pub(crate) fn host_wrote(resource: usize) -> bool {
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .is_some_and(|set| set.contains(&resource))
+}
+
+/// Marks a title texture as needing re-upload on next use (called after Vulkan
+/// LRU evicts its `VulkanTexture`). Uses non-blocking locks so it can never
+/// deadlock with submission or descriptor-mirror threads.
+pub(crate) fn try_mark_vk_evicted(resource: usize) {
+    if let Ok(map) = STAGING.try_lock()
+        && let Some(s) = map.as_ref().and_then(|m| m.get(&resource))
+    {
+        s.uploaded.store(false, std::sync::atomic::Ordering::Relaxed);
+        s.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Ok(mut holds) = s.holds.try_lock() {
+            *holds = None;
+        }
+    }
+    if let Some(copy) = crate::resource::made_copy(resource as crate::object::This) {
+        if let Ok(mut holds) = copy.holds.try_lock() {
+            *holds = None;
+        }
+        ahead::mark_vk_evicted(&copy);
+    }
 }
 
 /// The title released a resource.
@@ -1383,12 +1411,14 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         let plane = staging.clone();
         let vk_res = resource as usize;
         let vk_rows = staging.rows[0];
+        let vk_ok = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let vk_ok_cl = vk_ok.clone();
         let Some(source) = list.plane_upload(bytes as u64, (at, len), move |dst| {
             if crate::vulkan_bridge::is_native_vulkan() && crate::vulkan_bridge::bypass_d3d12() {
                 // D3D12 skips CopyTextureRegion in native Vulkan bypass mode: stream straight
                 // into Vulkan's async staging ring without reading back from D3D12's uncached
                 // Write-Combined upload heap (`dst`).
-                crate::vulkan_bridge::on_texture_uploaded_with(
+                let ok = crate::vulkan_bridge::on_texture_uploaded_with(
                     vk_res,
                     0,
                     0,
@@ -1406,10 +1436,13 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
                         }
                     },
                 );
+                if !ok {
+                    vk_ok_cl.store(false, Relaxed);
+                }
             } else {
                 fill_plane(&plane.layout, at, len, dst, bytes, pitch);
-                if crate::vulkan_bridge::is_native_vulkan() {
-                    crate::vulkan_bridge::on_texture_uploaded(
+                if crate::vulkan_bridge::is_native_vulkan()
+                    && !crate::vulkan_bridge::on_texture_uploaded(
                         vk_res,
                         dst as *const u8,
                         0,
@@ -1421,7 +1454,9 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
                         footprint.RowPitch,
                         vk_rows,
                         bytes as u64,
-                    );
+                    )
+                {
+                    vk_ok_cl.store(false, Relaxed);
                 }
             }
         }) else {
@@ -1429,7 +1464,12 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
             return;
         };
         record_upload(list, resource, texture, &staging, &source, 0);
-        staging.uploaded.store(true, Relaxed);
+        if vk_ok.load(Relaxed) {
+            staging.uploaded.store(true, Relaxed);
+        } else {
+            staging.uploaded.store(false, Relaxed);
+            staging.dirty.store(true, Relaxed);
+        }
         return;
     }
     // With `VICTORY_PRELUDE_UPLOADS=1`: whether to upload is decided when
@@ -1471,7 +1511,11 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     // (Recorded before the check that detiles it: its zeros now, if it was
     // handed out without them.)
     staging.zero_if_unwritten();
-    record_upload(list, resource, texture, &staging, staging.copy_source(), staging.copy_base());
+    if !crate::vulkan_bridge::bypass_d3d12()
+        && let Some(source) = staging.copy_source()
+    {
+        record_upload(list, resource, texture, &staging, source, staging.copy_base());
+    }
     // On the card's way: the list's prelude detiles the staging buffer into
     // the buffer the copies above read, at submission.
     if staging.gpu.is_some() {
@@ -1685,31 +1729,33 @@ impl PreludeUpload {
     pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList) {
         // (Done in `finish_refresh` already; kept for any other caller.)
         self.staging.zero_if_unwritten();
-        let texture = &self.copy.texture;
-        // The staging buffer lives as long as `self.staging`, which the
-        // list's steps hold until it is reset.
-        for (i, footprint) in self.staging.footprints.iter().enumerate() {
-            let to = D3D12_TEXTURE_COPY_LOCATION {
-                // SAFETY: a borrowed pointer the location never releases.
-                pResource: unsafe { std::mem::transmute_copy(texture) },
-                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                    SubresourceIndex: self.staging.first - self.staging.level0 + i as u32,
-                },
-            };
-            let from = D3D12_TEXTURE_COPY_LOCATION {
-                // SAFETY: as above.
-                pResource: unsafe { std::mem::transmute_copy(self.staging.copy_source()) },
-                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                        Offset: self.staging.copy_base() + footprint.Offset,
-                        ..*footprint
+        if let Some(source) = self.staging.copy_source() {
+            let texture = &self.copy.texture;
+            // The staging buffer lives as long as `self.staging`, which the
+            // list's steps hold until it is reset.
+            for (i, footprint) in self.staging.footprints.iter().enumerate() {
+                let to = D3D12_TEXTURE_COPY_LOCATION {
+                    // SAFETY: a borrowed pointer the location never releases.
+                    pResource: unsafe { std::mem::transmute_copy(texture) },
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        SubresourceIndex: self.staging.first - self.staging.level0 + i as u32,
                     },
-                },
-            };
-            // SAFETY: an open list; both locations name live resources.
-            unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+                };
+                let from = D3D12_TEXTURE_COPY_LOCATION {
+                    // SAFETY: as above.
+                    pResource: unsafe { std::mem::transmute_copy(source) },
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: self.staging.copy_base() + footprint.Offset,
+                            ..*footprint
+                        },
+                    },
+                };
+                // SAFETY: an open list; both locations name live resources.
+                unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+            }
         }
         self.staging.upload_to_vulkan(self.resource);
     }
@@ -2312,14 +2358,26 @@ impl Staging {
 
     /// Uploads all detiled subresources in `self.data` into the native Vulkan texture
     /// (`Mode::Vulkan`), handling 2D, 2D-Array/Cubemap, and 3D (`Depth > 1`) textures.
-    pub(super) fn upload_to_vulkan(&self, resource: usize) {
+    /// Skips unheld levels when `self.on_demand` is active so unstreamed zero-filled
+    /// mips never overwrite or unmask `min_uploaded_mip` in Vulkan.
+    pub(super) fn upload_to_vulkan(&self, resource: usize) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
         if !crate::vulkan_bridge::is_native_vulkan() || self.data.is_null() || self.gpu.is_some() {
-            return;
+            return true;
         }
+        let held = if self.on_demand {
+            self.detiled.load(Relaxed)
+        } else {
+            u32::MAX
+        };
+        let mut all_ok = true;
         for (i, (fp, &rows)) in self.footprints.iter().zip(self.rows.iter()).enumerate() {
             let (mip_level, array_layer) = self.part(i);
+            if self.on_demand && mip_level < 32 && (held & (1 << mip_level)) == 0 {
+                continue;
+            }
             let max_bytes = self.bytes.saturating_sub(fp.Offset);
-            crate::vulkan_bridge::on_texture_uploaded(
+            if !crate::vulkan_bridge::on_texture_uploaded(
                 resource,
                 self.data,
                 fp.Offset,
@@ -2331,8 +2389,15 @@ impl Staging {
                 fp.Footprint.RowPitch,
                 rows,
                 max_bytes,
-            );
+            ) {
+                all_ok = false;
+            }
         }
+        if !all_ok {
+            self.uploaded.store(false, Relaxed);
+            self.dirty.store(true, Relaxed);
+        }
+        all_ok
     }
 
     /// The host copy holds what the staging buffer was filled from
@@ -2823,8 +2888,8 @@ impl Staging {
     }
 
     /// The buffer the list copies the texture's subresources from.
-    fn copy_source(&self) -> &ID3D12Resource {
-        self.gpu.as_ref().map_or(&self.buffer, |g| &g.linear)
+    fn copy_source(&self) -> Option<&ID3D12Resource> {
+        self.gpu.as_ref().map(|g| &g.linear).or(self.buffer.as_ref())
     }
 
     /// Offset in [`Staging::copy_source`] where the footprints begin.
@@ -2838,13 +2903,13 @@ impl Staging {
     /// recorded.
     pub(crate) fn record_detile(&self, list: &ID3D12GraphicsCommandList, submission: u64) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
-        let (Some(gpu), Some(detiler)) = (&self.gpu, crate::gpudetile::detiler()) else {
+        let (Some(gpu), Some(detiler), Some(buffer)) = (&self.gpu, crate::gpudetile::detiler(), &self.buffer) else {
             return false;
         };
         if gpu.recorded.swap(submission, Relaxed) == submission {
             return false;
         }
-        crate::gpudetile::record(list, detiler, &self.buffer, &gpu.linear, &gpu.jobs);
+        crate::gpudetile::record(list, detiler, buffer, &gpu.linear, &gpu.jobs);
         crate::gpudetile::STATS[0].fetch_add(1, Relaxed);
         crate::gpudetile::STATS[1].fetch_add(gpu.jobs.len() as u64, Relaxed);
         true
@@ -3538,31 +3603,44 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
             (level, (row_bytes[i], rows[i], footprints[i].Footprint.Depth))
         }))
     };
-    let pooled_piece = if gpu.is_some() { None } else { crate::pool::staging(host, upload_bytes, leave) };
-    let (piece, buffer, base, data, unzeroed) = match pooled_piece {
-        Some((piece, buffer, base, data, again)) => {
-            if no_zero && again {
-                STAGING_ZEROS[if leave { 0 } else { 2 }].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-            (Some(piece), buffer, base, data, leave && again)
+    let (piece, buffer, base, data, unzeroed, cpu_buf) = if crate::vulkan_bridge::bypass_d3d12() && gpu.is_none() {
+        let speculative = PICKING.get().is_some() && !BAKING.get();
+        if crate::residency::upload_refused()
+            || (speculative && !crate::residency::allow_staging_growth(false))
+        {
+            crate::residency::note_staging_deferred();
+            return None;
         }
-        None => {
-            let speculative = PICKING.get().is_some() && !BAKING.get();
-            if crate::residency::upload_refused()
-                || (speculative && !crate::residency::allow_staging_growth(false))
-            {
-                crate::residency::note_staging_deferred();
-                return None;
+        let mut buf = vec![0u8; upload_bytes as usize].into_boxed_slice();
+        let ptr = buf.as_mut_ptr();
+        (None, None, 0, ptr, false, Some(buf))
+    } else {
+        let pooled_piece = if gpu.is_some() { None } else { crate::pool::staging(host, upload_bytes, leave) };
+        match pooled_piece {
+            Some((piece, buffer, base, data, again)) => {
+                if no_zero && again {
+                    STAGING_ZEROS[if leave { 0 } else { 2 }].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                (Some(piece), Some(buffer), base, data, leave && again, None)
             }
-            let (buffer, data) = host.upload_buffer(upload_bytes)?;
-            crate::host::name(&buffer, || {
-                format!(
-                    "staging of {resource:?} {}x{}x{} f{}",
-                    d.Width, d.Height, d.DepthOrArraySize, d.Format.0
-                )
-            });
-            // (A buffer of its own is zeros as made.)
-            (None, buffer, 0, data, false)
+            None => {
+                let speculative = PICKING.get().is_some() && !BAKING.get();
+                if crate::residency::upload_refused()
+                    || (speculative && !crate::residency::allow_staging_growth(false))
+                {
+                    crate::residency::note_staging_deferred();
+                    return None;
+                }
+                let (buffer, data) = host.upload_buffer(upload_bytes)?;
+                crate::host::name(&buffer, || {
+                    format!(
+                        "staging of {resource:?} {}x{}x{} f{}",
+                        d.Width, d.Height, d.DepthOrArraySize, d.Format.0
+                    )
+                });
+                // (A buffer of its own is zeros as made.)
+                (None, Some(buffer), 0, data, false, None)
+            }
         }
     };
     if let Some(gpu) = &gpu {
@@ -3578,6 +3656,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         buffer,
         base,
         _piece: piece,
+        _cpu_buf: cpu_buf,
         #[cfg(feature = "diagnostics")]
         size: upload_bytes,
         data,

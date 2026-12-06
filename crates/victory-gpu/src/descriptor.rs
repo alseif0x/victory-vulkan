@@ -2131,6 +2131,50 @@ pub(crate) fn evict_slots(resource: usize, slots: &[(usize, u32, bool)]) -> (u64
     (n, busy)
 }
 
+/// Non-blocking slot invalidation called after Vulkan Tier-2 LRU evicts a
+/// texture that still had bound descriptor slots, so `descriptor::host` clears
+/// its `made` state and remakes + re-uploads the texture if a future draw needs it.
+#[cfg(windows)]
+pub(crate) fn try_evict_vk_slots(resource: usize, slots: &[u32]) {
+    if slots.is_empty() {
+        return;
+    }
+    let mut handles_to_wait: Vec<u64> = Vec::new();
+    {
+        let Ok(heaps) = SHADER_HEAPS.try_read() else {
+            return;
+        };
+        for &(_, _, at) in heaps.iter() {
+            // SAFETY: registered shader-visible heap, live while `SHADER_HEAPS` is held.
+            let heap = unsafe { &*(at as *const Heap) };
+            if heap.desc.kind != VIEWS_KIND {
+                continue;
+            }
+            let Some(Some(host)) = heap.host.get() else {
+                continue;
+            };
+            for &index in slots {
+                if let Some(true) = host.texture_slot_evicted(index) {
+                    crate::sampled::evicted(at, index);
+                    if let Some(handle) = heap.handle(index) {
+                        handles_to_wait.push(handle);
+                    }
+                }
+            }
+        }
+    }
+    if !handles_to_wait.is_empty()
+        && let Ok(mut waiting) = WAITING.try_lock()
+    {
+        let handles = waiting.entry(resource).or_default();
+        for handle in handles_to_wait {
+            if !handles.contains(&handle) {
+                handles.push(handle);
+            }
+        }
+    }
+}
+
 /// Slot `index` of heap `at`, picked by index and put back to null by slot
 /// eviction, was read by a shader since (`crate::sampled`): queued again
 /// ([`HostHeap::texture_slot_sampled_again`]) if the heap is still there.
