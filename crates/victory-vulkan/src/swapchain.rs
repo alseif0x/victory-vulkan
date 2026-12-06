@@ -300,6 +300,107 @@ impl VulkanSwapchain {
         Ok((swapchain, surface_format, extent, images, views))
     }
 
+    /// Number of `image_available` binary semaphores to allocate for a swapchain
+    /// with `image_count` images.
+    ///
+    /// Sizing to `(image_count + 1).max(3)` guarantees 2-frame CPU/GPU overlap
+    /// (`VICTORY_VK_PIPELINED=1`) never reuses an `image_available` semaphore
+    /// while an earlier frame's acquire or GPU wait is still in flight, even on
+    /// 2-image swapchains or out-of-order `vkAcquireNextImageKHR` delivery.
+    #[inline]
+    fn image_available_sem_count(image_count: usize) -> usize {
+        image_count.saturating_add(1).max(3)
+    }
+
+    /// Number of `render_finished` binary semaphores to allocate for a swapchain
+    /// with `image_count` images.
+    ///
+    /// Strictly 1:1 with swapchain images (indexed by `image_index as usize`),
+    /// per Vulkan WSI semaphore reuse rules: `vkQueuePresentKHR` only guarantees
+    /// a `render_finished` semaphore is idle once `vkAcquireNextImageKHR` returns
+    /// that exact same `image_index` again.
+    #[inline]
+    fn render_finished_sem_count(image_count: usize) -> usize {
+        image_count
+    }
+
+    /// Selects `(slot, next_cursor)` for the next `vkAcquireNextImageKHR` call.
+    #[inline]
+    fn select_acquire_slot(sem_cursor: usize, avail_len: usize) -> (usize, usize) {
+        debug_assert!(avail_len > 0);
+        let slot = sem_cursor % avail_len;
+        let next = (slot + 1) % avail_len;
+        (slot, next)
+    }
+
+    /// Returns the `render_finished` semaphore dedicated to `image_index`.
+    #[inline]
+    fn pick_render_finished(
+        render_finished: &[vk::Semaphore],
+        image_index: u32,
+    ) -> Result<vk::Semaphore> {
+        let idx = image_index as usize;
+        render_finished.get(idx).copied().ok_or_else(|| {
+            anyhow::anyhow!(
+                "vkAcquireNextImageKHR returned out-of-range image_index {idx} (render_finished={})",
+                render_finished.len()
+            )
+        })
+    }
+
+    fn create_semaphores(
+        dev: &VulkanDevice,
+        image_count: usize,
+    ) -> Result<(Vec<vk::Semaphore>, Vec<vk::Semaphore>)> {
+        if image_count == 0 {
+            bail!("Swapchain reported 0 images");
+        }
+        let avail_count = Self::image_available_sem_count(image_count);
+        let finished_count = Self::render_finished_sem_count(image_count);
+        let sem_info = vk::SemaphoreCreateInfo::default();
+        let mut image_available = Vec::with_capacity(avail_count);
+        let mut render_finished = Vec::with_capacity(finished_count);
+
+        let res: Result<()> = (|| {
+            for _ in 0..avail_count {
+                image_available.push(unsafe {
+                    dev.device
+                        .create_semaphore(&sem_info, None)
+                        .context("vkCreateSemaphore(image_available) failed")?
+                });
+            }
+            for _ in 0..finished_count {
+                render_finished.push(unsafe {
+                    dev.device
+                        .create_semaphore(&sem_info, None)
+                        .context("vkCreateSemaphore(render_finished) failed")?
+                });
+            }
+            Ok(())
+        })();
+
+        if let Err(e) = res {
+            unsafe {
+                Self::destroy_semaphores(&dev.device, &image_available, &render_finished);
+            }
+            return Err(e);
+        }
+        Ok((image_available, render_finished))
+    }
+
+    unsafe fn destroy_semaphores(
+        device: &ash::Device,
+        image_available: &[vk::Semaphore],
+        render_finished: &[vk::Semaphore],
+    ) {
+        for &s in render_finished {
+            unsafe { device.destroy_semaphore(s, None) };
+        }
+        for &s in image_available {
+            unsafe { device.destroy_semaphore(s, None) };
+        }
+    }
+
     fn from_surface(
         dev: Arc<VulkanDevice>,
         surface: vk::SurfaceKHR,
@@ -339,25 +440,56 @@ impl VulkanSwapchain {
             }
         };
 
+        let cleanup_swapchain = || unsafe {
+            for &v in &views {
+                dev.device.destroy_image_view(v, None);
+            }
+            khr_swapchain.destroy_swapchain(swapchain, None);
+            khr_surface.destroy_surface(surface, None);
+        };
+
         let pool_info = vk::CommandPoolCreateInfo::default()
             .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
             .queue_family_index(dev.graphics_queue_family);
-        let cmd_pool = unsafe { dev.device.create_command_pool(&pool_info, None)? };
+        let cmd_pool = match unsafe { dev.device.create_command_pool(&pool_info, None) } {
+            Ok(p) => p,
+            Err(e) => {
+                cleanup_swapchain();
+                return Err(e.into());
+            }
+        };
         let alloc_info = vk::CommandBufferAllocateInfo::default()
             .command_pool(cmd_pool)
             .level(vk::CommandBufferLevel::PRIMARY)
             .command_buffer_count(1);
-        let cmd = unsafe { dev.device.allocate_command_buffers(&alloc_info)?[0] };
+        let cmd = match unsafe { dev.device.allocate_command_buffers(&alloc_info) } {
+            Ok(cmds) => cmds[0],
+            Err(e) => {
+                unsafe { dev.device.destroy_command_pool(cmd_pool, None) };
+                cleanup_swapchain();
+                return Err(e.into());
+            }
+        };
 
-        let sem_count = images.len().max(2);
-        let sem_info = vk::SemaphoreCreateInfo::default();
-        let mut image_available = Vec::with_capacity(sem_count);
-        let mut render_finished = Vec::with_capacity(sem_count);
-        for _ in 0..sem_count {
-            image_available.push(unsafe { dev.device.create_semaphore(&sem_info, None)? });
-            render_finished.push(unsafe { dev.device.create_semaphore(&sem_info, None)? });
-        }
-        let fence = TimelineFence::new(dev.clone(), 0)?;
+        let (image_available, render_finished) = match Self::create_semaphores(&dev, images.len()) {
+            Ok(sems) => sems,
+            Err(e) => {
+                unsafe { dev.device.destroy_command_pool(cmd_pool, None) };
+                cleanup_swapchain();
+                return Err(e);
+            }
+        };
+        let fence = match TimelineFence::new(dev.clone(), 0) {
+            Ok(f) => f,
+            Err(e) => {
+                unsafe {
+                    Self::destroy_semaphores(&dev.device, &image_available, &render_finished);
+                    dev.device.destroy_command_pool(cmd_pool, None);
+                }
+                cleanup_swapchain();
+                return Err(e);
+            }
+        };
 
         Ok(Self {
             dev,
@@ -397,7 +529,25 @@ impl VulkanSwapchain {
             height,
             old,
         )?;
+        let (image_available, render_finished) =
+            match Self::create_semaphores(&self.dev, images.len()) {
+                Ok(sems) => sems,
+                Err(e) => {
+                    unsafe {
+                        for &v in &views {
+                            self.dev.device.destroy_image_view(v, None);
+                        }
+                        self.khr_swapchain.destroy_swapchain(swapchain, None);
+                    }
+                    return Err(e);
+                }
+            };
         unsafe {
+            Self::destroy_semaphores(
+                &self.dev.device,
+                &self.image_available,
+                &self.render_finished,
+            );
             for &v in &self.views {
                 self.dev.device.destroy_image_view(v, None);
             }
@@ -409,23 +559,41 @@ impl VulkanSwapchain {
         self.extent = extent;
         self.images = images;
         self.views = views;
+        self.image_available = image_available;
+        self.render_finished = render_finished;
+        self.sem_cursor = 0;
         Ok(())
     }
 
     /// Acquires the next presentable swapchain image and returns it along with
     /// the binary semaphores to pass into `CommandRecorder::submit_with_semaphores`.
+    ///
+    /// `image_available` is cycled across `(images.len() + 1).max(3)` semaphores
+    /// via `sem_cursor`, while `render_finished` is indexed strictly by
+    /// `image_index as usize` (one per swapchain image) to satisfy Vulkan WSI
+    /// semaphore reuse VUIDs under out-of-order acquire and 2-frame pipelining.
     pub fn acquire_next(&mut self) -> Result<AcquiredImage> {
-        let slot = self.sem_cursor % self.image_available.len();
-        self.sem_cursor = self.sem_cursor.wrapping_add(1);
+        let (slot, next_cursor) =
+            Self::select_acquire_slot(self.sem_cursor, self.image_available.len());
         let img_avail = self.image_available[slot];
-        let ren_done = self.render_finished[slot];
 
         let (image_index, _suboptimal) = unsafe {
             self.khr_swapchain
                 .acquire_next_image(self.swapchain, u64::MAX, img_avail, vk::Fence::null())
                 .context("vkAcquireNextImageKHR failed")?
         };
+        self.sem_cursor = next_cursor;
+
         let idx = image_index as usize;
+        if idx >= self.images.len() || idx >= self.views.len() {
+            bail!(
+                "vkAcquireNextImageKHR returned out-of-range image_index {idx} \
+                 (images={}, views={})",
+                self.images.len(),
+                self.views.len()
+            );
+        }
+        let ren_done = Self::pick_render_finished(&self.render_finished, image_index)?;
         Ok(AcquiredImage {
             image_index,
             image: self.images[idx],
@@ -580,18 +748,92 @@ impl Drop for VulkanSwapchain {
     fn drop(&mut self) {
         unsafe {
             let _ = self.dev.device.device_wait_idle();
-            for &s in &self.render_finished {
-                self.dev.device.destroy_semaphore(s, None);
-            }
-            for &s in &self.image_available {
-                self.dev.device.destroy_semaphore(s, None);
-            }
+            Self::destroy_semaphores(
+                &self.dev.device,
+                &self.image_available,
+                &self.render_finished,
+            );
             self.dev.device.destroy_command_pool(self.cmd_pool, None);
             for &v in &self.views {
                 self.dev.device.destroy_image_view(v, None);
             }
             self.khr_swapchain.destroy_swapchain(self.swapchain, None);
             self.khr_surface.destroy_surface(self.surface, None);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ash::vk::Handle;
+
+    #[test]
+    fn semaphore_counts_satisfy_wsi_and_pipelining_invariants() {
+        for image_count in [1usize, 2, 3, 4, 8] {
+            let avail = VulkanSwapchain::image_available_sem_count(image_count);
+            let finished = VulkanSwapchain::render_finished_sem_count(image_count);
+            assert_eq!(finished, image_count, "render_finished must be 1:1 with swapchain images");
+            assert!(
+                avail >= 3 && avail >= image_count + 1,
+                "image_available ({avail}) must be >= max(3, images+1) for image_count={image_count}"
+            );
+        }
+    }
+
+    #[test]
+    fn acquire_slot_cycles_full_image_available_ring() {
+        for image_count in [2usize, 3, 4] {
+            let avail_len = VulkanSwapchain::image_available_sem_count(image_count);
+            let mut cursor = 0usize;
+            let mut seen = Vec::new();
+            for _ in 0..(avail_len * 3) {
+                let (slot, next) = VulkanSwapchain::select_acquire_slot(cursor, avail_len);
+                seen.push(slot);
+                cursor = next;
+            }
+            for (i, &slot) in seen.iter().enumerate() {
+                assert_eq!(slot, i % avail_len);
+            }
+        }
+    }
+
+    #[test]
+    fn render_finished_indexed_by_image_index_not_cursor() {
+        // Simulate 3-image swapchain with out-of-order vkAcquireNextImageKHR delivery
+        // and 2-image swapchain under 2-frame pipelining.
+        for (image_count, acquire_seq) in [
+            (2usize, vec![0u32, 1, 0, 0, 1, 1, 0]),
+            (3usize, vec![0u32, 1, 2, 1, 0, 2, 0, 1]),
+        ] {
+            let avail_len = VulkanSwapchain::image_available_sem_count(image_count);
+            let fin_len = VulkanSwapchain::render_finished_sem_count(image_count);
+            let render_finished: Vec<vk::Semaphore> = (0..fin_len)
+                .map(|i| vk::Semaphore::from_raw((i as u64) + 100))
+                .collect();
+
+            let mut cursor = 0usize;
+            let mut recent_avail_slots: Vec<usize> = Vec::new();
+            for &img_idx in &acquire_seq {
+                let (slot, next) = VulkanSwapchain::select_acquire_slot(cursor, avail_len);
+                cursor = next;
+
+                // With 2-frame overlap, no image_available slot may repeat within the last 2 frames.
+                for &prev_slot in recent_avail_slots.iter().rev().take(2) {
+                    assert_ne!(
+                        slot, prev_slot,
+                        "image_available slot {slot} reused within 2-frame pipeline window"
+                    );
+                }
+                recent_avail_slots.push(slot);
+
+                let ren_done =
+                    VulkanSwapchain::pick_render_finished(&render_finished, img_idx).unwrap();
+                assert_eq!(ren_done, render_finished[img_idx as usize]);
+            }
+
+            // Out-of-range image_index must return Err instead of panicking.
+            assert!(VulkanSwapchain::pick_render_finished(&render_finished, image_count as u32).is_err());
         }
     }
 }
