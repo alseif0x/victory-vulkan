@@ -444,6 +444,11 @@ impl<'a> CommandRecorder<'a> {
         self.cmd
     }
 
+    /// Returns the owning Vulkan device for inspecting device capabilities while recording.
+    pub fn device(&self) -> &VulkanDevice {
+        &self.ring.dev
+    }
+
     /// Invalidates cached pipeline and descriptor-offset state after an external
     /// pass binds its own raw pipelines or legacy descriptor sets on `self.raw()`.
     pub fn invalidate_external_bindings(&mut self) {

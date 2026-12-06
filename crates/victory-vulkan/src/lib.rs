@@ -38,8 +38,9 @@ pub use pipeline::{
     PipelineCache, StaticSamplerDesc, VulkanPipeline,
 };
 pub use rt::{
-    AS_STORAGE_ALIGN, AabbGeometryDesc, AccelerationStructure, BuildSizes, RtBuffer,
-    RtScratchRing, TriangleGeometryDesc, VulkanRtEngine, pack_instance_desc,
+    AS_STORAGE_ALIGN, AabbGeometryDesc, AccelerationStructure, BuildSizes,
+    PooledAccelerationStructure, RtBuffer, RtCompactionQueryPool, RtScratchRing,
+    TriangleGeometryDesc, VulkanRtEngine, pack_instance_desc,
 };
 pub use shader::{
     CompileOptions, CompiledSpirv, DxilConverter, MeshPipelineDesc, ResourceClass, ShaderStage,

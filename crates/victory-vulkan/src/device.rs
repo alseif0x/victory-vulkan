@@ -38,6 +38,7 @@ pub struct DeviceCapabilities {
     pub has_fragment_shader_barycentric: bool,
     pub has_acceleration_structure: bool,
     pub has_ray_query: bool,
+    pub has_ray_traversal_primitive_culling: bool,
     pub has_push_descriptor: bool,
     pub has_swapchain: bool,
     pub has_xlib_surface: bool,
@@ -157,6 +158,7 @@ impl VulkanDevice {
         let has_deferred_host_ops = has_ext(ash::khr::deferred_host_operations::NAME);
         let has_accel_struct = has_ext(ash::khr::acceleration_structure::NAME);
         let has_ray_query = has_ext(ash::khr::ray_query::NAME);
+        let has_ray_tracing_pipeline = has_ext(ash::khr::ray_tracing_pipeline::NAME);
         let has_push_descriptor = has_ext(ash::khr::push_descriptor::NAME);
         let has_swapchain = has_surface && has_ext(ash::khr::swapchain::NAME);
 
@@ -187,6 +189,7 @@ impl VulkanDevice {
         let mut feat_robust2 = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
         let mut feat_accel = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();
         let mut feat_ray_query = vk::PhysicalDeviceRayQueryFeaturesKHR::default();
+        let mut feat_rt_pipeline = vk::PhysicalDeviceRayTracingPipelineFeaturesKHR::default();
         let supported_base = {
             let mut feat2 = vk::PhysicalDeviceFeatures2::default()
                 .push_next(&mut feat11)
@@ -207,6 +210,9 @@ impl VulkanDevice {
             if has_ray_query {
                 feat2 = feat2.push_next(&mut feat_ray_query);
             }
+            if has_ray_tracing_pipeline {
+                feat2 = feat2.push_next(&mut feat_rt_pipeline);
+            }
             unsafe { instance.get_physical_device_features2(physical_device, &mut feat2) };
             feat2.features
         };
@@ -222,6 +228,9 @@ impl VulkanDevice {
             && feat_accel.acceleration_structure == vk::TRUE;
         let enable_ray_query =
             enable_accel_struct && has_ray_query && feat_ray_query.ray_query == vk::TRUE;
+        let enable_ray_traversal_primitive_culling = enable_ray_query
+            && has_ray_tracing_pipeline
+            && feat_rt_pipeline.ray_traversal_primitive_culling == vk::TRUE;
 
         if feat12.buffer_device_address == vk::FALSE {
             bail!("GPU '{device_name}' lacks required bufferDeviceAddress");
@@ -274,6 +283,9 @@ impl VulkanDevice {
         }
         if enable_ray_query {
             enabled_exts.push(ash::khr::ray_query::NAME.as_ptr());
+        }
+        if enable_ray_traversal_primitive_culling {
+            enabled_exts.push(ash::khr::ray_tracing_pipeline::NAME.as_ptr());
         }
 
         let mut enable11 = vk::PhysicalDeviceVulkan11Features::default()
@@ -350,6 +362,11 @@ impl VulkanDevice {
                 feat_accel.descriptor_binding_acceleration_structure_update_after_bind == vk::TRUE,
             );
         let mut enable_rq = vk::PhysicalDeviceRayQueryFeaturesKHR::default().ray_query(true);
+        let mut enable_rt_pipeline = vk::PhysicalDeviceRayTracingPipelineFeaturesKHR::default()
+            .ray_tracing_pipeline(feat_rt_pipeline.ray_tracing_pipeline == vk::TRUE)
+            .ray_traversal_primitive_culling(
+                feat_rt_pipeline.ray_traversal_primitive_culling == vk::TRUE,
+            );
         let base_features = vk::PhysicalDeviceFeatures::default()
             .robust_buffer_access(supported_base.robust_buffer_access == vk::TRUE)
             .multi_draw_indirect(supported_base.multi_draw_indirect == vk::TRUE)
@@ -408,6 +425,9 @@ impl VulkanDevice {
         }
         if enable_ray_query {
             dev_info = dev_info.push_next(&mut enable_rq);
+        }
+        if enable_ray_traversal_primitive_culling {
+            dev_info = dev_info.push_next(&mut enable_rt_pipeline);
         }
 
         let device = unsafe {
@@ -477,6 +497,7 @@ impl VulkanDevice {
             has_fragment_shader_barycentric: enable_barycentric,
             has_acceleration_structure: enable_accel_struct,
             has_ray_query: enable_ray_query,
+            has_ray_traversal_primitive_culling: enable_ray_traversal_primitive_culling,
             has_push_descriptor,
             has_swapchain,
             has_xlib_surface,

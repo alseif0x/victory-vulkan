@@ -43,6 +43,22 @@ impl RtBuffer {
         Self::alloc(dev, size, usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS, false)
     }
 
+    /// Allocates a `DEVICE_LOCAL` pool buffer suitable for sub-allocating many
+    /// [`PooledAccelerationStructure`] handles via [`VulkanRtEngine::create_as_in_buffer`].
+    ///
+    /// Uses `ACCELERATION_STRUCTURE_STORAGE_KHR | SHADER_DEVICE_ADDRESS` and rounds
+    /// `size_bytes` up to [`AS_STORAGE_ALIGN`] (256 bytes).
+    pub fn new_as_pool(dev: Arc<VulkanDevice>, size_bytes: u64) -> Result<Self> {
+        let aligned = size_bytes
+            .max(AS_STORAGE_ALIGN)
+            .next_multiple_of(AS_STORAGE_ALIGN);
+        Self::new_device_local(
+            dev,
+            aligned,
+            vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR,
+        )
+    }
+
     /// Allocates a persistently mapped `HOST_VISIBLE | HOST_COHERENT` BDA buffer.
     pub fn new_host_visible(
         dev: Arc<VulkanDevice>,
@@ -181,6 +197,202 @@ impl Drop for AccelerationStructure {
     }
 }
 
+/// `VkAccelerationStructureKHR` sub-allocated inside a caller-owned pool `VkBuffer`
+/// (e.g. a 64 MiB [`RtBuffer::new_as_pool`]).
+///
+/// Dropping destroys **only** the `VkAccelerationStructureKHR` handle; the backing
+/// pool buffer remains owned by the caller.
+pub struct PooledAccelerationStructure {
+    dev: Arc<VulkanDevice>,
+    pub handle: vk::AccelerationStructureKHR,
+    pub device_address: vk::DeviceAddress,
+    pub buffer: vk::Buffer,
+    pub offset: u64,
+    pub size: u64,
+    pub ty: vk::AccelerationStructureTypeKHR,
+}
+
+unsafe impl Send for PooledAccelerationStructure {}
+unsafe impl Sync for PooledAccelerationStructure {}
+
+impl Drop for PooledAccelerationStructure {
+    fn drop(&mut self) {
+        if let Some(ext_as) = self.dev.ext_acceleration_structure.as_ref() {
+            unsafe { ext_as.destroy_acceleration_structure(self.handle, None) };
+        }
+    }
+}
+
+/// Persistent `VkQueryPool` (`QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR`)
+/// for asynchronous batched BLAS compaction queries without CPU/GPU pipeline stalls.
+pub struct RtCompactionQueryPool {
+    dev: Arc<VulkanDevice>,
+    pub pool: vk::QueryPool,
+    pub capacity: u32,
+}
+
+unsafe impl Send for RtCompactionQueryPool {}
+unsafe impl Sync for RtCompactionQueryPool {}
+
+impl RtCompactionQueryPool {
+    /// Default compaction query slot capacity (`1024`).
+    pub const DEFAULT_CAPACITY: u32 = 1024;
+
+    /// Creates a persistent `ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR` query pool
+    /// with `capacity` slots (clamped to at least 1).
+    pub fn new(dev: Arc<VulkanDevice>, capacity: u32) -> Result<Self> {
+        if !dev.caps.has_acceleration_structure || dev.ext_acceleration_structure.is_none() {
+            bail!(
+                "GPU '{}' does not support VK_KHR_acceleration_structure",
+                dev.caps.device_name
+            );
+        }
+        let count = capacity.max(1);
+        let pool_info = vk::QueryPoolCreateInfo::default()
+            .query_type(vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR)
+            .query_count(count);
+        let pool = unsafe {
+            dev.device
+                .create_query_pool(&pool_info, None)
+                .context("vkCreateQueryPool(AS_COMPACTED_SIZE) failed")?
+        };
+        Ok(Self {
+            dev,
+            pool,
+            capacity: count,
+        })
+    }
+
+    #[inline]
+    fn ext_as(&self) -> &ash::khr::acceleration_structure::Device {
+        self.dev
+            .ext_acceleration_structure
+            .as_ref()
+            .expect("validated in RtCompactionQueryPool::new")
+    }
+
+    /// Resets query slots `[first .. first + count)` on the GPU command buffer
+    /// before recording compacted-size writes into them.
+    pub fn cmd_reset_range(&self, rec: &CommandRecorder<'_>, first: u32, count: u32) {
+        if count == 0 {
+            return;
+        }
+        assert!(
+            first
+                .checked_add(count)
+                .is_some_and(|end| end <= self.capacity),
+            "RtCompactionQueryPool::cmd_reset_range out of bounds: first={first} count={count} capacity={}",
+            self.capacity
+        );
+        unsafe {
+            self.dev
+                .device
+                .cmd_reset_query_pool(rec.raw(), self.pool, first, count);
+        }
+    }
+
+    /// Records `vkCmdWriteAccelerationStructuresPropertiesKHR` for a single
+    /// acceleration structure handle into slot `query_index`.
+    ///
+    /// Callers must ensure a barrier (e.g. [`VulkanRtEngine::cmd_barrier_as_build_to_as_build`])
+    /// separates the AS build from this query write.
+    pub fn cmd_write_compacted_size(
+        &self,
+        rec: &CommandRecorder<'_>,
+        as_handle: vk::AccelerationStructureKHR,
+        query_index: u32,
+    ) {
+        assert!(
+            query_index < self.capacity,
+            "RtCompactionQueryPool::cmd_write_compacted_size out of bounds: query_index={query_index} capacity={}",
+            self.capacity
+        );
+        unsafe {
+            self.ext_as().cmd_write_acceleration_structures_properties(
+                rec.raw(),
+                &[as_handle],
+                vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR,
+                self.pool,
+                query_index,
+            );
+        }
+    }
+
+    /// Records `vkCmdWriteAccelerationStructuresPropertiesKHR` for a contiguous batch of
+    /// acceleration structures into slots `[first_query .. first_query + as_handles.len())`.
+    pub fn cmd_write_compacted_sizes(
+        &self,
+        rec: &CommandRecorder<'_>,
+        as_handles: &[vk::AccelerationStructureKHR],
+        first_query: u32,
+    ) {
+        if as_handles.is_empty() {
+            return;
+        }
+        let count = u32::try_from(as_handles.len()).expect("query batch exceeds u32::MAX");
+        assert!(
+            first_query
+                .checked_add(count)
+                .is_some_and(|end| end <= self.capacity),
+            "RtCompactionQueryPool::cmd_write_compacted_sizes out of bounds: first={first_query} count={count} capacity={}",
+            self.capacity
+        );
+        unsafe {
+            self.ext_as().cmd_write_acceleration_structures_properties(
+                rec.raw(),
+                as_handles,
+                vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR,
+                self.pool,
+                first_query,
+            );
+        }
+    }
+
+    /// Reads compacted byte sizes for `[first .. first + count)` without blocking
+    /// (`vk::QueryResultFlags::TYPE_64`, no `WAIT`).
+    ///
+    /// Callers should first confirm via timeline semaphore that the GPU command
+    /// buffer writing these queries has completed; returns an error (including
+    /// `vk::Result::NOT_READY`) if any query in the range is not yet available.
+    pub fn read_compacted_sizes(&self, first: u32, count: u32) -> Result<Vec<u64>> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let Some(end) = first.checked_add(count) else {
+            bail!(
+                "RtCompactionQueryPool::read_compacted_sizes overflow: first={first} count={count}"
+            );
+        };
+        if end > self.capacity {
+            bail!(
+                "RtCompactionQueryPool::read_compacted_sizes out of bounds: first={first} count={count} capacity={}",
+                self.capacity
+            );
+        }
+        let mut sizes = vec![0u64; count as usize];
+        unsafe {
+            self.dev
+                .device
+                .get_query_pool_results(
+                    self.pool,
+                    first,
+                    &mut sizes,
+                    vk::QueryResultFlags::TYPE_64,
+                )
+                .context("vkGetQueryPoolResults(AS_COMPACTED_SIZE) failed")?;
+        }
+        Ok(sizes)
+    }
+}
+
+impl Drop for RtCompactionQueryPool {
+    fn drop(&mut self) {
+        unsafe {
+            self.dev.device.destroy_query_pool(self.pool, None);
+        }
+    }
+}
+
 /// Triangle geometry input for BLAS size queries and builds.
 #[derive(Clone, Copy, Debug)]
 pub struct TriangleGeometryDesc {
@@ -193,6 +405,7 @@ pub struct TriangleGeometryDesc {
     pub transform_bda: vk::DeviceAddress,
     pub primitive_count: u32,
     pub opaque: bool,
+    pub no_duplicate_any_hit: bool,
 }
 
 /// Procedural AABB geometry input for BLAS builds (e.g. procedural veto boxes).
@@ -202,6 +415,7 @@ pub struct AabbGeometryDesc {
     pub stride: u64,
     pub primitive_count: u32,
     pub opaque: bool,
+    pub no_duplicate_any_hit: bool,
 }
 
 /// Acceleration structure prebuild memory requirements.
@@ -336,11 +550,13 @@ impl VulkanRtEngine {
                 .transform_data(vk::DeviceOrHostAddressConstKHR {
                     device_address: g.transform_bda,
                 });
-            let flags = if g.opaque {
-                vk::GeometryFlagsKHR::OPAQUE
-            } else {
-                vk::GeometryFlagsKHR::empty()
-            };
+            let mut flags = vk::GeometryFlagsKHR::empty();
+            if g.opaque {
+                flags |= vk::GeometryFlagsKHR::OPAQUE;
+            }
+            if g.no_duplicate_any_hit {
+                flags |= vk::GeometryFlagsKHR::NO_DUPLICATE_ANY_HIT_INVOCATION;
+            }
             vk_geoms.push(
                 vk::AccelerationStructureGeometryKHR::default()
                     .geometry_type(vk::GeometryTypeKHR::TRIANGLES)
@@ -363,11 +579,13 @@ impl VulkanRtEngine {
                     device_address: g.aabb_bda,
                 })
                 .stride(g.stride);
-            let flags = if g.opaque {
-                vk::GeometryFlagsKHR::OPAQUE
-            } else {
-                vk::GeometryFlagsKHR::empty()
-            };
+            let mut flags = vk::GeometryFlagsKHR::empty();
+            if g.opaque {
+                flags |= vk::GeometryFlagsKHR::OPAQUE;
+            }
+            if g.no_duplicate_any_hit {
+                flags |= vk::GeometryFlagsKHR::NO_DUPLICATE_ANY_HIT_INVOCATION;
+            }
             vk_geoms.push(
                 vk::AccelerationStructureGeometryKHR::default()
                     .geometry_type(vk::GeometryTypeKHR::AABBS)
@@ -508,11 +726,79 @@ impl VulkanRtEngine {
         self.create_as(vk::AccelerationStructureTypeKHR::TOP_LEVEL, size)
     }
 
+    /// Creates a [`PooledAccelerationStructure`] inside a caller-owned pool `VkBuffer`
+    /// (such as [`RtBuffer::new_as_pool`]) at `[offset .. offset + size)` without
+    /// allocating a separate `VkDeviceMemory` object.
+    ///
+    /// `offset` must be 256-byte aligned ([`AS_STORAGE_ALIGN`]) and `size` must be `> 0`.
+    /// Dropping the returned handle destroys **only** the `VkAccelerationStructureKHR`
+    /// handle and never destroys the backing pool buffer.
+    pub fn create_as_in_buffer(
+        &self,
+        ty: vk::AccelerationStructureTypeKHR,
+        buffer: vk::Buffer,
+        offset: u64,
+        size: u64,
+    ) -> Result<PooledAccelerationStructure> {
+        assert_eq!(
+            offset % AS_STORAGE_ALIGN,
+            0,
+            "create_as_in_buffer offset {offset:#x} must be {AS_STORAGE_ALIGN}-byte aligned"
+        );
+        if size == 0 {
+            bail!("create_as_in_buffer size must be > 0");
+        }
+        let create_info = vk::AccelerationStructureCreateInfoKHR::default()
+            .buffer(buffer)
+            .offset(offset)
+            .size(size)
+            .ty(ty);
+        let handle = unsafe {
+            self.ext()
+                .create_acceleration_structure(&create_info, None)
+                .context("vkCreateAccelerationStructureKHR(pooled) failed")?
+        };
+        let addr_info =
+            vk::AccelerationStructureDeviceAddressInfoKHR::default().acceleration_structure(handle);
+        let device_address =
+            unsafe { self.ext().get_acceleration_structure_device_address(&addr_info) };
+        Ok(PooledAccelerationStructure {
+            dev: self.dev.clone(),
+            handle,
+            device_address,
+            buffer,
+            offset,
+            size,
+            ty,
+        })
+    }
+
     pub fn cmd_build_blas_triangles(
         &self,
         rec: &mut CommandRecorder<'_>,
         dst: &AccelerationStructure,
         src_update: Option<&AccelerationStructure>,
+        geoms: &[TriangleGeometryDesc],
+        scratch_bda: vk::DeviceAddress,
+        flags: vk::BuildAccelerationStructureFlagsKHR,
+    ) {
+        self.cmd_build_blas_triangles_handle(
+            rec,
+            dst.handle,
+            src_update.map(|s| s.handle),
+            geoms,
+            scratch_bda,
+            flags,
+        );
+    }
+
+    /// Records a triangle BLAS build/update targeting a raw `VkAccelerationStructureKHR`
+    /// handle (works with both [`AccelerationStructure`] and [`PooledAccelerationStructure`]).
+    pub fn cmd_build_blas_triangles_handle(
+        &self,
+        rec: &mut CommandRecorder<'_>,
+        dst: vk::AccelerationStructureKHR,
+        src_update: Option<vk::AccelerationStructureKHR>,
         geoms: &[TriangleGeometryDesc],
         scratch_bda: vk::DeviceAddress,
         flags: vk::BuildAccelerationStructureFlagsKHR,
@@ -536,13 +822,13 @@ impl VulkanRtEngine {
             } else {
                 vk::BuildAccelerationStructureModeKHR::BUILD
             })
-            .dst_acceleration_structure(dst.handle)
+            .dst_acceleration_structure(dst)
             .geometries(&vk_geoms)
             .scratch_data(vk::DeviceOrHostAddressKHR {
                 device_address: scratch_bda,
             });
         if let Some(src) = src_update {
-            build_info = build_info.src_acceleration_structure(src.handle);
+            build_info = build_info.src_acceleration_structure(src);
         }
         let infos = [build_info];
         let range_slices: [&[vk::AccelerationStructureBuildRangeInfoKHR]; 1] = [&ranges];
@@ -556,6 +842,19 @@ impl VulkanRtEngine {
         &self,
         rec: &mut CommandRecorder<'_>,
         dst: &AccelerationStructure,
+        geoms: &[AabbGeometryDesc],
+        scratch_bda: vk::DeviceAddress,
+        flags: vk::BuildAccelerationStructureFlagsKHR,
+    ) {
+        self.cmd_build_blas_aabbs_handle(rec, dst.handle, geoms, scratch_bda, flags);
+    }
+
+    /// Records a procedural AABB BLAS build targeting a raw `VkAccelerationStructureKHR`
+    /// handle (works with both [`AccelerationStructure`] and [`PooledAccelerationStructure`]).
+    pub fn cmd_build_blas_aabbs_handle(
+        &self,
+        rec: &mut CommandRecorder<'_>,
+        dst: vk::AccelerationStructureKHR,
         geoms: &[AabbGeometryDesc],
         scratch_bda: vk::DeviceAddress,
         flags: vk::BuildAccelerationStructureFlagsKHR,
@@ -575,7 +874,7 @@ impl VulkanRtEngine {
             .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL)
             .flags(flags)
             .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
-            .dst_acceleration_structure(dst.handle)
+            .dst_acceleration_structure(dst)
             .geometries(&vk_geoms)
             .scratch_data(vk::DeviceOrHostAddressKHR {
                 device_address: scratch_bda,
@@ -598,6 +897,30 @@ impl VulkanRtEngine {
         scratch_bda: vk::DeviceAddress,
         flags: vk::BuildAccelerationStructureFlagsKHR,
     ) {
+        self.cmd_build_tlas_handle(
+            rec,
+            dst.handle,
+            src_update.map(|s| s.handle),
+            instances_bda,
+            instance_count,
+            scratch_bda,
+            flags,
+        );
+    }
+
+    /// Records a TLAS build/update targeting a raw `VkAccelerationStructureKHR` handle
+    /// (works with both [`AccelerationStructure`] and [`PooledAccelerationStructure`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn cmd_build_tlas_handle(
+        &self,
+        rec: &mut CommandRecorder<'_>,
+        dst: vk::AccelerationStructureKHR,
+        src_update: Option<vk::AccelerationStructureKHR>,
+        instances_bda: vk::DeviceAddress,
+        instance_count: u32,
+        scratch_bda: vk::DeviceAddress,
+        flags: vk::BuildAccelerationStructureFlagsKHR,
+    ) {
         let instances = vk::AccelerationStructureGeometryInstancesDataKHR::default()
             .array_of_pointers(false)
             .data(vk::DeviceOrHostAddressConstKHR {
@@ -615,13 +938,13 @@ impl VulkanRtEngine {
             } else {
                 vk::BuildAccelerationStructureModeKHR::BUILD
             })
-            .dst_acceleration_structure(dst.handle)
+            .dst_acceleration_structure(dst)
             .geometries(&geoms)
             .scratch_data(vk::DeviceOrHostAddressKHR {
                 device_address: scratch_bda,
             });
         if let Some(src) = src_update {
-            build_info = build_info.src_acceleration_structure(src.handle);
+            build_info = build_info.src_acceleration_structure(src);
         }
         let range = [vk::AccelerationStructureBuildRangeInfoKHR::default()
             .primitive_count(instance_count)
@@ -644,13 +967,48 @@ impl VulkanRtEngine {
         dst: &AccelerationStructure,
         mode: vk::CopyAccelerationStructureModeKHR,
     ) {
+        self.cmd_copy_handle(rec, src.handle, dst.handle, mode);
+    }
+
+    /// Clones or compacts an existing acceleration structure by raw handle
+    /// (works with both [`AccelerationStructure`] and [`PooledAccelerationStructure`]).
+    pub fn cmd_copy_handle(
+        &self,
+        rec: &mut CommandRecorder<'_>,
+        src: vk::AccelerationStructureKHR,
+        dst: vk::AccelerationStructureKHR,
+        mode: vk::CopyAccelerationStructureModeKHR,
+    ) {
         let info = vk::CopyAccelerationStructureInfoKHR::default()
-            .src(src.handle)
-            .dst(dst.handle)
+            .src(src)
+            .dst(dst)
             .mode(mode);
         unsafe {
             self.ext().cmd_copy_acceleration_structure(rec.raw(), &info);
         }
+    }
+
+    /// Synchronizes compute shader writes (e.g. `rt_decode`, `rt_records`, or guest
+    /// `XboxBvhBuilder`) before acceleration structure builds read them.
+    pub fn cmd_barrier_compute_to_as_build(rec: &mut CommandRecorder<'_>) {
+        rec.memory_barrier(
+            vk::PipelineStageFlags2::COMPUTE_SHADER,
+            vk::AccessFlags2::SHADER_WRITE,
+            vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR,
+            vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR | vk::AccessFlags2::SHADER_READ,
+        );
+    }
+
+    /// Synchronizes acceleration structure builds before subsequent acceleration
+    /// structure builds (intra-batch scratch reuse, BLAS->TLAS, or compacted-size queries).
+    pub fn cmd_barrier_as_build_to_as_build(rec: &mut CommandRecorder<'_>) {
+        rec.memory_barrier(
+            vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR,
+            vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR,
+            vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR,
+            vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR
+                | vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR,
+        );
     }
 
     /// Synchronizes BLAS builds/copies before TLAS builds read them.
@@ -668,11 +1026,17 @@ impl VulkanRtEngine {
 
     /// Synchronizes TLAS/BLAS builds before compute or graphics ray queries trace them.
     pub fn cmd_barrier_build_to_trace(rec: &mut CommandRecorder<'_>) {
+        let mut dst_stage = vk::PipelineStageFlags2::COMPUTE_SHADER
+            | vk::PipelineStageFlags2::FRAGMENT_SHADER
+            | vk::PipelineStageFlags2::VERTEX_SHADER;
+        if rec.device().caps.has_mesh_shader {
+            dst_stage |= vk::PipelineStageFlags2::MESH_SHADER_EXT;
+        }
         rec.memory_barrier(
             vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR
                 | vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_COPY_KHR,
             vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR,
-            vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::FRAGMENT_SHADER,
+            dst_stage,
             vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR | vk::AccessFlags2::SHADER_READ,
         );
     }
@@ -722,5 +1086,87 @@ impl VulkanRtEngine {
         })();
         unsafe { self.dev.device.destroy_query_pool(pool, None) };
         res
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn geometry_flags_encode_opaque_and_no_duplicate_any_hit() {
+        let tris = [
+            TriangleGeometryDesc {
+                vertex_format: vk::Format::R32G32B32_SFLOAT,
+                vertex_bda: 0x1000,
+                vertex_stride: 12,
+                max_vertex: 2,
+                index_type: vk::IndexType::NONE_KHR,
+                index_bda: 0,
+                transform_bda: 0,
+                primitive_count: 1,
+                opaque: false,
+                no_duplicate_any_hit: false,
+            },
+            TriangleGeometryDesc {
+                vertex_format: vk::Format::R32G32B32_SFLOAT,
+                vertex_bda: 0x1000,
+                vertex_stride: 12,
+                max_vertex: 2,
+                index_type: vk::IndexType::UINT32,
+                index_bda: 0x2000,
+                transform_bda: 0,
+                primitive_count: 1,
+                opaque: true,
+                no_duplicate_any_hit: true,
+            },
+            TriangleGeometryDesc {
+                vertex_format: vk::Format::R32G32B32_SFLOAT,
+                vertex_bda: 0x1000,
+                vertex_stride: 12,
+                max_vertex: 2,
+                index_type: vk::IndexType::NONE_KHR,
+                index_bda: 0,
+                transform_bda: 0,
+                primitive_count: 1,
+                opaque: false,
+                no_duplicate_any_hit: true,
+            },
+        ];
+        let (vk_tris, counts) = VulkanRtEngine::build_tri_vk_geoms(&tris);
+        assert_eq!(counts, vec![1, 1, 1]);
+        assert_eq!(vk_tris[0].flags, vk::GeometryFlagsKHR::empty());
+        assert_eq!(
+            vk_tris[1].flags,
+            vk::GeometryFlagsKHR::OPAQUE | vk::GeometryFlagsKHR::NO_DUPLICATE_ANY_HIT_INVOCATION
+        );
+        assert_eq!(
+            vk_tris[2].flags,
+            vk::GeometryFlagsKHR::NO_DUPLICATE_ANY_HIT_INVOCATION
+        );
+
+        let aabbs = [
+            AabbGeometryDesc {
+                aabb_bda: 0x3000,
+                stride: 24,
+                primitive_count: 2,
+                opaque: false,
+                no_duplicate_any_hit: true,
+            },
+            AabbGeometryDesc {
+                aabb_bda: 0x4000,
+                stride: 24,
+                primitive_count: 3,
+                opaque: true,
+                no_duplicate_any_hit: false,
+            },
+        ];
+        let (vk_aabbs, aabb_counts) = VulkanRtEngine::build_aabb_vk_geoms(&aabbs);
+        assert_eq!(aabb_counts, vec![2, 3]);
+        assert_eq!(
+            vk_aabbs[0].flags,
+            vk::GeometryFlagsKHR::NO_DUPLICATE_ANY_HIT_INVOCATION
+        );
+        assert_eq!(vk_aabbs[1].flags, vk::GeometryFlagsKHR::OPAQUE);
     }
 }
