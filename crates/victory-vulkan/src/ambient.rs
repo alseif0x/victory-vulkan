@@ -70,6 +70,8 @@ pub struct IndirectLightFilter {
     ema_ptr: *mut f32,
     dummy_depth: VulkanTexture,
     dummy_ready: bool,
+    dummy_trans: VulkanTexture,
+    dummy_trans_ready: bool,
     buffers_ready: bool,
     need_ema_cell_clear: bool,
     has_points: bool,
@@ -152,10 +154,27 @@ impl IndirectLightFilter {
         )
         .context("create 1x1 dummy depth texture for IndirectLightFilter")?;
 
+        let dummy_trans = VulkanTexture::new(
+            device.clone(),
+            &TextureDesc {
+                kind: TextureKind::Tex3D,
+                width: 1,
+                height: 1,
+                depth: 1,
+                mip_levels: 1,
+                array_layers: 1,
+                format: vk::Format::R8G8B8A8_UNORM,
+                usage: vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+                samples: vk::SampleCountFlags::TYPE_1,
+                mutable_format: false,
+            },
+        )
+        .context("create 1x1x1 dummy 3D transmittance texture for IndirectLightFilter")?;
+
         let pool_sizes = [
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-                descriptor_count: (RING_SETS * 5) as u32,
+                descriptor_count: (RING_SETS * 6) as u32,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::STORAGE_IMAGE,
@@ -242,8 +261,9 @@ impl IndirectLightFilter {
                 binding(0, vk::DescriptorType::STORAGE_IMAGE),
                 binding(1, vk::DescriptorType::STORAGE_BUFFER),
                 binding(2, vk::DescriptorType::STORAGE_BUFFER),
+                binding(3, vk::DescriptorType::COMBINED_IMAGE_SAMPLER),
             ],
-            20,
+            24,
             AMBIENT_AIR_SPV,
         )
         .context("build ambient_air pipeline")?;
@@ -274,6 +294,8 @@ impl IndirectLightFilter {
             ema_ptr,
             dummy_depth,
             dummy_ready: false,
+            dummy_trans,
+            dummy_trans_ready: false,
             buffers_ready: false,
             need_ema_cell_clear: false,
             has_points: false,
@@ -370,6 +392,26 @@ impl IndirectLightFilter {
             self.dummy_ready = true;
         }
         self.dummy_depth.view
+    }
+
+    fn ensure_dummy_trans(&mut self, rec: &mut CommandRecorder<'_>) -> vk::ImageView {
+        if !self.dummy_trans_ready {
+            rec.image_barrier(
+                self.dummy_trans.image,
+                vk::ImageSubresourceRange::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .level_count(1)
+                    .layer_count(1),
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                vk::PipelineStageFlags2::TOP_OF_PIPE,
+                vk::AccessFlags2::NONE,
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_READ,
+            );
+            self.dummy_trans_ready = true;
+        }
+        self.dummy_trans.view
     }
 
     /// Samples visible surface radiance (`SHADER_READ_ONLY_OPTIMAL`) into the 64x36 spatial
@@ -759,11 +801,28 @@ impl IndirectLightFilter {
     }
 
     /// Bounds 3D volumetric air inscattering (`GENERAL` layout) using depth-interpolated
-    /// global EMA and local 160x90 spatial SH point luminance.
+    /// global EMA and local 160x90 spatial SH point luminance without a transmittance volume.
     pub fn record_clamp_air(
         &mut self,
         rec: &mut CommandRecorder<'_>,
         air_view: vk::ImageView,
+        width: u32,
+        height: u32,
+        depth: u32,
+        air_mult: f32,
+    ) {
+        self.record_clamp_air_with_trans(rec, air_view, None, width, height, depth, air_mult);
+    }
+
+    /// Bounds 3D volumetric air inscattering (`GENERAL` layout) using the physical
+    /// radiative-transfer upper bound `(1 - T) * L_env` when a matching 3D transmittance
+    /// texture (`SHADER_READ_ONLY_OPTIMAL`) is supplied, or a smooth `far^2` ramp otherwise.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_clamp_air_with_trans(
+        &mut self,
+        rec: &mut CommandRecorder<'_>,
+        air_view: vk::ImageView,
+        trans_view: Option<vk::ImageView>,
         width: u32,
         height: u32,
         depth: u32,
@@ -774,11 +833,22 @@ impl IndirectLightFilter {
         }
         self.ensure_buffers_ready(rec);
 
+        let (tview, has_trans) = if let Some(tv) = trans_view {
+            (tv, 1u32)
+        } else {
+            (self.ensure_dummy_trans(rec), 0u32)
+        };
+
         let set = self.air.next_set();
         let air_info = [vk::DescriptorImageInfo {
             sampler: vk::Sampler::null(),
             image_view: air_view,
             image_layout: vk::ImageLayout::GENERAL,
+        }];
+        let trans_info = [vk::DescriptorImageInfo {
+            sampler: self.sampler,
+            image_view: tview,
+            image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
         }];
         let cells_info = [vk::DescriptorBufferInfo {
             buffer: self.cells_buffer,
@@ -806,6 +876,11 @@ impl IndirectLightFilter {
                 .dst_binding(2)
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                 .buffer_info(&points_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(3)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(&trans_info),
         ];
         let pc = [
             width,
@@ -813,6 +888,7 @@ impl IndirectLightFilter {
             depth,
             air_mult.to_bits(),
             u32::from(self.has_points),
+            has_trans,
         ];
         let raw = &self.device.device;
         let cmd = rec.raw();

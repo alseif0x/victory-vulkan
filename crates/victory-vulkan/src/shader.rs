@@ -1,6 +1,7 @@
 //! DXIL -> SPIR-V 1.6 shader compiler FFI (`HansKristian-Work/dxil-spirv`)
 //! and Vulkan `VkShaderModule` / `VkComputePipeline` helpers.
 
+use std::collections::HashMap;
 #[cfg(feature = "dxil-spirv")]
 use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
 use std::ffi::CString;
@@ -133,6 +134,27 @@ pub struct CompiledSpirv {
     pub workgroup_size: Option<[u32; 3]>,
 }
 
+/// Resolved Vulkan stage-I/O location, component, and flags for one semantic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StageIoSlot {
+    pub location: u32,
+    pub component: u32,
+    pub flags: u32,
+}
+
+/// Optional semantic-based vertex-input and cross-stage I/O linkage for
+/// `DxilConverter::compile_victory_shader_with_io`.
+pub struct StageIoLinkage<'a> {
+    /// Ordered `(SEMANTIC_UPPER, semantic_index)` from `D3D12_INPUT_ELEMENT_DESC`
+    /// (Vulkan attribute location == slice index). Applied ONLY to `ShaderStage::Vertex`.
+    pub vertex_inputs: Option<&'a [(String, u32)]>,
+    /// Producer stage output map `(SEMANTIC_UPPER, semantic_index) -> StageIoSlot`.
+    /// Applied to `ShaderStage::Geometry` and `ShaderStage::Pixel` (NEVER `Vertex`).
+    pub stage_inputs: Option<&'a HashMap<(String, u32), StageIoSlot>>,
+    /// When `Some`, records this stage's emitted user outputs `(SEMANTIC_UPPER, semantic_index) -> StageIoSlot`.
+    pub stage_outputs_out: Option<&'a mut HashMap<(String, u32), StageIoSlot>>,
+}
+
 /// Wrapper around the `dxil-spirv` C API.
 pub struct DxilConverter;
 
@@ -221,6 +243,34 @@ struct DxilSpvUavVulkanBinding {
 struct DxilSpvCbvVulkanBinding {
     vulkan: DxilSpvCbvVulkanUnion,
     push_constant: u8,
+}
+
+#[repr(C)]
+struct DxilSpvD3dVertexInput {
+    semantic: *const c_char,
+    semantic_index: u32,
+    start_row: u32,
+    rows: u32,
+}
+
+#[repr(C)]
+struct DxilSpvVulkanVertexInput {
+    location: u32,
+}
+
+#[repr(C)]
+struct DxilSpvD3dShaderStageIo {
+    semantic: *const c_char,
+    semantic_index: u32,
+    start_row: u32,
+    rows: u32,
+}
+
+#[repr(C)]
+struct DxilSpvVulkanShaderStageIo {
+    location: u32,
+    component: u32,
+    flags: u32,
 }
 
 const DXIL_SPV_SUCCESS: c_int = 0;
@@ -413,6 +463,8 @@ type SrvRemapperCb = unsafe extern "C" fn(*mut c_void, *const DxilSpvD3dBinding,
 type UavRemapperCb = unsafe extern "C" fn(*mut c_void, *const DxilSpvUavD3dBinding, *mut DxilSpvUavVulkanBinding) -> u8;
 type CbvRemapperCb = unsafe extern "C" fn(*mut c_void, *const DxilSpvD3dBinding, *mut DxilSpvCbvVulkanBinding) -> u8;
 type SamplerRemapperCb = unsafe extern "C" fn(*mut c_void, *const DxilSpvD3dBinding, *mut DxilSpvVulkanBinding) -> u8;
+type VertexInputRemapperCb = unsafe extern "C" fn(*mut c_void, *const DxilSpvD3dVertexInput, *mut DxilSpvVulkanVertexInput) -> u8;
+type StageIoRemapperCb = unsafe extern "C" fn(*mut c_void, *const DxilSpvD3dShaderStageIo, *mut DxilSpvVulkanShaderStageIo) -> u8;
 
 unsafe extern "C" {
     fn dxil_spv_get_version(major: *mut c_uint, minor: *mut c_uint, patch: *mut c_uint);
@@ -436,6 +488,9 @@ unsafe extern "C" {
     fn dxil_spv_converter_set_uav_remapper(converter: *mut c_void, cb: UavRemapperCb, userdata: *mut c_void);
     fn dxil_spv_converter_set_cbv_remapper(converter: *mut c_void, cb: CbvRemapperCb, userdata: *mut c_void);
     fn dxil_spv_converter_set_sampler_remapper(converter: *mut c_void, cb: SamplerRemapperCb, userdata: *mut c_void);
+    fn dxil_spv_converter_set_vertex_input_remapper(converter: *mut c_void, cb: VertexInputRemapperCb, userdata: *mut c_void);
+    fn dxil_spv_converter_set_stage_input_remapper(converter: *mut c_void, cb: StageIoRemapperCb, userdata: *mut c_void);
+    fn dxil_spv_converter_set_stage_output_remapper(converter: *mut c_void, cb: StageIoRemapperCb, userdata: *mut c_void);
     fn dxil_spv_converter_set_root_constant_word_count(converter: *mut c_void, num_words: c_uint);
     fn dxil_spv_converter_set_root_descriptor_count(converter: *mut c_void, count: c_uint);
     fn dxil_spv_converter_add_option(
@@ -662,15 +717,29 @@ struct VictoryRemapState<'a> {
     spec: &'a VictoryAbiSpec,
     assigned: Vec<VictoryRootDescriptor>,
     rd_limit: u32,
+    io: Option<StageIoLinkage<'a>>,
+    next_unmatched_vert_loc: u32,
+    next_unused_stage_loc: u32,
 }
 
 impl<'a> VictoryRemapState<'a> {
-    fn new(spec: &'a VictoryAbiSpec) -> Self {
+    fn new(spec: &'a VictoryAbiSpec, io: Option<StageIoLinkage<'a>>) -> Self {
         let rd_limit = (spec.root_descriptors.len() as u32).max(spec.reserved_root_descriptors);
+        let next_unmatched_vert_loc = io
+            .as_ref()
+            .and_then(|l| l.vertex_inputs)
+            .map_or(0, |v| v.len() as u32);
+        let next_unused_stage_loc = io
+            .as_ref()
+            .and_then(|l| l.stage_inputs)
+            .map_or(0, |m| m.values().map(|s| s.location + 1).max().unwrap_or(0));
         Self {
             spec,
             assigned: spec.root_descriptors.clone(),
             rd_limit,
+            io,
+            next_unmatched_vert_loc,
+            next_unused_stage_loc,
         }
     }
 
@@ -849,6 +918,93 @@ unsafe extern "C" fn remap_sampler_victory(
     DXIL_SPV_TRUE
 }
 
+unsafe fn semantic_upper(ptr: *const c_char) -> String {
+    if ptr.is_null() {
+        String::new()
+    } else {
+        unsafe { CStr::from_ptr(ptr) }
+            .to_string_lossy()
+            .to_ascii_uppercase()
+    }
+}
+
+unsafe extern "C" fn remap_vertex_input_victory(
+    userdata: *mut c_void,
+    d3d: *const DxilSpvD3dVertexInput,
+    vk_out: *mut DxilSpvVulkanVertexInput,
+) -> u8 {
+    let b = unsafe { &*d3d };
+    let st = unsafe { &mut *userdata.cast::<VictoryRemapState<'_>>() };
+    let sem = unsafe { semantic_upper(b.semantic) };
+    let loc = if let Some(inputs) = st.io.as_ref().and_then(|l| l.vertex_inputs) {
+        if let Some(pos) = inputs
+            .iter()
+            .position(|(name, idx)| name == &sem && *idx == b.semantic_index)
+        {
+            pos as u32
+        } else {
+            let l = st.next_unmatched_vert_loc;
+            st.next_unmatched_vert_loc = l.saturating_add(b.rows.max(1));
+            l
+        }
+    } else {
+        b.start_row
+    };
+    unsafe { (*vk_out).location = loc };
+    DXIL_SPV_TRUE
+}
+
+unsafe extern "C" fn remap_stage_output_victory(
+    userdata: *mut c_void,
+    d3d: *const DxilSpvD3dShaderStageIo,
+    vk_out: *mut DxilSpvVulkanShaderStageIo,
+) -> u8 {
+    let b = unsafe { &*d3d };
+    let vk = unsafe { &*vk_out };
+    let st = unsafe { &mut *userdata.cast::<VictoryRemapState<'_>>() };
+    if let Some(out_map) = st.io.as_mut().and_then(|l| l.stage_outputs_out.as_deref_mut()) {
+        let sem = unsafe { semantic_upper(b.semantic) };
+        out_map.insert(
+            (sem, b.semantic_index),
+            StageIoSlot {
+                location: vk.location,
+                component: vk.component,
+                flags: vk.flags,
+            },
+        );
+    }
+    DXIL_SPV_TRUE
+}
+
+unsafe extern "C" fn remap_stage_input_victory(
+    userdata: *mut c_void,
+    d3d: *const DxilSpvD3dShaderStageIo,
+    vk_out: *mut DxilSpvVulkanShaderStageIo,
+) -> u8 {
+    let b = unsafe { &*d3d };
+    let st = unsafe { &mut *userdata.cast::<VictoryRemapState<'_>>() };
+    if let Some(in_map) = st.io.as_ref().and_then(|l| l.stage_inputs) {
+        let sem = unsafe { semantic_upper(b.semantic) };
+        let slot = if let Some(&s) = in_map.get(&(sem, b.semantic_index)) {
+            s
+        } else {
+            let l = st.next_unused_stage_loc;
+            st.next_unused_stage_loc = l.saturating_add(1);
+            StageIoSlot {
+                location: l,
+                component: 0,
+                flags: 0,
+            }
+        };
+        unsafe {
+            (*vk_out).location = slot.location;
+            (*vk_out).component = slot.component;
+            (*vk_out).flags = slot.flags;
+        }
+    }
+    DXIL_SPV_TRUE
+}
+
 impl DxilConverter {
     /// Compiles a `victory-shader` DXIL shader onto the exact Vulkan 1.4 root-signature ABI
     /// (`USER_DATA_SPACE` push constants, `ROOT_CBV_SPACE` 64-bit BDA root descriptors,
@@ -856,6 +1012,16 @@ impl DxilConverter {
     pub fn compile_victory_shader(
         dxil_bytes: &[u8],
         spec: &VictoryAbiSpec,
+    ) -> Result<CompiledSpirv> {
+        Self::compile_victory_shader_with_io(dxil_bytes, spec, None)
+    }
+
+    /// Compiles a `victory-shader` DXIL shader onto the exact Vulkan 1.4 root-signature ABI
+    /// with optional semantic vertex-input and cross-stage I/O linkage.
+    pub fn compile_victory_shader_with_io(
+        dxil_bytes: &[u8],
+        spec: &VictoryAbiSpec,
+        io: Option<StageIoLinkage<'_>>,
     ) -> Result<CompiledSpirv> {
         if dxil_bytes.len() < 4 {
             bail!("DXIL input too small ({} bytes)", dxil_bytes.len());
@@ -908,7 +1074,15 @@ impl DxilConverter {
         }
         let conv_guard = ConvGuard(converter);
 
-        let mut state = VictoryRemapState::new(spec);
+        let has_vert_in = stage == ShaderStage::Vertex
+            && io.as_ref().is_some_and(|l| l.vertex_inputs.is_some());
+        let has_stage_in = stage != ShaderStage::Vertex
+            && io.as_ref().is_some_and(|l| l.stage_inputs.is_some());
+        let has_stage_out = io
+            .as_ref()
+            .is_some_and(|l| l.stage_outputs_out.is_some());
+
+        let mut state = VictoryRemapState::new(spec, io);
         let rd_count = state.rd_limit;
         let ud = std::ptr::from_mut(&mut state).cast::<c_void>();
         unsafe {
@@ -916,6 +1090,27 @@ impl DxilConverter {
             dxil_spv_converter_set_uav_remapper(conv_guard.0, remap_uav_victory, ud);
             dxil_spv_converter_set_cbv_remapper(conv_guard.0, remap_cbv_victory, ud);
             dxil_spv_converter_set_sampler_remapper(conv_guard.0, remap_sampler_victory, ud);
+            if has_vert_in {
+                dxil_spv_converter_set_vertex_input_remapper(
+                    conv_guard.0,
+                    remap_vertex_input_victory,
+                    ud,
+                );
+            }
+            if has_stage_in {
+                dxil_spv_converter_set_stage_input_remapper(
+                    conv_guard.0,
+                    remap_stage_input_victory,
+                    ud,
+                );
+            }
+            if has_stage_out {
+                dxil_spv_converter_set_stage_output_remapper(
+                    conv_guard.0,
+                    remap_stage_output_victory,
+                    ud,
+                );
+            }
             dxil_spv_converter_set_root_descriptor_count(conv_guard.0, rd_count);
             dxil_spv_converter_set_root_constant_word_count(
                 conv_guard.0,
@@ -1069,6 +1264,14 @@ impl DxilConverter {
     pub fn compile_victory_shader(
         _dxil_bytes: &[u8],
         _spec: &VictoryAbiSpec,
+    ) -> Result<CompiledSpirv> {
+        bail!("victory-vulkan was compiled without the `dxil-spirv` feature")
+    }
+
+    pub fn compile_victory_shader_with_io(
+        _dxil_bytes: &[u8],
+        _spec: &VictoryAbiSpec,
+        _io: Option<StageIoLinkage<'_>>,
     ) -> Result<CompiledSpirv> {
         bail!("victory-vulkan was compiled without the `dxil-spirv` feature")
     }
@@ -1330,79 +1533,1046 @@ pub fn create_mesh_graphics_pipeline(
     Ok((layout, pipeline))
 }
 
-/// Downgrades any `OpControlBarrier` that may be executed by a divergent subset of
-/// subgroups into an `OpMemoryBarrier` preserving the exact memory scope and
-/// semantics while eliminating workgroup execution-barrier deadlocks on GPUs where
-/// diverged or exited subgroups do not satisfy `BAR.SYNC`.
+/// Downgrades any `OpControlBarrier` that may be executed by a workgroup-divergent
+/// subset of invocations/subgroups into an `OpMemoryBarrier` preserving the exact
+/// memory scope and semantics while eliminating workgroup execution-barrier
+/// deadlocks (`NVRM: Xid 109` / `BAR.SYNC`) on GPUs where diverged or exited
+/// subgroups do not arrive at the barrier.
 ///
-/// Specifically, an `OpControlBarrier` is downgraded whenever it appears:
-/// - inside any active structured selection (`OpSelectionMerge` .. merge `OpLabel`),
-/// - inside any active structured loop (`OpLoopMerge` .. merge `OpLabel`), or
-/// - after an earlier `OpReturn` / `OpReturnValue` in the same function (early-exit
-///   subgroup divergence that persists past the selection's merge block).
-///
-/// Unconditional top-level barriers before any early return (e.g. Wave64-on-Wave32
-/// lane-ID setup barriers at the start of `main`) are preserved untouched.
+/// Uses per-function CFG post-dominance and workgroup-uniformity taint analysis so
+/// barriers inside **workgroup-uniform** selections/loops (e.g. `OpArrayLength == 0`
+/// null-buffer guards, uniform CBV/LDS tile checks, 64-thread Wave64-emulated LDS
+/// ballots, and synthetic `victory-shader` 4096-iteration loop-timeout guards) are
+/// **preserved** intact, while genuinely thread/subgroup-divergent barriers (e.g.
+/// `if (x >= width || y >= height)` edge-tile guards or multi-subgroup
+/// `OpGroupNonUniformAll` branches) are safely downgraded to `OpMemoryBarrier`.
 pub fn sanitize_divergent_barriers(words: &[u32]) -> (Vec<u32>, usize) {
+    use std::collections::{HashMap, HashSet};
+
+    const SPIRV_MAGIC: u32 = 0x0723_0203;
+    const OP_EXT_INST: u32 = 12;
+    const OP_EXEC_MODE: u32 = 16;
+    const OP_TYPE_BOOL: u32 = 20;
+    const OP_CONSTANT_TRUE: u32 = 41;
+    const OP_CONSTANT_FALSE: u32 = 42;
+    const OP_CONSTANT: u32 = 43;
+    const OP_FUNCTION: u32 = 54;
+    const OP_FUNCTION_PARAM: u32 = 55;
     const OP_FUNCTION_END: u32 = 56;
+    const OP_VARIABLE: u32 = 59;
+    const OP_LOAD: u32 = 61;
+    const OP_STORE: u32 = 62;
+    const OP_COPY_MEMORY: u32 = 63;
+    const OP_COPY_MEMORY_SIZED: u32 = 64;
+    const OP_ACCESS_CHAIN: u32 = 65;
+    const OP_IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
+    const OP_DECORATE: u32 = 71;
+    const OP_VECTOR_SHUFFLE: u32 = 79;
+    const OP_COMPOSITE_EXTRACT: u32 = 81;
+    const OP_COMPOSITE_INSERT: u32 = 82;
+    const OP_IMAGE_WRITE: u32 = 99;
+    const OP_IADD: u32 = 128;
+    const OP_LOGICAL_OR: u32 = 166;
+    const OP_LOGICAL_AND: u32 = 167;
+    const OP_INOT_EQUAL: u32 = 171;
+    const OP_UGREATER_THAN_EQUAL: u32 = 174;
+    const OP_ULESS_THAN: u32 = 176;
+    const OP_SHIFT_RIGHT_LOGICAL: u32 = 194;
     const OP_CONTROL_BARRIER: u32 = 224;
     const OP_MEMORY_BARRIER: u32 = 225;
+    const OP_ATOMIC_STORE: u32 = 228;
+    const OP_PHI: u32 = 245;
     const OP_LOOP_MERGE: u32 = 246;
     const OP_SELECTION_MERGE: u32 = 247;
     const OP_LABEL: u32 = 248;
+    const OP_BRANCH: u32 = 249;
+    const OP_BRANCH_COND: u32 = 250;
+    const OP_SWITCH: u32 = 251;
+    const OP_KILL: u32 = 252;
     const OP_RETURN: u32 = 253;
     const OP_RETURN_VALUE: u32 = 254;
+    const OP_UNREACHABLE: u32 = 255;
+    const OP_LIFETIME_START: u32 = 256;
+    const OP_LIFETIME_STOP: u32 = 257;
+    const OP_NO_LINE: u32 = 317;
+    const OP_GROUP_NON_UNIFORM_ALL: u32 = 334;
+    const OP_GROUP_NON_UNIFORM_BROADCAST_FIRST: u32 = 338;
+    const OP_GROUP_NON_UNIFORM_IADD: u32 = 349;
+    const OP_TERMINATE_INVOCATION: u32 = 4416;
+    const OP_EMIT_MESH_TASKS_EXT: u32 = 5294;
+    const OP_SET_MESH_OUTPUTS_EXT: u32 = 5295;
+    const OP_DEMOTE_TO_HELPER: u32 = 5380;
 
-    if words.len() < 5 {
+    if words.len() < 5 || words[0] != SPIRV_MAGIC {
         return (words.to_vec(), 0);
     }
-    let mut out = Vec::with_capacity(words.len());
-    out.extend_from_slice(&words[..5]);
-    let mut active_merges: Vec<u32> = Vec::new();
-    let mut seen_return = false;
-    let mut downgraded = 0usize;
-    let mut i = 5usize;
 
+    // Parse instruction boundaries once.
+    let mut insts: Vec<(usize, u32, usize)> = Vec::with_capacity(words.len() / 3);
+    let mut has_barrier = false;
+    let mut has_function = false;
+    let mut wg_threads: u32 = 64;
+    let mut builtins: HashMap<u32, u32> = HashMap::new();
+    let mut const_u32: HashMap<u32, u32> = HashMap::new();
+    let mut global_const_bool: HashMap<u32, bool> = HashMap::new();
+    let mut bool_const_true: HashMap<u32, u32> = HashMap::new();
+    let mut bool_const_false: HashMap<u32, u32> = HashMap::new();
+    let mut type_bool_end: HashMap<u32, usize> = HashMap::new();
+    let mut global_div_ids: HashSet<u32> = HashSet::new();
+    let mut global_priv_vars: HashSet<u32> = HashSet::new();
+
+    let mut i = 5usize;
     while i < words.len() {
         let w0 = words[i];
         let op = w0 & 0xFFFF;
         let wc = (w0 >> 16) as usize;
         if wc == 0 || i + wc > words.len() {
-            out.extend_from_slice(&words[i..]);
             break;
         }
         let inst = &words[i..i + wc];
-        i += wc;
+        insts.push((i, op, wc));
         match op {
-            OP_LABEL if wc >= 2 => {
-                let id = inst[1];
-                active_merges.retain(|&m| m != id);
-                out.extend_from_slice(inst);
+            OP_CONTROL_BARRIER if wc == 4 => has_barrier = true,
+            OP_FUNCTION => has_function = true,
+            OP_EXEC_MODE if wc >= 6 && inst[2] == 17 => {
+                // ExecutionMode LocalSize (17)
+                wg_threads = inst[3]
+                    .saturating_mul(inst[4])
+                    .saturating_mul(inst[5])
+                    .max(1);
             }
-            OP_SELECTION_MERGE | OP_LOOP_MERGE if wc >= 2 => {
-                let merge_id = inst[1];
-                if !active_merges.contains(&merge_id) {
-                    active_merges.push(merge_id);
+            OP_TYPE_BOOL if wc >= 2 => {
+                type_bool_end.insert(inst[1], i + wc);
+            }
+            OP_DECORATE if wc >= 4 && inst[2] == 11 => {
+                // Decoration BuiltIn (11)
+                builtins.insert(inst[1], inst[3]);
+            }
+            OP_CONSTANT if wc == 4 => {
+                const_u32.insert(inst[2], inst[3]);
+            }
+            OP_CONSTANT_TRUE if wc >= 3 => {
+                global_const_bool.insert(inst[2], true);
+                bool_const_true.entry(inst[1]).or_insert(inst[2]);
+            }
+            OP_CONSTANT_FALSE if wc >= 3 => {
+                global_const_bool.insert(inst[2], false);
+                bool_const_false.entry(inst[1]).or_insert(inst[2]);
+            }
+            OP_VARIABLE if wc >= 4 => {
+                let vid = inst[2];
+                let sc = inst[3];
+                if let Some(&bi) = builtins.get(&vid)
+                    && matches!(bi, 27 | 28 | 29 | 39 | 41)
+                {
+                    // LocalInvocationId(27), GlobalInvocationId(28), LocalInvocationIndex(29),
+                    // SubgroupId(39), SubgroupLocalInvocationId(41).
+                    global_div_ids.insert(vid);
                 }
-                out.extend_from_slice(inst);
+                if sc == 6 || sc == 7 {
+                    // StorageClass Private(6) or Function(7)
+                    global_priv_vars.insert(vid);
+                }
             }
-            OP_RETURN | OP_RETURN_VALUE => {
-                seen_return = true;
-                out.extend_from_slice(inst);
-            }
-            OP_FUNCTION_END => {
-                active_merges.clear();
-                seen_return = false;
-                out.extend_from_slice(inst);
-            }
-            OP_CONTROL_BARRIER if wc == 4 && (!active_merges.is_empty() || seen_return) => {
-                out.push((3 << 16) | OP_MEMORY_BARRIER);
-                out.push(inst[2]);
-                out.push(inst[3]);
-                downgraded += 1;
-            }
-            _ => out.extend_from_slice(inst),
+            _ => {}
         }
+        i += wc;
+    }
+
+    if !has_barrier {
+        return (words.to_vec(), 0);
+    }
+
+    // Fallback for minimal synthetic SPIR-V streams without OpFunction/OpLabel structure.
+    if !has_function {
+        let mut out = Vec::with_capacity(words.len());
+        out.extend_from_slice(&words[..5]);
+        let mut active_merges: Vec<u32> = Vec::new();
+        let mut seen_return = false;
+        let mut downgraded = 0usize;
+        let mut pos = 5usize;
+        while pos < words.len() {
+            let w0 = words[pos];
+            let op = w0 & 0xFFFF;
+            let wc = (w0 >> 16) as usize;
+            if wc == 0 || pos + wc > words.len() {
+                out.extend_from_slice(&words[pos..]);
+                break;
+            }
+            let inst = &words[pos..pos + wc];
+            pos += wc;
+            match op {
+                OP_LABEL if wc >= 2 => {
+                    let id = inst[1];
+                    active_merges.retain(|&m| m != id);
+                    out.extend_from_slice(inst);
+                }
+                OP_SELECTION_MERGE | OP_LOOP_MERGE if wc >= 2 => {
+                    let merge_id = inst[1];
+                    if !active_merges.contains(&merge_id) {
+                        active_merges.push(merge_id);
+                    }
+                    out.extend_from_slice(inst);
+                }
+                OP_RETURN | OP_RETURN_VALUE => {
+                    seen_return = true;
+                    out.extend_from_slice(inst);
+                }
+                OP_FUNCTION_END => {
+                    active_merges.clear();
+                    seen_return = false;
+                    out.extend_from_slice(inst);
+                }
+                OP_CONTROL_BARRIER if wc == 4 && (!active_merges.is_empty() || seen_return) => {
+                    out.push((3 << 16) | OP_MEMORY_BARRIER);
+                    out.push(inst[2]);
+                    out.push(inst[3]);
+                    downgraded += 1;
+                }
+                _ => out.extend_from_slice(inst),
+            }
+        }
+        return (out, downgraded);
+    }
+
+    #[inline]
+    fn has_result_id(op: u32, wc: usize) -> bool {
+        wc >= 3
+            && !matches!(
+                op,
+                0 | 8
+                    | OP_NO_LINE
+                    | OP_STORE
+                    | OP_COPY_MEMORY
+                    | OP_COPY_MEMORY_SIZED
+                    | OP_IMAGE_WRITE
+                    | 218..=221
+                    | OP_CONTROL_BARRIER
+                    | OP_MEMORY_BARRIER
+                    | OP_ATOMIC_STORE
+                    | OP_LOOP_MERGE
+                    | OP_SELECTION_MERGE
+                    | OP_LABEL
+                    | OP_BRANCH
+                    | OP_BRANCH_COND
+                    | OP_SWITCH
+                    | OP_KILL
+                    | OP_RETURN
+                    | OP_RETURN_VALUE
+                    | OP_UNREACHABLE
+                    | OP_LIFETIME_START
+                    | OP_LIFETIME_STOP
+                    | OP_TERMINATE_INVOCATION
+                    | OP_EMIT_MESH_TASKS_EXT
+                    | OP_SET_MESH_OUTPUTS_EXT
+                    | OP_DEMOTE_TO_HELPER
+            )
+    }
+
+    struct BasicBlock {
+        inst_indices: Vec<usize>,
+        cond_id: Option<u32>,
+        term_branch_cond: Option<(u32, u32, u32)>,
+        term_branch_cond_off: Option<usize>,
+        term_switch_ii: Option<usize>,
+        merge_label: Option<u32>,
+        succ_labels: Vec<u32>,
+        has_barrier: bool,
+    }
+
+    // Collect instruction word offsets of OpControlBarrier instances to downgrade,
+    // plus OpBranchConditional condition rewrites for neutralized subgroup-skip early returns.
+    let mut downgrade_offsets: HashSet<usize> = HashSet::new();
+    let mut rewrite_branch_cond: HashMap<usize, u32> = HashMap::new();
+    let mut synth_bool_consts: HashMap<usize, Vec<(u32, u32, u32)>> = HashMap::new();
+    let mut next_id = words[3];
+
+    let mut idx = 0usize;
+    while idx < insts.len() {
+        if insts[idx].1 != OP_FUNCTION {
+            idx += 1;
+            continue;
+        }
+        let fn_start = idx;
+        idx += 1;
+        while idx < insts.len() && insts[idx].1 != OP_FUNCTION_END {
+            idx += 1;
+        }
+        let fn_end = idx;
+        if idx < insts.len() {
+            idx += 1;
+        }
+
+        // Split function body into basic blocks.
+        let mut blocks: Vec<BasicBlock> = Vec::new();
+        let mut label_to_blk: HashMap<u32, usize> = HashMap::new();
+        let mut fn_has_barrier = false;
+        let mut fn_div_seeds: HashSet<u32> = global_div_ids.clone();
+        let mut priv_vars: HashSet<u32> = global_priv_vars.clone();
+        let mut inst_def: HashMap<u32, usize> = HashMap::new();
+        let mut excl_scan_ids: HashSet<u32> = HashSet::new();
+        let mut wave64_tids: HashSet<u32> = HashSet::new();
+
+        for ii in (fn_start + 1)..fn_end {
+            let (off, op, wc) = insts[ii];
+            let inst = &words[off..off + wc];
+            if op == OP_FUNCTION_PARAM && wc >= 3 {
+                // Conservatively treat helper function parameters as divergent.
+                fn_div_seeds.insert(inst[2]);
+                continue;
+            }
+            if op == OP_LABEL && wc >= 2 {
+                let bid = blocks.len();
+                label_to_blk.insert(inst[1], bid);
+                blocks.push(BasicBlock {
+                    inst_indices: Vec::new(),
+                    cond_id: None,
+                    term_branch_cond: None,
+                    term_branch_cond_off: None,
+                    term_switch_ii: None,
+                    merge_label: None,
+                    succ_labels: Vec::new(),
+                    has_barrier: false,
+                });
+                continue;
+            }
+            let Some(blk) = blocks.last_mut() else {
+                continue;
+            };
+            blk.inst_indices.push(ii);
+            if op == OP_CONTROL_BARRIER && wc == 4 {
+                blk.has_barrier = true;
+                fn_has_barrier = true;
+            } else if op == OP_VARIABLE && wc >= 4 && (inst[3] == 6 || inst[3] == 7) {
+                priv_vars.insert(inst[2]);
+            }
+            if has_result_id(op, wc) {
+                inst_def.insert(inst[2], ii);
+                if wg_threads <= 64 {
+                    if op == OP_GROUP_NON_UNIFORM_IADD && wc >= 6 && inst[4] == 2 {
+                        // ExclusiveScan
+                        excl_scan_ids.insert(inst[2]);
+                    } else if op == OP_IADD
+                        && wc >= 5
+                        && (excl_scan_ids.contains(&inst[3]) || excl_scan_ids.contains(&inst[4]))
+                    {
+                        wave64_tids.insert(inst[2]);
+                    } else if op == OP_LOAD
+                        && wc >= 4
+                        && builtins.get(&inst[3]) == Some(&29)
+                    {
+                        // LocalInvocationIndex
+                        wave64_tids.insert(inst[2]);
+                    }
+                }
+            }
+            match op {
+                OP_SELECTION_MERGE if wc >= 2 => {
+                    blk.merge_label = Some(inst[1]);
+                }
+                OP_BRANCH if wc >= 2 => {
+                    blk.succ_labels.push(inst[1]);
+                }
+                OP_BRANCH_COND if wc >= 4 => {
+                    blk.cond_id = Some(inst[1]);
+                    blk.term_branch_cond = Some((inst[1], inst[2], inst[3]));
+                    blk.term_branch_cond_off = Some(off);
+                    blk.succ_labels.push(inst[2]);
+                    if inst[3] != inst[2] {
+                        blk.succ_labels.push(inst[3]);
+                    }
+                }
+                OP_SWITCH if wc >= 3 => {
+                    blk.cond_id = Some(inst[1]);
+                    blk.term_switch_ii = Some(ii);
+                    blk.succ_labels.push(inst[2]);
+                    let mut k = 4usize;
+                    while k < wc {
+                        if !blk.succ_labels.contains(&inst[k]) {
+                            blk.succ_labels.push(inst[k]);
+                        }
+                        k += 2;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if !fn_has_barrier || blocks.is_empty() {
+            continue;
+        }
+
+        let n = blocks.len();
+        let exit_idx = n;
+
+        let is_timeout_4096_cmp = |id: u32, want_ge: bool| -> bool {
+            let Some(&def_ii) = inst_def.get(&id) else {
+                return false;
+            };
+            let (doff, dop, dwc) = insts[def_ii];
+            let expected = if want_ge {
+                OP_UGREATER_THAN_EQUAL
+            } else {
+                OP_ULESS_THAN
+            };
+            if dop != expected || dwc < 5 {
+                return false;
+            }
+            let dinst = &words[doff..doff + dwc];
+            if const_u32.get(&dinst[4]) != Some(&4096) {
+                return false;
+            }
+            let Some(&add_ii) = inst_def.get(&dinst[3]) else {
+                return false;
+            };
+            let (aoff, aop, awc) = insts[add_ii];
+            if aop != OP_IADD || awc < 5 {
+                return false;
+            }
+            let ainst = &words[aoff..aoff + awc];
+            const_u32.get(&ainst[3]) == Some(&1) || const_u32.get(&ainst[4]) == Some(&1)
+        };
+
+        let is_and_with_timeout_4096 = |root: u32| -> bool {
+            let mut stack = vec![(root, 0u8)];
+            while let Some((id, depth)) = stack.pop() {
+                if depth >= 8 {
+                    continue;
+                }
+                let Some(&def_ii) = inst_def.get(&id) else {
+                    continue;
+                };
+                let (doff, dop, dwc) = insts[def_ii];
+                if dop != OP_LOGICAL_AND || dwc < 5 {
+                    continue;
+                }
+                let dinst = &words[doff..doff + dwc];
+                if is_timeout_4096_cmp(dinst[3], true) || is_timeout_4096_cmp(dinst[4], true) {
+                    return true;
+                }
+                stack.push((dinst[3], depth + 1));
+                stack.push((dinst[4], depth + 1));
+            }
+            false
+        };
+
+        let is_partner_abort_check = |id: u32| -> bool {
+            let Some(&def_ii) = inst_def.get(&id) else {
+                return false;
+            };
+            let (doff, dop, dwc) = insts[def_ii];
+            if dop != OP_INOT_EQUAL || dwc < 5 {
+                return false;
+            }
+            let dinst = &words[doff..doff + dwc];
+            let other = if const_u32.get(&dinst[4]) == Some(&0) {
+                dinst[3]
+            } else if const_u32.get(&dinst[3]) == Some(&0) {
+                dinst[4]
+            } else {
+                return false;
+            };
+            let Some(&bc_ii) = inst_def.get(&other) else {
+                return false;
+            };
+            let (boff, bop, bwc) = insts[bc_ii];
+            if bop != OP_GROUP_NON_UNIFORM_BROADCAST_FIRST || bwc < 5 {
+                return false;
+            }
+            let binst = &words[boff..boff + bwc];
+            inst_def
+                .get(&binst[4])
+                .is_some_and(|&ld_ii| insts[ld_ii].1 == OP_LOAD)
+        };
+
+        // Checks whether `start_lbl` is a pure early-return chain (only OpBranch -> OpReturn,
+        // zero OpPhi / side effects).
+        let is_pure_return_chain = |start_lbl: u32| -> bool {
+            let Some(mut cur) = label_to_blk.get(&start_lbl).copied() else {
+                return false;
+            };
+            for _ in 0..8 {
+                let b = &blocks[cur];
+                if b.inst_indices.len() != 1 {
+                    return false;
+                }
+                let (off, op, wc) = insts[b.inst_indices[0]];
+                if op == OP_RETURN {
+                    return true;
+                }
+                if op == OP_BRANCH && wc >= 2 {
+                    let next_lbl = words[off + 1];
+                    let Some(&next_blk) = label_to_blk.get(&next_lbl) else {
+                        return false;
+                    };
+                    if next_blk == cur {
+                        return false;
+                    }
+                    cur = next_blk;
+                } else {
+                    return false;
+                }
+            }
+            false
+        };
+
+        // Checks whether the region starting at `body_lbl` before reaching `merge_lbl`
+        // contains an OpControlBarrier.
+        let body_reaches_barrier = |body_lbl: u32, merge_lbl: u32| -> bool {
+            let Some(&start) = label_to_blk.get(&body_lbl) else {
+                return false;
+            };
+            let stop = label_to_blk.get(&merge_lbl).copied();
+            let mut seen = vec![false; n];
+            let mut stack = vec![start];
+            seen[start] = true;
+            while let Some(u) = stack.pop() {
+                if Some(u) == stop {
+                    continue;
+                }
+                if blocks[u].has_barrier {
+                    return true;
+                }
+                for &lbl in &blocks[u].succ_labels {
+                    if let Some(&v) = label_to_blk.get(&lbl)
+                        && Some(v) != stop
+                        && !seen[v]
+                    {
+                        seen[v] = true;
+                        stack.push(v);
+                    }
+                }
+            }
+            false
+        };
+
+        // Build initial CFG successor edges, pruning:
+        // 1. Synthetic `victory-shader` 4096-iteration runaway-loop panic abort edges
+        //    (`(iter + 1) < 4096` and `((... && (iter + 1) >= 4096) || partner_aborted)`).
+        // 2. Multi-subgroup `OpGroupNonUniformAll(Subgroup)` early-return wave-skips
+        //    around barrier-bearing bodies (RDNA2 `S_CBRANCH_EXECZ` early-out optimization):
+        //    rewrite the branch condition to `OpConstantFalse`/`OpConstantTrue` so every
+        //    subgroup traverses the already-predicated body and arrives at every hardware
+        //    `OpControlBarrier` without deadlocking or racing.
+        let mut live_succs: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for (bi, blk) in blocks.iter().enumerate() {
+            let mut pruned_target: Option<u32> = None;
+            if let Some((cond, tb, fb)) = blk.term_branch_cond
+                && let Some(&def_ii) = inst_def.get(&cond)
+            {
+                let (doff, dop, dwc) = insts[def_ii];
+                let dinst = &words[doff..doff + dwc];
+                if is_timeout_4096_cmp(cond, false) {
+                    pruned_target = Some(fb);
+                } else if dop == OP_LOGICAL_OR
+                    && dwc >= 5
+                    && ((is_and_with_timeout_4096(dinst[3]) && is_partner_abort_check(dinst[4]))
+                        || (is_and_with_timeout_4096(dinst[4])
+                            && is_partner_abort_check(dinst[3])))
+                {
+                    pruned_target = Some(tb);
+                } else if wg_threads > 32
+                    && tb != fb
+                    && dop == OP_GROUP_NON_UNIFORM_ALL
+                    && dwc >= 5
+                    && const_u32.get(&dinst[3]) == Some(&3)
+                    && let Some(merge_lbl) = blk.merge_label
+                    && (merge_lbl == tb || merge_lbl == fb)
+                    && let Some(bc_off) = blk.term_branch_cond_off
+                {
+                    let skip_is_true = merge_lbl == tb;
+                    let body_lbl = if skip_is_true { fb } else { tb };
+                    if is_pure_return_chain(merge_lbl) && body_reaches_barrier(body_lbl, merge_lbl)
+                    {
+                        let bool_ty = dinst[1];
+                        let repl_id = if skip_is_true {
+                            if let Some(&id) = bool_const_false.get(&bool_ty) {
+                                Some(id)
+                            } else if let Some(&ins_pos) = type_bool_end.get(&bool_ty) {
+                                let id = next_id;
+                                next_id += 1;
+                                bool_const_false.insert(bool_ty, id);
+                                synth_bool_consts
+                                    .entry(ins_pos)
+                                    .or_default()
+                                    .push((OP_CONSTANT_FALSE, bool_ty, id));
+                                Some(id)
+                            } else {
+                                None
+                            }
+                        } else if let Some(&id) = bool_const_true.get(&bool_ty) {
+                            Some(id)
+                        } else if let Some(&ins_pos) = type_bool_end.get(&bool_ty) {
+                            let id = next_id;
+                            next_id += 1;
+                            bool_const_true.insert(bool_ty, id);
+                            synth_bool_consts
+                                .entry(ins_pos)
+                                .or_default()
+                                .push((OP_CONSTANT_TRUE, bool_ty, id));
+                            Some(id)
+                        } else {
+                            None
+                        };
+                        if let Some(cid) = repl_id {
+                            rewrite_branch_cond.insert(bc_off, cid);
+                            pruned_target = Some(merge_lbl);
+                        }
+                    }
+                }
+            }
+            for &lbl in &blk.succ_labels {
+                if Some(lbl) == pruned_target {
+                    continue;
+                }
+                if let Some(&dst) = label_to_blk.get(&lbl)
+                    && !live_succs[bi].contains(&dst)
+                {
+                    live_succs[bi].push(dst);
+                }
+            }
+            if live_succs[bi].is_empty() {
+                live_succs[bi].push(exit_idx);
+            }
+        }
+
+        // Iteratively fold boolean and u32 OpPhis whose only remaining live incoming
+        // edges share the same constant value (eliminates dead 4096 abort checks and
+        // structurizer exit-tag OpSwitch cases).
+        let mut const_bool: HashMap<u32, bool> = global_const_bool.clone();
+        let mut const_val_u32: HashMap<u32, u32> = const_u32.clone();
+        let mut reachable = vec![false; n];
+        let mut bfs_stack: Vec<usize> = Vec::with_capacity(n);
+        loop {
+            reachable.fill(false);
+            bfs_stack.clear();
+            reachable[0] = true;
+            bfs_stack.push(0);
+            while let Some(u) = bfs_stack.pop() {
+                for &s in &live_succs[u] {
+                    if s < n && !reachable[s] {
+                        reachable[s] = true;
+                        bfs_stack.push(s);
+                    }
+                }
+            }
+            let mut changed = false;
+            for bi in 0..n {
+                if !reachable[bi] {
+                    continue;
+                }
+                for &ii in &blocks[bi].inst_indices {
+                    let (off, op, wc) = insts[ii];
+                    if op != OP_PHI || wc < 5 {
+                        continue;
+                    }
+                    let inst = &words[off..off + wc];
+                    let res = inst[2];
+                    if const_bool.contains_key(&res) || const_val_u32.contains_key(&res) {
+                        continue;
+                    }
+                    let mut folded_b: Option<bool> = None;
+                    let mut all_same_b = true;
+                    let mut folded_u: Option<u32> = None;
+                    let mut all_same_u = true;
+                    let mut k = 3usize;
+                    while k + 1 < wc {
+                        let val_id = inst[k];
+                        let pred_lbl = inst[k + 1];
+                        k += 2;
+                        let Some(&pb) = label_to_blk.get(&pred_lbl) else {
+                            continue;
+                        };
+                        if !reachable[pb] || !live_succs[pb].contains(&bi) {
+                            continue;
+                        }
+                        if all_same_b {
+                            if let Some(&bv) = const_bool.get(&val_id) {
+                                match folded_b {
+                                    None => folded_b = Some(bv),
+                                    Some(prev) if prev == bv => {}
+                                    Some(_) => all_same_b = false,
+                                }
+                            } else {
+                                all_same_b = false;
+                            }
+                        }
+                        if all_same_u {
+                            if let Some(&uv) = const_val_u32.get(&val_id) {
+                                match folded_u {
+                                    None => folded_u = Some(uv),
+                                    Some(prev) if prev == uv => {}
+                                    Some(_) => all_same_u = false,
+                                }
+                            } else {
+                                all_same_u = false;
+                            }
+                        }
+                        if !all_same_b && !all_same_u {
+                            break;
+                        }
+                    }
+                    if all_same_b && let Some(bv) = folded_b {
+                        const_bool.insert(res, bv);
+                        changed = true;
+                    } else if all_same_u && let Some(uv) = folded_u {
+                        const_val_u32.insert(res, uv);
+                        changed = true;
+                    }
+                }
+                if let Some((cond, tb, fb)) = blocks[bi].term_branch_cond
+                    && let Some(&bv) = const_bool.get(&cond)
+                {
+                    let keep_lbl = if bv { tb } else { fb };
+                    let keep = label_to_blk.get(&keep_lbl).copied().unwrap_or(exit_idx);
+                    if live_succs[bi].len() != 1 || live_succs[bi][0] != keep {
+                        live_succs[bi].clear();
+                        live_succs[bi].push(keep);
+                        changed = true;
+                    }
+                } else if let Some(sw_ii) = blocks[bi].term_switch_ii {
+                    let (soff, _, swc) = insts[sw_ii];
+                    let sinst = &words[soff..soff + swc];
+                    if let Some(&sel_val) = const_val_u32.get(&sinst[1]) {
+                        let mut keep_lbl = sinst[2]; // default target
+                        let mut k = 3usize;
+                        while k + 1 < swc {
+                            if sinst[k] == sel_val {
+                                keep_lbl = sinst[k + 1];
+                                break;
+                            }
+                            k += 2;
+                        }
+                        let keep = label_to_blk.get(&keep_lbl).copied().unwrap_or(exit_idx);
+                        if live_succs[bi].len() != 1 || live_succs[bi][0] != keep {
+                            live_succs[bi].clear();
+                            live_succs[bi].push(keep);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        // Compute post-dominators over reachable blocks + virtual EXIT node using bitsets.
+        let total_nodes = n + 1;
+        let bw = total_nodes.div_ceil(64);
+        let mut pdom: Vec<u64> = vec![!0u64; total_nodes * bw];
+        // Clear unused tail bits in last word of each set.
+        let rem_bits = total_nodes % 64;
+        let tail_mask = if rem_bits == 0 {
+            !0u64
+        } else {
+            (1u64 << rem_bits) - 1
+        };
+        for u in 0..total_nodes {
+            pdom[u * bw + (bw - 1)] &= tail_mask;
+        }
+        // pdom[exit_idx] = { exit_idx }
+        for w in 0..bw {
+            pdom[exit_idx * bw + w] = 0;
+        }
+        pdom[exit_idx * bw + (exit_idx / 64)] = 1u64 << (exit_idx % 64);
+
+        let mut tmp = vec![0u64; bw];
+        loop {
+            let mut changed = false;
+            for bi in (0..n).rev() {
+                if !reachable[bi] {
+                    continue;
+                }
+                let mut first = true;
+                for &s in &live_succs[bi] {
+                    if s < n && !reachable[s] {
+                        continue;
+                    }
+                    if first {
+                        tmp.copy_from_slice(&pdom[s * bw..(s + 1) * bw]);
+                        first = false;
+                    } else {
+                        for w in 0..bw {
+                            tmp[w] &= pdom[s * bw + w];
+                        }
+                    }
+                }
+                if first {
+                    tmp.fill(0);
+                }
+                tmp[bi / 64] |= 1u64 << (bi % 64);
+                let dst = &mut pdom[bi * bw..(bi + 1) * bw];
+                if dst != tmp.as_slice() {
+                    dst.copy_from_slice(&tmp);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        // Precompute popcounts and immediate post-dominators ipdom[bi].
+        let mut pdom_cnt = vec![0u32; total_nodes];
+        for u in 0..total_nodes {
+            let mut c = 0u32;
+            for w in 0..bw {
+                c += pdom[u * bw + w].count_ones();
+            }
+            pdom_cnt[u] = c;
+        }
+        let mut ipdom = vec![exit_idx; n];
+        for bi in 0..n {
+            if !reachable[bi] {
+                continue;
+            }
+            let mut best = exit_idx;
+            let mut best_cnt = 0u32;
+            for w in 0..bw {
+                let mut bits = pdom[bi * bw + w];
+                if w == bi / 64 {
+                    bits &= !(1u64 << (bi % 64));
+                }
+                while bits != 0 {
+                    let tz = bits.trailing_zeros() as usize;
+                    let d = w * 64 + tz;
+                    if d < total_nodes && pdom_cnt[d] > best_cnt {
+                        best_cnt = pdom_cnt[d];
+                        best = d;
+                    }
+                    bits &= bits - 1;
+                }
+            }
+            ipdom[bi] = best;
+        }
+
+        // Track AccessChain pointers rooted at Private/Function variables.
+        let mut priv_ptr_base: HashMap<u32, u32> = HashMap::new();
+        for &pv in &priv_vars {
+            priv_ptr_base.insert(pv, pv);
+        }
+        for bi in 0..n {
+            if !reachable[bi] {
+                continue;
+            }
+            for &ii in &blocks[bi].inst_indices {
+                let (off, op, wc) = insts[ii];
+                if (op == OP_ACCESS_CHAIN || op == OP_IN_BOUNDS_ACCESS_CHAIN) && wc >= 4 {
+                    let inst = &words[off..off + wc];
+                    if let Some(&root) = priv_ptr_base.get(&inst[3]) {
+                        priv_ptr_base.insert(inst[2], root);
+                    }
+                }
+            }
+        }
+
+        // Workgroup-uniformity taint + divergent control-region fixpoint.
+        let mut div_ids: HashSet<u32> = fn_div_seeds;
+        let mut div_branch = vec![false; n];
+        let mut phi_div = vec![false; n];
+        let mut bar_div = vec![false; n];
+        let mut visited = vec![false; n];
+
+        loop {
+            let mut changed = false;
+
+            // 1. Mark newly divergent branches and expand their divergent regions up to ipdom.
+            for bi in 0..n {
+                if !reachable[bi] || div_branch[bi] || live_succs[bi].len() <= 1 {
+                    continue;
+                }
+                if let Some(cond) = blocks[bi].cond_id
+                    && div_ids.contains(&cond)
+                {
+                    div_branch[bi] = true;
+                    changed = true;
+                    let join = ipdom[bi];
+                    visited.fill(false);
+                    bfs_stack.clear();
+                    for &s in &live_succs[bi] {
+                        if s == join {
+                            if join < n && !phi_div[join] {
+                                phi_div[join] = true;
+                                changed = true;
+                            }
+                        } else if s < n && !visited[s] {
+                            visited[s] = true;
+                            bfs_stack.push(s);
+                        }
+                    }
+                    while let Some(u) = bfs_stack.pop() {
+                        if !bar_div[u] {
+                            bar_div[u] = true;
+                            changed = true;
+                        }
+                        if !phi_div[u] {
+                            phi_div[u] = true;
+                            changed = true;
+                        }
+                        for &s in &live_succs[u] {
+                            if s == join {
+                                if join < n && !phi_div[join] {
+                                    phi_div[join] = true;
+                                    changed = true;
+                                }
+                            } else if s < n && !visited[s] {
+                                visited[s] = true;
+                                bfs_stack.push(s);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. Propagate SSA taint across reachable blocks.
+            for bi in 0..n {
+                if !reachable[bi] {
+                    continue;
+                }
+                for &ii in &blocks[bi].inst_indices {
+                    let (off, op, wc) = insts[ii];
+                    let inst = &words[off..off + wc];
+                    if op == OP_STORE && wc >= 3 {
+                        if let Some(&root) = priv_ptr_base.get(&inst[1])
+                            && !div_ids.contains(&root)
+                            && (bar_div[bi]
+                                || div_ids.contains(&inst[1])
+                                || div_ids.contains(&inst[2]))
+                        {
+                            div_ids.insert(root);
+                            changed = true;
+                        }
+                        continue;
+                    }
+                    if !has_result_id(op, wc) {
+                        continue;
+                    }
+                    let res = inst[2];
+                    if div_ids.contains(&res) || const_bool.contains_key(&res) {
+                        continue;
+                    }
+                    // Wave64-on-Wave32: `tid >> k` (k >= 6) when wg_threads <= 64 is identically 0.
+                    if op == OP_SHIFT_RIGHT_LOGICAL
+                        && wc >= 5
+                        && wg_threads <= 64
+                        && wave64_tids.contains(&inst[3])
+                        && const_u32.get(&inst[4]).copied().unwrap_or(0) >= 6
+                    {
+                        continue;
+                    }
+                    let becomes_div = if op == OP_PHI {
+                        if phi_div[bi] {
+                            true
+                        } else {
+                            let mut any_div = false;
+                            let mut k = 3usize;
+                            while k + 1 < wc {
+                                let val_id = inst[k];
+                                let pred_lbl = inst[k + 1];
+                                k += 2;
+                                if let Some(&pb) = label_to_blk.get(&pred_lbl)
+                                    && reachable[pb]
+                                    && live_succs[pb].contains(&bi)
+                                    && div_ids.contains(&val_id)
+                                {
+                                    any_div = true;
+                                    break;
+                                }
+                            }
+                            any_div
+                        }
+                    } else if (333..=375).contains(&op) {
+                        // OpGroupNonUniform*: Subgroup scope (3) is divergent across
+                        // subgroups whenever wg_threads > 32; per-lane ops are always
+                        // divergent.
+                        let scope = const_u32.get(&inst[3]).copied().unwrap_or(3);
+                        (scope == 3 && wg_threads > 32)
+                            || !matches!(op, 334 | 335 | 336 | 338 | 339)
+                    } else if (227..=244).contains(&op) {
+                        // OpAtomic* return values are unique per invocation.
+                        true
+                    } else {
+                        // Slice only actual SSA ID operands (exclude literal opcodes/indices).
+                        let op_ids: &[u32] = match op {
+                            OP_EXT_INST if wc > 5 => &inst[5..],
+                            OP_COMPOSITE_EXTRACT if wc > 3 => &inst[3..4],
+                            OP_COMPOSITE_INSERT | OP_VECTOR_SHUFFLE if wc > 4 => &inst[3..5],
+                            OP_LOAD if wc > 3 => &inst[3..4],
+                            _ if wc > 3 => &inst[3..],
+                            _ => &[],
+                        };
+                        op_ids.iter().any(|id| div_ids.contains(id))
+                    };
+                    if becomes_div {
+                        div_ids.insert(res);
+                        changed = true;
+                    }
+                }
+            }
+
+            if !changed {
+                break;
+            }
+        }
+
+        for bi in 0..n {
+            if !blocks[bi].has_barrier || !bar_div[bi] {
+                continue;
+            }
+            for &ii in &blocks[bi].inst_indices {
+                let (off, op, wc) = insts[ii];
+                if op == OP_CONTROL_BARRIER && wc == 4 {
+                    downgrade_offsets.insert(off);
+                }
+            }
+        }
+    }
+
+    if downgrade_offsets.is_empty() && rewrite_branch_cond.is_empty() {
+        return (words.to_vec(), 0);
+    }
+
+    let synth_words: usize = synth_bool_consts.values().map(|v| v.len() * 3).sum();
+    let mut out = Vec::with_capacity(words.len() + synth_words - downgrade_offsets.len());
+    out.extend_from_slice(&words[..5]);
+    if next_id > out[3] {
+        out[3] = next_id;
+    }
+    let mut pos = 5usize;
+    let mut downgraded = 0usize;
+    while pos < words.len() {
+        if let Some(entries) = synth_bool_consts.get(&pos) {
+            for &(cop, bool_ty, cid) in entries {
+                out.push((3 << 16) | cop);
+                out.push(bool_ty);
+                out.push(cid);
+            }
+        }
+        let w0 = words[pos];
+        let op = w0 & 0xFFFF;
+        let wc = (w0 >> 16) as usize;
+        if wc == 0 || pos + wc > words.len() {
+            out.extend_from_slice(&words[pos..]);
+            break;
+        }
+        let inst = &words[pos..pos + wc];
+        if op == OP_CONTROL_BARRIER && wc == 4 && downgrade_offsets.contains(&pos) {
+            out.push((3 << 16) | OP_MEMORY_BARRIER);
+            out.push(inst[2]);
+            out.push(inst[3]);
+            downgraded += 1;
+        } else if op == OP_BRANCH_COND
+            && wc >= 4
+            && let Some(&new_cond) = rewrite_branch_cond.get(&pos)
+        {
+            out.push(inst[0]);
+            out.push(new_cond);
+            out.extend_from_slice(&inst[2..]);
+        } else {
+            out.extend_from_slice(inst);
+        }
+        pos += wc;
     }
     (out, downgraded)
 }
@@ -1786,5 +2956,407 @@ mod barrier_tests {
         assert_eq!(&out[21..24], &[(3 << 16) | 225, 2, 264]);
         // Fourth barrier (after early OpReturn) became OpMemoryBarrier (225) with (2, 264).
         assert_eq!(&out[27..30], &[(3 << 16) | 225, 2, 264]);
+    }
+
+    #[test]
+    fn uniformity_analysis_preserves_uniform_and_downgrades_divergent_barriers() {
+        // Real structured SPIR-V function with LocalSize (64, 1, 1):
+        // - %10: BuiltIn WorkgroupId (uniform)
+        // - %11: BuiltIn LocalInvocationId (divergent)
+        // 1. Selection on WorkgroupId-derived cond (%22) -> barrier PRESERVED
+        // 2. Selection on LocalInvocationId-derived cond (%32) -> barrier DOWNGRADED
+        // 3. Divergent early OpReturn on %32 -> subsequent barrier DOWNGRADED
+        let words: Vec<u32> = vec![
+            0x0723_0203,
+            0x0001_0600,
+            0,
+            100,
+            0,
+            // OpExecutionMode %1 LocalSize 64 1 1
+            (6 << 16) | 16,
+            1,
+            17,
+            64,
+            1,
+            1,
+            // OpDecorate %10 BuiltIn WorkgroupId(26)
+            (4 << 16) | 71,
+            10,
+            11,
+            26,
+            // OpDecorate %11 BuiltIn LocalInvocationId(27)
+            (4 << 16) | 71,
+            11,
+            11,
+            27,
+            // Constants: %2 = u32(2), %3 = u32(264), %4 = u32(0)
+            (4 << 16) | 43,
+            5,
+            2,
+            2,
+            (4 << 16) | 43,
+            5,
+            3,
+            264,
+            (4 << 16) | 43,
+            5,
+            4,
+            0,
+            // Variables %10 (WorkgroupId) and %11 (LocalInvocationId), StorageClass Input(1)
+            (4 << 16) | 59,
+            6,
+            10,
+            1,
+            (4 << 16) | 59,
+            6,
+            11,
+            1,
+            // OpFunction %1
+            (5 << 16) | 54,
+            7,
+            1,
+            0,
+            8,
+            // Block 50 (entry): load uniform %21 and divergent %31, branch on uniform %22
+            (2 << 16) | 248,
+            50,
+            (4 << 16) | 61,
+            5,
+            21,
+            10, // %21 = OpLoad %10 (uniform)
+            (5 << 16) | 170,
+            9,
+            22,
+            21,
+            4, // %22 = OpIEqual %21 %0 (uniform)
+            (4 << 16) | 61,
+            5,
+            31,
+            11, // %31 = OpLoad %11 (divergent)
+            (5 << 16) | 170,
+            9,
+            32,
+            31,
+            4, // %32 = OpIEqual %31 %0 (divergent)
+            (3 << 16) | 247,
+            52,
+            0, // OpSelectionMerge %52
+            (4 << 16) | 250,
+            22,
+            51,
+            52, // OpBranchConditional %22 %51 %52 (UNIFORM)
+            // Block 51 (uniform arm): barrier MUST be preserved
+            (2 << 16) | 248,
+            51,
+            (4 << 16) | 224,
+            2,
+            2,
+            3,
+            (2 << 16) | 249,
+            52,
+            // Block 52 (merge): branch on divergent %32
+            (2 << 16) | 248,
+            52,
+            (3 << 16) | 247,
+            54,
+            0, // OpSelectionMerge %54
+            (4 << 16) | 250,
+            32,
+            53,
+            54, // OpBranchConditional %32 %53 %54 (DIVERGENT)
+            // Block 53 (divergent arm): barrier MUST be downgraded
+            (2 << 16) | 248,
+            53,
+            (4 << 16) | 224,
+            2,
+            2,
+            3,
+            (2 << 16) | 249,
+            54,
+            // Block 54 (merge): divergent early OpReturn
+            (2 << 16) | 248,
+            54,
+            (3 << 16) | 247,
+            56,
+            0,
+            (4 << 16) | 250,
+            32,
+            55,
+            56, // if (%32) return; else continue to %56
+            // Block 55: OpReturn
+            (2 << 16) | 248,
+            55,
+            (1 << 16) | 253,
+            // Block 56: barrier after divergent early OpReturn -> MUST be downgraded
+            (2 << 16) | 248,
+            56,
+            (4 << 16) | 224,
+            2,
+            2,
+            3,
+            (1 << 16) | 253,
+            (1 << 16) | 56, // OpFunctionEnd
+        ];
+        let (out, downgraded) = sanitize_divergent_barriers(&words);
+        assert_eq!(downgraded, 2, "only the 2 divergent barriers should be downgraded");
+        // Exactly 1 OpControlBarrier preserved (in uniform block 51) and 2 OpMemoryBarrier emitted.
+        let mut ctrl = 0usize;
+        let mut mem = 0usize;
+        let mut i = 5usize;
+        while i < out.len() {
+            let op = out[i] & 0xFFFF;
+            let wc = (out[i] >> 16) as usize;
+            if op == 224 {
+                ctrl += 1;
+            } else if op == 225 {
+                mem += 1;
+            }
+            i += wc;
+        }
+        assert_eq!(ctrl, 1);
+        assert_eq!(mem, 2);
+    }
+
+    #[test]
+    fn preserves_barriers_guarded_by_wave64_ballot_and_synthetic_4096_abort() {
+        // LocalSize (64, 1, 1):
+        // 1. Wave64 tid = %base + ExclusiveScan; wave64_id = tid >> 6 (identically 0 -> uniform!)
+        //    Selection on wave64_id == 0 preserves its OpControlBarrier.
+        // 2. Loop with synthetic victory-shader `(iter + 1) < 4096` abort branch to OpReturn:
+        //    Post-loop OpControlBarrier is preserved because normal execution never takes >=4096.
+        let words: Vec<u32> = vec![
+            0x0723_0203,
+            0x0001_0600,
+            0,
+            100,
+            0,
+            (6 << 16) | 16,
+            1,
+            17,
+            64,
+            1,
+            1, // LocalSize 64 1 1
+            // Constants
+            (4 << 16) | 43,
+            5,
+            2,
+            2, // %2 = 2 (Workgroup scope)
+            (4 << 16) | 43,
+            5,
+            3,
+            3, // %3 = 3 (Subgroup scope)
+            (4 << 16) | 43,
+            5,
+            4,
+            1, // %4 = 1
+            (4 << 16) | 43,
+            5,
+            6,
+            6, // %6 = 6
+            (4 << 16) | 43,
+            5,
+            7,
+            4096, // %7 = 4096
+            (4 << 16) | 43,
+            5,
+            8,
+            0, // %8 = 0
+            (3 << 16) | 41,
+            9,
+            10, // %10 = true
+            (3 << 16) | 42,
+            9,
+            11, // %11 = false
+            // OpFunction %1
+            (5 << 16) | 54,
+            12,
+            1,
+            0,
+            13,
+            // Block 50: Wave64 tid >> 6 -> uniform branch -> barrier in 51
+            (2 << 16) | 248,
+            50,
+            (6 << 16) | 349,
+            5,
+            20,
+            3,
+            2,
+            4, // %20 = OpGroupNonUniformIAdd Subgroup ExclusiveScan %1
+            (5 << 16) | 128,
+            5,
+            21,
+            8,
+            20, // %21 = OpIAdd %0 %20 (tid in 0..63)
+            (5 << 16) | 194,
+            5,
+            22,
+            21,
+            6, // %22 = tid >> 6 (identically 0 -> uniform!)
+            (5 << 16) | 170,
+            9,
+            23,
+            22,
+            8, // %23 = (%22 == 0)
+            (3 << 16) | 247,
+            52,
+            0,
+            (4 << 16) | 250,
+            23,
+            51,
+            52,
+            // Block 51: barrier inside Wave64-uniform selection -> PRESERVED
+            (2 << 16) | 248,
+            51,
+            (4 << 16) | 224,
+            2,
+            2,
+            264,
+            (2 << 16) | 249,
+            52,
+            // Block 52: loop header (divergent exit + synthetic 4096 guard)
+            (2 << 16) | 248,
+            52,
+            (7 << 16) | 245,
+            5,
+            30,
+            8,
+            50,
+            31,
+            54, // %30 = phi(0 from 50, %31 from 54) (wait: simplified pred 51/50 -> 52)
+            (4 << 16) | 246,
+            55,
+            54,
+            0,
+            (5 << 16) | 170,
+            9,
+            32,
+            20,
+            8, // %32 = (lane == 0) (divergent!)
+            (4 << 16) | 250,
+            32,
+            53,
+            54, // normal exit -> 53, continue -> 54
+            // Block 53: normal loop exit -> 55
+            (2 << 16) | 248,
+            53,
+            (2 << 16) | 249,
+            55,
+            // Block 54: backedge with synthetic `(iter + 1) < 4096` guard
+            (2 << 16) | 248,
+            54,
+            (5 << 16) | 128,
+            5,
+            31,
+            30,
+            4, // %31 = %30 + 1
+            (5 << 16) | 176,
+            9,
+            33,
+            31,
+            7, // %33 = %31 < 4096
+            (4 << 16) | 250,
+            33,
+            52,
+            55, // backedge 52 or abort 55
+            // Block 55: merge with abort phi (%true from 53, %false from 54)
+            (2 << 16) | 248,
+            55,
+            (7 << 16) | 245,
+            9,
+            34,
+            10,
+            53,
+            11,
+            54,
+            (3 << 16) | 247,
+            57,
+            0,
+            (4 << 16) | 250,
+            34,
+            57,
+            56, // if (%34) continue 57 else abort 56
+            // Block 56: synthetic abort OpReturn
+            (2 << 16) | 248,
+            56,
+            (1 << 16) | 253,
+            // Block 57: post-loop barrier -> PRESERVED
+            (2 << 16) | 248,
+            57,
+            (4 << 16) | 224,
+            2,
+            2,
+            264,
+            (1 << 16) | 253,
+            (1 << 16) | 56,
+        ];
+        let (_out, downgraded) = sanitize_divergent_barriers(&words);
+        assert_eq!(downgraded, 0, "both uniform Wave64-ballot and post-4096 barriers must be preserved");
+    }
+
+    #[test]
+    fn sanitize_neutralizes_subgroup_all_early_return_and_prunes_wave64_timeout_abort() {
+        // 1) Multi-subgroup (LocalSize 512) OpGroupNonUniformAll(Subgroup) early-return skip
+        //    around a barrier body: the skip branch must be neutralized to OpConstantFalse and
+        //    the barrier must be preserved (0 downgraded).
+        let words_skip: Vec<u32> = vec![
+            0x0723_0203, 0x0001_0500, 0, 100, 0,
+            (6 << 16) | 16, 1, 17, 512, 1, 1, // OpExecutionMode LocalSize 512 1 1
+            (2 << 16) | 20, 9,                // %9 = OpTypeBool
+            (4 << 16) | 43, 5, 3, 3,          // %3 = const 3 (Subgroup scope)
+            (4 << 16) | 43, 5, 2, 2,          // %2 = const 2 (Workgroup scope)
+            (4 << 16) | 43, 5, 264, 264,      // %264 = const 264
+            (3 << 16) | 42, 9, 11,            // %11 = OpConstantFalse %9
+            (5 << 16) | 54, 1, 1, 0, 1,       // OpFunction
+            (2 << 16) | 248, 50,              // Label %50
+            (5 << 16) | 334, 9, 20, 3, 11,    // %20 = OpGroupNonUniformAll %9 Subgroup %11
+            (3 << 16) | 247, 52, 0,           // OpSelectionMerge %52 None
+            (4 << 16) | 250, 20, 52, 51,      // OpBranchConditional %20 %52 %51
+            (2 << 16) | 248, 51,              // Label %51 (body with barrier)
+            (4 << 16) | 224, 2, 2, 264,       // OpControlBarrier
+            (2 << 16) | 249, 52,              // OpBranch %52
+            (2 << 16) | 248, 52,              // Label %52 (pure early-return merge)
+            (1 << 16) | 253,                  // OpReturn
+            (1 << 16) | 56,                   // OpFunctionEnd
+        ];
+        let (out_skip, downgraded_skip) = sanitize_divergent_barriers(&words_skip);
+        assert_eq!(downgraded_skip, 0, "barrier inside neutralized OpGroupNonUniformAll body must be preserved");
+        // Verify OpBranchConditional condition was rewritten from %20 to %11 (OpConstantFalse).
+        assert!(
+            out_skip.windows(4).any(|w| w == [(4 << 16) | 250, 11, 52, 51]),
+            "OpBranchConditional must use OpConstantFalse (%11)"
+        );
+
+        // 2) Wave64-spinlock timeout panic-abort `OpLogicalOr(OpLogicalAnd(..., iter+1 >= 4096), partner_aborted)`:
+        //    the panic abort edge must be pruned so the subsequent barrier is preserved.
+        let words_abort: Vec<u32> = vec![
+            0x0723_0203, 0x0001_0500, 0, 100, 0,
+            (6 << 16) | 16, 1, 17, 1024, 1, 1, // LocalSize 1024 1 1
+            (2 << 16) | 20, 9,                 // %9 = OpTypeBool
+            (4 << 16) | 43, 5, 2, 2,           // %2 = const 2
+            (4 << 16) | 43, 5, 3, 3,           // %3 = const 3 (Subgroup)
+            (4 << 16) | 43, 5, 4, 1,           // %4 = const 1
+            (4 << 16) | 43, 5, 7, 4096,        // %7 = const 4096
+            (4 << 16) | 43, 5, 8, 0,           // %8 = const 0
+            (4 << 16) | 43, 5, 264, 264,       // %264 = const 264
+            (5 << 16) | 54, 1, 1, 0, 1,        // OpFunction
+            (2 << 16) | 248, 50,               // Label %50
+            (4 << 16) | 61, 5, 21, 19,         // %21 = OpLoad %19 (partner abort flag)
+            (5 << 16) | 338, 5, 22, 3, 21,     // %22 = OpGroupNonUniformBroadcastFirst Subgroup %21
+            (5 << 16) | 171, 9, 23, 22, 8,     // %23 = OpINotEqual %22 0 (partner_aborted)
+            (5 << 16) | 128, 5, 24, 21, 4,     // %24 = OpIAdd iter 1
+            (5 << 16) | 174, 9, 25, 24, 7,     // %25 = OpUGreaterThanEqual %24 4096
+            (5 << 16) | 167, 9, 26, 23, 25,    // %26 = OpLogicalAnd ... %25
+            (5 << 16) | 166, 9, 27, 26, 23,    // %27 = OpLogicalOr %26 %23
+            (3 << 16) | 247, 52, 0,            // OpSelectionMerge %52 None
+            (4 << 16) | 250, 27, 51, 52,       // OpBranchConditional %27 abort(%51) cont(%52)
+            (2 << 16) | 248, 51,               // Label %51 (panic abort return)
+            (1 << 16) | 253,                   // OpReturn
+            (2 << 16) | 248, 52,               // Label %52 (post-spinlock barrier)
+            (4 << 16) | 224, 2, 2, 264,        // OpControlBarrier
+            (1 << 16) | 253,                   // OpReturn
+            (1 << 16) | 56,                    // OpFunctionEnd
+        ];
+        let (_out_abort, downgraded_abort) = sanitize_divergent_barriers(&words_abort);
+        assert_eq!(downgraded_abort, 0, "post-Wave64-timeout-abort barrier must be preserved");
     }
 }

@@ -114,6 +114,9 @@ impl VulkanTexture {
         };
 
         let mut flags = vk::ImageCreateFlags::empty();
+        if desc.kind == TextureKind::Tex3D {
+            flags |= vk::ImageCreateFlags::TYPE_2D_ARRAY_COMPATIBLE;
+        }
         if matches!(desc.kind, TextureKind::Cube | TextureKind::CubeArray)
             || (desc.kind == TextureKind::Tex2DArray
                 && array_layers >= 6

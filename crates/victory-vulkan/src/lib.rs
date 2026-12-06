@@ -35,7 +35,8 @@ pub use pipeline::{
 };
 pub use shader::{
     CompileOptions, CompiledSpirv, DxilConverter, MeshPipelineDesc, ResourceClass, ShaderStage,
-    VictoryAbiSpec, VictoryRootDescriptor, rewrite_ssbo_descriptor_indices,
+    StageIoLinkage, StageIoSlot, VictoryAbiSpec, VictoryRootDescriptor,
+    rewrite_ssbo_descriptor_indices,
 };
 pub use swapchain::{AcquiredImage, SurfaceProbe, VulkanSwapchain};
 pub use sync::TimelineFence;

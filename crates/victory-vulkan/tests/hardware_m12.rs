@@ -440,3 +440,245 @@ fn m12_spatial_indirect_light_filter_and_clamps() {
     drop(region);
     unsafe { libc::free(raw_ptr) };
 }
+
+fn pack_a2b10g10r10_unorm(r: f32, g: f32, b: f32, a: f32) -> u32 {
+    let q10 = |v: f32| (v.clamp(0.0, 1.0) * 1023.0).round() as u32 & 0x3FF;
+    let q2 = (a.clamp(0.0, 1.0) * 3.0).round() as u32 & 0x3;
+    q10(r) | (q10(g) << 10) | (q10(b) << 20) | (q2 << 30)
+}
+
+#[test]
+fn m12_air_transmittance_optical_depth_bound() {
+    let backend = match VulkanBackend::new(64) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("Skipping M12 air transmittance test (no Vulkan GPU): {e:#}");
+            return;
+        }
+    };
+    let dev = backend.device.clone();
+    let mut ring = CommandRing::new(dev.clone()).expect("CommandRing");
+    let mut filter = IndirectLightFilter::new(dev.clone()).expect("IndirectLightFilter");
+
+    let (rw, rh) = (64u32, 36u32);
+    let (aw, ah, ad) = (16u32, 16u32, 4u32);
+    let rad_tex = VulkanTexture::new_2d(
+        dev.clone(),
+        rw,
+        rh,
+        vk::Format::R32G32B32A32_SFLOAT,
+        vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+    )
+    .expect("rad_tex");
+    let air_tex = VulkanTexture::new(
+        dev.clone(),
+        &TextureDesc {
+            kind: TextureKind::Tex3D,
+            width: aw,
+            height: ah,
+            depth: ad,
+            mip_levels: 1,
+            array_layers: 1,
+            format: vk::Format::B10G11R11_UFLOAT_PACK32,
+            usage: vk::ImageUsageFlags::STORAGE
+                | vk::ImageUsageFlags::TRANSFER_DST
+                | vk::ImageUsageFlags::TRANSFER_SRC,
+            samples: vk::SampleCountFlags::TYPE_1,
+            mutable_format: false,
+        },
+    )
+    .expect("air_tex");
+    let trans_tex = VulkanTexture::new(
+        dev.clone(),
+        &TextureDesc {
+            kind: TextureKind::Tex3D,
+            width: aw,
+            height: ah,
+            depth: ad,
+            mip_levels: 1,
+            array_layers: 1,
+            format: vk::Format::A2B10G10R10_UNORM_PACK32,
+            usage: vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+            samples: vk::SampleCountFlags::TYPE_1,
+            mutable_format: false,
+        },
+    )
+    .expect("trans_tex");
+
+    let align = dev.caps.min_imported_host_pointer_alignment.max(4096) as usize;
+    let rad_bytes = (rw * rh * 16) as usize;
+    let vol_bytes = (aw * ah * ad * 4) as usize;
+    let off_rad = 0usize;
+    let off_air_in = (off_rad + rad_bytes).next_multiple_of(256);
+    let off_trans = (off_air_in + vol_bytes).next_multiple_of(256);
+    let off_air_out = (off_trans + vol_bytes).next_multiple_of(256);
+    let total = (off_air_out + vol_bytes).next_multiple_of(align);
+
+    let mut raw_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(unsafe { libc::posix_memalign(&mut raw_ptr, align, total) }, 0);
+    let host = unsafe { std::slice::from_raw_parts_mut(raw_ptr.cast::<u8>(), total) };
+    host.fill(0);
+    let region =
+        unsafe { backend.register_host_memory(raw_ptr, total) }.expect("register_host_memory");
+
+    // Uniform indoor radiance of ~1.0 so EMA = 1.0 and 1.5 * (1 - T) * EMA is easy to check.
+    let rad_f32 = unsafe {
+        std::slice::from_raw_parts_mut(raw_ptr.add(off_rad).cast::<f32>(), (rw * rh * 4) as usize)
+    };
+    for px in rad_f32.chunks_exact_mut(4) {
+        px.copy_from_slice(&[1.0, 1.0, 1.0, 1.0]);
+    }
+    let air_in = unsafe {
+        std::slice::from_raw_parts_mut(raw_ptr.add(off_air_in).cast::<u32>(), (aw * ah * ad) as usize)
+    };
+    air_in.fill(pack_b10g11r11(20.0, 18.0, 14.0));
+    let trans_in = unsafe {
+        std::slice::from_raw_parts_mut(raw_ptr.add(off_trans).cast::<u32>(), (aw * ah * ad) as usize)
+    };
+    let slice = (aw * ah) as usize;
+    // z=0: T=1.000 (clear camera air), z=1: T=0.991 (indoor room), z=2: T=0.950, z=3: T=0.700 (outdoor haze)
+    for (z, t) in [1.000f32, 0.991, 0.950, 0.700].into_iter().enumerate() {
+        trans_in[z * slice..(z + 1) * slice].fill(pack_a2b10g10r10_unorm(t, t, t, 1.0));
+    }
+
+    rad_tex
+        .upload_from_host_region(&region, off_rad as u64, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+        .expect("upload rad");
+
+    {
+        let mut rec = ring.begin().expect("begin air_trans");
+        let sub_color = vk::ImageSubresourceRange::default()
+            .aspect_mask(vk::ImageAspectFlags::COLOR)
+            .level_count(1)
+            .layer_count(1);
+        for img in [air_tex.image, trans_tex.image] {
+            rec.image_barrier(
+                img,
+                sub_color,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::PipelineStageFlags2::TOP_OF_PIPE,
+                vk::AccessFlags2::NONE,
+                vk::PipelineStageFlags2::TRANSFER,
+                vk::AccessFlags2::TRANSFER_WRITE,
+            );
+        }
+        let layers = vk::ImageSubresourceLayers {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            mip_level: 0,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        unsafe {
+            dev.device.cmd_copy_buffer_to_image(
+                rec.raw(),
+                region.buffer,
+                air_tex.image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[vk::BufferImageCopy {
+                    buffer_offset: off_air_in as u64,
+                    image_subresource: layers,
+                    image_extent: vk::Extent3D { width: aw, height: ah, depth: ad },
+                    ..Default::default()
+                }],
+            );
+            dev.device.cmd_copy_buffer_to_image(
+                rec.raw(),
+                region.buffer,
+                trans_tex.image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[vk::BufferImageCopy {
+                    buffer_offset: off_trans as u64,
+                    image_subresource: layers,
+                    image_extent: vk::Extent3D { width: aw, height: ah, depth: ad },
+                    ..Default::default()
+                }],
+            );
+        }
+        rec.image_barrier(
+            air_tex.image,
+            sub_color,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            vk::ImageLayout::GENERAL,
+            vk::PipelineStageFlags2::TRANSFER,
+            vk::AccessFlags2::TRANSFER_WRITE,
+            vk::PipelineStageFlags2::COMPUTE_SHADER,
+            vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
+        );
+        rec.image_barrier(
+            trans_tex.image,
+            sub_color,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            vk::PipelineStageFlags2::TRANSFER,
+            vk::AccessFlags2::TRANSFER_WRITE,
+            vk::PipelineStageFlags2::COMPUTE_SHADER,
+            vk::AccessFlags2::SHADER_READ,
+        );
+        filter.record_radiance_cells(&mut rec, rad_tex.view, 1.0, 20.0, false);
+        filter.record_clamp_air_with_trans(
+            &mut rec,
+            air_tex.view,
+            Some(trans_tex.view),
+            aw,
+            ah,
+            ad,
+            1.5,
+        );
+        rec.image_barrier(
+            air_tex.image,
+            vk::ImageSubresourceRange::default()
+                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                .level_count(1)
+                .layer_count(1),
+            vk::ImageLayout::GENERAL,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            vk::PipelineStageFlags2::COMPUTE_SHADER,
+            vk::AccessFlags2::SHADER_WRITE,
+            vk::PipelineStageFlags2::TRANSFER,
+            vk::AccessFlags2::TRANSFER_READ,
+        );
+        unsafe {
+            dev.device.cmd_copy_image_to_buffer(
+                rec.raw(),
+                air_tex.image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                region.buffer,
+                &[vk::BufferImageCopy {
+                    buffer_offset: off_air_out as u64,
+                    image_subresource: vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    },
+                    image_extent: vk::Extent3D { width: aw, height: ah, depth: ad },
+                    ..Default::default()
+                }],
+            );
+        }
+        rec.submit_and_wait().expect("submit air_trans");
+    }
+
+    let air_out = unsafe {
+        std::slice::from_raw_parts(raw_ptr.add(off_air_out).cast::<u32>(), (aw * ah * ad) as usize)
+    };
+    let luma = |px: [f32; 3]| 0.2126 * px[0] + 0.7152 * px[1] + 0.0722 * px[2];
+    let z0 = luma(unpack_b10g11r11(air_out[0]));
+    let z1 = luma(unpack_b10g11r11(air_out[slice]));
+    let z2 = luma(unpack_b10g11r11(air_out[2 * slice]));
+    let z3 = luma(unpack_b10g11r11(air_out[3 * slice]));
+    eprintln!("M12 air_trans ema={:?} z0={z0:.5} z1={z1:.5} z2={z2:.5} z3={z3:.5}", filter.read_ema());
+    assert!(z0 < 1e-4, "T=1.000 near-camera air must clamp to 0, got {z0}");
+    assert!(
+        z1 > 0.005 && z1 < 0.025,
+        "T=0.991 indoor air must clamp to ~1.5*0.009=0.0135, got {z1}"
+    );
+    assert!(
+        z3 > 0.35 && z3 < 0.55,
+        "T=0.700 outdoor haze must preserve ~1.5*0.30=0.45, got {z3}"
+    );
+
+    drop(region);
+    unsafe { libc::free(raw_ptr) };
+}

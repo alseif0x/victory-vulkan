@@ -1125,6 +1125,23 @@ impl<'a> CommandRecorder<'a> {
         }
     }
 
+    pub fn copy_buffer_regions(
+        &mut self,
+        src: vk::Buffer,
+        dst: vk::Buffer,
+        regions: &[vk::BufferCopy],
+    ) {
+        if regions.is_empty() {
+            return;
+        }
+        unsafe {
+            self.ring
+                .dev
+                .device
+                .cmd_copy_buffer(self.cmd, src, dst, regions);
+        }
+    }
+
     pub fn copy_buffer_to_image(
         &mut self,
         src: vk::Buffer,
