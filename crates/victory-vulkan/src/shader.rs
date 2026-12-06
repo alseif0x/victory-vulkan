@@ -1543,22 +1543,36 @@ pub fn create_mesh_graphics_pipeline(
 /// barriers inside **workgroup-uniform** selections/loops (e.g. `OpArrayLength == 0`
 /// null-buffer guards, uniform CBV/LDS tile checks, 64-thread Wave64-emulated LDS
 /// ballots, and synthetic `victory-shader` 4096-iteration loop-timeout guards) are
-/// **preserved** intact, while genuinely thread/subgroup-divergent barriers (e.g.
-/// `if (x >= width || y >= height)` edge-tile guards or multi-subgroup
-/// `OpGroupNonUniformAll` branches) are safely downgraded to `OpMemoryBarrier`.
+/// **preserved** intact.
+///
+/// For multi-subgroup (`wg_threads > 32`) divergent early-return guards around
+/// barrier-bearing bodies (e.g. `if (x >= width || y >= height) return;` or
+/// `OpGroupNonUniformAll(Subgroup)` wave-skips) whose body has no
+/// `PhysicalStorageBuffer` accesses or impure helper calls, the entry branch is
+/// neutralized so all lanes converge at every `OpControlBarrier`, and for per-lane
+/// divergent guards every memory-mutating side effect inside the body
+/// (`OpImageWrite`, non-`Function`/`Private` `OpStore`/`OpCopyMemory*`, and
+/// mutating `OpAtomic*`) is structured-CFG predicated on the original guard
+/// condition so out-of-bounds lanes cannot corrupt LDS, buffers, or images.
+/// Any remaining genuinely thread/subgroup-divergent barriers are safely
+/// downgraded to `OpMemoryBarrier`.
 pub fn sanitize_divergent_barriers(words: &[u32]) -> (Vec<u32>, usize) {
     use std::collections::{HashMap, HashSet};
 
     const SPIRV_MAGIC: u32 = 0x0723_0203;
+    const OP_UNDEF: u32 = 1;
     const OP_EXT_INST: u32 = 12;
     const OP_EXEC_MODE: u32 = 16;
     const OP_TYPE_BOOL: u32 = 20;
+    const OP_TYPE_POINTER: u32 = 32;
     const OP_CONSTANT_TRUE: u32 = 41;
     const OP_CONSTANT_FALSE: u32 = 42;
     const OP_CONSTANT: u32 = 43;
+    const OP_CONSTANT_NULL: u32 = 46;
     const OP_FUNCTION: u32 = 54;
     const OP_FUNCTION_PARAM: u32 = 55;
     const OP_FUNCTION_END: u32 = 56;
+    const OP_FUNCTION_CALL: u32 = 57;
     const OP_VARIABLE: u32 = 59;
     const OP_LOAD: u32 = 61;
     const OP_STORE: u32 = 62;
@@ -1566,20 +1580,26 @@ pub fn sanitize_divergent_barriers(words: &[u32]) -> (Vec<u32>, usize) {
     const OP_COPY_MEMORY_SIZED: u32 = 64;
     const OP_ACCESS_CHAIN: u32 = 65;
     const OP_IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
+    const OP_PTR_ACCESS_CHAIN: u32 = 67;
+    const OP_IN_BOUNDS_PTR_ACCESS_CHAIN: u32 = 70;
     const OP_DECORATE: u32 = 71;
     const OP_VECTOR_SHUFFLE: u32 = 79;
     const OP_COMPOSITE_EXTRACT: u32 = 81;
     const OP_COMPOSITE_INSERT: u32 = 82;
     const OP_IMAGE_WRITE: u32 = 99;
+    const OP_CONVERT_PTR_TO_U: u32 = 117;
+    const OP_CONVERT_U_TO_PTR: u32 = 120;
     const OP_IADD: u32 = 128;
     const OP_LOGICAL_OR: u32 = 166;
     const OP_LOGICAL_AND: u32 = 167;
+    const OP_LOGICAL_NOT: u32 = 168;
     const OP_INOT_EQUAL: u32 = 171;
     const OP_UGREATER_THAN_EQUAL: u32 = 174;
     const OP_ULESS_THAN: u32 = 176;
     const OP_SHIFT_RIGHT_LOGICAL: u32 = 194;
     const OP_CONTROL_BARRIER: u32 = 224;
     const OP_MEMORY_BARRIER: u32 = 225;
+    const OP_ATOMIC_LOAD: u32 = 227;
     const OP_ATOMIC_STORE: u32 = 228;
     const OP_PHI: u32 = 245;
     const OP_LOOP_MERGE: u32 = 246;
@@ -1595,13 +1615,30 @@ pub fn sanitize_divergent_barriers(words: &[u32]) -> (Vec<u32>, usize) {
     const OP_LIFETIME_START: u32 = 256;
     const OP_LIFETIME_STOP: u32 = 257;
     const OP_NO_LINE: u32 = 317;
+    const OP_ATOMIC_FLAG_TEST_AND_SET: u32 = 318;
+    const OP_ATOMIC_FLAG_CLEAR: u32 = 319;
     const OP_GROUP_NON_UNIFORM_ALL: u32 = 334;
     const OP_GROUP_NON_UNIFORM_BROADCAST_FIRST: u32 = 338;
     const OP_GROUP_NON_UNIFORM_IADD: u32 = 349;
     const OP_TERMINATE_INVOCATION: u32 = 4416;
+    const OP_TRACE_RAY_KHR: u32 = 4445;
+    const OP_EXECUTE_CALLABLE_KHR: u32 = 4446;
+    const OP_IGNORE_INTERSECTION_KHR: u32 = 4448;
+    const OP_TERMINATE_RAY_KHR: u32 = 4449;
+    const OP_RAY_QUERY_INIT_KHR: u32 = 4473;
+    const OP_RAY_QUERY_TERM_KHR: u32 = 4474;
+    const OP_RAY_QUERY_GEN_IS_KHR: u32 = 4475;
+    const OP_RAY_QUERY_CONFIRM_KHR: u32 = 4476;
     const OP_EMIT_MESH_TASKS_EXT: u32 = 5294;
     const OP_SET_MESH_OUTPUTS_EXT: u32 = 5295;
     const OP_DEMOTE_TO_HELPER: u32 = 5380;
+    const OP_ATOMIC_FMIN_EXT: u32 = 5614;
+    const OP_ATOMIC_FMAX_EXT: u32 = 5615;
+    const OP_ATOMIC_FADD_EXT: u32 = 6035;
+
+    const SC_PRIVATE: u32 = 6;
+    const SC_FUNCTION: u32 = 7;
+    const SC_PHYSICAL_STORAGE_BUFFER: u32 = 5349;
 
     if words.len() < 5 || words[0] != SPIRV_MAGIC {
         return (words.to_vec(), 0);
@@ -1617,7 +1654,11 @@ pub fn sanitize_divergent_barriers(words: &[u32]) -> (Vec<u32>, usize) {
     let mut global_const_bool: HashMap<u32, bool> = HashMap::new();
     let mut bool_const_true: HashMap<u32, u32> = HashMap::new();
     let mut bool_const_false: HashMap<u32, u32> = HashMap::new();
+    let mut const_null_by_ty: HashMap<u32, u32> = HashMap::new();
     let mut type_bool_end: HashMap<u32, usize> = HashMap::new();
+    let mut type_def_end: HashMap<u32, usize> = HashMap::new();
+    let mut ptr_type_sc: HashMap<u32, u32> = HashMap::new();
+    let mut global_id_type: HashMap<u32, u32> = HashMap::new();
     let mut global_div_ids: HashSet<u32> = HashSet::new();
     let mut global_priv_vars: HashSet<u32> = HashSet::new();
 
@@ -1641,8 +1682,13 @@ pub fn sanitize_divergent_barriers(words: &[u32]) -> (Vec<u32>, usize) {
                     .saturating_mul(inst[5])
                     .max(1);
             }
-            OP_TYPE_BOOL if wc >= 2 => {
-                type_bool_end.insert(inst[1], i + wc);
+            19..=38 if wc >= 2 => {
+                type_def_end.insert(inst[1], i + wc);
+                if op == OP_TYPE_BOOL {
+                    type_bool_end.insert(inst[1], i + wc);
+                } else if op == OP_TYPE_POINTER && wc >= 4 {
+                    ptr_type_sc.insert(inst[1], inst[2]);
+                }
             }
             OP_DECORATE if wc >= 4 && inst[2] == 11 => {
                 // Decoration BuiltIn (11)
@@ -1650,18 +1696,39 @@ pub fn sanitize_divergent_barriers(words: &[u32]) -> (Vec<u32>, usize) {
             }
             OP_CONSTANT if wc == 4 => {
                 const_u32.insert(inst[2], inst[3]);
+                if !has_function {
+                    global_id_type.insert(inst[2], inst[1]);
+                }
             }
             OP_CONSTANT_TRUE if wc >= 3 => {
                 global_const_bool.insert(inst[2], true);
                 bool_const_true.entry(inst[1]).or_insert(inst[2]);
+                if !has_function {
+                    global_id_type.insert(inst[2], inst[1]);
+                }
             }
             OP_CONSTANT_FALSE if wc >= 3 => {
                 global_const_bool.insert(inst[2], false);
                 bool_const_false.entry(inst[1]).or_insert(inst[2]);
+                if !has_function {
+                    global_id_type.insert(inst[2], inst[1]);
+                }
+            }
+            OP_CONSTANT_NULL if wc >= 3 => {
+                const_null_by_ty.entry(inst[1]).or_insert(inst[2]);
+                if !has_function {
+                    global_id_type.insert(inst[2], inst[1]);
+                }
+            }
+            OP_UNDEF | 44..=45 | 48..=52 if wc >= 3 && !has_function => {
+                global_id_type.insert(inst[2], inst[1]);
             }
             OP_VARIABLE if wc >= 4 => {
                 let vid = inst[2];
                 let sc = inst[3];
+                if !has_function {
+                    global_id_type.insert(vid, inst[1]);
+                }
                 if let Some(&bi) = builtins.get(&vid)
                     && matches!(bi, 27 | 28 | 29 | 39 | 41)
                 {
@@ -1669,7 +1736,7 @@ pub fn sanitize_divergent_barriers(words: &[u32]) -> (Vec<u32>, usize) {
                     // SubgroupId(39), SubgroupLocalInvocationId(41).
                     global_div_ids.insert(vid);
                 }
-                if sc == 6 || sc == 7 {
+                if sc == SC_PRIVATE || sc == SC_FUNCTION {
                     // StorageClass Private(6) or Function(7)
                     global_priv_vars.insert(vid);
                 }
@@ -1750,6 +1817,7 @@ pub fn sanitize_divergent_barriers(words: &[u32]) -> (Vec<u32>, usize) {
                     | OP_CONTROL_BARRIER
                     | OP_MEMORY_BARRIER
                     | OP_ATOMIC_STORE
+                    | OP_ATOMIC_FLAG_CLEAR
                     | OP_LOOP_MERGE
                     | OP_SELECTION_MERGE
                     | OP_LABEL
@@ -1763,29 +1831,205 @@ pub fn sanitize_divergent_barriers(words: &[u32]) -> (Vec<u32>, usize) {
                     | OP_LIFETIME_START
                     | OP_LIFETIME_STOP
                     | OP_TERMINATE_INVOCATION
+                    | OP_TRACE_RAY_KHR
+                    | OP_EXECUTE_CALLABLE_KHR
+                    | OP_IGNORE_INTERSECTION_KHR
+                    | OP_TERMINATE_RAY_KHR
+                    | OP_RAY_QUERY_INIT_KHR
+                    | OP_RAY_QUERY_TERM_KHR
+                    | OP_RAY_QUERY_GEN_IS_KHR
+                    | OP_RAY_QUERY_CONFIRM_KHR
                     | OP_EMIT_MESH_TASKS_EXT
                     | OP_SET_MESH_OUTPUTS_EXT
                     | OP_DEMOTE_TO_HELPER
             )
     }
 
+    #[inline]
+    fn is_mutating_value_atomic(op: u32) -> bool {
+        matches!(
+            op,
+            229..=242
+                | OP_ATOMIC_FLAG_TEST_AND_SET
+                | OP_ATOMIC_FMIN_EXT
+                | OP_ATOMIC_FMAX_EXT
+                | OP_ATOMIC_FADD_EXT
+        )
+    }
+
+    #[inline]
+    fn is_mutating_void_side_effect(
+        op: u32,
+        inst: &[u32],
+        id_type: &HashMap<u32, u32>,
+        ptr_type_sc: &HashMap<u32, u32>,
+    ) -> bool {
+        match op {
+            OP_IMAGE_WRITE | OP_ATOMIC_STORE | OP_ATOMIC_FLAG_CLEAR => true,
+            OP_STORE | OP_COPY_MEMORY | OP_COPY_MEMORY_SIZED if inst.len() >= 3 => {
+                let sc = id_type
+                    .get(&inst[1])
+                    .and_then(|ty| ptr_type_sc.get(ty))
+                    .copied();
+                !matches!(sc, Some(SC_FUNCTION | SC_PRIVATE))
+            }
+            _ => false,
+        }
+    }
+
+    #[inline]
+    fn is_psb_instruction(
+        op: u32,
+        inst: &[u32],
+        id_type: &HashMap<u32, u32>,
+        ptr_type_sc: &HashMap<u32, u32>,
+    ) -> bool {
+        let wc = inst.len();
+        if op == OP_CONVERT_U_TO_PTR || op == OP_CONVERT_PTR_TO_U {
+            return true;
+        }
+        if (has_result_id(op, wc) || op == OP_FUNCTION_PARAM)
+            && ptr_type_sc.get(&inst[1]) == Some(&SC_PHYSICAL_STORAGE_BUFFER)
+        {
+            return true;
+        }
+        let check_ptr = |pid: u32| -> bool {
+            id_type
+                .get(&pid)
+                .and_then(|ty| ptr_type_sc.get(ty))
+                == Some(&SC_PHYSICAL_STORAGE_BUFFER)
+        };
+        match op {
+            OP_STORE | OP_ATOMIC_STORE | OP_ATOMIC_FLAG_CLEAR if wc >= 2 => check_ptr(inst[1]),
+            OP_COPY_MEMORY | OP_COPY_MEMORY_SIZED if wc >= 3 => {
+                check_ptr(inst[1]) || check_ptr(inst[2])
+            }
+            OP_LOAD
+            | OP_ACCESS_CHAIN
+            | OP_IN_BOUNDS_ACCESS_CHAIN
+            | OP_PTR_ACCESS_CHAIN
+            | OP_IN_BOUNDS_PTR_ACCESS_CHAIN
+            | OP_ATOMIC_LOAD
+                if wc >= 4 =>
+            {
+                check_ptr(inst[3])
+            }
+            _ if is_mutating_value_atomic(op) && wc >= 4 => check_ptr(inst[3]),
+            _ => false,
+        }
+    }
+
+    // Precompute per-function purity (no external/workgroup side effects, barriers, or PSB)
+    // so neutralized early-return bodies may safely retain calls to pure helpers like
+    // `ByteAddressMask`, while bodies calling impure helpers fall back to barrier downgrade.
+    let mut fn_impure: HashMap<u32, bool> = HashMap::new();
+    let mut fn_callees: HashMap<u32, Vec<u32>> = HashMap::new();
+    {
+        let mut fidx = 0usize;
+        while fidx < insts.len() {
+            if insts[fidx].1 != OP_FUNCTION {
+                fidx += 1;
+                continue;
+            }
+            let fstart = fidx;
+            let foff = insts[fstart].0;
+            let fn_id = if insts[fstart].2 >= 3 {
+                words[foff + 2]
+            } else {
+                0
+            };
+            fidx += 1;
+            while fidx < insts.len() && insts[fidx].1 != OP_FUNCTION_END {
+                fidx += 1;
+            }
+            let fend = fidx;
+            if fidx < insts.len() {
+                fidx += 1;
+            }
+            let mut local_types = global_id_type.clone();
+            let mut saw_label = false;
+            let mut direct_impure = false;
+            let mut callees: Vec<u32> = Vec::new();
+            for ii in (fstart + 1)..fend {
+                let (off, op, wc) = insts[ii];
+                let inst = &words[off..off + wc];
+                if op == OP_LABEL {
+                    saw_label = true;
+                    continue;
+                }
+                if op == OP_FUNCTION_PARAM && wc >= 3 {
+                    local_types.insert(inst[2], inst[1]);
+                } else if has_result_id(op, wc) {
+                    local_types.insert(inst[2], inst[1]);
+                }
+                if is_psb_instruction(op, inst, &local_types, &ptr_type_sc)
+                    || is_mutating_void_side_effect(op, inst, &local_types, &ptr_type_sc)
+                    || is_mutating_value_atomic(op)
+                    || matches!(
+                        op,
+                        OP_CONTROL_BARRIER
+                            | OP_KILL
+                            | OP_TERMINATE_INVOCATION
+                            | OP_EMIT_MESH_TASKS_EXT
+                            | OP_SET_MESH_OUTPUTS_EXT
+                            | OP_DEMOTE_TO_HELPER
+                    )
+                {
+                    direct_impure = true;
+                } else if op == OP_FUNCTION_CALL && wc >= 4 {
+                    callees.push(inst[3]);
+                }
+            }
+            if !saw_label {
+                direct_impure = true;
+            }
+            fn_impure.insert(fn_id, direct_impure);
+            fn_callees.insert(fn_id, callees);
+        }
+        loop {
+            let mut changed = false;
+            for (&fid, callees) in &fn_callees {
+                if fn_impure.get(&fid).copied().unwrap_or(true) {
+                    continue;
+                }
+                if callees
+                    .iter()
+                    .any(|c| fn_impure.get(c).copied().unwrap_or(true))
+                {
+                    fn_impure.insert(fid, true);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
     struct BasicBlock {
+        label_id: u32,
+        label_off: usize,
         inst_indices: Vec<usize>,
         cond_id: Option<u32>,
         term_branch_cond: Option<(u32, u32, u32)>,
         term_branch_cond_off: Option<usize>,
         term_switch_ii: Option<usize>,
         merge_label: Option<u32>,
+        is_loop_header: bool,
         succ_labels: Vec<u32>,
         has_barrier: bool,
     }
 
     // Collect instruction word offsets of OpControlBarrier instances to downgrade,
-    // plus OpBranchConditional condition rewrites for neutralized subgroup-skip early returns.
+    // OpBranchConditional condition rewrites for neutralized early returns,
+    // rewritten split basic blocks for side-effect predication, and OpPhi predecessor updates.
     let mut downgrade_offsets: HashSet<usize> = HashSet::new();
     let mut rewrite_branch_cond: HashMap<usize, u32> = HashMap::new();
-    let mut synth_bool_consts: HashMap<usize, Vec<(u32, u32, u32)>> = HashMap::new();
+    let mut block_rewrites: HashMap<usize, (usize, Vec<u32>)> = HashMap::new();
+    let mut rewrite_phi_inst: HashMap<usize, Vec<u32>> = HashMap::new();
+    let mut synth_consts: HashMap<usize, Vec<(u32, u32, u32)>> = HashMap::new();
     let mut next_id = words[3];
+    let mut downgraded_in_rewrites = 0usize;
 
     let mut idx = 0usize;
     while idx < insts.len() {
@@ -1809,6 +2053,7 @@ pub fn sanitize_divergent_barriers(words: &[u32]) -> (Vec<u32>, usize) {
         let mut fn_has_barrier = false;
         let mut fn_div_seeds: HashSet<u32> = global_div_ids.clone();
         let mut priv_vars: HashSet<u32> = global_priv_vars.clone();
+        let mut id_type: HashMap<u32, u32> = global_id_type.clone();
         let mut inst_def: HashMap<u32, usize> = HashMap::new();
         let mut excl_scan_ids: HashSet<u32> = HashSet::new();
         let mut wave64_tids: HashSet<u32> = HashSet::new();
@@ -1819,18 +2064,22 @@ pub fn sanitize_divergent_barriers(words: &[u32]) -> (Vec<u32>, usize) {
             if op == OP_FUNCTION_PARAM && wc >= 3 {
                 // Conservatively treat helper function parameters as divergent.
                 fn_div_seeds.insert(inst[2]);
+                id_type.insert(inst[2], inst[1]);
                 continue;
             }
             if op == OP_LABEL && wc >= 2 {
                 let bid = blocks.len();
                 label_to_blk.insert(inst[1], bid);
                 blocks.push(BasicBlock {
+                    label_id: inst[1],
+                    label_off: off,
                     inst_indices: Vec::new(),
                     cond_id: None,
                     term_branch_cond: None,
                     term_branch_cond_off: None,
                     term_switch_ii: None,
                     merge_label: None,
+                    is_loop_header: false,
                     succ_labels: Vec::new(),
                     has_barrier: false,
                 });
@@ -1843,11 +2092,15 @@ pub fn sanitize_divergent_barriers(words: &[u32]) -> (Vec<u32>, usize) {
             if op == OP_CONTROL_BARRIER && wc == 4 {
                 blk.has_barrier = true;
                 fn_has_barrier = true;
-            } else if op == OP_VARIABLE && wc >= 4 && (inst[3] == 6 || inst[3] == 7) {
+            } else if op == OP_VARIABLE
+                && wc >= 4
+                && (inst[3] == SC_PRIVATE || inst[3] == SC_FUNCTION)
+            {
                 priv_vars.insert(inst[2]);
             }
             if has_result_id(op, wc) {
                 inst_def.insert(inst[2], ii);
+                id_type.insert(inst[2], inst[1]);
                 if wg_threads <= 64 {
                     if op == OP_GROUP_NON_UNIFORM_IADD && wc >= 6 && inst[4] == 2 {
                         // ExclusiveScan
@@ -1869,6 +2122,9 @@ pub fn sanitize_divergent_barriers(words: &[u32]) -> (Vec<u32>, usize) {
             match op {
                 OP_SELECTION_MERGE if wc >= 2 => {
                     blk.merge_label = Some(inst[1]);
+                }
+                OP_LOOP_MERGE if wc >= 3 => {
+                    blk.is_loop_header = true;
                 }
                 OP_BRANCH if wc >= 2 => {
                     blk.succ_labels.push(inst[1]);
@@ -2092,7 +2348,7 @@ pub fn sanitize_divergent_barriers(words: &[u32]) -> (Vec<u32>, usize) {
                                 let id = next_id;
                                 next_id += 1;
                                 bool_const_false.insert(bool_ty, id);
-                                synth_bool_consts
+                                synth_consts
                                     .entry(ins_pos)
                                     .or_default()
                                     .push((OP_CONSTANT_FALSE, bool_ty, id));
@@ -2106,7 +2362,7 @@ pub fn sanitize_divergent_barriers(words: &[u32]) -> (Vec<u32>, usize) {
                             let id = next_id;
                             next_id += 1;
                             bool_const_true.insert(bool_ty, id);
-                            synth_bool_consts
+                            synth_consts
                                 .entry(ins_pos)
                                 .or_default()
                                 .push((OP_CONSTANT_TRUE, bool_ty, id));
@@ -2136,281 +2392,275 @@ pub fn sanitize_divergent_barriers(words: &[u32]) -> (Vec<u32>, usize) {
             }
         }
 
-        // Iteratively fold boolean and u32 OpPhis whose only remaining live incoming
-        // edges share the same constant value (eliminates dead 4096 abort checks and
-        // structurizer exit-tag OpSwitch cases).
-        let mut const_bool: HashMap<u32, bool> = global_const_bool.clone();
-        let mut const_val_u32: HashMap<u32, u32> = const_u32.clone();
+        // Per-block active predicates `(cond_id, skip_is_true, bool_ty)` accumulated from
+        // neutralized per-lane divergent early-return guards whose bodies contain barriers.
+        let mut block_preds: HashMap<usize, Vec<(u32, bool, u32)>> = HashMap::new();
+        let mut neutralized_headers: HashSet<usize> = HashSet::new();
         let mut reachable = vec![false; n];
         let mut bfs_stack: Vec<usize> = Vec::with_capacity(n);
+        let mut bar_div = vec![false; n];
+
+        // Iteratively run phi-folding + post-dominance + uniformity taint analysis.
+        // Whenever a multi-subgroup (`wg_threads > 32`) divergent early-return guard
+        // around a barrier-bearing body (with no PhysicalStorageBuffer accesses or
+        // impure helper calls) is discovered, neutralize its entry branch so all lanes
+        // converge at every barrier, record its guard predicate for every block in the
+        // body, and re-run the analysis so any nested or remaining divergent barriers
+        // are accurately classified.
         loop {
-            reachable.fill(false);
-            bfs_stack.clear();
-            reachable[0] = true;
-            bfs_stack.push(0);
-            while let Some(u) = bfs_stack.pop() {
-                for &s in &live_succs[u] {
-                    if s < n && !reachable[s] {
-                        reachable[s] = true;
-                        bfs_stack.push(s);
+            // Iteratively fold boolean and u32 OpPhis whose only remaining live incoming
+            // edges share the same constant value (eliminates dead 4096 abort checks and
+            // structurizer exit-tag OpSwitch cases).
+            let mut const_bool: HashMap<u32, bool> = global_const_bool.clone();
+            let mut const_val_u32: HashMap<u32, u32> = const_u32.clone();
+            loop {
+                reachable.fill(false);
+                bfs_stack.clear();
+                reachable[0] = true;
+                bfs_stack.push(0);
+                while let Some(u) = bfs_stack.pop() {
+                    for &s in &live_succs[u] {
+                        if s < n && !reachable[s] {
+                            reachable[s] = true;
+                            bfs_stack.push(s);
+                        }
                     }
                 }
-            }
-            let mut changed = false;
-            for bi in 0..n {
-                if !reachable[bi] {
-                    continue;
-                }
-                for &ii in &blocks[bi].inst_indices {
-                    let (off, op, wc) = insts[ii];
-                    if op != OP_PHI || wc < 5 {
+                let mut changed = false;
+                for bi in 0..n {
+                    if !reachable[bi] {
                         continue;
                     }
-                    let inst = &words[off..off + wc];
-                    let res = inst[2];
-                    if const_bool.contains_key(&res) || const_val_u32.contains_key(&res) {
-                        continue;
-                    }
-                    let mut folded_b: Option<bool> = None;
-                    let mut all_same_b = true;
-                    let mut folded_u: Option<u32> = None;
-                    let mut all_same_u = true;
-                    let mut k = 3usize;
-                    while k + 1 < wc {
-                        let val_id = inst[k];
-                        let pred_lbl = inst[k + 1];
-                        k += 2;
-                        let Some(&pb) = label_to_blk.get(&pred_lbl) else {
-                            continue;
-                        };
-                        if !reachable[pb] || !live_succs[pb].contains(&bi) {
+                    for &ii in &blocks[bi].inst_indices {
+                        let (off, op, wc) = insts[ii];
+                        if op != OP_PHI || wc < 5 {
                             continue;
                         }
-                        if all_same_b {
-                            if let Some(&bv) = const_bool.get(&val_id) {
-                                match folded_b {
-                                    None => folded_b = Some(bv),
-                                    Some(prev) if prev == bv => {}
-                                    Some(_) => all_same_b = false,
-                                }
-                            } else {
-                                all_same_b = false;
-                            }
+                        let inst = &words[off..off + wc];
+                        let res = inst[2];
+                        if const_bool.contains_key(&res) || const_val_u32.contains_key(&res) {
+                            continue;
                         }
-                        if all_same_u {
-                            if let Some(&uv) = const_val_u32.get(&val_id) {
-                                match folded_u {
-                                    None => folded_u = Some(uv),
-                                    Some(prev) if prev == uv => {}
-                                    Some(_) => all_same_u = false,
-                                }
-                            } else {
-                                all_same_u = false;
-                            }
-                        }
-                        if !all_same_b && !all_same_u {
-                            break;
-                        }
-                    }
-                    if all_same_b && let Some(bv) = folded_b {
-                        const_bool.insert(res, bv);
-                        changed = true;
-                    } else if all_same_u && let Some(uv) = folded_u {
-                        const_val_u32.insert(res, uv);
-                        changed = true;
-                    }
-                }
-                if let Some((cond, tb, fb)) = blocks[bi].term_branch_cond
-                    && let Some(&bv) = const_bool.get(&cond)
-                {
-                    let keep_lbl = if bv { tb } else { fb };
-                    let keep = label_to_blk.get(&keep_lbl).copied().unwrap_or(exit_idx);
-                    if live_succs[bi].len() != 1 || live_succs[bi][0] != keep {
-                        live_succs[bi].clear();
-                        live_succs[bi].push(keep);
-                        changed = true;
-                    }
-                } else if let Some(sw_ii) = blocks[bi].term_switch_ii {
-                    let (soff, _, swc) = insts[sw_ii];
-                    let sinst = &words[soff..soff + swc];
-                    if let Some(&sel_val) = const_val_u32.get(&sinst[1]) {
-                        let mut keep_lbl = sinst[2]; // default target
+                        let mut folded_b: Option<bool> = None;
+                        let mut all_same_b = true;
+                        let mut folded_u: Option<u32> = None;
+                        let mut all_same_u = true;
                         let mut k = 3usize;
-                        while k + 1 < swc {
-                            if sinst[k] == sel_val {
-                                keep_lbl = sinst[k + 1];
+                        while k + 1 < wc {
+                            let val_id = inst[k];
+                            let pred_lbl = inst[k + 1];
+                            k += 2;
+                            let Some(&pb) = label_to_blk.get(&pred_lbl) else {
+                                continue;
+                            };
+                            if !reachable[pb] || !live_succs[pb].contains(&bi) {
+                                continue;
+                            }
+                            if all_same_b {
+                                if let Some(&bv) = const_bool.get(&val_id) {
+                                    match folded_b {
+                                        None => folded_b = Some(bv),
+                                        Some(prev) if prev == bv => {}
+                                        Some(_) => all_same_b = false,
+                                    }
+                                } else {
+                                    all_same_b = false;
+                                }
+                            }
+                            if all_same_u {
+                                if let Some(&uv) = const_val_u32.get(&val_id) {
+                                    match folded_u {
+                                        None => folded_u = Some(uv),
+                                        Some(prev) if prev == uv => {}
+                                        Some(_) => all_same_u = false,
+                                    }
+                                } else {
+                                    all_same_u = false;
+                                }
+                            }
+                            if !all_same_b && !all_same_u {
                                 break;
                             }
-                            k += 2;
                         }
+                        if all_same_b && let Some(bv) = folded_b {
+                            const_bool.insert(res, bv);
+                            changed = true;
+                        } else if all_same_u && let Some(uv) = folded_u {
+                            const_val_u32.insert(res, uv);
+                            changed = true;
+                        }
+                    }
+                    if let Some((cond, tb, fb)) = blocks[bi].term_branch_cond
+                        && let Some(&bv) = const_bool.get(&cond)
+                    {
+                        let keep_lbl = if bv { tb } else { fb };
                         let keep = label_to_blk.get(&keep_lbl).copied().unwrap_or(exit_idx);
                         if live_succs[bi].len() != 1 || live_succs[bi][0] != keep {
                             live_succs[bi].clear();
                             live_succs[bi].push(keep);
                             changed = true;
                         }
+                    } else if let Some(sw_ii) = blocks[bi].term_switch_ii {
+                        let (soff, _, swc) = insts[sw_ii];
+                        let sinst = &words[soff..soff + swc];
+                        if let Some(&sel_val) = const_val_u32.get(&sinst[1]) {
+                            let mut keep_lbl = sinst[2]; // default target
+                            let mut k = 3usize;
+                            while k + 1 < swc {
+                                if sinst[k] == sel_val {
+                                    keep_lbl = sinst[k + 1];
+                                    break;
+                                }
+                                k += 2;
+                            }
+                            let keep = label_to_blk.get(&keep_lbl).copied().unwrap_or(exit_idx);
+                            if live_succs[bi].len() != 1 || live_succs[bi][0] != keep {
+                                live_succs[bi].clear();
+                                live_succs[bi].push(keep);
+                                changed = true;
+                            }
+                        }
                     }
                 }
+                if !changed {
+                    break;
+                }
             }
-            if !changed {
-                break;
+
+            // Compute post-dominators over reachable blocks + virtual EXIT node using bitsets.
+            let total_nodes = n + 1;
+            let bw = total_nodes.div_ceil(64);
+            let mut pdom: Vec<u64> = vec![!0u64; total_nodes * bw];
+            // Clear unused tail bits in last word of each set.
+            let rem_bits = total_nodes % 64;
+            let tail_mask = if rem_bits == 0 {
+                !0u64
+            } else {
+                (1u64 << rem_bits) - 1
+            };
+            for u in 0..total_nodes {
+                pdom[u * bw + (bw - 1)] &= tail_mask;
             }
-        }
+            // pdom[exit_idx] = { exit_idx }
+            for w in 0..bw {
+                pdom[exit_idx * bw + w] = 0;
+            }
+            pdom[exit_idx * bw + (exit_idx / 64)] = 1u64 << (exit_idx % 64);
 
-        // Compute post-dominators over reachable blocks + virtual EXIT node using bitsets.
-        let total_nodes = n + 1;
-        let bw = total_nodes.div_ceil(64);
-        let mut pdom: Vec<u64> = vec![!0u64; total_nodes * bw];
-        // Clear unused tail bits in last word of each set.
-        let rem_bits = total_nodes % 64;
-        let tail_mask = if rem_bits == 0 {
-            !0u64
-        } else {
-            (1u64 << rem_bits) - 1
-        };
-        for u in 0..total_nodes {
-            pdom[u * bw + (bw - 1)] &= tail_mask;
-        }
-        // pdom[exit_idx] = { exit_idx }
-        for w in 0..bw {
-            pdom[exit_idx * bw + w] = 0;
-        }
-        pdom[exit_idx * bw + (exit_idx / 64)] = 1u64 << (exit_idx % 64);
+            let mut tmp = vec![0u64; bw];
+            loop {
+                let mut changed = false;
+                for bi in (0..n).rev() {
+                    if !reachable[bi] {
+                        continue;
+                    }
+                    let mut first = true;
+                    for &s in &live_succs[bi] {
+                        if s < n && !reachable[s] {
+                            continue;
+                        }
+                        if first {
+                            tmp.copy_from_slice(&pdom[s * bw..(s + 1) * bw]);
+                            first = false;
+                        } else {
+                            for w in 0..bw {
+                                tmp[w] &= pdom[s * bw + w];
+                            }
+                        }
+                    }
+                    if first {
+                        tmp.fill(0);
+                    }
+                    tmp[bi / 64] |= 1u64 << (bi % 64);
+                    let dst = &mut pdom[bi * bw..(bi + 1) * bw];
+                    if dst != tmp.as_slice() {
+                        dst.copy_from_slice(&tmp);
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
 
-        let mut tmp = vec![0u64; bw];
-        loop {
-            let mut changed = false;
-            for bi in (0..n).rev() {
+            // Precompute popcounts and immediate post-dominators ipdom[bi].
+            let mut pdom_cnt = vec![0u32; total_nodes];
+            for u in 0..total_nodes {
+                let mut c = 0u32;
+                for w in 0..bw {
+                    c += pdom[u * bw + w].count_ones();
+                }
+                pdom_cnt[u] = c;
+            }
+            let mut ipdom = vec![exit_idx; n];
+            for bi in 0..n {
                 if !reachable[bi] {
                     continue;
                 }
-                let mut first = true;
-                for &s in &live_succs[bi] {
-                    if s < n && !reachable[s] {
-                        continue;
+                let mut best = exit_idx;
+                let mut best_cnt = 0u32;
+                for w in 0..bw {
+                    let mut bits = pdom[bi * bw + w];
+                    if w == bi / 64 {
+                        bits &= !(1u64 << (bi % 64));
                     }
-                    if first {
-                        tmp.copy_from_slice(&pdom[s * bw..(s + 1) * bw]);
-                        first = false;
-                    } else {
-                        for w in 0..bw {
-                            tmp[w] &= pdom[s * bw + w];
+                    while bits != 0 {
+                        let tz = bits.trailing_zeros() as usize;
+                        let d = w * 64 + tz;
+                        if d < total_nodes && pdom_cnt[d] > best_cnt {
+                            best_cnt = pdom_cnt[d];
+                            best = d;
                         }
+                        bits &= bits - 1;
                     }
                 }
-                if first {
-                    tmp.fill(0);
-                }
-                tmp[bi / 64] |= 1u64 << (bi % 64);
-                let dst = &mut pdom[bi * bw..(bi + 1) * bw];
-                if dst != tmp.as_slice() {
-                    dst.copy_from_slice(&tmp);
-                    changed = true;
-                }
+                ipdom[bi] = best;
             }
-            if !changed {
-                break;
-            }
-        }
 
-        // Precompute popcounts and immediate post-dominators ipdom[bi].
-        let mut pdom_cnt = vec![0u32; total_nodes];
-        for u in 0..total_nodes {
-            let mut c = 0u32;
-            for w in 0..bw {
-                c += pdom[u * bw + w].count_ones();
+            // Track AccessChain pointers rooted at Private/Function variables.
+            let mut priv_ptr_base: HashMap<u32, u32> = HashMap::new();
+            for &pv in &priv_vars {
+                priv_ptr_base.insert(pv, pv);
             }
-            pdom_cnt[u] = c;
-        }
-        let mut ipdom = vec![exit_idx; n];
-        for bi in 0..n {
-            if !reachable[bi] {
-                continue;
-            }
-            let mut best = exit_idx;
-            let mut best_cnt = 0u32;
-            for w in 0..bw {
-                let mut bits = pdom[bi * bw + w];
-                if w == bi / 64 {
-                    bits &= !(1u64 << (bi % 64));
-                }
-                while bits != 0 {
-                    let tz = bits.trailing_zeros() as usize;
-                    let d = w * 64 + tz;
-                    if d < total_nodes && pdom_cnt[d] > best_cnt {
-                        best_cnt = pdom_cnt[d];
-                        best = d;
-                    }
-                    bits &= bits - 1;
-                }
-            }
-            ipdom[bi] = best;
-        }
-
-        // Track AccessChain pointers rooted at Private/Function variables.
-        let mut priv_ptr_base: HashMap<u32, u32> = HashMap::new();
-        for &pv in &priv_vars {
-            priv_ptr_base.insert(pv, pv);
-        }
-        for bi in 0..n {
-            if !reachable[bi] {
-                continue;
-            }
-            for &ii in &blocks[bi].inst_indices {
-                let (off, op, wc) = insts[ii];
-                if (op == OP_ACCESS_CHAIN || op == OP_IN_BOUNDS_ACCESS_CHAIN) && wc >= 4 {
-                    let inst = &words[off..off + wc];
-                    if let Some(&root) = priv_ptr_base.get(&inst[3]) {
-                        priv_ptr_base.insert(inst[2], root);
-                    }
-                }
-            }
-        }
-
-        // Workgroup-uniformity taint + divergent control-region fixpoint.
-        let mut div_ids: HashSet<u32> = fn_div_seeds;
-        let mut div_branch = vec![false; n];
-        let mut phi_div = vec![false; n];
-        let mut bar_div = vec![false; n];
-        let mut visited = vec![false; n];
-
-        loop {
-            let mut changed = false;
-
-            // 1. Mark newly divergent branches and expand their divergent regions up to ipdom.
             for bi in 0..n {
-                if !reachable[bi] || div_branch[bi] || live_succs[bi].len() <= 1 {
+                if !reachable[bi] {
                     continue;
                 }
-                if let Some(cond) = blocks[bi].cond_id
-                    && div_ids.contains(&cond)
-                {
-                    div_branch[bi] = true;
-                    changed = true;
-                    let join = ipdom[bi];
-                    visited.fill(false);
-                    bfs_stack.clear();
-                    for &s in &live_succs[bi] {
-                        if s == join {
-                            if join < n && !phi_div[join] {
-                                phi_div[join] = true;
-                                changed = true;
-                            }
-                        } else if s < n && !visited[s] {
-                            visited[s] = true;
-                            bfs_stack.push(s);
+                for &ii in &blocks[bi].inst_indices {
+                    let (off, op, wc) = insts[ii];
+                    if (op == OP_ACCESS_CHAIN || op == OP_IN_BOUNDS_ACCESS_CHAIN) && wc >= 4 {
+                        let inst = &words[off..off + wc];
+                        if let Some(&root) = priv_ptr_base.get(&inst[3]) {
+                            priv_ptr_base.insert(inst[2], root);
                         }
                     }
-                    while let Some(u) = bfs_stack.pop() {
-                        if !bar_div[u] {
-                            bar_div[u] = true;
-                            changed = true;
-                        }
-                        if !phi_div[u] {
-                            phi_div[u] = true;
-                            changed = true;
-                        }
-                        for &s in &live_succs[u] {
+                }
+            }
+
+            // Workgroup-uniformity taint + divergent control-region fixpoint.
+            let mut div_ids: HashSet<u32> = fn_div_seeds.clone();
+            let mut div_branch = vec![false; n];
+            let mut phi_div = vec![false; n];
+            bar_div.fill(false);
+            let mut visited = vec![false; n];
+
+            loop {
+                let mut changed = false;
+
+                // 1. Mark newly divergent branches and expand their divergent regions up to ipdom.
+                for bi in 0..n {
+                    if !reachable[bi] || div_branch[bi] || live_succs[bi].len() <= 1 {
+                        continue;
+                    }
+                    if let Some(cond) = blocks[bi].cond_id
+                        && div_ids.contains(&cond)
+                    {
+                        div_branch[bi] = true;
+                        changed = true;
+                        let join = ipdom[bi];
+                        visited.fill(false);
+                        bfs_stack.clear();
+                        for &s in &live_succs[bi] {
                             if s == join {
                                 if join < n && !phi_div[join] {
                                     phi_div[join] = true;
@@ -2421,97 +2671,311 @@ pub fn sanitize_divergent_barriers(words: &[u32]) -> (Vec<u32>, usize) {
                                 bfs_stack.push(s);
                             }
                         }
+                        while let Some(u) = bfs_stack.pop() {
+                            if !bar_div[u] {
+                                bar_div[u] = true;
+                                changed = true;
+                            }
+                            if !phi_div[u] {
+                                phi_div[u] = true;
+                                changed = true;
+                            }
+                            for &s in &live_succs[u] {
+                                if s == join {
+                                    if join < n && !phi_div[join] {
+                                        phi_div[join] = true;
+                                        changed = true;
+                                    }
+                                } else if s < n && !visited[s] {
+                                    visited[s] = true;
+                                    bfs_stack.push(s);
+                                }
+                            }
+                        }
                     }
+                }
+
+                // 2. Propagate SSA taint across reachable blocks.
+                for bi in 0..n {
+                    if !reachable[bi] {
+                        continue;
+                    }
+                    for &ii in &blocks[bi].inst_indices {
+                        let (off, op, wc) = insts[ii];
+                        let inst = &words[off..off + wc];
+                        if op == OP_STORE && wc >= 3 {
+                            if let Some(&root) = priv_ptr_base.get(&inst[1])
+                                && !div_ids.contains(&root)
+                                && (bar_div[bi]
+                                    || div_ids.contains(&inst[1])
+                                    || div_ids.contains(&inst[2]))
+                            {
+                                div_ids.insert(root);
+                                changed = true;
+                            }
+                            continue;
+                        }
+                        if !has_result_id(op, wc) {
+                            continue;
+                        }
+                        let res = inst[2];
+                        if div_ids.contains(&res) || const_bool.contains_key(&res) {
+                            continue;
+                        }
+                        // Wave64-on-Wave32: `tid >> k` (k >= 6) when wg_threads <= 64 is identically 0.
+                        if op == OP_SHIFT_RIGHT_LOGICAL
+                            && wc >= 5
+                            && wg_threads <= 64
+                            && wave64_tids.contains(&inst[3])
+                            && const_u32.get(&inst[4]).copied().unwrap_or(0) >= 6
+                        {
+                            continue;
+                        }
+                        let becomes_div = if op == OP_PHI {
+                            if phi_div[bi] {
+                                true
+                            } else {
+                                let mut any_div = false;
+                                let mut k = 3usize;
+                                while k + 1 < wc {
+                                    let val_id = inst[k];
+                                    let pred_lbl = inst[k + 1];
+                                    k += 2;
+                                    if let Some(&pb) = label_to_blk.get(&pred_lbl)
+                                        && reachable[pb]
+                                        && live_succs[pb].contains(&bi)
+                                        && div_ids.contains(&val_id)
+                                    {
+                                        any_div = true;
+                                        break;
+                                    }
+                                }
+                                any_div
+                            }
+                        } else if (333..=375).contains(&op) {
+                            // OpGroupNonUniform*: Subgroup scope (3) is divergent across
+                            // subgroups whenever wg_threads > 32; per-lane ops are always
+                            // divergent.
+                            let scope = const_u32.get(&inst[3]).copied().unwrap_or(3);
+                            (scope == 3 && wg_threads > 32)
+                                || !matches!(op, 334 | 335 | 336 | 338 | 339)
+                        } else if (227..=244).contains(&op)
+                            || matches!(
+                                op,
+                                OP_ATOMIC_FLAG_TEST_AND_SET
+                                    | OP_ATOMIC_FMIN_EXT
+                                    | OP_ATOMIC_FMAX_EXT
+                                    | OP_ATOMIC_FADD_EXT
+                            )
+                        {
+                            // OpAtomic* return values are unique per invocation.
+                            true
+                        } else {
+                            // Slice only actual SSA ID operands (exclude literal opcodes/indices).
+                            let op_ids: &[u32] = match op {
+                                OP_EXT_INST if wc > 5 => &inst[5..],
+                                OP_COMPOSITE_EXTRACT if wc > 3 => &inst[3..4],
+                                OP_COMPOSITE_INSERT | OP_VECTOR_SHUFFLE if wc > 4 => &inst[3..5],
+                                OP_LOAD if wc > 3 => &inst[3..4],
+                                _ if wc > 3 => &inst[3..],
+                                _ => &[],
+                            };
+                            op_ids.iter().any(|id| div_ids.contains(id))
+                        };
+                        if becomes_div {
+                            div_ids.insert(res);
+                            changed = true;
+                        }
+                    }
+                }
+
+                if !changed {
+                    break;
                 }
             }
 
-            // 2. Propagate SSA taint across reachable blocks.
-            for bi in 0..n {
-                if !reachable[bi] {
-                    continue;
-                }
-                for &ii in &blocks[bi].inst_indices {
-                    let (off, op, wc) = insts[ii];
-                    let inst = &words[off..off + wc];
-                    if op == OP_STORE && wc >= 3 {
-                        if let Some(&root) = priv_ptr_base.get(&inst[1])
-                            && !div_ids.contains(&root)
-                            && (bar_div[bi]
-                                || div_ids.contains(&inst[1])
-                                || div_ids.contains(&inst[2]))
-                        {
-                            div_ids.insert(root);
-                            changed = true;
-                        }
-                        continue;
-                    }
-                    if !has_result_id(op, wc) {
-                        continue;
-                    }
-                    let res = inst[2];
-                    if div_ids.contains(&res) || const_bool.contains_key(&res) {
-                        continue;
-                    }
-                    // Wave64-on-Wave32: `tid >> k` (k >= 6) when wg_threads <= 64 is identically 0.
-                    if op == OP_SHIFT_RIGHT_LOGICAL
-                        && wc >= 5
-                        && wg_threads <= 64
-                        && wave64_tids.contains(&inst[3])
-                        && const_u32.get(&inst[4]).copied().unwrap_or(0) >= 6
+            // Check for multi-subgroup per-lane divergent early-return guards around
+            // barrier-bearing bodies that can be safely neutralized + side-effect predicated.
+            let mut newly_neutralized = false;
+            if wg_threads > 32 {
+                for bi in 0..n {
+                    if !reachable[bi]
+                        || !div_branch[bi]
+                        || live_succs[bi].len() <= 1
+                        || blocks[bi].is_loop_header
+                        || neutralized_headers.contains(&bi)
                     {
                         continue;
                     }
-                    let becomes_div = if op == OP_PHI {
-                        if phi_div[bi] {
-                            true
-                        } else {
-                            let mut any_div = false;
-                            let mut k = 3usize;
-                            while k + 1 < wc {
-                                let val_id = inst[k];
-                                let pred_lbl = inst[k + 1];
-                                k += 2;
-                                if let Some(&pb) = label_to_blk.get(&pred_lbl)
-                                    && reachable[pb]
-                                    && live_succs[pb].contains(&bi)
-                                    && div_ids.contains(&val_id)
-                                {
-                                    any_div = true;
-                                    break;
-                                }
-                            }
-                            any_div
-                        }
-                    } else if (333..=375).contains(&op) {
-                        // OpGroupNonUniform*: Subgroup scope (3) is divergent across
-                        // subgroups whenever wg_threads > 32; per-lane ops are always
-                        // divergent.
-                        let scope = const_u32.get(&inst[3]).copied().unwrap_or(3);
-                        (scope == 3 && wg_threads > 32)
-                            || !matches!(op, 334 | 335 | 336 | 338 | 339)
-                    } else if (227..=244).contains(&op) {
-                        // OpAtomic* return values are unique per invocation.
-                        true
-                    } else {
-                        // Slice only actual SSA ID operands (exclude literal opcodes/indices).
-                        let op_ids: &[u32] = match op {
-                            OP_EXT_INST if wc > 5 => &inst[5..],
-                            OP_COMPOSITE_EXTRACT if wc > 3 => &inst[3..4],
-                            OP_COMPOSITE_INSERT | OP_VECTOR_SHUFFLE if wc > 4 => &inst[3..5],
-                            OP_LOAD if wc > 3 => &inst[3..4],
-                            _ if wc > 3 => &inst[3..],
-                            _ => &[],
-                        };
-                        op_ids.iter().any(|id| div_ids.contains(id))
+                    let Some((cond, tb, fb)) = blocks[bi].term_branch_cond else {
+                        continue;
                     };
-                    if becomes_div {
-                        div_ids.insert(res);
-                        changed = true;
+                    if tb == fb {
+                        continue;
                     }
+                    let Some(merge_lbl) = blocks[bi].merge_label else {
+                        continue;
+                    };
+                    if merge_lbl != tb && merge_lbl != fb {
+                        continue;
+                    }
+                    let Some(bc_off) = blocks[bi].term_branch_cond_off else {
+                        continue;
+                    };
+                    let skip_is_true = merge_lbl == tb;
+                    let body_lbl = if skip_is_true { fb } else { tb };
+                    if !is_pure_return_chain(merge_lbl) || !body_reaches_barrier(body_lbl, merge_lbl)
+                    {
+                        continue;
+                    }
+                    let Some(&body_blk) = label_to_blk.get(&body_lbl) else {
+                        continue;
+                    };
+                    let stop_blk = label_to_blk.get(&merge_lbl).copied();
+
+                    // Collect all blocks reachable from `body_blk` before `merge_lbl` and verify
+                    // `bi` strictly dominates every block in the region (single-entry region).
+                    let mut in_body = vec![false; n];
+                    let mut body_blocks: Vec<usize> = Vec::new();
+                    let mut stack = vec![body_blk];
+                    in_body[body_blk] = true;
+                    while let Some(u) = stack.pop() {
+                        if Some(u) == stop_blk {
+                            continue;
+                        }
+                        body_blocks.push(u);
+                        for &lbl in &blocks[u].succ_labels {
+                            if let Some(&v) = label_to_blk.get(&lbl)
+                                && Some(v) != stop_blk
+                                && !in_body[v]
+                            {
+                                in_body[v] = true;
+                                stack.push(v);
+                            }
+                        }
+                    }
+                    if in_body[bi] {
+                        continue;
+                    }
+                    let mut single_entry = true;
+                    'entry_chk: for p in 0..n {
+                        if p == bi || in_body[p] {
+                            continue;
+                        }
+                        for &lbl in &blocks[p].succ_labels {
+                            if let Some(&v) = label_to_blk.get(&lbl)
+                                && in_body[v]
+                            {
+                                single_entry = false;
+                                break 'entry_chk;
+                            }
+                        }
+                    }
+                    if !single_entry {
+                        continue;
+                    }
+
+                    // Ensure the body contains NO PhysicalStorageBuffer accesses, NO impure helper
+                    // calls, NO mesh/kill/terminate instructions, and every value-returning
+                    // OpAtomic* has a valid type for OpConstantNull synthesis.
+                    let mut disqualified = false;
+                    'body_chk: for &u in &body_blocks {
+                        for &ii in &blocks[u].inst_indices {
+                            let (off, op, wc) = insts[ii];
+                            let inst = &words[off..off + wc];
+                            if is_psb_instruction(op, inst, &id_type, &ptr_type_sc)
+                                || matches!(
+                                    op,
+                                    OP_VARIABLE
+                                        | OP_KILL
+                                        | OP_TERMINATE_INVOCATION
+                                        | OP_EMIT_MESH_TASKS_EXT
+                                        | OP_SET_MESH_OUTPUTS_EXT
+                                        | OP_DEMOTE_TO_HELPER
+                                )
+                            {
+                                disqualified = true;
+                                break 'body_chk;
+                            }
+                            if op == OP_FUNCTION_CALL
+                                && wc >= 4
+                                && fn_impure.get(&inst[3]).copied().unwrap_or(true)
+                            {
+                                disqualified = true;
+                                break 'body_chk;
+                            }
+                            if is_mutating_value_atomic(op)
+                                && wc >= 4
+                                && !const_null_by_ty.contains_key(&inst[1])
+                                && !type_def_end.contains_key(&inst[1])
+                            {
+                                disqualified = true;
+                                break 'body_chk;
+                            }
+                        }
+                    }
+                    if disqualified {
+                        continue;
+                    }
+
+                    let Some(bool_ty) = id_type
+                        .get(&cond)
+                        .copied()
+                        .or_else(|| type_bool_end.keys().copied().next())
+                    else {
+                        continue;
+                    };
+                    let repl_id = if skip_is_true {
+                        if let Some(&id) = bool_const_false.get(&bool_ty) {
+                            Some(id)
+                        } else if let Some(&ins_pos) = type_bool_end.get(&bool_ty) {
+                            let id = next_id;
+                            next_id += 1;
+                            bool_const_false.insert(bool_ty, id);
+                            synth_consts
+                                .entry(ins_pos)
+                                .or_default()
+                                .push((OP_CONSTANT_FALSE, bool_ty, id));
+                            Some(id)
+                        } else {
+                            None
+                        }
+                    } else if let Some(&id) = bool_const_true.get(&bool_ty) {
+                        Some(id)
+                    } else if let Some(&ins_pos) = type_bool_end.get(&bool_ty) {
+                        let id = next_id;
+                        next_id += 1;
+                        bool_const_true.insert(bool_ty, id);
+                        synth_consts
+                            .entry(ins_pos)
+                            .or_default()
+                            .push((OP_CONSTANT_TRUE, bool_ty, id));
+                        Some(id)
+                    } else {
+                        None
+                    };
+                    let Some(cid) = repl_id else {
+                        continue;
+                    };
+
+                    // Rewrite entry branch to unconditionally enter body_blk and record
+                    // guard predicate for every block in the body.
+                    rewrite_branch_cond.insert(bc_off, cid);
+                    neutralized_headers.insert(bi);
+                    live_succs[bi].clear();
+                    live_succs[bi].push(body_blk);
+                    for &u in &body_blocks {
+                        block_preds
+                            .entry(u)
+                            .or_default()
+                            .push((cond, skip_is_true, bool_ty));
+                    }
+                    newly_neutralized = true;
+                    break;
                 }
             }
 
-            if !changed {
+            if !newly_neutralized {
                 break;
             }
         }
@@ -2527,27 +2991,366 @@ pub fn sanitize_divergent_barriers(words: &[u32]) -> (Vec<u32>, usize) {
                 }
             }
         }
+
+        // Predicate externally visible and Workgroup memory-mutating side effects inside
+        // neutralized early-return bodies using clean structured CFG block-splitting.
+        if !block_preds.is_empty() {
+            let mut fn_split_blocks: Vec<(usize, usize, usize, Vec<u32>)> = Vec::new();
+            let mut block_exit_label: HashMap<u32, u32> = HashMap::new();
+
+            for (bi, blk) in blocks.iter().enumerate() {
+                let Some(guards) = block_preds.get(&bi) else {
+                    continue;
+                };
+                if guards.is_empty() || blk.inst_indices.is_empty() {
+                    continue;
+                }
+
+                // Locate prologue (OpPhi / OpVariable) and epilogue (optional merge + terminator).
+                let len = blk.inst_indices.len();
+                let mut prologue_end = 0usize;
+                for (k, &ii) in blk.inst_indices.iter().enumerate() {
+                    let op = insts[ii].1;
+                    if op == OP_PHI || op == OP_VARIABLE {
+                        prologue_end = k + 1;
+                    }
+                }
+                let mut epilogue_start = len.saturating_sub(1);
+                let mut epilogue_merge_ii: Option<usize> = None;
+                if epilogue_start > prologue_end {
+                    let prev_ii = blk.inst_indices[epilogue_start - 1];
+                    let prev_op = insts[prev_ii].1;
+                    if prev_op == OP_SELECTION_MERGE || prev_op == OP_LOOP_MERGE {
+                        epilogue_start -= 1;
+                        epilogue_merge_ii = Some(prev_ii);
+                    }
+                }
+
+                // Only split blocks that actually contain at least one mutating side effect.
+                let has_side_effect = blk.inst_indices[prologue_end..epilogue_start].iter().any(|&ii| {
+                    let (off, op, wc) = insts[ii];
+                    let inst = &words[off..off + wc];
+                    is_mutating_void_side_effect(op, inst, &id_type, &ptr_type_sc)
+                        || is_mutating_value_atomic(op)
+                });
+                if !has_side_effect {
+                    continue;
+                }
+
+                let orig_lbl = blk.label_id;
+                let mut blk_out: Vec<u32> = Vec::with_capacity(len * 5);
+                blk_out.extend_from_slice(&[(2 << 16) | OP_LABEL, orig_lbl]);
+                for &ii in &blk.inst_indices[..prologue_end] {
+                    let (off, _, wc) = insts[ii];
+                    blk_out.extend_from_slice(&words[off..off + wc]);
+                }
+                let prologue_word_len = blk_out.len();
+
+                let mut cur_lbl = orig_lbl;
+                let mut defer_selection_merge: Option<usize> = None;
+
+                // If this block is a loop header (`OpLoopMerge`), keep `OpLoopMerge` in `orig_lbl`
+                // so loop backedges remain valid, and branch unconditionally to a fresh body
+                // sub-block where the side-effect selection splits occur.
+                if let Some(merge_ii) = epilogue_merge_ii {
+                    let (moff, mop, mwc) = insts[merge_ii];
+                    if mop == OP_LOOP_MERGE {
+                        let body_sub = next_id;
+                        next_id += 1;
+                        let minst = &words[moff..moff + mwc];
+                        blk_out.push(minst[0]);
+                        blk_out.push(minst[1]); // merge target
+                        // If single-block self-loop (continue target == orig_lbl), point continue
+                        // target to body_sub which dominates the backedge block.
+                        blk_out.push(if minst[2] == orig_lbl {
+                            body_sub
+                        } else {
+                            minst[2]
+                        });
+                        blk_out.extend_from_slice(&minst[3..]);
+                        blk_out.extend_from_slice(&[(2 << 16) | OP_BRANCH, body_sub]);
+                        blk_out.extend_from_slice(&[(2 << 16) | OP_LABEL, body_sub]);
+                        cur_lbl = body_sub;
+                    } else {
+                        defer_selection_merge = Some(merge_ii);
+                    }
+                }
+
+                // Walk middle instructions, splitting around side effects (coalescing consecutive
+                // void side effects into a single guarded block).
+                let mut k = prologue_end;
+                while k < epilogue_start {
+                    let ii = blk.inst_indices[k];
+                    let (off, op, wc) = insts[ii];
+                    let inst = &words[off..off + wc];
+                    let is_void_se = is_mutating_void_side_effect(op, inst, &id_type, &ptr_type_sc);
+                    let is_val_atomic = is_mutating_value_atomic(op);
+
+                    if !is_void_se && !is_val_atomic {
+                        if op == OP_CONTROL_BARRIER && wc == 4 && downgrade_offsets.contains(&off) {
+                            blk_out.push((3 << 16) | OP_MEMORY_BARRIER);
+                            blk_out.push(inst[2]);
+                            blk_out.push(inst[3]);
+                            downgraded_in_rewrites += 1;
+                        } else {
+                            blk_out.extend_from_slice(inst);
+                        }
+                        k += 1;
+                        continue;
+                    }
+
+                    // Coalesce consecutive void side effects; emit each value-returning atomic
+                    // in its own split so its OpPhi result is immediately available.
+                    let run_end = if is_void_se {
+                        let mut end = k + 1;
+                        while end < epilogue_start {
+                            let (noff, nop, nwc) = insts[blk.inst_indices[end]];
+                            if is_mutating_void_side_effect(
+                                nop,
+                                &words[noff..noff + nwc],
+                                &id_type,
+                                &ptr_type_sc,
+                            ) {
+                                end += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        end
+                    } else {
+                        k + 1
+                    };
+
+                    let exec_lbl = next_id;
+                    next_id += 1;
+                    let merge_lbl = next_id;
+                    next_id += 1;
+
+                    let (branch_cond, true_lbl, false_lbl) = if guards.len() == 1 {
+                        let (c, skip_is_true, _) = guards[0];
+                        if skip_is_true {
+                            (c, merge_lbl, exec_lbl)
+                        } else {
+                            (c, exec_lbl, merge_lbl)
+                        }
+                    } else {
+                        let mut acc: Option<u32> = None;
+                        for &(c, skip_is_true, bty) in guards {
+                            let keep_c = if skip_is_true {
+                                let not_id = next_id;
+                                next_id += 1;
+                                blk_out.extend_from_slice(&[
+                                    (4 << 16) | OP_LOGICAL_NOT,
+                                    bty,
+                                    not_id,
+                                    c,
+                                ]);
+                                not_id
+                            } else {
+                                c
+                            };
+                            acc = Some(match acc {
+                                None => keep_c,
+                                Some(prev) => {
+                                    let and_id = next_id;
+                                    next_id += 1;
+                                    blk_out.extend_from_slice(&[
+                                        (5 << 16) | OP_LOGICAL_AND,
+                                        bty,
+                                        and_id,
+                                        prev,
+                                        keep_c,
+                                    ]);
+                                    and_id
+                                }
+                            });
+                        }
+                        (acc.unwrap(), exec_lbl, merge_lbl)
+                    };
+
+                    blk_out.extend_from_slice(&[(3 << 16) | OP_SELECTION_MERGE, merge_lbl, 0]);
+                    blk_out.extend_from_slice(&[
+                        (4 << 16) | OP_BRANCH_COND,
+                        branch_cond,
+                        true_lbl,
+                        false_lbl,
+                    ]);
+                    blk_out.extend_from_slice(&[(2 << 16) | OP_LABEL, exec_lbl]);
+
+                    let mut atomic_phi: Option<(u32, u32, u32)> = None;
+                    for &sii in &blk.inst_indices[k..run_end] {
+                        let (soff, sop, swc) = insts[sii];
+                        let sinst = &words[soff..soff + swc];
+                        if is_mutating_value_atomic(sop) && swc >= 4 {
+                            let res_ty = sinst[1];
+                            let orig_res = sinst[2];
+                            let fresh_res = next_id;
+                            next_id += 1;
+                            blk_out.push(sinst[0]);
+                            blk_out.push(res_ty);
+                            blk_out.push(fresh_res);
+                            blk_out.extend_from_slice(&sinst[3..]);
+                            atomic_phi = Some((res_ty, orig_res, fresh_res));
+                        } else {
+                            blk_out.extend_from_slice(sinst);
+                        }
+                    }
+
+                    blk_out.extend_from_slice(&[(2 << 16) | OP_BRANCH, merge_lbl]);
+                    blk_out.extend_from_slice(&[(2 << 16) | OP_LABEL, merge_lbl]);
+
+                    if let Some((res_ty, orig_res, fresh_res)) = atomic_phi {
+                        let null_id = if let Some(&id) = const_null_by_ty.get(&res_ty) {
+                            id
+                        } else {
+                            let ins_pos = type_def_end[&res_ty];
+                            let id = next_id;
+                            next_id += 1;
+                            const_null_by_ty.insert(res_ty, id);
+                            synth_consts
+                                .entry(ins_pos)
+                                .or_default()
+                                .push((OP_CONSTANT_NULL, res_ty, id));
+                            id
+                        };
+                        blk_out.extend_from_slice(&[
+                            (7 << 16) | OP_PHI,
+                            res_ty,
+                            orig_res,
+                            fresh_res,
+                            exec_lbl,
+                            null_id,
+                            cur_lbl,
+                        ]);
+                    }
+
+                    cur_lbl = merge_lbl;
+                    k = run_end;
+                }
+
+                // Emit deferred OpSelectionMerge (if any) and original terminator in `cur_lbl`.
+                if let Some(merge_ii) = defer_selection_merge {
+                    let (moff, _, mwc) = insts[merge_ii];
+                    blk_out.extend_from_slice(&words[moff..moff + mwc]);
+                }
+                let term_ii = blk.inst_indices[len - 1];
+                let (toff, top, twc) = insts[term_ii];
+                let tinst = &words[toff..toff + twc];
+                if top == OP_BRANCH_COND
+                    && twc >= 4
+                    && let Some(&new_cond) = rewrite_branch_cond.get(&toff)
+                {
+                    blk_out.push(tinst[0]);
+                    blk_out.push(new_cond);
+                    blk_out.extend_from_slice(&tinst[2..]);
+                } else {
+                    blk_out.extend_from_slice(tinst);
+                }
+
+                let blk_end_off = toff + twc;
+                block_exit_label.insert(orig_lbl, cur_lbl);
+                fn_split_blocks.push((blk.label_off, blk_end_off, prologue_word_len, blk_out));
+            }
+
+            // Update incoming predecessor block labels on all ORIGINAL OpPhi instructions in
+            // this function (both in unsplit blocks and in the original prologues of split
+            // blocks, never touching newly synthesized atomic OpPhis).
+            if !block_exit_label.is_empty() {
+                let split_starts: HashSet<usize> =
+                    fn_split_blocks.iter().map(|(s, _, _, _)| *s).collect();
+                for (start_off, end_off, prologue_word_len, mut blk_out) in fn_split_blocks {
+                    let mut p = 2usize; // skip OpLabel
+                    while p < prologue_word_len {
+                        let w0 = blk_out[p];
+                        let op = w0 & 0xFFFF;
+                        let wc = (w0 >> 16) as usize;
+                        if wc == 0 || p + wc > prologue_word_len {
+                            break;
+                        }
+                        if op == OP_PHI && wc >= 5 {
+                            let mut pk = 3usize;
+                            while pk + 1 < wc {
+                                if let Some(&new_pred) = block_exit_label.get(&blk_out[p + pk + 1])
+                                {
+                                    blk_out[p + pk + 1] = new_pred;
+                                }
+                                pk += 2;
+                            }
+                        }
+                        p += wc;
+                    }
+                    block_rewrites.insert(start_off, (end_off, blk_out));
+                }
+
+                for blk in &blocks {
+                    if split_starts.contains(&blk.label_off) {
+                        continue;
+                    }
+                    for &ii in &blk.inst_indices {
+                        let (off, op, wc) = insts[ii];
+                        if op != OP_PHI || wc < 5 {
+                            continue;
+                        }
+                        let inst = &words[off..off + wc];
+                        let mut needs_update = false;
+                        let mut pk = 3usize;
+                        while pk + 1 < wc {
+                            if block_exit_label.contains_key(&inst[pk + 1]) {
+                                needs_update = true;
+                                break;
+                            }
+                            pk += 2;
+                        }
+                        if needs_update {
+                            let mut updated = inst.to_vec();
+                            let mut pk = 3usize;
+                            while pk + 1 < wc {
+                                if let Some(&new_pred) = block_exit_label.get(&updated[pk + 1]) {
+                                    updated[pk + 1] = new_pred;
+                                }
+                                pk += 2;
+                            }
+                            rewrite_phi_inst.insert(off, updated);
+                        }
+                    }
+                }
+            }
+        }
     }
 
-    if downgrade_offsets.is_empty() && rewrite_branch_cond.is_empty() {
+    if downgrade_offsets.is_empty()
+        && rewrite_branch_cond.is_empty()
+        && block_rewrites.is_empty()
+    {
         return (words.to_vec(), 0);
     }
 
-    let synth_words: usize = synth_bool_consts.values().map(|v| v.len() * 3).sum();
-    let mut out = Vec::with_capacity(words.len() + synth_words - downgrade_offsets.len());
+    let synth_words: usize = synth_consts.values().map(|v| v.len() * 3).sum();
+    let rewrite_extra: usize = block_rewrites
+        .iter()
+        .map(|(&start, (end, w))| w.len().saturating_sub(end.saturating_sub(start)))
+        .sum();
+    let mut out = Vec::with_capacity(
+        (words.len() + synth_words + rewrite_extra).saturating_sub(downgrade_offsets.len()),
+    );
     out.extend_from_slice(&words[..5]);
     if next_id > out[3] {
         out[3] = next_id;
     }
     let mut pos = 5usize;
-    let mut downgraded = 0usize;
+    let mut downgraded = downgraded_in_rewrites;
     while pos < words.len() {
-        if let Some(entries) = synth_bool_consts.get(&pos) {
-            for &(cop, bool_ty, cid) in entries {
+        if let Some(entries) = synth_consts.get(&pos) {
+            for &(cop, ty_id, cid) in entries {
                 out.push((3 << 16) | cop);
-                out.push(bool_ty);
+                out.push(ty_id);
                 out.push(cid);
             }
+        }
+        if let Some((end_pos, blk_words)) = block_rewrites.get(&pos) {
+            out.extend_from_slice(blk_words);
+            pos = *end_pos;
+            continue;
         }
         let w0 = words[pos];
         let op = w0 & 0xFFFF;
@@ -2557,7 +3360,9 @@ pub fn sanitize_divergent_barriers(words: &[u32]) -> (Vec<u32>, usize) {
             break;
         }
         let inst = &words[pos..pos + wc];
-        if op == OP_CONTROL_BARRIER && wc == 4 && downgrade_offsets.contains(&pos) {
+        if let Some(phi_words) = rewrite_phi_inst.get(&pos) {
+            out.extend_from_slice(phi_words);
+        } else if op == OP_CONTROL_BARRIER && wc == 4 && downgrade_offsets.contains(&pos) {
             out.push((3 << 16) | OP_MEMORY_BARRIER);
             out.push(inst[2]);
             out.push(inst[3]);
@@ -3358,5 +4163,486 @@ mod barrier_tests {
         ];
         let (_out_abort, downgraded_abort) = sanitize_divergent_barriers(&words_abort);
         assert_eq!(downgraded_abort, 0, "post-Wave64-timeout-abort barrier must be preserved");
+    }
+
+    #[cfg(unix)]
+    fn run_spirv_val(words: &[u32], label: &str) {
+        let val_path = std::path::Path::new("/usr/bin/spirv-val");
+        if !val_path.exists() {
+            return;
+        }
+        let mut child = std::process::Command::new(val_path)
+            .args(["--target-env", "vulkan1.3", "-"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("failed to spawn /usr/bin/spirv-val");
+        {
+            use std::io::Write;
+            let stdin = child.stdin.as_mut().expect("spirv-val stdin");
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            stdin.write_all(&bytes).expect("failed writing spirv-val stdin");
+        }
+        let output = child.wait_with_output().expect("failed waiting on spirv-val");
+        assert!(
+            output.status.success(),
+            "spirv-val failed for {label}:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+
+    fn count_opcode(words: &[u32], target_op: u32) -> usize {
+        let mut count = 0usize;
+        let mut i = 5usize;
+        while i < words.len() {
+            let op = words[i] & 0xFFFF;
+            let wc = (words[i] >> 16) as usize;
+            if wc == 0 || i + wc > words.len() {
+                break;
+            }
+            if op == target_op {
+                count += 1;
+            }
+            i += wc;
+        }
+        count
+    }
+
+    #[test]
+    fn sanitize_neutralizes_divergent_early_return_and_predicates_side_effects() {
+        // Complete valid SPIR-V 1.6 compute shader (LocalSize 256x1x1) with a per-lane
+        // divergent bounds early return (`lid.x >= 100 -> return`) before a Workgroup
+        // OpControlBarrier. The body exercises:
+        // - Function OpStore (must NOT be predicated)
+        // - Workgroup OpStore (MUST be predicated)
+        // - OpControlBarrier (MUST be preserved, 0 downgraded)
+        // - StorageBuffer OpStore (MUST be predicated)
+        // - OpImageWrite (MUST be predicated)
+        // - Value-returning OpAtomicIAdd whose result is used in the same block AND
+        //   flows into a successor block's OpPhi (testing both SSA dominance via
+        //   synthesized OpPhi and rewriting original OpPhi predecessor labels).
+        let words: Vec<u32> = vec![
+            0x0723_0203, 0x0001_0600, 0, 100, 0,
+            // Capabilities & MemoryModel
+            (2 << 16) | 17, 1,  // OpCapability Shader
+            (2 << 16) | 17, 56, // OpCapability StorageImageWriteWithoutFormat
+            (3 << 16) | 14, 0, 1, // OpMemoryModel Logical GLSL450
+            // OpEntryPoint GLCompute %1 "main" %10 %11 %12 %13
+            (9 << 16) | 15, 5, 1, 0x6E69_616D, 0, 10, 11, 12, 13,
+            // OpExecutionMode %1 LocalSize 256 1 1
+            (6 << 16) | 16, 1, 17, 256, 1, 1,
+            // Decorations
+            (4 << 16) | 71, 10, 11, 27, // %10 BuiltIn LocalInvocationId
+            (4 << 16) | 71, 25, 6, 4,   // %25 ArrayStride 4
+            (5 << 16) | 72, 26, 0, 35, 0, // %26 member 0 Offset 0
+            (3 << 16) | 71, 26, 2,      // %26 Block
+            (4 << 16) | 71, 12, 34, 0,  // %12 DescriptorSet 0
+            (4 << 16) | 71, 12, 33, 0,  // %12 Binding 0
+            (4 << 16) | 71, 13, 34, 0,  // %13 DescriptorSet 0
+            (4 << 16) | 71, 13, 33, 1,  // %13 Binding 1
+            // Types & Constants
+            (2 << 16) | 19, 2,             // %2 = OpTypeVoid
+            (3 << 16) | 33, 3, 2,          // %3 = OpTypeFunction %2
+            (2 << 16) | 20, 4,             // %4 = OpTypeBool
+            (4 << 16) | 21, 5, 32, 0,      // %5 = OpTypeInt 32 0 (uint)
+            (3 << 16) | 22, 6, 32,         // %6 = OpTypeFloat 32
+            (4 << 16) | 23, 7, 5, 3,       // %7 = v3uint
+            (4 << 16) | 23, 8, 5, 2,       // %8 = v2uint
+            (4 << 16) | 23, 9, 6, 4,       // %9 = v4float
+            (4 << 16) | 32, 14, 1, 7,      // %14 = ptr Input v3uint
+            (4 << 16) | 32, 15, 1, 5,      // %15 = ptr Input uint
+            (4 << 16) | 43, 5, 16, 0,      // %16 = uint 0 (Semantics None)
+            (4 << 16) | 43, 5, 17, 1,      // %17 = uint 1 (Scope Device)
+            (4 << 16) | 43, 5, 18, 2,      // %18 = uint 2 (Scope Workgroup)
+            (4 << 16) | 43, 5, 19, 264,    // %19 = uint 264 (AcquireRelease|WorkgroupMemory)
+            (4 << 16) | 43, 5, 20, 256,    // %20 = uint 256
+            (4 << 16) | 43, 5, 21, 100,    // %21 = uint 100
+            (4 << 16) | 28, 23, 5, 20,     // %23 = uint[256]
+            (4 << 16) | 32, 24, 4, 23,     // %24 = ptr Workgroup uint[256]
+            (3 << 16) | 29, 25, 5,         // %25 = RuntimeArray uint
+            (3 << 16) | 30, 26, 25,        // %26 = struct { RuntimeArray uint }
+            (4 << 16) | 32, 27, 12, 26,    // %27 = ptr StorageBuffer %26
+            (4 << 16) | 32, 28, 12, 5,     // %28 = ptr StorageBuffer uint
+            (4 << 16) | 32, 29, 4, 5,      // %29 = ptr Workgroup uint
+            (4 << 16) | 32, 30, 7, 5,      // %30 = ptr Function uint
+            (9 << 16) | 25, 31, 6, 1, 0, 0, 0, 2, 0, // %31 = OpTypeImage float 2D 0 0 0 2 Unknown
+            (4 << 16) | 32, 32, 0, 31,     // %32 = ptr UniformConstant %31
+            (3 << 16) | 46, 9, 33,         // %33 = OpConstantNull v4float
+            (3 << 16) | 46, 8, 34,         // %34 = OpConstantNull v2uint
+            // Global Variables
+            (4 << 16) | 59, 14, 10, 1,     // %10 = LocalInvocationId
+            (4 << 16) | 59, 24, 11, 4,     // %11 = Workgroup LDS
+            (4 << 16) | 59, 27, 12, 12,    // %12 = StorageBuffer
+            (4 << 16) | 59, 32, 13, 0,     // %13 = StorageImage
+            // OpFunction %1
+            (5 << 16) | 54, 2, 1, 0, 3,
+            // Block %50 (entry)
+            (2 << 16) | 248, 50,
+            (4 << 16) | 59, 30, 51, 7,     // %51 = OpVariable Function uint
+            (5 << 16) | 65, 15, 52, 10, 16, // %52 = &gl_LocalInvocationID.x
+            (4 << 16) | 61, 5, 53, 52,     // %53 = lid_x
+            (5 << 16) | 174, 4, 54, 53, 21, // %54 = (lid_x >= 100) [DIVERGENT]
+            (3 << 16) | 247, 58, 0,        // OpSelectionMerge %58 None
+            (4 << 16) | 250, 54, 58, 55,   // if (%54) return(%58) else body(%55)
+            // Block %55 (body)
+            (2 << 16) | 248, 55,
+            (3 << 16) | 62, 51, 53,        // Function OpStore (NOT predicated)
+            (5 << 16) | 65, 29, 60, 11, 53, // %60 = &lds[lid_x]
+            (3 << 16) | 62, 60, 53,        // Workgroup OpStore (predicated)
+            (4 << 16) | 224, 18, 18, 19,   // OpControlBarrier Workgroup (PRESERVED)
+            (6 << 16) | 65, 28, 61, 12, 16, 53, // %61 = &ssbo[lid_x]
+            (3 << 16) | 62, 61, 53,        // StorageBuffer OpStore (predicated)
+            (4 << 16) | 61, 31, 62, 13,    // %62 = OpLoad image
+            (4 << 16) | 99, 62, 34, 33,    // OpImageWrite (predicated)
+            (7 << 16) | 234, 5, 63, 61, 17, 16, 17, // %63 = OpAtomicIAdd (predicated + OpPhi)
+            (5 << 16) | 128, 5, 64, 63, 17, // %64 = %63 + 1 (uses atomic result)
+            (3 << 16) | 247, 57, 0,        // OpSelectionMerge %57 None
+            (4 << 16) | 250, 54, 56, 57,   // branch so %57 has an OpPhi referencing %55
+            // Block %56
+            (2 << 16) | 248, 56,
+            (2 << 16) | 249, 57,
+            // Block %57 (merge with OpPhi from %55 and %56)
+            (2 << 16) | 248, 57,
+            (7 << 16) | 245, 5, 65, 64, 55, 16, 56, // %65 = OpPhi(%64 from %55, %16 from %56)
+            (3 << 16) | 62, 51, 65,        // Function OpStore (NOT predicated)
+            (2 << 16) | 249, 58,
+            // Block %58 (pure early-return merge)
+            (2 << 16) | 248, 58,
+            (1 << 16) | 253,
+            (1 << 16) | 56,
+        ];
+
+        #[cfg(unix)]
+        run_spirv_val(&words, "synthetic divergent early-return input");
+
+        let (out, downgraded) = sanitize_divergent_barriers(&words);
+        assert_eq!(downgraded, 0, "OpControlBarrier must be preserved, not downgraded");
+        assert_eq!(count_opcode(&out, 224), 1, "OpControlBarrier must remain intact");
+        assert_eq!(count_opcode(&out, 225), 0, "no OpMemoryBarrier should be emitted");
+        // Expect 4 new guarded OpSelectionMerge splits inside block %55 (LDS store, SSBO store,
+        // OpImageWrite, OpAtomicIAdd) on top of the original 2 OpSelectionMerge instructions.
+        assert_eq!(count_opcode(&out, 247), 6);
+        // Original OpPhi %65 in block %57 must NO LONGER reference %55 as predecessor.
+        assert!(
+            !out.windows(7).any(|w| w == [(7 << 16) | 245, 5, 65, 64, 55, 16, 56]),
+            "OpPhi %65 must have predecessor %55 updated to post-split exit label"
+        );
+        // Synthesized OpPhi for %63 (OpAtomicIAdd result) must exist.
+        assert!(
+            out.windows(3).any(|w| w == [(7 << 16) | 245, 5, 63]),
+            "OpAtomicIAdd result %63 must be merged via OpPhi"
+        );
+
+        #[cfg(unix)]
+        run_spirv_val(&out, "synthetic divergent early-return sanitized");
+
+        // Second pass must be strictly idempotent.
+        let (out2, downgraded2) = sanitize_divergent_barriers(&out);
+        assert_eq!(downgraded2, 0);
+        assert_eq!(out2, out, "sanitize_divergent_barriers must be idempotent");
+    }
+
+    #[test]
+    fn sanitize_skips_early_return_neutralization_when_body_uses_psb() {
+        // Multi-warp (LocalSize 256) shader with divergent early return before barrier whose
+        // body dereferences a PhysicalStorageBuffer pointer via OpConvertUToPtr. Must NOT
+        // neutralize the early return (OOB lanes must never dereference raw BDA pointers);
+        // instead falls back to downgrading OpControlBarrier -> OpMemoryBarrier.
+        let words: Vec<u32> = vec![
+            0x0723_0203, 0x0001_0600, 0, 100, 0,
+            (2 << 16) | 17, 1,    // OpCapability Shader
+            (2 << 16) | 17, 5347, // OpCapability PhysicalStorageBufferAddresses
+            (2 << 16) | 17, 11,   // OpCapability Int64
+            (3 << 16) | 14, 5348, 1, // OpMemoryModel PhysicalStorageBuffer64 GLSL450
+            (6 << 16) | 15, 5, 1, 0x6E69_616D, 0, 10, // OpEntryPoint GLCompute %1 "main" %10
+            (6 << 16) | 16, 1, 17, 256, 1, 1, // LocalSize 256 1 1
+            (4 << 16) | 71, 10, 11, 27, // %10 BuiltIn LocalInvocationId
+            (2 << 16) | 19, 2,          // %2 = void
+            (3 << 16) | 33, 3, 2,       // %3 = fn() -> void
+            (2 << 16) | 20, 4,          // %4 = bool
+            (4 << 16) | 21, 5, 32, 0,   // %5 = u32
+            (4 << 16) | 21, 6, 64, 0,   // %6 = u64
+            (4 << 16) | 23, 7, 5, 3,    // %7 = v3uint
+            (4 << 16) | 32, 14, 1, 7,   // %14 = ptr Input v3uint
+            (4 << 16) | 32, 15, 1, 5,   // %15 = ptr Input u32
+            (4 << 16) | 32, 16, 5349, 5, // %16 = ptr PhysicalStorageBuffer u32
+            (4 << 16) | 43, 5, 20, 0,   // %20 = u32 0
+            (4 << 16) | 43, 5, 21, 2,   // %21 = u32 2
+            (4 << 16) | 43, 5, 22, 264, // %22 = u32 264
+            (4 << 16) | 43, 5, 23, 100, // %23 = u32 100
+            (5 << 16) | 43, 6, 24, 0x1000, 0, // %24 = u64 0x1000
+            (4 << 16) | 59, 14, 10, 1,  // %10 = LocalInvocationId
+            (5 << 16) | 54, 2, 1, 0, 3, // OpFunction
+            (2 << 16) | 248, 50,
+            (5 << 16) | 65, 15, 51, 10, 20,
+            (4 << 16) | 61, 5, 52, 51,
+            (5 << 16) | 174, 4, 53, 52, 23, // %53 = (lid.x >= 100)
+            (3 << 16) | 247, 56, 0,
+            (4 << 16) | 250, 53, 56, 55,
+            (2 << 16) | 248, 55,
+            (4 << 16) | 120, 16, 57, 24, // %57 = OpConvertUToPtr PSB %24
+            (6 << 16) | 61, 5, 58, 57, 2, 4, // OpLoad Aligned 4 from PSB
+            (4 << 16) | 224, 21, 21, 22, // OpControlBarrier -> MUST be downgraded!
+            (2 << 16) | 249, 56,
+            (2 << 16) | 248, 56,
+            (1 << 16) | 253,
+            (1 << 16) | 56,
+        ];
+
+        #[cfg(unix)]
+        run_spirv_val(&words, "synthetic PSB early-return input");
+
+        let (out, downgraded) = sanitize_divergent_barriers(&words);
+        assert_eq!(downgraded, 1, "PSB body must not be neutralized; barrier must downgrade");
+        assert_eq!(count_opcode(&out, 224), 0);
+        assert_eq!(count_opcode(&out, 225), 1);
+        // Entry branch must still test %53 unchanged.
+        assert!(out.windows(4).any(|w| w == [(4 << 16) | 250, 53, 56, 55]));
+
+        #[cfg(unix)]
+        run_spirv_val(&out, "synthetic PSB early-return sanitized");
+    }
+
+    #[test]
+    fn sanitize_preserves_all_barriers_and_validates_real_gta6_compute_shaders() {
+        let cache_dir = std::path::Path::new(
+            "/mnt/nvme2/home/cdmonio/projects/games/GTA.6.Recomp-InsaneRamZes/Launcher/rtx-profile/broadside-rt/vk-spv-cache",
+        );
+        if !cache_dir.exists() {
+            return;
+        }
+        let targets = [
+            ("e3730d3d043e0d90.compute.spv", 5usize),
+            ("3d65925d7cd4a39a.compute.spv", 6usize),
+            ("7de0f9db96ddd295.compute.spv", 6usize),
+            ("e4a7e088c7780ce8.compute.spv", 1usize),
+        ];
+        for (name, expected_barriers) in targets {
+            let path = cache_dir.join(name);
+            if !path.exists() {
+                continue;
+            }
+            let bytes = std::fs::read(&path).expect("read cached spv");
+            assert_eq!(bytes.len() % 4, 0);
+            let words: Vec<u32> = bytes
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            let orig_bars = count_opcode(&words, 224);
+            assert_eq!(orig_bars, expected_barriers, "{name} original barrier count");
+
+            let (out, downgraded) = sanitize_divergent_barriers(&words);
+            assert_eq!(downgraded, 0, "{name} must preserve 100% of OpControlBarriers");
+            assert_eq!(
+                count_opcode(&out, 224),
+                expected_barriers,
+                "{name} sanitized OpControlBarrier count"
+            );
+
+            #[cfg(unix)]
+            run_spirv_val(&out, name);
+
+            let (out2, downgraded2) = sanitize_divergent_barriers(&out);
+            assert_eq!(downgraded2, 0, "{name} idempotency downgrade count");
+            assert_eq!(out2, out, "{name} sanitize must be idempotent");
+        }
+    }
+
+    #[test]
+    fn sanitize_handles_nested_early_returns_and_loop_header_side_effects() {
+        // Complete valid SPIR-V 1.6 compute shader (LocalSize 128x1x1) exercising:
+        // 1. Two nested per-lane divergent early returns with opposite polarities:
+        //    - outer: `if (lid.x >= 100) return;` (skip_is_true = true)
+        //    - inner: `if (lid.x < 64) { body } else return;` (skip_is_true = false)
+        //    Tests multi-guard combination (`OpLogicalNot` + `OpLogicalAnd`).
+        // 2. A loop header (`OpLoopMerge`) inside the nested body that itself contains
+        //    a StorageBuffer `OpStore` before the `OpLoopMerge` AND an `OpControlBarrier`
+        //    inside the loop, plus a loop-header `OpPhi` whose backedge predecessor is
+        //    the split continue block.
+        let words: Vec<u32> = vec![
+            0x0723_0203, 0x0001_0600, 0, 100, 0,
+            (2 << 16) | 17, 1,    // OpCapability Shader
+            (3 << 16) | 14, 0, 1, // OpMemoryModel Logical GLSL450
+            (7 << 16) | 15, 5, 1, 0x6E69_616D, 0, 10, 12, // OpEntryPoint GLCompute %1 "main" %10 %12
+            (6 << 16) | 16, 1, 17, 128, 1, 1, // LocalSize 128 1 1
+            (4 << 16) | 71, 10, 11, 27,   // %10 BuiltIn LocalInvocationId
+            (4 << 16) | 71, 25, 6, 4,     // %25 ArrayStride 4
+            (5 << 16) | 72, 26, 0, 35, 0, // %26 member 0 Offset 0
+            (3 << 16) | 71, 26, 2,        // %26 Block
+            (4 << 16) | 71, 12, 34, 0,    // %12 DescriptorSet 0
+            (4 << 16) | 71, 12, 33, 0,    // %12 Binding 0
+            (2 << 16) | 19, 2,            // %2 = void
+            (3 << 16) | 33, 3, 2,         // %3 = fn() -> void
+            (2 << 16) | 20, 4,            // %4 = bool
+            (4 << 16) | 21, 5, 32, 0,     // %5 = u32
+            (4 << 16) | 23, 7, 5, 3,      // %7 = v3uint
+            (4 << 16) | 32, 14, 1, 7,     // %14 = ptr Input v3uint
+            (4 << 16) | 32, 15, 1, 5,     // %15 = ptr Input u32
+            (4 << 16) | 43, 5, 16, 0,     // %16 = u32 0
+            (4 << 16) | 43, 5, 17, 1,     // %17 = u32 1
+            (4 << 16) | 43, 5, 18, 2,     // %18 = u32 2 (Workgroup scope)
+            (4 << 16) | 43, 5, 19, 264,   // %19 = u32 264
+            (4 << 16) | 43, 5, 20, 4,     // %20 = u32 4 (uniform trip count)
+            (4 << 16) | 43, 5, 21, 100,   // %21 = u32 100
+            (4 << 16) | 43, 5, 22, 64,    // %22 = u32 64
+            (3 << 16) | 29, 25, 5,        // %25 = RuntimeArray u32
+            (3 << 16) | 30, 26, 25,       // %26 = struct { RuntimeArray u32 }
+            (4 << 16) | 32, 27, 12, 26,   // %27 = ptr StorageBuffer %26
+            (4 << 16) | 32, 28, 12, 5,    // %28 = ptr StorageBuffer u32
+            (4 << 16) | 59, 14, 10, 1,    // %10 = LocalInvocationId
+            (4 << 16) | 59, 27, 12, 12,   // %12 = StorageBuffer
+            (5 << 16) | 54, 2, 1, 0, 3,   // OpFunction
+            // Block %50 (entry): outer divergent early return (`lid_x >= 100 -> %60`)
+            (2 << 16) | 248, 50,
+            (5 << 16) | 65, 15, 51, 10, 16,
+            (4 << 16) | 61, 5, 52, 51,
+            (5 << 16) | 174, 4, 53, 52, 21, // %53 = (lid_x >= 100)
+            (3 << 16) | 247, 60, 0,
+            (4 << 16) | 250, 53, 60, 54,
+            // Block %54: inner divergent early return (`lid_x < 64 -> %55 else %59`)
+            (2 << 16) | 248, 54,
+            (5 << 16) | 176, 4, 55, 52, 22, // %55 = (lid_x < 64)
+            (6 << 16) | 65, 28, 56, 12, 16, 52, // %56 = &ssbo[lid_x]
+            (3 << 16) | 247, 59, 0,
+            (4 << 16) | 250, 55, 70, 59,
+            // Block %70 (loop header containing a StorageBuffer OpStore before OpLoopMerge!)
+            (2 << 16) | 248, 70,
+            (7 << 16) | 245, 5, 71, 16, 54, 75, 72, // %71 = phi(0 from %54, %75 from %72)
+            (3 << 16) | 62, 56, 71,         // StorageBuffer OpStore inside loop header!
+            (5 << 16) | 176, 4, 73, 71, 20, // %73 = (i < 4) [UNIFORM]
+            (4 << 16) | 246, 74, 72, 0,     // OpLoopMerge %74 %72 None
+            (4 << 16) | 250, 73, 72, 74,
+            // Block %72 (loop continue target with barrier + StorageBuffer OpStore + backedge)
+            (2 << 16) | 248, 72,
+            (4 << 16) | 224, 18, 18, 19,    // OpControlBarrier (PRESERVED!)
+            (5 << 16) | 128, 5, 75, 71, 17, // %75 = i + 1
+            (3 << 16) | 62, 56, 75,         // StorageBuffer OpStore in continue block!
+            (2 << 16) | 249, 70,
+            // Block %74 (loop merge)
+            (2 << 16) | 248, 74,
+            (2 << 16) | 249, 59,
+            // Block %59 (inner return merge -> %60)
+            (2 << 16) | 248, 59,
+            (2 << 16) | 249, 60,
+            // Block %60 (outer return merge)
+            (2 << 16) | 248, 60,
+            (1 << 16) | 253,
+            (1 << 16) | 56,
+        ];
+
+        #[cfg(unix)]
+        run_spirv_val(&words, "nested early-return + loop-header input");
+
+        let (out, downgraded) = sanitize_divergent_barriers(&words);
+        assert_eq!(downgraded, 0, "barrier inside uniform loop under nested early returns must be preserved");
+        assert_eq!(count_opcode(&out, 224), 1);
+        assert_eq!(count_opcode(&out, 225), 0);
+        // Combined 2-guard predicate must emit OpLogicalNot (168) + OpLogicalAnd (167).
+        assert!(count_opcode(&out, 168) >= 2);
+        assert!(count_opcode(&out, 167) >= 2);
+
+        #[cfg(unix)]
+        run_spirv_val(&out, "nested early-return + loop-header sanitized");
+
+        let (out2, downgraded2) = sanitize_divergent_barriers(&out);
+        assert_eq!(downgraded2, 0);
+        assert_eq!(out2, out, "nested early-return sanitize must be idempotent");
+    }
+
+    #[test]
+    fn sanitize_sweep_cached_compute_and_mesh_shaders_validates_zero_regressions() {
+        let cache_dir = std::path::Path::new(
+            "/mnt/nvme2/home/cdmonio/projects/games/GTA.6.Recomp-InsaneRamZes/Launcher/rtx-profile/broadside-rt/vk-spv-cache",
+        );
+        if !cache_dir.exists() {
+            return;
+        }
+        let mut paths: Vec<std::path::PathBuf> = std::fs::read_dir(cache_dir)
+            .expect("read vk-spv-cache")
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with(".compute.spv") || n.ends_with(".mesh.spv"))
+            })
+            .collect();
+        paths.sort();
+
+        let mut total = 0usize;
+        let mut with_barriers = 0usize;
+        let mut modified = 0usize;
+        let mut total_orig_bars = 0usize;
+        let mut total_preserved_bars = 0usize;
+        let mut total_downgraded = 0usize;
+        let mut to_validate: Vec<(String, Vec<u32>)> = Vec::new();
+        let mut modified_list: Vec<(String, usize, usize, usize)> = Vec::new();
+
+        for path in &paths {
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("unknown");
+            let bytes = std::fs::read(path).expect("read cached spv");
+            if bytes.len() < 20 || bytes.len() % 4 != 0 {
+                continue;
+            }
+            let words: Vec<u32> = bytes
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            total += 1;
+            let orig_bars = count_opcode(&words, 224);
+            if orig_bars > 0 {
+                with_barriers += 1;
+                total_orig_bars += orig_bars;
+            }
+            let (out, downgraded) = sanitize_divergent_barriers(&words);
+            let out_bars = count_opcode(&out, 224);
+            total_preserved_bars += out_bars;
+            total_downgraded += downgraded;
+
+            if out != words {
+                modified += 1;
+                modified_list.push((name.to_owned(), orig_bars, out_bars, downgraded));
+                // Idempotency check on every modified shader.
+                let (out2, downgraded2) = sanitize_divergent_barriers(&out);
+                assert_eq!(downgraded2, 0, "{name} must have 0 downgrades on second pass");
+                assert_eq!(out2, out, "{name} must be idempotent");
+            }
+            // Validate every compute shader and every barrier-bearing/modified mesh shader.
+            if name.ends_with(".compute.spv") || orig_bars > 0 || out != words {
+                to_validate.push((name.to_owned(), out));
+            }
+        }
+
+        let validated = to_validate.len();
+        #[cfg(unix)]
+        {
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .min(validated.max(1));
+            let chunk_size = validated.div_ceil(workers);
+            std::thread::scope(|s| {
+                for chunk in to_validate.chunks(chunk_size) {
+                    s.spawn(move || {
+                        for (name, words) in chunk {
+                            run_spirv_val(words, name);
+                        }
+                    });
+                }
+            });
+        }
+
+        eprintln!(
+            "sweep: total={total} with_barriers={with_barriers} modified={modified} \
+             orig_bars={total_orig_bars} preserved_bars={total_preserved_bars} \
+             downgraded={total_downgraded} spirv_val_passed={validated}"
+        );
+        for (name, ob, pb, dg) in &modified_list {
+            eprintln!("  modified: {name} orig_bars={ob} preserved={pb} downgraded={dg}");
+        }
     }
 }
