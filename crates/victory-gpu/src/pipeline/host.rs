@@ -804,7 +804,9 @@ pub(crate) struct HostPipeline {
     /// Stable pipeline key for Vulkan bypass (`pso.as_raw()` when `pso` is `Some`,
     /// or a monotonic synthetic ID when `bypass_d3d12()` skips D3D12 PSO creation).
     pub(crate) vk_pso_id: usize,
-    pub(crate) root: ID3D12RootSignature,
+    /// D3D12 root signature (`None` under `VICTORY_VK_BYPASS_D3D12=1` so vkd3d-proton
+    /// never allocates dead D3D12 root signature objects for native Vulkan pipelines).
+    pub(crate) root: Option<ID3D12RootSignature>,
     /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
     /// The vertex buffer slots it reads (bit per slot).
@@ -911,6 +913,12 @@ fn next_vk_pso_id() -> usize {
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+impl Drop for HostPipeline {
+    fn drop(&mut self) {
+        crate::vulkan_bridge::on_pipeline_released(self.vk_pso_id);
+    }
+}
+
 impl HostPipeline {
     #[inline]
     pub(crate) fn pso_id(&self) -> usize {
@@ -921,8 +929,8 @@ impl HostPipeline {
 
     /// Hands the twin of this pipeline, if it has one, to the worker that makes it (`crate::ours::twin`): called by the maker after the title's own pipeline is made, so the twin never delays it. Returns at once. Nothing with `VICTORY_OURS` unset (no seam).
     pub(crate) fn queue_twin(&self) {
-        if let Some(seam) = &self.ours {
-            seam.queue(&self.root, &self.name);
+        if let (Some(seam), Some(root)) = (&self.ours, &self.root) {
+            seam.queue(root, &self.name);
         } else if let Some(index) = self.stages.first().and_then(|s| ours_candidate(&s.shader)) {
             // a variant that is a candidate and has no seam had no room in its root signature for the places: counted and logged here, where the maker keeps the pipeline once, and not in `new`, which the priming path runs for pipelines it then drops
             crate::ours::twin::note_no_room(index, &self.name);
@@ -970,8 +978,13 @@ impl HostPipeline {
             s.translated()?;
         }
         let host = host()?;
+        let vk_bypass = crate::vulkan_bridge::bypass_d3d12();
 
-        let aniso_point_mip_supported = crate::sampler::aniso_point_mip(&host.device);
+        let aniso_point_mip_supported = if vk_bypass {
+            false
+        } else {
+            crate::sampler::aniso_point_mip(&host.device)
+        };
 
         // The root signature the translated shaders' bindings define.
         let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
@@ -993,7 +1006,7 @@ impl HostPipeline {
                 vk_code_table_bda: 0,
             };
             if !t.code_table.is_empty() {
-                if !crate::vulkan_bridge::bypass_d3d12() {
+                if !vk_bypass {
                     stage.code_table = code_table_address(host, &t.code_table)?;
                 }
                 if crate::vulkan_bridge::is_active() {
@@ -1036,6 +1049,12 @@ impl HostPipeline {
                     out.push(RootViewBinding::new(
                         slot, params.len() as u32, kind, &t.user_data,
                     ));
+                    if vk_bypass {
+                        // Keep parameter index numbering identical for Stage metadata, without
+                        // allocating D3D12 descriptor ranges when Vulkan bypass owns execution.
+                        params.push(D3D12_ROOT_PARAMETER1::default());
+                        continue;
+                    }
                     let uav = kind == D3D12_ROOT_PARAMETER_TYPE_UAV;
                     // Ours, not the title's, stay root descriptors: the
                     // table of strides, the directory of title memory by
@@ -1099,6 +1118,10 @@ impl HostPipeline {
                     });
                 }
             }
+            if vk_bypass {
+                bound.push(stage);
+                continue;
+            }
             super::samplers::know(&t.static_samplers);
             // With the sampler tables on, a stage whose samplers a heap can
             // hold (and for which the tail has room) gets a table; else its
@@ -1156,6 +1179,155 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
+        let code = |i: usize| {
+            stages.get(i).and_then(|(s, _)| s.translated()).map_or(
+                D3D12_SHADER_BYTECODE::default(),
+                |t| D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: t.host.dxil.as_ptr().cast(),
+                    BytecodeLength: t.host.dxil.len(),
+                },
+            )
+        };
+        if vk_bypass {
+            if compute.is_some() {
+                let vk_pso_id = next_vk_pso_id();
+                if let Some(cs_t) = stages[0].0.translated() {
+                    crate::vulkan_bridge::on_compute_pipeline(
+                        vk_pso_id,
+                        &format!("{shaders:?}"),
+                        &cs_t.host,
+                    );
+                }
+                return Some(HostPipeline {
+                    compute: true,
+                    mesh: false,
+                    pso: None,
+                    vk_pso_id,
+                    root: None,
+                    stages: bound,
+                    name: format!("{shaders:?}"),
+                    slots: 0,
+                    inputs: Vec::new(),
+                    rects: false,
+                    over: false,
+                    state: String::new(),
+                    ours: None,
+                });
+            }
+            let Some(g) = g else {
+                return refuse("graphics state not kept (plain description)", shaders);
+            };
+            if mesh.is_some() {
+                let mesh_shader = &stages[0].0;
+                let linked_ms;
+                let linked_ps;
+                let mut ms = code(0);
+                let mut ps = code(1);
+                if mesh_shader.translated()?.mesh_requires_link {
+                    use crate::shader_cache::{linked_shader, MeshLink};
+                    linked_ps = stages
+                        .get(1)
+                        .map(|(pixel, _)| {
+                            linked_shader(
+                                &pixel.container,
+                                MeshLink::Pixel { masked: pixel.masked },
+                            )
+                        })
+                        .transpose()
+                        .inspect_err(|error| tracing::warn!(%error, ?shaders, "pixel signature link failed"))
+                        .ok()?;
+                    let pixel_dxil = linked_ps.as_ref().map(|pixel| pixel.dxil.as_slice());
+                    linked_ms = linked_shader(&mesh_shader.container, MeshLink::Mesh(pixel_dxil))
+                        .inspect_err(|error| tracing::warn!(%error, ?shaders, "mesh signature link failed"))
+                        .ok()?;
+                    let bytecode = |bytes: &[u8]| D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: bytes.as_ptr().cast(),
+                        BytecodeLength: bytes.len(),
+                    };
+                    ms = bytecode(&linked_ms.dxil);
+                    if let Some(shader) = &linked_ps {
+                        ps = bytecode(&shader.dxil);
+                    }
+                }
+                let vk_pso_id = next_vk_pso_id();
+                if let Some(ms_t) = stages[0].0.translated() {
+                    let ms_bytes = code_bytes(&ms);
+                    let ps_bytes = code_bytes(&ps);
+                    let ps_info = stages
+                        .get(1)
+                        .and_then(|(s, _)| s.translated())
+                        .map(|t| (&t.host, ps_bytes.as_slice()));
+                    crate::vulkan_bridge::on_mesh_pipeline(
+                        vk_pso_id,
+                        &format!("{shaders:?}"),
+                        &ms_t.host,
+                        &ms_bytes,
+                        ps_info,
+                        g,
+                    );
+                }
+                return Some(HostPipeline {
+                    compute: false,
+                    mesh: true,
+                    pso: None,
+                    vk_pso_id,
+                    root: None,
+                    stages: bound,
+                    name: format!("{shaders:?}"),
+                    slots: 0,
+                    inputs: Vec::new(),
+                    rects: false,
+                    over: false,
+                    state: String::new(),
+                    ours: None,
+                });
+            }
+            let mut rect_gs = None;
+            if g.topology.0 == RECTANGLES {
+                let ps = stages.get(1).and_then(|(s, _)| s.translated());
+                let vs = &stages[0].0.translated()?.host.dxil;
+                match victory_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
+                    Ok(gs) => rect_gs = Some(gs),
+                    Err(e) => tracing::warn!(error = %e, ?shaders, "no rectangle geometry stage"),
+                }
+            }
+            let vk_pso_id = next_vk_pso_id();
+            if let Some(vs_t) = stages[0].0.translated() {
+                let ps_info = stages
+                    .get(1)
+                    .and_then(|(s, _)| s.translated())
+                    .map(|t| (&t.host, t.host.dxil.as_slice()));
+                crate::vulkan_bridge::on_graphics_pipeline(
+                    vk_pso_id,
+                    &format!("{shaders:?}"),
+                    &vs_t.host,
+                    &vs_t.host.dxil,
+                    rect_gs.as_deref(),
+                    ps_info,
+                    g,
+                );
+            }
+            return Some(HostPipeline {
+                compute: false,
+                mesh: false,
+                pso: None,
+                vk_pso_id,
+                root: None,
+                stages: bound,
+                name: format!("{shaders:?}"),
+                slots: g.slots(),
+                inputs: g.elements(),
+                ours: None,
+                rects: rect_gs.is_some(),
+                over: g.targets.NumRenderTargets == 1 && {
+                    let b = &g.blend.RenderTarget[0];
+                    b.BlendEnable.as_bool()
+                        && b.SrcBlend == D3D12_BLEND_ONE
+                        && b.DestBlend == D3D12_BLEND_INV_SRC_ALPHA
+                },
+                state: g.describe(),
+            });
+        }
         // A program of ours (`VICTORY_OURS=1`: with it unset `ours_seam` is one
         // load and None, and the parameters are as they always were): the
         // places block of its twin is one more parameter, last, so that no
@@ -1180,41 +1352,7 @@ impl HostPipeline {
             super::samplers::primed_places(&all)
         };
         let _samplers = super::library::with_static_samplers(!samplers.is_empty(), places.as_deref());
-        let code = |i: usize| {
-            stages.get(i).and_then(|(s, _)| s.translated()).map_or(
-                D3D12_SHADER_BYTECODE::default(),
-                |t| D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: t.host.dxil.as_ptr().cast(),
-                    BytecodeLength: t.host.dxil.len(),
-                },
-            )
-        };
         if compute.is_some() {
-            if crate::vulkan_bridge::bypass_d3d12() {
-                let vk_pso_id = next_vk_pso_id();
-                if let Some(cs_t) = stages[0].0.translated() {
-                    crate::vulkan_bridge::on_compute_pipeline(
-                        vk_pso_id,
-                        &format!("{shaders:?}"),
-                        &cs_t.host,
-                    );
-                }
-                return Some(HostPipeline {
-                    compute: true,
-                    mesh: false,
-                    pso: None,
-                    vk_pso_id,
-                    root,
-                    stages: bound,
-                    name: format!("{shaders:?}"),
-                    slots: 0,
-                    inputs: Vec::new(),
-                    rects: false,
-                    over: false,
-                    state: String::new(),
-                    ours: None,
-                });
-            }
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
                 pRootSignature: unsafe { std::mem::transmute_copy(&root) },
@@ -1253,7 +1391,7 @@ impl HostPipeline {
                 mesh: false,
                 pso: Some(pso),
                 vk_pso_id,
-                root,
+                root: Some(root),
                 stages: bound,
                 name: format!("{shaders:?}"),
                 slots: 0,
@@ -1321,40 +1459,6 @@ impl HostPipeline {
                     ps = bytecode(&shader.dxil);
                 }
             }
-            if crate::vulkan_bridge::bypass_d3d12() {
-                let vk_pso_id = next_vk_pso_id();
-                if let Some(ms_t) = stages[0].0.translated() {
-                    let ms_bytes = code_bytes(&ms);
-                    let ps_bytes = code_bytes(&ps);
-                    let ps_info = stages
-                        .get(1)
-                        .and_then(|(s, _)| s.translated())
-                        .map(|t| (&t.host, ps_bytes.as_slice()));
-                    crate::vulkan_bridge::on_mesh_pipeline(
-                        vk_pso_id,
-                        &format!("{shaders:?}"),
-                        &ms_t.host,
-                        &ms_bytes,
-                        ps_info,
-                        g,
-                    );
-                }
-                return Some(HostPipeline {
-                    compute: false,
-                    mesh: true,
-                    pso: None,
-                    vk_pso_id,
-                    root,
-                    stages: bound,
-                    name: format!("{shaders:?}"),
-                    slots: 0,
-                    inputs: Vec::new(),
-                    rects: false,
-                    over: false,
-                    state: String::new(),
-                    ours: None,
-                });
-            }
             let name = super::library::name(
                 "mesh triangles",
                 &root_blob,
@@ -1393,7 +1497,7 @@ impl HostPipeline {
                 mesh: true,
                 pso: Some(pso),
                 vk_pso_id,
-                root,
+                root: Some(root),
                 stages: bound,
                 name: format!("{shaders:?}"),
                 slots: 0,
@@ -1417,44 +1521,6 @@ impl HostPipeline {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "no rectangle geometry stage"),
             }
-        }
-        if crate::vulkan_bridge::bypass_d3d12() {
-            let vk_pso_id = next_vk_pso_id();
-            if let Some(vs_t) = stages[0].0.translated() {
-                let ps_info = stages
-                    .get(1)
-                    .and_then(|(s, _)| s.translated())
-                    .map(|t| (&t.host, t.host.dxil.as_slice()));
-                crate::vulkan_bridge::on_graphics_pipeline(
-                    vk_pso_id,
-                    &format!("{shaders:?}"),
-                    &vs_t.host,
-                    &vs_t.host.dxil,
-                    rect_gs.as_deref(),
-                    ps_info,
-                    g,
-                );
-            }
-            return Some(HostPipeline {
-                compute: false,
-                mesh: false,
-                pso: None,
-                vk_pso_id,
-                root,
-                stages: bound,
-                name: format!("{shaders:?}"),
-                slots: g.slots(),
-                inputs: g.elements(),
-                ours: None,
-                rects: rect_gs.is_some(),
-                over: g.targets.NumRenderTargets == 1 && {
-                    let b = &g.blend.RenderTarget[0];
-                    b.BlendEnable.as_bool()
-                        && b.SrcBlend == D3D12_BLEND_ONE
-                        && b.DestBlend == D3D12_BLEND_INV_SRC_ALPHA
-                },
-                state,
-            });
         }
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             // SAFETY: a borrowed pointer the description never releases.
@@ -1570,7 +1636,7 @@ impl HostPipeline {
             mesh: false,
             pso: Some(pso),
             vk_pso_id,
-            root,
+            root: Some(root),
             stages: bound,
             name: format!("{shaders:?}"),
             slots: g.slots(),
@@ -3071,11 +3137,14 @@ mod tests {
 
         assert_ne!(cs1.pso_id(), cs2.pso_id());
         assert_eq!(
-            cs1.root.as_raw(),
-            cs2.root.as_raw(),
+            cs1.root.as_ref().unwrap().as_raw(),
+            cs2.root.as_ref().unwrap().as_raw(),
             "compute PSOs with identical root layouts must share ID3D12RootSignature"
         );
-        assert_ne!(cs1.root.as_raw(), cs_other.root.as_raw());
+        assert_ne!(
+            cs1.root.as_ref().unwrap().as_raw(),
+            cs_other.root.as_ref().unwrap().as_raw()
+        );
 
         // Two distinct graphics PSOs sharing the exact same VS+PS root layout:
         // VS: 4 root constants (`b0, space0`) + root CBV (`b1, space1`)
@@ -3188,12 +3257,18 @@ mod tests {
 
         assert_ne!(gfx1.pso_id(), gfx2.pso_id());
         assert_eq!(
-            gfx1.root.as_raw(),
-            gfx2.root.as_raw(),
+            gfx1.root.as_ref().unwrap().as_raw(),
+            gfx2.root.as_ref().unwrap().as_raw(),
             "graphics PSOs with identical root layouts must share ID3D12RootSignature"
         );
-        assert_ne!(gfx1.root.as_raw(), gfx_other.root.as_raw());
-        assert_ne!(gfx1.root.as_raw(), cs1.root.as_raw());
+        assert_ne!(
+            gfx1.root.as_ref().unwrap().as_raw(),
+            gfx_other.root.as_ref().unwrap().as_raw()
+        );
+        assert_ne!(
+            gfx1.root.as_ref().unwrap().as_raw(),
+            cs1.root.as_ref().unwrap().as_raw()
+        );
 
         // Static-sampler graphics PSOs also share their root signature (and exercise cached OPTIONS19).
         let static_samp = StaticSampler {
@@ -3235,8 +3310,14 @@ mod tests {
         let gfx_samp2 =
             HostPipeline::new(&[vs_shader.clone(), ps_samp2], Some(&g)).expect("gfx_samp2 PSO");
         assert_ne!(gfx_samp1.pso_id(), gfx_samp2.pso_id());
-        assert_eq!(gfx_samp1.root.as_raw(), gfx_samp2.root.as_raw());
-        assert_ne!(gfx_samp1.root.as_raw(), gfx1.root.as_raw());
+        assert_eq!(
+            gfx_samp1.root.as_ref().unwrap().as_raw(),
+            gfx_samp2.root.as_ref().unwrap().as_raw()
+        );
+        assert_ne!(
+            gfx_samp1.root.as_ref().unwrap().as_raw(),
+            gfx1.root.as_ref().unwrap().as_raw()
+        );
 
         // Verify `ID3D12PipelineLibrary` reload through `super::library` AND explicit
         // `StorePipeline` + `Serialize` + `CreatePipelineLibrary` + `Load*Pipeline`
@@ -3252,10 +3333,22 @@ mod tests {
             loaded_before + 4,
             "all 4 PSOs must reload from the process pipeline library with shared root signatures"
         );
-        assert_eq!(cs1_reloaded.root.as_raw(), cs1.root.as_raw());
-        assert_eq!(cs2_reloaded.root.as_raw(), cs1.root.as_raw());
-        assert_eq!(gfx1_reloaded.root.as_raw(), gfx1.root.as_raw());
-        assert_eq!(gfx2_reloaded.root.as_raw(), gfx1.root.as_raw());
+        assert_eq!(
+            cs1_reloaded.root.as_ref().unwrap().as_raw(),
+            cs1.root.as_ref().unwrap().as_raw()
+        );
+        assert_eq!(
+            cs2_reloaded.root.as_ref().unwrap().as_raw(),
+            cs1.root.as_ref().unwrap().as_raw()
+        );
+        assert_eq!(
+            gfx1_reloaded.root.as_ref().unwrap().as_raw(),
+            gfx1.root.as_ref().unwrap().as_raw()
+        );
+        assert_eq!(
+            gfx2_reloaded.root.as_ref().unwrap().as_raw(),
+            gfx1.root.as_ref().unwrap().as_raw()
+        );
 
         let dev1: ID3D12Device1 = host.device.cast().unwrap();
         let make_lib = |bytes: &[u8]| -> ID3D12PipelineLibrary1 {
@@ -3302,7 +3395,7 @@ mod tests {
             let wide = HSTRING::from(n);
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: borrowed root signature pointer.
-                pRootSignature: unsafe { std::mem::transmute_copy(&cs1.root) },
+                pRootSignature: unsafe { std::mem::transmute_copy(cs1.root.as_ref().unwrap()) },
                 CS: code(dxil),
                 ..Default::default()
             };
@@ -3315,7 +3408,7 @@ mod tests {
             let wide = HSTRING::from(n);
             let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
                 // SAFETY: borrowed root signature pointer.
-                pRootSignature: unsafe { std::mem::transmute_copy(&gfx1.root) },
+                pRootSignature: unsafe { std::mem::transmute_copy(gfx1.root.as_ref().unwrap()) },
                 VS: code(&vs_dxil),
                 PS: code(ps_dxil),
                 BlendState: host_blend(&g.blend, &g.targets),
@@ -3481,7 +3574,7 @@ mod tests {
             state.set_view(true, 2, srvs[*i].1);
             state.set_view(true, 3, uavs[*i].1);
             assert!(state.bind(&list, pso, true), "compute bind {idx} failed");
-            assert_eq!(state.host_roots()[1], cs1.root.as_raw() as usize);
+            assert_eq!(state.host_roots()[1], cs1.root.as_ref().unwrap().as_raw() as usize);
             assert_eq!(
                 state.root_binds[1], 1,
                 "SetComputeRootSignature must be called only once across cs1 -> cs2 -> cs1"
@@ -3520,7 +3613,7 @@ mod tests {
             state.set_view(false, 1, cbvs[*i].1);
             state.set_view(false, 2, srvs[*i].1);
             assert!(state.bind(&list, pso, false), "graphics bind {idx} failed");
-            assert_eq!(state.host_roots()[0], gfx1.root.as_raw() as usize);
+            assert_eq!(state.host_roots()[0], gfx1.root.as_ref().unwrap().as_raw() as usize);
             assert_eq!(
                 state.root_binds[0], 1,
                 "SetGraphicsRootSignature must be called only once across gfx1 -> gfx2 -> gfx1"

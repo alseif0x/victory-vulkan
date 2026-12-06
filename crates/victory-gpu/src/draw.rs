@@ -3123,35 +3123,37 @@ impl State {
                 list.leave_mesh();
             }
             self.rested(list);
-            let root = p.root.as_raw() as usize;
-            if self.host_roots[usize::from(compute)] != root {
-                #[cfg(test)]
-                {
-                    self.root_binds[usize::from(compute)] += 1;
-                }
-                // SAFETY: an open list and a live root signature.
-                unsafe {
-                    if compute {
-                        l.SetComputeRootSignature(&p.root);
-                    } else {
-                        l.SetGraphicsRootSignature(&p.root);
+            if let Some(root_sig) = &p.root {
+                let root = root_sig.as_raw() as usize;
+                if self.host_roots[usize::from(compute)] != root {
+                    #[cfg(test)]
+                    {
+                        self.root_binds[usize::from(compute)] += 1;
                     }
+                    // SAFETY: an open list and a live root signature.
+                    unsafe {
+                        if compute {
+                            l.SetComputeRootSignature(root_sig);
+                        } else {
+                            l.SetGraphicsRootSignature(root_sig);
+                        }
+                    }
+                    self.host_roots[usize::from(compute)] = root;
                 }
-                self.host_roots[usize::from(compute)] = root;
-            }
-            // By host object: a title pipeline released and another made at its
-            // address is another host pipeline (the list keeps the old one).
-            if let Some(pso) = &p.pso
-                && self.host_pipeline != p.pso_id()
-            {
-                // SAFETY: an open list and a live pipeline.
-                unsafe { l.SetPipelineState(pso) };
-                self.host_pipeline = p.pso_id();
-                if p.mesh {
-                    list.mesh_bound();
+                // By host object: a title pipeline released and another made at its
+                // address is another host pipeline (the list keeps the old one).
+                if let Some(pso) = &p.pso
+                    && self.host_pipeline != p.pso_id()
+                {
+                    // SAFETY: an open list and a live pipeline.
+                    unsafe { l.SetPipelineState(pso) };
+                    self.host_pipeline = p.pso_id();
+                    if p.mesh {
+                        list.mesh_bound();
+                    }
+                    // The title may release the pipeline before it submits the list.
+                    list.bind_pipeline(&p.name, pso, root_sig);
                 }
-                // The title may release the pipeline before it submits the list.
-                list.bind_pipeline(&p.name, pso, &p.root);
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -5993,7 +5995,9 @@ impl State {
 
     /// Sets ours in place of the title's pipeline state on `list`: our pipeline state, kept alive for the list and named for the card meter (`ours <entry>`), and the places block. The caller dispatches. The next `bind` sets the title's pipeline state again (`host_pipeline` names the one set now).
     fn record_ours(&mut self, list: &HostList, p: &HostPipeline, run: &OursRun) {
-        list.bind_pipeline(&run.twin.name, &run.twin.pso, &p.root);
+        if let Some(root) = &p.root {
+            list.bind_pipeline(&run.twin.name, &run.twin.pso, root);
+        }
         run.twin.set(&list.list, run.param, &run.places);
         self.host_pipeline = run.twin.pso.as_raw() as usize;
     }
@@ -6042,7 +6046,10 @@ impl State {
             check::note_skip(index, Skip::View, || "no view heap".to_owned());
             return None;
         };
-        match check::prepare(index, resolved, &titles, heap, seam, &p.root, &p.name, compare) {
+        let Some(root) = p.root.as_ref() else {
+            return None;
+        };
+        match check::prepare(index, resolved, &titles, heap, seam, root, &p.name, compare) {
             Ok(ready) => Some(OursCheck { entry: index, twin, param: seam.param, places, groups: ours_groups, ready, compare }),
             Err(why) => {
                 check::note_skip(index, why, || p.name.clone());
@@ -6061,9 +6068,11 @@ impl State {
         dispatch_ours: &dyn Fn(&HostList),
     ) {
         // the title may release the pipeline before it submits the list: it keeps ours and the passes
-        list.bind_pipeline(&c.twin.name, &c.twin.pso, &p.root);
-        for twin in steps.iter().flat_map(|s| [s.seed, s.test]).flatten() {
-            list.bind_pipeline(&twin.name, &twin.pso, &p.root);
+        if let Some(root) = &p.root {
+            list.bind_pipeline(&c.twin.name, &c.twin.pso, root);
+            for twin in steps.iter().flat_map(|s| [s.seed, s.test]).flatten() {
+                list.bind_pipeline(&twin.name, &twin.pso, root);
+            }
         }
         let mut places = c.places;
         crate::ours::check::record_before(&list.list, c.param, c.ready.counters(), steps, &mut places);

@@ -807,12 +807,39 @@ fn hook(hwnd: HWND, orig_w: i32, orig_h: i32) {
         if wm::GetParent(hwnd).is_null() && !offscreen() {
             fullscreen(hwnd, orig_w, orig_h);
             english_input();
+            detach_ime(hwnd);
             super::icon::start(hwnd);
             super::theme::apply(hwnd);
             capture_mouse(hwnd, true);
         }
     }
     super::gameinput::register_raw_mouse(hwnd);
+}
+
+/// Detaches the Windows IME from `hwnd` so CJK / non-Latin input methods never
+/// pop up candidate boxes or intercept WASD/Shift keys during gameplay.
+/// Opt out with `VICTORY_IME_DETACH=0` (ported from `larp` commit `24699cf`).
+fn detach_ime(hwnd: HWND) {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let enabled = *ENABLED.get_or_init(|| {
+        std::env::var("VICTORY_IME_DETACH")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            != Some("0")
+    });
+    if !enabled || hwnd.is_null() {
+        return;
+    }
+    #[link(name = "imm32")]
+    unsafe extern "system" {
+        fn ImmAssociateContextEx(hwnd: HWND, himc: *mut c_void, flags: u32) -> i32;
+    }
+    // SAFETY: `hwnd` is a valid window handle on this thread; passing a null
+    // HIMC with flags=0 detaches the IME only from this window.
+    unsafe {
+        let _ = ImmAssociateContextEx(hwnd, std::ptr::null_mut(), 0);
+    }
 }
 
 extern "system" fn window_proc(
@@ -838,6 +865,7 @@ extern "system" fn window_proc(
     }
     if message == wm::WM_SETFOCUS {
         english_input();
+        detach_ime(hwnd);
     }
     // The title's own icon is let through; ours arrive the same way.
     if message == wm::WM_SETICON && !super::icon::is_ours(lparam) {
