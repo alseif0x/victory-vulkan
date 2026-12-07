@@ -6111,7 +6111,8 @@ pub(crate) fn late_met(wait: &crate::list::ValueWait) -> bool {
         if let Some(met) = late_met_known(wait) {
             return met;
         }
-        crate::vulkan_bridge::wait_for_completions();
+        let (address, bytes) = wait.place();
+        crate::vulkan_bridge::wait_for_value_write(address, bytes);
         return wait.met();
     }
     if let Some(met) = late_met_known(wait) {
@@ -6276,7 +6277,7 @@ pub(crate) fn settle_for_present() {
 }
 pub(crate) fn settle_for_fence() {
     if crate::vulkan_bridge::bypass_d3d12() {
-        crate::vulkan_bridge::wait_for_completions();
+        crate::vulkan_bridge::wait_for_completions_reason(2);
         return;
     }
     settle_now(WHY_FENCE);
@@ -6293,6 +6294,10 @@ pub(crate) static FENCE_BY: [std::sync::atomic::AtomicU64; 2] = [const { std::sy
 /// that records the draw.
 pub(crate) fn settle_for_tables() {
     FENCE_BY[0].fetch_add(1, Ordering::Relaxed);
+    if crate::vulkan_bridge::bypass_d3d12() {
+        crate::vulkan_bridge::wait_for_completions_reason(3);
+        return;
+    }
     settle_for_fence();
 }
 
@@ -6300,6 +6305,10 @@ pub(crate) fn settle_for_tables() {
 /// thread that records the bake.
 pub(crate) fn settle_for_bake() {
     FENCE_BY[1].fetch_add(1, Ordering::Relaxed);
+    if crate::vulkan_bridge::bypass_d3d12() {
+        crate::vulkan_bridge::wait_for_completions_reason(4);
+        return;
+    }
     settle_for_fence();
 }
 
