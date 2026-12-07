@@ -12,10 +12,11 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use victory_vulkan::{
-    AS_STORAGE_ALIGN, AabbGeometryDesc, CommandRing, ComputePipelineCreate, DecodeParams,
-    DescriptorBufferHeap, LeavesParams, PipelineCache, RecordsParams, RtBuffer,
-    RtCompactionQueryPool, RtScratchRing, SealParams, TriangleGeometryDesc, VulkanBackend,
-    VulkanPipeline, VulkanRtEngine, VulkanRtHelpers, pack_instance_desc, pack_seal_bottom,
+    AS_STORAGE_ALIGN, AabbGeometryDesc, BlasBatchItem, BlasGeometryInput, CommandRing,
+    ComputePipelineCreate, DecodeParams, DescriptorBufferHeap, LeavesParams, PipelineCache,
+    RecordsParams, RtBuffer, RtCompactionQueryPool, RtScratchRing, SealParams, TextureDesc,
+    TextureKind, TriangleGeometryDesc, VulkanBackend, VulkanPipeline, VulkanRtEngine,
+    VulkanRtHelpers, VulkanTexture, default_compile_caps, pack_instance_desc, pack_seal_bottom,
     pack_seal_copy, pack_seal_row, rt_helpers, vk,
 };
 
@@ -1841,5 +1842,193 @@ fn m14_rt_helpers_decode_records_leaves_and_seal() {
     eprintln!(
         "M14 RT helpers (decode, records veto+native, leaves+places, seal) passed on '{}'",
         dev.caps.device_name
+    );
+}
+
+#[test]
+fn m14_device_features_sliced_3d_and_batched_blas_build() {
+    let backend = match VulkanBackend::new(64) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("Skipping M14 feature/batch test (no Vulkan GPU): {e:#}");
+            return;
+        }
+    };
+    let dev = backend.device.clone();
+
+    // 1. Verify device feature/subgroup queries + ShaderCompileCaps propagation.
+    let (sg_min, sg_max) = dev.subgroup_size_bounds();
+    assert!(sg_min > 0 && sg_max >= sg_min, "invalid subgroup bounds ({sg_min}, {sg_max})");
+    let compile_caps = dev.shader_compile_caps();
+    assert_eq!(compile_caps.subgroup_min_size, sg_min);
+    assert_eq!(compile_caps.subgroup_max_size, sg_max);
+    assert_eq!(compile_caps.supports_maximal_reconvergence, dev.supports_maximal_reconvergence());
+    assert_eq!(compile_caps.supports_quad_control, dev.supports_quad_control());
+    assert_eq!(compile_caps.supports_float_controls2, dev.supports_float_controls2());
+    assert_eq!(default_compile_caps(), compile_caps);
+
+    eprintln!(
+        "M14 features on '{}': sg=({},{}) max_reconv={} quad_ctrl={} fc2={} sliced_3d={}",
+        dev.caps.device_name,
+        sg_min,
+        sg_max,
+        dev.supports_maximal_reconvergence(),
+        dev.supports_quad_control(),
+        dev.supports_float_controls2(),
+        dev.supports_image_sliced_view_of_3d(),
+    );
+
+    // 2. Verify V4 sliced 3D image view creation (strict sub-slice, suffix, full, multi-mip).
+    let tex3d = VulkanTexture::new(
+        dev.clone(),
+        &TextureDesc {
+            kind: TextureKind::Tex3D,
+            width: 16,
+            height: 16,
+            depth: 8,
+            mip_levels: 2,
+            array_layers: 1,
+            format: vk::Format::R16G16B16A16_SFLOAT,
+            usage: vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::STORAGE,
+            samples: vk::SampleCountFlags::TYPE_1,
+            mutable_format: false,
+        },
+    )
+    .expect("create 3D texture");
+    let v_sub = tex3d
+        .create_view_sliced_3d(vk::Format::R16G16B16A16_SFLOAT, 0, 1, 2, 3)
+        .expect("sliced 3D sub-slice view");
+    let v_suffix = tex3d
+        .create_view_sliced_3d(vk::Format::R16G16B16A16_SFLOAT, 0, 1, 4, u32::MAX)
+        .expect("sliced 3D suffix view");
+    let v_full = tex3d
+        .create_view_sliced_3d(vk::Format::R16G16B16A16_SFLOAT, 0, 1, 0, 8)
+        .expect("full 3D view fallback");
+    let v_mips = tex3d
+        .create_view_sliced_3d(vk::Format::R16G16B16A16_SFLOAT, 0, 2, 0, 8)
+        .expect("multi-mip 3D view fallback");
+    unsafe {
+        dev.device.destroy_image_view(v_sub, None);
+        dev.device.destroy_image_view(v_suffix, None);
+        dev.device.destroy_image_view(v_full, None);
+        dev.device.destroy_image_view(v_mips, None);
+    }
+
+    // 3. Verify P6a/b cmd_build_blas_batch + cmd_write_compacted_sizes.
+    if !dev.caps.has_acceleration_structure {
+        return;
+    }
+    let rt = VulkanRtEngine::new(dev.clone()).expect("VulkanRtEngine::new");
+    let mut ring = CommandRing::with_slots(dev.clone(), 4).expect("CommandRing");
+    let mut scratch = RtScratchRing::new(dev.clone(), 4 << 20).expect("RtScratchRing");
+    let comp_pool = RtCompactionQueryPool::new(dev.clone(), 16).expect("RtCompactionQueryPool");
+
+    let verts: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]];
+    let aabb: [f32; 6] = [-1.0, -1.0, -1.0, 1.0, 1.0, 1.0];
+    let vbuf = RtBuffer::new_host_visible(
+        dev.clone(),
+        256,
+        vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR,
+    )
+    .expect("vbuf");
+    let aabb_buf = RtBuffer::new_host_visible(
+        dev.clone(),
+        256,
+        vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR,
+    )
+    .expect("aabb_buf");
+    vbuf.write_bytes(0, unsafe {
+        std::slice::from_raw_parts(verts.as_ptr().cast::<u8>(), std::mem::size_of_val(&verts))
+    })
+    .unwrap();
+    aabb_buf
+        .write_bytes(0, unsafe {
+            std::slice::from_raw_parts(aabb.as_ptr().cast::<u8>(), std::mem::size_of_val(&aabb))
+        })
+        .unwrap();
+
+    let tri_desc = TriangleGeometryDesc {
+        vertex_format: vk::Format::R32G32B32_SFLOAT,
+        vertex_bda: vbuf.device_address,
+        vertex_stride: 12,
+        max_vertex: 2,
+        index_type: vk::IndexType::NONE_KHR,
+        index_bda: 0,
+        transform_bda: 0,
+        primitive_count: 1,
+        opaque: true,
+        no_duplicate_any_hit: false,
+    };
+    let aabb_desc = AabbGeometryDesc {
+        aabb_bda: aabb_buf.device_address,
+        stride: 24,
+        primitive_count: 1,
+        opaque: false,
+        no_duplicate_any_hit: false,
+    };
+    let flags = vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE
+        | vk::BuildAccelerationStructureFlagsKHR::ALLOW_COMPACTION;
+
+    let tri_sizes = rt
+        .query_blas_triangle_sizes(&[tri_desc], flags)
+        .expect("query tri sizes");
+    let aabb_sizes = rt
+        .query_blas_aabb_sizes(&[aabb_desc], flags)
+        .expect("query aabb sizes");
+
+    let blas0 = rt.create_blas(tri_sizes.acceleration_structure_size).expect("blas0");
+    let blas1 = rt.create_blas(tri_sizes.acceleration_structure_size).expect("blas1");
+    let blas2 = rt.create_blas(aabb_sizes.acceleration_structure_size).expect("blas2");
+
+    let s0 = scratch.alloc(tri_sizes.build_scratch_size).expect("s0");
+    let s1 = scratch.alloc(tri_sizes.build_scratch_size).expect("s1");
+    let s2 = scratch.alloc(aabb_sizes.build_scratch_size).expect("s2");
+
+    let g0 = [BlasGeometryInput::Triangles(tri_desc)];
+    let g1 = [BlasGeometryInput::from(tri_desc)];
+    let g2 = [BlasGeometryInput::Aabbs(aabb_desc)];
+    let items = [
+        BlasBatchItem {
+            geometries: &g0,
+            flags,
+            dst: blas0.handle,
+            src: None,
+            scratch_bda: s0,
+        },
+        BlasBatchItem {
+            geometries: &g1,
+            flags,
+            dst: blas1.handle,
+            src: None,
+            scratch_bda: s1,
+        },
+        BlasBatchItem {
+            geometries: &g2,
+            flags,
+            dst: blas2.handle,
+            src: None,
+            scratch_bda: s2,
+        },
+    ];
+    let handles = [blas0.handle, blas1.handle, blas2.handle];
+
+    {
+        let mut rec = ring.begin().expect("begin");
+        rt.cmd_build_blas_batch(&mut rec, &items);
+        VulkanRtEngine::cmd_barrier_as_build_to_as_build(&mut rec);
+        comp_pool.cmd_reset_range(&rec, 2, 3);
+        comp_pool.cmd_write_compacted_sizes(&rec, &handles, 2);
+        rec.submit_and_wait().expect("submit batched BLAS build + compaction query");
+    }
+
+    let compacted = comp_pool
+        .read_compacted_sizes(2, 3)
+        .expect("read_compacted_sizes");
+    assert_eq!(compacted.len(), 3);
+    assert!(compacted[0] > 0 && compacted[0] <= blas0.size, "blas0 compacted={}", compacted[0]);
+    assert!(compacted[1] > 0 && compacted[1] <= blas1.size, "blas1 compacted={}", compacted[1]);
+    assert!(compacted[2] > 0 && compacted[2] <= blas2.size, "blas2 compacted={}", compacted[2]);
+    eprintln!(
+        "M14 batched BLAS build + compaction query PASS: compacted={compacted:?}"
     );
 }

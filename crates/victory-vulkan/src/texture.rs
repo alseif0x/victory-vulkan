@@ -294,6 +294,46 @@ impl VulkanTexture {
         )
     }
 
+    fn compute_view_usage_override(
+        &self,
+        format: vk::Format,
+    ) -> Option<vk::ImageViewUsageCreateInfo<'static>> {
+        if format == self.format {
+            return None;
+        }
+        let feat = unsafe {
+            self.dev
+                .instance
+                .get_physical_device_format_properties(self.dev.physical_device, format)
+        }
+        .optimal_tiling_features;
+        let mut allowed = vk::ImageUsageFlags::empty();
+        if feat.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE) {
+            allowed |= vk::ImageUsageFlags::SAMPLED;
+        }
+        if feat.contains(vk::FormatFeatureFlags::STORAGE_IMAGE) {
+            allowed |= vk::ImageUsageFlags::STORAGE;
+        }
+        if feat.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT) {
+            allowed |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
+        }
+        if feat.contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT) {
+            allowed |= vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
+        }
+        if feat.contains(vk::FormatFeatureFlags::TRANSFER_SRC) {
+            allowed |= vk::ImageUsageFlags::TRANSFER_SRC;
+        }
+        if feat.contains(vk::FormatFeatureFlags::TRANSFER_DST) {
+            allowed |= vk::ImageUsageFlags::TRANSFER_DST;
+        }
+        let masked = self.usage & allowed;
+        if !masked.is_empty() && masked != self.usage {
+            Some(vk::ImageViewUsageCreateInfo::default().usage(masked))
+        } else {
+            None
+        }
+    }
+
     pub fn create_subresource_view_swizzled(
         &self,
         view_type: vk::ImageViewType,
@@ -304,38 +344,7 @@ impl VulkanTexture {
     ) -> Result<vk::ImageView> {
         let mut range = subresource;
         range.aspect_mask = aspect;
-        let mut usage_override = None;
-        if format != self.format {
-            let feat = unsafe {
-                self.dev
-                    .instance
-                    .get_physical_device_format_properties(self.dev.physical_device, format)
-            }
-            .optimal_tiling_features;
-            let mut allowed = vk::ImageUsageFlags::empty();
-            if feat.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE) {
-                allowed |= vk::ImageUsageFlags::SAMPLED;
-            }
-            if feat.contains(vk::FormatFeatureFlags::STORAGE_IMAGE) {
-                allowed |= vk::ImageUsageFlags::STORAGE;
-            }
-            if feat.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT) {
-                allowed |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
-            }
-            if feat.contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT) {
-                allowed |= vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
-            }
-            if feat.contains(vk::FormatFeatureFlags::TRANSFER_SRC) {
-                allowed |= vk::ImageUsageFlags::TRANSFER_SRC;
-            }
-            if feat.contains(vk::FormatFeatureFlags::TRANSFER_DST) {
-                allowed |= vk::ImageUsageFlags::TRANSFER_DST;
-            }
-            let masked = self.usage & allowed;
-            if !masked.is_empty() && masked != self.usage {
-                usage_override = Some(vk::ImageViewUsageCreateInfo::default().usage(masked));
-            }
-        }
+        let mut usage_override = self.compute_view_usage_override(format);
         let mut info = vk::ImageViewCreateInfo::default()
             .image(self.image)
             .view_type(view_type)
@@ -350,6 +359,90 @@ impl VulkanTexture {
                 .device
                 .create_image_view(&info, None)
                 .context("vkCreateImageView(subresource) failed")
+        }
+    }
+
+    /// Creates a 3D `VkImageView` covering depth slices `[first_w_slice .. first_w_slice + w_size)`
+    /// via `VK_EXT_image_sliced_view_of_3d` (`VkImageViewSlicedCreateInfoEXT`) when supported and
+    /// selecting a strict sub-slice of a single mip level (`mip_count == 1`).
+    ///
+    /// Falls back cleanly to a standard unsliced `TYPE_3D` view otherwise.
+    /// Caller owns the returned handle and must destroy it via `dev.device.destroy_image_view`.
+    pub fn create_view_sliced_3d(
+        &self,
+        format: vk::Format,
+        base_mip: u32,
+        mip_count: u32,
+        first_w_slice: u32,
+        w_size: u32,
+    ) -> Result<vk::ImageView> {
+        let clamped_base_mip = base_mip.min(self.mip_levels.saturating_sub(1));
+        let max_mips = self.mip_levels.saturating_sub(clamped_base_mip).max(1);
+        let clamped_mip_count = if mip_count == 0 || mip_count == u32::MAX {
+            max_mips
+        } else {
+            mip_count.min(max_mips).max(1)
+        };
+        let aspect = if is_depth_format(format) {
+            vk::ImageAspectFlags::DEPTH
+        } else {
+            vk::ImageAspectFlags::COLOR
+        };
+        let range = vk::ImageSubresourceRange {
+            aspect_mask: aspect,
+            base_mip_level: clamped_base_mip,
+            level_count: clamped_mip_count,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+
+        let mip_depth = (self.depth >> clamped_base_mip).max(1);
+        let clamped_first = first_w_slice.min(mip_depth - 1);
+        let avail_slices = mip_depth - clamped_first;
+        let clamped_w_size = if w_size == 0 || w_size == u32::MAX {
+            avail_slices
+        } else {
+            w_size.min(avail_slices).max(1)
+        };
+
+        let use_sliced = self.kind == TextureKind::Tex3D
+            && self.dev.supports_image_sliced_view_of_3d()
+            && self.usage.contains(vk::ImageUsageFlags::STORAGE)
+            && clamped_mip_count == 1
+            && (clamped_first > 0 || clamped_w_size < mip_depth)
+            && {
+                let feat = unsafe {
+                    self.dev
+                        .instance
+                        .get_physical_device_format_properties(self.dev.physical_device, format)
+                }
+                .optimal_tiling_features;
+                feat.contains(vk::FormatFeatureFlags::STORAGE_IMAGE)
+            };
+
+        if !use_sliced {
+            return self.create_subresource_view(vk::ImageViewType::TYPE_3D, format, aspect, range);
+        }
+
+        // Per VK_EXT_image_sliced_view_of_3d (VUID-VkImageViewCreateInfo-pNext-06787), a sliced
+        // 3D image view MUST restrict its view usage exclusively to `VK_IMAGE_USAGE_STORAGE_BIT`.
+        let mut usage_override =
+            vk::ImageViewUsageCreateInfo::default().usage(vk::ImageUsageFlags::STORAGE);
+        let mut sliced_info = vk::ImageViewSlicedCreateInfoEXT::default()
+            .slice_offset(clamped_first)
+            .slice_count(clamped_w_size);
+        let info = vk::ImageViewCreateInfo::default()
+            .image(self.image)
+            .view_type(vk::ImageViewType::TYPE_3D)
+            .format(format)
+            .subresource_range(range)
+            .push_next(&mut sliced_info)
+            .push_next(&mut usage_override);
+        unsafe {
+            self.dev
+                .device
+                .create_image_view(&info, None)
+                .context("vkCreateImageView(sliced_3d) failed")
         }
     }
 

@@ -184,20 +184,52 @@ impl VramAllocator {
             }
             list
         };
+        // Linux nvidia.ko can transiently return `ERROR_OUT_OF_HOST_MEMORY` to concurrent
+        // `vkAllocateMemory` calls while an unrelated `HOST_ALLOCATION_EXT` import fails on
+        // another thread; retry with brief backoff (releasing `inner` while sleeping) so a
+        // render target or texture never fails permanently from a transient host hiccup.
         let mut allocated = None;
         let mut last_err = None;
-        for (try_size, is_ded) in candidates {
-            let alloc_info = vk::MemoryAllocateInfo::default()
-                .allocation_size(try_size)
-                .memory_type_index(mem_type_index);
-            match unsafe { device.allocate_memory(&alloc_info, None) } {
-                Ok(mem) => {
-                    allocated = Some((mem, try_size, is_ded));
-                    break;
+        for attempt in 0..8 {
+            if attempt > 0 {
+                drop(inner);
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(blocks) = inner.pools.get_mut(&mem_type_index) {
+                    for blk in blocks.iter_mut() {
+                        if !blk.dedicated
+                            && let Some(offset) = blk.try_alloc(req_size, align)
+                        {
+                            let alloc = VramAllocation {
+                                block_id: blk.id,
+                                memory: blk.memory,
+                                offset,
+                                size: req_size,
+                                mem_type_index,
+                            };
+                            inner.used_bytes += req_size;
+                            inner.live_allocations += 1;
+                            return Ok(alloc);
+                        }
+                    }
                 }
-                Err(e) => {
-                    last_err = Some(e);
+            }
+            for &(try_size, is_ded) in &candidates {
+                let alloc_info = vk::MemoryAllocateInfo::default()
+                    .allocation_size(try_size)
+                    .memory_type_index(mem_type_index);
+                match unsafe { device.allocate_memory(&alloc_info, None) } {
+                    Ok(mem) => {
+                        allocated = Some((mem, try_size, is_ded));
+                        break;
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                    }
                 }
+            }
+            if allocated.is_some() || last_err != Some(vk::Result::ERROR_OUT_OF_HOST_MEMORY) {
+                break;
             }
         }
         let (memory, alloc_size, is_ded) = match allocated {

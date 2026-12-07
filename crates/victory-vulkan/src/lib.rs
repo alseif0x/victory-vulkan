@@ -39,8 +39,8 @@ pub use pipeline::{
     PipelineCache, StaticSamplerDesc, VulkanPipeline,
 };
 pub use rt::{
-    AS_STORAGE_ALIGN, AabbGeometryDesc, AccelerationStructure, BuildSizes,
-    PooledAccelerationStructure, RtBuffer, RtCompactionQueryPool, RtScratchRing,
+    AS_STORAGE_ALIGN, AabbGeometryDesc, AccelerationStructure, BlasBatchItem, BlasGeometryInput,
+    BuildSizes, PooledAccelerationStructure, RtBuffer, RtCompactionQueryPool, RtScratchRing,
     TriangleGeometryDesc, VulkanRtEngine, pack_instance_desc,
 };
 pub use rt_helpers::{
@@ -48,9 +48,10 @@ pub use rt_helpers::{
     pack_seal_copy, pack_seal_row,
 };
 pub use shader::{
-    CompileOptions, CompiledSpirv, DxilConverter, MeshPipelineDesc, ResourceClass, ShaderStage,
-    StageIoLinkage, StageIoSlot, VictoryAbiSpec, VictoryRootDescriptor,
-    rewrite_ssbo_descriptor_indices,
+    CompileOptions, CompiledSpirv, DxilConverter, MeshPipelineDesc, ResourceClass,
+    ShaderCompileCaps, ShaderStage, StageIoLinkage, StageIoSlot, VictoryAbiSpec,
+    VictoryRootDescriptor, default_compile_caps, rewrite_ssbo_descriptor_indices,
+    set_default_compile_caps,
 };
 pub use swapchain::{AcquiredImage, SurfaceProbe, VulkanSwapchain};
 pub use sync::TimelineFence;

@@ -125,6 +125,40 @@ pub struct CompileOptions {
     pub root_constant_words: u32,
 }
 
+/// Device shader-compilation capabilities propagated from `VulkanDevice` to `dxil-spirv`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ShaderCompileCaps {
+    pub subgroup_min_size: u32,
+    pub subgroup_max_size: u32,
+    pub supports_maximal_reconvergence: bool,
+    pub supports_quad_control: bool,
+    pub supports_float_controls2: bool,
+}
+
+static DEFAULT_COMPILE_CAPS: std::sync::RwLock<ShaderCompileCaps> =
+    std::sync::RwLock::new(ShaderCompileCaps {
+        subgroup_min_size: 0,
+        subgroup_max_size: 0,
+        supports_maximal_reconvergence: false,
+        supports_quad_control: false,
+        supports_float_controls2: false,
+    });
+
+/// Stores the process-wide default [`ShaderCompileCaps`] discovered by [`VulkanDevice::new`].
+pub fn set_default_compile_caps(caps: ShaderCompileCaps) {
+    if let Ok(mut guard) = DEFAULT_COMPILE_CAPS.write() {
+        *guard = caps;
+    }
+}
+
+/// Returns the current process-wide default [`ShaderCompileCaps`].
+pub fn default_compile_caps() -> ShaderCompileCaps {
+    DEFAULT_COMPILE_CAPS
+        .read()
+        .map(|g| *g)
+        .unwrap_or_default()
+}
+
 /// Output of translating a DXIL container/bitcode blob into SPIR-V 1.6 words.
 #[derive(Debug, Clone)]
 pub struct CompiledSpirv {
@@ -177,6 +211,41 @@ struct DxilSpvOptionBase {
 struct DxilSpvOptionBool {
     base: DxilSpvOptionBase,
     enable: u8,
+}
+
+#[repr(C)]
+struct DxilSpvOptionScalarBlockLayout {
+    base: DxilSpvOptionBase,
+    supported: u8,
+    supports_per_component_robustness: u8,
+}
+
+#[repr(C)]
+struct DxilSpvOptionPreciseControl {
+    base: DxilSpvOptionBase,
+    force_precise: u8,
+    propagate_precise: u8,
+}
+
+#[repr(C)]
+struct DxilSpvOptionSubgroupProperties {
+    base: DxilSpvOptionBase,
+    minimum_size: c_uint,
+    maximum_size: c_uint,
+}
+
+#[repr(C)]
+struct DxilSpvOptionQuadControlReconvergence {
+    base: DxilSpvOptionBase,
+    supports_quad_control: u8,
+    supports_maximal_reconvergence: u8,
+    force_maximal_reconvergence: u8,
+}
+
+#[repr(C)]
+struct DxilSpvOptionShaderQuirk {
+    base: DxilSpvOptionBase,
+    quirk: c_int,
 }
 
 #[repr(C)]
@@ -283,7 +352,23 @@ const DXIL_SPV_OPTION_TYPED_UAV_READ_WITHOUT_FORMAT: c_int = 10;
 const DXIL_SPV_OPTION_SHADER_I8_DOT: c_int = 17;
 const DXIL_SPV_OPTION_SCALAR_BLOCK_LAYOUT: c_int = 20;
 const DXIL_SPV_OPTION_BARYCENTRIC_KHR: c_int = 21;
+#[allow(dead_code)]
+const DXIL_SPV_OPTION_ROBUST_PHYSICAL_CBV_LOAD: c_int = 22;
+const DXIL_SPV_OPTION_STRICT_HELPER_LANE_WAVE_OPS: c_int = 27;
 const DXIL_SPV_OPTION_DEAD_CODE_ELIMINATE: c_int = 29;
+const DXIL_SPV_OPTION_PRECISE_CONTROL: c_int = 30;
+const DXIL_SPV_OPTION_SUBGROUP_PROPERTIES: c_int = 34;
+// NOTE: DXIL_SPV_OPTION_DESCRIPTOR_HEAP_ROBUSTNESS (35) requires either a bound
+// ResourceDescriptorHeapSize UBO or RawDescriptorHeapView meta-descriptor +
+// physical_address_descriptor_stride != 0 (dxil_converter.cpp:3476), otherwise
+// dxil_spv_converter_run() fails unconditionally; keep constant defined for ABI reference.
+#[allow(dead_code)]
+const DXIL_SPV_OPTION_DESCRIPTOR_HEAP_ROBUSTNESS: c_int = 35;
+const DXIL_SPV_OPTION_QUAD_CONTROL_RECONVERGENCE: c_int = 37;
+const DXIL_SPV_OPTION_SHADER_QUIRK: c_int = 42;
+#[allow(dead_code)]
+const DXIL_SPV_OPTION_FLOAT_CONTROLS_2: c_int = 54;
+const DXIL_SPV_SHADER_QUIRK_FIXUP_RSQRT_INF_NAN: c_int = 10;
 const DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_IDENTITY: c_int = 0;
 const DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_SSBO: c_int = 1;
 const DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_BUFFER_DEVICE_ADDRESS: c_int = 3;
@@ -637,12 +722,6 @@ impl DxilConverter {
             },
             DxilSpvOptionBool {
                 base: DxilSpvOptionBase {
-                    ty: DXIL_SPV_OPTION_SCALAR_BLOCK_LAYOUT,
-                },
-                enable: DXIL_SPV_TRUE,
-            },
-            DxilSpvOptionBool {
-                base: DxilSpvOptionBase {
                     ty: DXIL_SPV_OPTION_BARYCENTRIC_KHR,
                 },
                 enable: DXIL_SPV_TRUE,
@@ -657,6 +736,14 @@ impl DxilConverter {
         for opt in &opts {
             let _ = unsafe { dxil_spv_converter_add_option(conv_guard.0, &opt.base) };
         }
+        let scalar_opt = DxilSpvOptionScalarBlockLayout {
+            base: DxilSpvOptionBase {
+                ty: DXIL_SPV_OPTION_SCALAR_BLOCK_LAYOUT,
+            },
+            supported: DXIL_SPV_TRUE,
+            supports_per_component_robustness: DXIL_SPV_FALSE,
+        };
+        let _ = unsafe { dxil_spv_converter_add_option(conv_guard.0, &scalar_opt.base) };
 
         let run_res = unsafe { dxil_spv_converter_run(conv_guard.0) };
         if run_res != DXIL_SPV_SUCCESS {
@@ -1118,58 +1205,173 @@ impl DxilConverter {
             );
         }
 
-        let opts = [
-            DxilSpvOptionBool {
-                base: DxilSpvOptionBase {
-                    ty: DXIL_SPV_OPTION_SHADER_DEMOTE_TO_HELPER,
+        let add_opt = |name: &'static str, opt: &DxilSpvOptionBase| {
+            let rc = unsafe { dxil_spv_converter_add_option(conv_guard.0, opt) };
+            if rc != DXIL_SPV_SUCCESS {
+                tracing::debug!(
+                    option = name,
+                    code = rc,
+                    ?stage,
+                    "dxil_spv_converter_add_option returned non-zero"
+                );
+            }
+        };
+
+        let opts: [(&'static str, DxilSpvOptionBool); 7] = [
+            (
+                "SHADER_DEMOTE_TO_HELPER",
+                DxilSpvOptionBool {
+                    base: DxilSpvOptionBase {
+                        ty: DXIL_SPV_OPTION_SHADER_DEMOTE_TO_HELPER,
+                    },
+                    enable: DXIL_SPV_TRUE,
                 },
-                enable: DXIL_SPV_TRUE,
-            },
-            DxilSpvOptionBool {
-                base: DxilSpvOptionBase {
-                    ty: DXIL_SPV_OPTION_BINDLESS_CBV_SSBO_EMULATION,
+            ),
+            (
+                "BINDLESS_CBV_SSBO_EMULATION",
+                DxilSpvOptionBool {
+                    base: DxilSpvOptionBase {
+                        ty: DXIL_SPV_OPTION_BINDLESS_CBV_SSBO_EMULATION,
+                    },
+                    enable: DXIL_SPV_TRUE,
                 },
-                enable: DXIL_SPV_TRUE,
-            },
-            DxilSpvOptionBool {
-                base: DxilSpvOptionBase {
-                    ty: DXIL_SPV_OPTION_PHYSICAL_STORAGE_BUFFER,
+            ),
+            (
+                "PHYSICAL_STORAGE_BUFFER",
+                DxilSpvOptionBool {
+                    base: DxilSpvOptionBase {
+                        ty: DXIL_SPV_OPTION_PHYSICAL_STORAGE_BUFFER,
+                    },
+                    enable: DXIL_SPV_TRUE,
                 },
-                enable: DXIL_SPV_TRUE,
-            },
-            DxilSpvOptionBool {
-                base: DxilSpvOptionBase {
-                    ty: DXIL_SPV_OPTION_TYPED_UAV_READ_WITHOUT_FORMAT,
+            ),
+            (
+                "TYPED_UAV_READ_WITHOUT_FORMAT",
+                DxilSpvOptionBool {
+                    base: DxilSpvOptionBase {
+                        ty: DXIL_SPV_OPTION_TYPED_UAV_READ_WITHOUT_FORMAT,
+                    },
+                    enable: DXIL_SPV_TRUE,
                 },
-                enable: DXIL_SPV_TRUE,
-            },
-            DxilSpvOptionBool {
-                base: DxilSpvOptionBase {
-                    ty: DXIL_SPV_OPTION_SHADER_I8_DOT,
+            ),
+            (
+                "SHADER_I8_DOT",
+                DxilSpvOptionBool {
+                    base: DxilSpvOptionBase {
+                        ty: DXIL_SPV_OPTION_SHADER_I8_DOT,
+                    },
+                    enable: DXIL_SPV_TRUE,
                 },
-                enable: DXIL_SPV_TRUE,
-            },
-            DxilSpvOptionBool {
-                base: DxilSpvOptionBase {
-                    ty: DXIL_SPV_OPTION_SCALAR_BLOCK_LAYOUT,
+            ),
+            (
+                "BARYCENTRIC_KHR",
+                DxilSpvOptionBool {
+                    base: DxilSpvOptionBase {
+                        ty: DXIL_SPV_OPTION_BARYCENTRIC_KHR,
+                    },
+                    enable: DXIL_SPV_TRUE,
                 },
-                enable: DXIL_SPV_TRUE,
-            },
-            DxilSpvOptionBool {
-                base: DxilSpvOptionBase {
-                    ty: DXIL_SPV_OPTION_BARYCENTRIC_KHR,
+            ),
+            (
+                "DEAD_CODE_ELIMINATE",
+                DxilSpvOptionBool {
+                    base: DxilSpvOptionBase {
+                        ty: DXIL_SPV_OPTION_DEAD_CODE_ELIMINATE,
+                    },
+                    enable: DXIL_SPV_TRUE,
                 },
-                enable: DXIL_SPV_TRUE,
-            },
-            DxilSpvOptionBool {
-                base: DxilSpvOptionBase {
-                    ty: DXIL_SPV_OPTION_DEAD_CODE_ELIMINATE,
-                },
-                enable: DXIL_SPV_TRUE,
-            },
+            ),
         ];
-        for opt in &opts {
-            let _ = unsafe { dxil_spv_converter_add_option(conv_guard.0, &opt.base) };
+        for (name, opt) in &opts {
+            add_opt(name, &opt.base);
+        }
+        let scalar_opt = DxilSpvOptionScalarBlockLayout {
+            base: DxilSpvOptionBase {
+                ty: DXIL_SPV_OPTION_SCALAR_BLOCK_LAYOUT,
+            },
+            supported: DXIL_SPV_TRUE,
+            supports_per_component_robustness: DXIL_SPV_FALSE,
+        };
+        add_opt("SCALAR_BLOCK_LAYOUT", &scalar_opt.base);
+
+        // Optional vkd3d-proton NVIDIA extra dxil-spirv options (opt-in via VICTORY_VK_SPV_EXTRAS=1).
+        // Default OFF so existing vk-pipeline-cache.bin stays warm and translated console shaders
+        // without HLSL `precise` metadata are not exposed to aggressive fast-math / reconvergence
+        // codegen regressions. FLOAT_CONTROLS_2 (NotNaN/NotInf fast-math) and obsolete
+        // ROBUST_PHYSICAL_CBV_LOAD (64 KiB cap) are deliberately omitted even when opted in.
+        let spv_extras = std::env::var("VICTORY_VK_SPV_EXTRAS")
+            .map(|v| v == "1")
+            .unwrap_or(false);
+        if spv_extras {
+            let caps = super::default_compile_caps();
+
+            let strict_helper = DxilSpvOptionBool {
+                base: DxilSpvOptionBase {
+                    ty: DXIL_SPV_OPTION_STRICT_HELPER_LANE_WAVE_OPS,
+                },
+                enable: DXIL_SPV_TRUE,
+            };
+            add_opt("STRICT_HELPER_LANE_WAVE_OPS", &strict_helper.base);
+
+            let fixup_rsqrt = DxilSpvOptionShaderQuirk {
+                base: DxilSpvOptionBase {
+                    ty: DXIL_SPV_OPTION_SHADER_QUIRK,
+                },
+                quirk: DXIL_SPV_SHADER_QUIRK_FIXUP_RSQRT_INF_NAN,
+            };
+            add_opt("SHADER_QUIRK(FIXUP_RSQRT_INF_NAN)", &fixup_rsqrt.base);
+
+            let precise_ctrl = DxilSpvOptionPreciseControl {
+                base: DxilSpvOptionBase {
+                    ty: DXIL_SPV_OPTION_PRECISE_CONTROL,
+                },
+                force_precise: DXIL_SPV_FALSE,
+                propagate_precise: DXIL_SPV_TRUE,
+            };
+            add_opt("PRECISE_CONTROL", &precise_ctrl.base);
+
+            if caps.subgroup_min_size > 0 && caps.subgroup_max_size >= caps.subgroup_min_size {
+                let sg_props = DxilSpvOptionSubgroupProperties {
+                    base: DxilSpvOptionBase {
+                        ty: DXIL_SPV_OPTION_SUBGROUP_PROPERTIES,
+                    },
+                    minimum_size: caps.subgroup_min_size,
+                    maximum_size: caps.subgroup_max_size,
+                };
+                add_opt("SUBGROUP_PROPERTIES", &sg_props.base);
+            }
+
+            let reconvergence = std::env::var("VICTORY_VK_RECONVERGENCE")
+                .map(|v| v != "0")
+                .unwrap_or(true);
+            let force_reconv = std::env::var("VICTORY_VK_FORCE_RECONVERGENCE")
+                .map(|v| v == "1")
+                .unwrap_or(false);
+            if reconvergence
+                && (caps.supports_maximal_reconvergence || caps.supports_quad_control)
+            {
+                let quad_reconv = DxilSpvOptionQuadControlReconvergence {
+                    base: DxilSpvOptionBase {
+                        ty: DXIL_SPV_OPTION_QUAD_CONTROL_RECONVERGENCE,
+                    },
+                    supports_quad_control: if caps.supports_quad_control {
+                        DXIL_SPV_TRUE
+                    } else {
+                        DXIL_SPV_FALSE
+                    },
+                    supports_maximal_reconvergence: if caps.supports_maximal_reconvergence {
+                        DXIL_SPV_TRUE
+                    } else {
+                        DXIL_SPV_FALSE
+                    },
+                    force_maximal_reconvergence: if force_reconv && caps.supports_maximal_reconvergence {
+                        DXIL_SPV_TRUE
+                    } else {
+                        DXIL_SPV_FALSE
+                    },
+                };
+                add_opt("QUAD_CONTROL_RECONVERGENCE", &quad_reconv.base);
+            }
         }
 
         let run_res = unsafe { dxil_spv_converter_run(conv_guard.0) };
@@ -2272,6 +2474,48 @@ pub fn sanitize_divergent_barriers(words: &[u32]) -> (Vec<u32>, usize) {
             false
         };
 
+        // Checks whether `lbl` is a bare `OpUnreachable` merge block (emitted by `dxil-spirv`'s
+        // CFG structurizer for `OpSelectionMerge %unreach / OpBranchConditional %c %ret %body`
+        // where both arms terminate in `OpReturn`).
+        let is_unreachable_block = |lbl: u32| -> bool {
+            let Some(&bidx) = label_to_blk.get(&lbl) else {
+                return false;
+            };
+            let b = &blocks[bidx];
+            b.inst_indices.len() == 1 && insts[b.inst_indices[0]].1 == OP_UNREACHABLE
+        };
+
+        // Recognizes early-return selections in both structured forms:
+        // 1. `OpSelectionMerge %ret_merge / OpBranchConditional %c %ret_merge %body` (or swapped)
+        // 2. `OpSelectionMerge %unreach / OpBranchConditional %c %ret_blk %body` (or swapped)
+        //    where `%unreach` is `OpUnreachable` and exactly one arm is a pure return chain.
+        // Returns `Some((skip_is_true, skip_lbl, body_lbl))`.
+        let classify_early_return_selection =
+            |merge_lbl: u32, tb: u32, fb: u32| -> Option<(bool, u32, u32)> {
+                if tb == fb {
+                    return None;
+                }
+                if merge_lbl == tb || merge_lbl == fb {
+                    let skip_is_true = merge_lbl == tb;
+                    let body_lbl = if skip_is_true { fb } else { tb };
+                    if is_pure_return_chain(merge_lbl) {
+                        return Some((skip_is_true, merge_lbl, body_lbl));
+                    }
+                    return None;
+                }
+                if is_unreachable_block(merge_lbl) {
+                    let tb_ret = is_pure_return_chain(tb);
+                    let fb_ret = is_pure_return_chain(fb);
+                    if tb_ret && !fb_ret {
+                        return Some((true, tb, fb));
+                    }
+                    if fb_ret && !tb_ret {
+                        return Some((false, fb, tb));
+                    }
+                }
+                None
+            };
+
         // Checks whether the region starting at `body_lbl` before reaching `merge_lbl`
         // contains an OpControlBarrier.
         let body_reaches_barrier = |body_lbl: u32, merge_lbl: u32| -> bool {
@@ -2333,12 +2577,11 @@ pub fn sanitize_divergent_barriers(words: &[u32]) -> (Vec<u32>, usize) {
                     && dwc >= 5
                     && const_u32.get(&dinst[3]) == Some(&3)
                     && let Some(merge_lbl) = blk.merge_label
-                    && (merge_lbl == tb || merge_lbl == fb)
+                    && let Some((skip_is_true, skip_lbl, body_lbl)) =
+                        classify_early_return_selection(merge_lbl, tb, fb)
                     && let Some(bc_off) = blk.term_branch_cond_off
                 {
-                    let skip_is_true = merge_lbl == tb;
-                    let body_lbl = if skip_is_true { fb } else { tb };
-                    if is_pure_return_chain(merge_lbl) && body_reaches_barrier(body_lbl, merge_lbl)
+                    if body_reaches_barrier(body_lbl, merge_lbl)
                     {
                         let bool_ty = dinst[1];
                         let repl_id = if skip_is_true {
@@ -2372,7 +2615,7 @@ pub fn sanitize_divergent_barriers(words: &[u32]) -> (Vec<u32>, usize) {
                         };
                         if let Some(cid) = repl_id {
                             rewrite_branch_cond.insert(bc_off, cid);
-                            pruned_target = Some(merge_lbl);
+                            pruned_target = Some(skip_lbl);
                         }
                     }
                 }
@@ -2816,16 +3059,15 @@ pub fn sanitize_divergent_barriers(words: &[u32]) -> (Vec<u32>, usize) {
                     let Some(merge_lbl) = blocks[bi].merge_label else {
                         continue;
                     };
-                    if merge_lbl != tb && merge_lbl != fb {
+                    let Some((skip_is_true, _skip_lbl, body_lbl)) =
+                        classify_early_return_selection(merge_lbl, tb, fb)
+                    else {
                         continue;
-                    }
+                    };
                     let Some(bc_off) = blocks[bi].term_branch_cond_off else {
                         continue;
                     };
-                    let skip_is_true = merge_lbl == tb;
-                    let body_lbl = if skip_is_true { fb } else { tb };
-                    if !is_pure_return_chain(merge_lbl) || !body_reaches_barrier(body_lbl, merge_lbl)
-                    {
+                    if !body_reaches_barrier(body_lbl, merge_lbl) {
                         continue;
                     }
                     let Some(&body_blk) = label_to_blk.get(&body_lbl) else {
@@ -4644,5 +4886,246 @@ mod barrier_tests {
         for (name, ob, pb, dg) in &modified_list {
             eprintln!("  modified: {name} orig_bars={ob} preserved={pb} downgraded={dg}");
         }
+    }
+
+    #[test]
+    fn shader_compile_caps_roundtrip() {
+        let orig = super::default_compile_caps();
+        let caps = super::ShaderCompileCaps {
+            subgroup_min_size: 32,
+            subgroup_max_size: 32,
+            supports_maximal_reconvergence: true,
+            supports_quad_control: true,
+            supports_float_controls2: true,
+        };
+        super::set_default_compile_caps(caps);
+        assert_eq!(super::default_compile_caps(), caps);
+        super::set_default_compile_caps(orig);
+    }
+
+    #[test]
+    fn sanitize_neutralizes_unreachable_merge_divergent_early_return() {
+        // Complete valid SPIR-V 1.6 compute shader (LocalSize 256x1x1) matching dxil-spirv's
+        // CFG structurizer pattern:
+        //   OpSelectionMerge %59 None
+        //   OpBranchConditional %54 %58 %55
+        //   %59 = OpLabel; OpUnreachable
+        //   %58 = OpLabel; OpReturn
+        //   %55 = OpLabel; <Workgroup/SSBO stores + OpControlBarrier + OpImageWrite> OpReturn
+        // Must neutralize the divergent early return at %58, preserve the OpControlBarrier
+        // (0 downgraded), predicate all external/workgroup side effects, and pass spirv-val.
+        let words: Vec<u32> = vec![
+            0x0723_0203, 0x0001_0600, 0, 100, 0,
+            (2 << 16) | 17, 1,    // OpCapability Shader
+            (2 << 16) | 17, 56,   // OpCapability StorageImageWriteWithoutFormat
+            (3 << 16) | 14, 0, 1, // OpMemoryModel Logical GLSL450
+            (9 << 16) | 15, 5, 1, 0x6E69_616D, 0, 10, 11, 12, 13,
+            (6 << 16) | 16, 1, 17, 256, 1, 1, // LocalSize 256 1 1
+            (4 << 16) | 71, 10, 11, 27,       // %10 BuiltIn LocalInvocationId
+            (4 << 16) | 71, 25, 6, 4,         // %25 ArrayStride 4
+            (5 << 16) | 72, 26, 0, 35, 0,     // %26 member 0 Offset 0
+            (3 << 16) | 71, 26, 2,            // %26 Block
+            (4 << 16) | 71, 12, 34, 0,        // %12 DescriptorSet 0
+            (4 << 16) | 71, 12, 33, 0,        // %12 Binding 0
+            (4 << 16) | 71, 13, 34, 0,        // %13 DescriptorSet 0
+            (4 << 16) | 71, 13, 33, 1,        // %13 Binding 1
+            (2 << 16) | 19, 2,                // %2 = void
+            (3 << 16) | 33, 3, 2,             // %3 = fn() -> void
+            (2 << 16) | 20, 4,                // %4 = bool
+            (4 << 16) | 21, 5, 32, 0,         // %5 = u32
+            (3 << 16) | 22, 6, 32,            // %6 = f32
+            (4 << 16) | 23, 7, 5, 3,          // %7 = v3uint
+            (4 << 16) | 23, 8, 5, 2,          // %8 = v2uint
+            (4 << 16) | 23, 9, 6, 4,          // %9 = v4float
+            (4 << 16) | 32, 14, 1, 7,         // %14 = ptr Input v3uint
+            (4 << 16) | 32, 15, 1, 5,         // %15 = ptr Input uint
+            (4 << 16) | 43, 5, 16, 0,         // %16 = uint 0
+            (4 << 16) | 43, 5, 18, 2,         // %18 = uint 2 (Scope Workgroup)
+            (4 << 16) | 43, 5, 19, 264,       // %19 = uint 264
+            (4 << 16) | 43, 5, 20, 256,       // %20 = uint 256
+            (4 << 16) | 43, 5, 21, 100,       // %21 = uint 100
+            (4 << 16) | 28, 23, 5, 20,        // %23 = uint[256]
+            (4 << 16) | 32, 24, 4, 23,        // %24 = ptr Workgroup uint[256]
+            (3 << 16) | 29, 25, 5,            // %25 = RuntimeArray uint
+            (3 << 16) | 30, 26, 25,           // %26 = struct { RuntimeArray uint }
+            (4 << 16) | 32, 27, 12, 26,       // %27 = ptr StorageBuffer %26
+            (4 << 16) | 32, 28, 12, 5,        // %28 = ptr StorageBuffer uint
+            (4 << 16) | 32, 29, 4, 5,         // %29 = ptr Workgroup uint
+            (9 << 16) | 25, 31, 6, 1, 0, 0, 0, 2, 0, // %31 = Image 2D float storage
+            (4 << 16) | 32, 32, 0, 31,        // %32 = ptr UniformConstant %31
+            (3 << 16) | 46, 9, 33,            // %33 = null v4float
+            (3 << 16) | 46, 8, 34,            // %34 = null v2uint
+            (4 << 16) | 59, 14, 10, 1,        // %10 = LocalInvocationId
+            (4 << 16) | 59, 24, 11, 4,        // %11 = Workgroup LDS
+            (4 << 16) | 59, 27, 12, 12,       // %12 = StorageBuffer
+            (4 << 16) | 59, 32, 13, 0,        // %13 = StorageImage
+            (5 << 16) | 54, 2, 1, 0, 3,       // OpFunction
+            // Block %50: OpSelectionMerge %59(OpUnreachable) / OpBranchConditional %54 %58(OpReturn) %55(body)
+            (2 << 16) | 248, 50,
+            (5 << 16) | 65, 15, 52, 10, 16,
+            (4 << 16) | 61, 5, 53, 52,
+            (5 << 16) | 174, 4, 54, 53, 21,   // %54 = (lid.x >= 100) [DIVERGENT]
+            (3 << 16) | 247, 59, 0,           // OpSelectionMerge %59 None
+            (4 << 16) | 250, 54, 58, 55,      // OpBranchConditional %54 %58 %55
+            // Block %59: OpUnreachable merge
+            (2 << 16) | 248, 59,
+            (1 << 16) | 255,                  // OpUnreachable
+            // Block %58: early OpReturn
+            (2 << 16) | 248, 58,
+            (1 << 16) | 253,                  // OpReturn
+            // Block %55: body with OpControlBarrier + side effects + final OpReturn
+            (2 << 16) | 248, 55,
+            (5 << 16) | 65, 29, 60, 11, 53,   // &lds[lid.x]
+            (3 << 16) | 62, 60, 53,           // Workgroup OpStore (predicated)
+            (4 << 16) | 224, 18, 18, 19,      // OpControlBarrier (PRESERVED!)
+            (6 << 16) | 65, 28, 61, 12, 16, 53, // &ssbo[lid.x]
+            (3 << 16) | 62, 61, 53,           // StorageBuffer OpStore (predicated)
+            (4 << 16) | 61, 31, 62, 13,       // OpLoad image
+            (4 << 16) | 99, 62, 34, 33,       // OpImageWrite (predicated)
+            (1 << 16) | 253,                  // OpReturn
+            (1 << 16) | 56,                   // OpFunctionEnd
+        ];
+
+        #[cfg(unix)]
+        run_spirv_val(&words, "unreachable-merge divergent early-return input");
+
+        let (out, downgraded) = sanitize_divergent_barriers(&words);
+        assert_eq!(downgraded, 0, "OpControlBarrier must be preserved, not downgraded");
+        assert_eq!(count_opcode(&out, 224), 1, "OpControlBarrier must remain intact");
+        assert_eq!(count_opcode(&out, 225), 0, "no OpMemoryBarrier should be emitted");
+        // Entry branch %50 must NO LONGER branch on %54 to %58/%55 (it was neutralized to OpConstantFalse).
+        assert!(
+            !out.windows(4).any(|w| w == [(4 << 16) | 250, 54, 58, 55]),
+            "divergent early-return branch %50 -> %58/%55 must be neutralized"
+        );
+        // Side effects in %55 (LDS store, SSBO store, OpImageWrite) must add 3 guarded selections.
+        assert_eq!(count_opcode(&out, 247), 4);
+
+        #[cfg(unix)]
+        run_spirv_val(&out, "unreachable-merge divergent early-return sanitized");
+
+        let (out2, downgraded2) = sanitize_divergent_barriers(&out);
+        assert_eq!(downgraded2, 0);
+        assert_eq!(out2, out, "sanitize must be idempotent on unreachable-merge early return");
+    }
+
+    #[test]
+    fn sanitize_preserves_all_barriers_in_b8f3f7979d6bbc50() {
+        let path = std::path::Path::new(
+            "/mnt/nvme2/home/cdmonio/projects/games/GTA.6.Recomp-InsaneRamZes/Launcher/rtx-profile/broadside-rt/vk-spv-cache/b8f3f7979d6bbc50.compute.spv",
+        );
+        if !path.exists() {
+            return;
+        }
+        let bytes = std::fs::read(path).expect("read b8f3f7979d6bbc50.compute.spv");
+        assert_eq!(bytes.len() % 4, 0);
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let orig_bars = count_opcode(&words, 224);
+        assert!(orig_bars > 400, "expected 416 barriers in b8f3f7979d6bbc50, got {orig_bars}");
+
+        let (out, downgraded) = sanitize_divergent_barriers(&words);
+        assert_eq!(
+            downgraded, 0,
+            "b8f3f7979d6bbc50 must downgrade 0 OpControlBarriers (all {orig_bars} preserved)"
+        );
+        assert_eq!(count_opcode(&out, 224), orig_bars);
+        assert_eq!(count_opcode(&out, 225), 0);
+
+        #[cfg(unix)]
+        run_spirv_val(&out, "b8f3f7979d6bbc50.compute.spv");
+
+        let (out2, downgraded2) = sanitize_divergent_barriers(&out);
+        assert_eq!(downgraded2, 0);
+        assert_eq!(out2, out);
+    }
+
+    #[cfg(feature = "dxil-spirv")]
+    #[test]
+    fn compile_victory_shader_v2_options_emits_reconvergence_and_validates() {
+        let dxil_dir = std::path::Path::new(
+            "/mnt/nvme2/home/cdmonio/projects/games/GTA.6.Recomp-InsaneRamZes/Launcher/rtx-profile/broadside-rt/cache/shaders/00",
+        );
+        if !dxil_dir.exists() {
+            return;
+        }
+        let orig_caps = super::default_compile_caps();
+        super::set_default_compile_caps(super::ShaderCompileCaps {
+            subgroup_min_size: 32,
+            subgroup_max_size: 32,
+            supports_maximal_reconvergence: true,
+            supports_quad_control: true,
+            supports_float_controls2: true,
+        });
+        unsafe {
+            std::env::set_var("VICTORY_VK_SPV_EXTRAS", "1");
+            std::env::set_var("VICTORY_VK_FORCE_RECONVERGENCE", "1");
+        }
+
+        let spec = super::VictoryAbiSpec {
+            user_data_word_offset: 0,
+            total_root_constant_words: 32,
+            root_descriptors: Vec::new(),
+            reserved_root_descriptors: 8,
+            auto_assign_root_descriptors: true,
+            static_sampler_binding_base: 0,
+        };
+
+        let mut compiled_count = 0usize;
+        let mut reconv_count = 0usize;
+        for entry in std::fs::read_dir(dxil_dir).expect("read cache/shaders/00").flatten() {
+            if compiled_count >= 16 {
+                break;
+            }
+            let Ok(raw) = std::fs::read(entry.path()) else {
+                continue;
+            };
+            let Some(pos) = raw.windows(4).position(|w| w == b"DXBC") else {
+                continue;
+            };
+            let compiled = super::DxilConverter::compile_victory_shader(&raw[pos..], &spec)
+                .expect("compile_victory_shader with V2 options failed");
+            compiled_count += 1;
+
+            // ExecutionMode MaximallyReconvergesKHR = 6023
+            let mut has_reconv = false;
+            let mut i = 5usize;
+            while i < compiled.words.len() {
+                let op = compiled.words[i] & 0xFFFF;
+                let wc = (compiled.words[i] >> 16) as usize;
+                if wc == 0 || i + wc > compiled.words.len() {
+                    break;
+                }
+                if op == 16 && wc >= 3 && compiled.words[i + 2] == 6023 {
+                    has_reconv = true;
+                }
+                i += wc;
+            }
+            if has_reconv {
+                reconv_count += 1;
+            }
+
+            #[cfg(unix)]
+            run_spirv_val(
+                &compiled.words,
+                &format!("v2-options {:?} {:?}", compiled.stage, entry.file_name()),
+            );
+        }
+
+        unsafe {
+            std::env::remove_var("VICTORY_VK_SPV_EXTRAS");
+            std::env::remove_var("VICTORY_VK_FORCE_RECONVERGENCE");
+        }
+        super::set_default_compile_caps(orig_caps);
+        assert!(compiled_count > 0, "expected real DXIL shaders in cache/shaders/00");
+        assert_eq!(
+            reconv_count, compiled_count,
+            "all compiled shaders should emit ExecutionMode MaximallyReconvergesKHR"
+        );
+        eprintln!(
+            "V2 dxil-spirv options check: compiled={compiled_count} reconvergence={reconv_count} spirv_val=PASS"
+        );
     }
 }

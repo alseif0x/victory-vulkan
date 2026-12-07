@@ -100,7 +100,17 @@ impl RtBuffer {
             .allocation_size(req.size)
             .memory_type_index(mem_type)
             .push_next(&mut flags_info);
-        let memory = match unsafe { dev.device.allocate_memory(&alloc_info, None) } {
+        let mut memory_res = Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
+        for attempt in 0..8 {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            memory_res = unsafe { dev.device.allocate_memory(&alloc_info, None) };
+            if memory_res != Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY) {
+                break;
+            }
+        }
+        let memory = match memory_res {
             Ok(m) => m,
             Err(e) => {
                 unsafe { dev.device.destroy_buffer(buffer, None) };
@@ -418,6 +428,35 @@ pub struct AabbGeometryDesc {
     pub no_duplicate_any_hit: bool,
 }
 
+/// Unified geometry entry for batched BLAS builds via [`VulkanRtEngine::cmd_build_blas_batch`].
+#[derive(Clone, Copy, Debug)]
+pub enum BlasGeometryInput {
+    Triangles(TriangleGeometryDesc),
+    Aabbs(AabbGeometryDesc),
+}
+
+impl From<TriangleGeometryDesc> for BlasGeometryInput {
+    fn from(v: TriangleGeometryDesc) -> Self {
+        Self::Triangles(v)
+    }
+}
+
+impl From<AabbGeometryDesc> for BlasGeometryInput {
+    fn from(v: AabbGeometryDesc) -> Self {
+        Self::Aabbs(v)
+    }
+}
+
+/// One BLAS build or update entry inside a [`VulkanRtEngine::cmd_build_blas_batch`] call.
+#[derive(Clone, Copy, Debug)]
+pub struct BlasBatchItem<'a> {
+    pub geometries: &'a [BlasGeometryInput],
+    pub flags: vk::BuildAccelerationStructureFlagsKHR,
+    pub dst: vk::AccelerationStructureKHR,
+    pub src: Option<vk::AccelerationStructureKHR>,
+    pub scratch_bda: u64,
+}
+
 /// Acceleration structure prebuild memory requirements.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BuildSizes {
@@ -526,44 +565,76 @@ impl VulkanRtEngine {
         self.dev.caps.has_ray_query
     }
 
+    fn build_one_tri_vk_geom(
+        g: &TriangleGeometryDesc,
+    ) -> (vk::AccelerationStructureGeometryKHR<'static>, u32) {
+        let tri = vk::AccelerationStructureGeometryTrianglesDataKHR::default()
+            .vertex_format(g.vertex_format)
+            .vertex_data(vk::DeviceOrHostAddressConstKHR {
+                device_address: g.vertex_bda,
+            })
+            .vertex_stride(g.vertex_stride)
+            .max_vertex(g.max_vertex)
+            .index_type(g.index_type)
+            .index_data(vk::DeviceOrHostAddressConstKHR {
+                device_address: if g.index_type == vk::IndexType::NONE_KHR {
+                    0
+                } else {
+                    g.index_bda
+                },
+            })
+            .transform_data(vk::DeviceOrHostAddressConstKHR {
+                device_address: g.transform_bda,
+            });
+        let mut flags = vk::GeometryFlagsKHR::empty();
+        if g.opaque {
+            flags |= vk::GeometryFlagsKHR::OPAQUE;
+        }
+        if g.no_duplicate_any_hit {
+            flags |= vk::GeometryFlagsKHR::NO_DUPLICATE_ANY_HIT_INVOCATION;
+        }
+        (
+            vk::AccelerationStructureGeometryKHR::default()
+                .geometry_type(vk::GeometryTypeKHR::TRIANGLES)
+                .flags(flags)
+                .geometry(vk::AccelerationStructureGeometryDataKHR { triangles: tri }),
+            g.primitive_count,
+        )
+    }
+
+    fn build_one_aabb_vk_geom(
+        g: &AabbGeometryDesc,
+    ) -> (vk::AccelerationStructureGeometryKHR<'static>, u32) {
+        let aabbs = vk::AccelerationStructureGeometryAabbsDataKHR::default()
+            .data(vk::DeviceOrHostAddressConstKHR {
+                device_address: g.aabb_bda,
+            })
+            .stride(g.stride);
+        let mut flags = vk::GeometryFlagsKHR::empty();
+        if g.opaque {
+            flags |= vk::GeometryFlagsKHR::OPAQUE;
+        }
+        if g.no_duplicate_any_hit {
+            flags |= vk::GeometryFlagsKHR::NO_DUPLICATE_ANY_HIT_INVOCATION;
+        }
+        (
+            vk::AccelerationStructureGeometryKHR::default()
+                .geometry_type(vk::GeometryTypeKHR::AABBS)
+                .flags(flags)
+                .geometry(vk::AccelerationStructureGeometryDataKHR { aabbs }),
+            g.primitive_count,
+        )
+    }
+
     fn build_tri_vk_geoms(
         geoms: &[TriangleGeometryDesc],
     ) -> (Vec<vk::AccelerationStructureGeometryKHR<'static>>, Vec<u32>) {
         let mut vk_geoms = Vec::with_capacity(geoms.len());
         let mut prim_counts = Vec::with_capacity(geoms.len());
         for g in geoms {
-            let tri = vk::AccelerationStructureGeometryTrianglesDataKHR::default()
-                .vertex_format(g.vertex_format)
-                .vertex_data(vk::DeviceOrHostAddressConstKHR {
-                    device_address: g.vertex_bda,
-                })
-                .vertex_stride(g.vertex_stride)
-                .max_vertex(g.max_vertex)
-                .index_type(g.index_type)
-                .index_data(vk::DeviceOrHostAddressConstKHR {
-                    device_address: if g.index_type == vk::IndexType::NONE_KHR {
-                        0
-                    } else {
-                        g.index_bda
-                    },
-                })
-                .transform_data(vk::DeviceOrHostAddressConstKHR {
-                    device_address: g.transform_bda,
-                });
-            let mut flags = vk::GeometryFlagsKHR::empty();
-            if g.opaque {
-                flags |= vk::GeometryFlagsKHR::OPAQUE;
-            }
-            if g.no_duplicate_any_hit {
-                flags |= vk::GeometryFlagsKHR::NO_DUPLICATE_ANY_HIT_INVOCATION;
-            }
-            vk_geoms.push(
-                vk::AccelerationStructureGeometryKHR::default()
-                    .geometry_type(vk::GeometryTypeKHR::TRIANGLES)
-                    .flags(flags)
-                    .geometry(vk::AccelerationStructureGeometryDataKHR { triangles: tri }),
-            );
-            prim_counts.push(g.primitive_count);
+            let (vk_g, n) = Self::build_one_tri_vk_geom(g);
+            vk_geoms.push(vk_g);
+            prim_counts.push(n);
         }
         (vk_geoms, prim_counts)
     }
@@ -574,25 +645,9 @@ impl VulkanRtEngine {
         let mut vk_geoms = Vec::with_capacity(geoms.len());
         let mut prim_counts = Vec::with_capacity(geoms.len());
         for g in geoms {
-            let aabbs = vk::AccelerationStructureGeometryAabbsDataKHR::default()
-                .data(vk::DeviceOrHostAddressConstKHR {
-                    device_address: g.aabb_bda,
-                })
-                .stride(g.stride);
-            let mut flags = vk::GeometryFlagsKHR::empty();
-            if g.opaque {
-                flags |= vk::GeometryFlagsKHR::OPAQUE;
-            }
-            if g.no_duplicate_any_hit {
-                flags |= vk::GeometryFlagsKHR::NO_DUPLICATE_ANY_HIT_INVOCATION;
-            }
-            vk_geoms.push(
-                vk::AccelerationStructureGeometryKHR::default()
-                    .geometry_type(vk::GeometryTypeKHR::AABBS)
-                    .flags(flags)
-                    .geometry(vk::AccelerationStructureGeometryDataKHR { aabbs }),
-            );
-            prim_counts.push(g.primitive_count);
+            let (vk_g, n) = Self::build_one_aabb_vk_geom(g);
+            vk_geoms.push(vk_g);
+            prim_counts.push(n);
         }
         (vk_geoms, prim_counts)
     }
@@ -884,6 +939,88 @@ impl VulkanRtEngine {
         unsafe {
             self.ext()
                 .cmd_build_acceleration_structures(rec.raw(), &infos, &range_slices);
+        }
+    }
+
+    /// Records a batch of BLAS builds/updates in a **single** `vkCmdBuildAccelerationStructuresKHR`
+    /// call.
+    ///
+    /// Empty batches or items with empty `geometries` are skipped cleanly. Callers must ensure
+    /// scratch buffers across all items in the batch do not overlap.
+    pub fn cmd_build_blas_batch(
+        &self,
+        rec: &mut CommandRecorder<'_>,
+        items: &[BlasBatchItem<'_>],
+    ) {
+        let total_geoms: usize = items.iter().map(|i| i.geometries.len()).sum();
+        if total_geoms == 0 {
+            return;
+        }
+
+        // Flatten all per-item geometry and range arrays into two contiguous Vecs so their
+        // pointers remain stable for the duration of `vkCmdBuildAccelerationStructuresKHR`.
+        let mut flat_geoms: Vec<vk::AccelerationStructureGeometryKHR<'static>> =
+            Vec::with_capacity(total_geoms);
+        let mut flat_ranges: Vec<vk::AccelerationStructureBuildRangeInfoKHR> =
+            Vec::with_capacity(total_geoms);
+        let mut spans: Vec<(usize, usize, usize)> = Vec::with_capacity(items.len());
+
+        for (item_idx, item) in items.iter().enumerate() {
+            if item.geometries.is_empty() {
+                continue;
+            }
+            let start = flat_geoms.len();
+            for geom in item.geometries {
+                let (vk_geom, prim_count) = match geom {
+                    BlasGeometryInput::Triangles(t) => Self::build_one_tri_vk_geom(t),
+                    BlasGeometryInput::Aabbs(a) => Self::build_one_aabb_vk_geom(a),
+                };
+                flat_geoms.push(vk_geom);
+                flat_ranges.push(
+                    vk::AccelerationStructureBuildRangeInfoKHR::default()
+                        .primitive_count(prim_count)
+                        .primitive_offset(0)
+                        .first_vertex(0)
+                        .transform_offset(0),
+                );
+            }
+            spans.push((item_idx, start, flat_geoms.len()));
+        }
+
+        if spans.is_empty() {
+            return;
+        }
+
+        let mut build_infos: Vec<vk::AccelerationStructureBuildGeometryInfoKHR<'_>> =
+            Vec::with_capacity(spans.len());
+        let mut range_slices: Vec<&[vk::AccelerationStructureBuildRangeInfoKHR]> =
+            Vec::with_capacity(spans.len());
+
+        for &(item_idx, start, end) in &spans {
+            let item = &items[item_idx];
+            let mut build_info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
+                .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL)
+                .flags(item.flags)
+                .mode(if item.src.is_some() {
+                    vk::BuildAccelerationStructureModeKHR::UPDATE
+                } else {
+                    vk::BuildAccelerationStructureModeKHR::BUILD
+                })
+                .dst_acceleration_structure(item.dst)
+                .geometries(&flat_geoms[start..end])
+                .scratch_data(vk::DeviceOrHostAddressKHR {
+                    device_address: item.scratch_bda,
+                });
+            if let Some(src) = item.src {
+                build_info = build_info.src_acceleration_structure(src);
+            }
+            build_infos.push(build_info);
+            range_slices.push(&flat_ranges[start..end]);
+        }
+
+        unsafe {
+            self.ext()
+                .cmd_build_acceleration_structures(rec.raw(), &build_infos, &range_slices);
         }
     }
 
