@@ -2032,3 +2032,127 @@ fn m14_device_features_sliced_3d_and_batched_blas_build() {
         "M14 batched BLAS build + compaction query PASS: compacted={compacted:?}"
     );
 }
+
+#[test]
+fn m14_sparse_vram_buffer_bda_mixed_vram_host_and_texel_descriptor() {
+    use victory_vulkan::{
+        CommandRing, DescriptorBufferHeap, SparseMemoryPool, SparseVramBuffer, TILE_HOST,
+        TILE_UNBOUND, TILE_VRAM, VulkanDevice, vk,
+    };
+
+    let dev = VulkanDevice::new().expect("VulkanDevice::new");
+    assert!(
+        dev.caps.has_sparse_buffer,
+        "RTX 3070 Ti must expose sparseBinding + sparseResidencyBuffer"
+    );
+
+    // Budget: 32 MiB VRAM total, 16 MiB reserved for prefer_vram=true -> non-UAV allocates
+    // up to 16 MiB in VRAM then spills cleanly to HOST_VISIBLE on the EXACT SAME contiguous BDA!
+    let pool = SparseMemoryPool::new(dev.clone(), 32 << 20, 16 << 20).expect("SparseMemoryPool");
+    let sparse = SparseVramBuffer::new(dev.clone(), 512 << 20).expect("SparseVramBuffer(512 MiB)");
+    assert_ne!(sparse.bda, 0);
+    assert_eq!(sparse.tile_state_at(64 << 20), TILE_UNBOUND);
+
+    // 1. Bind a 2 MiB UAV tile at 64 MiB -> MUST go to DEVICE_LOCAL VRAM.
+    let b1 = sparse.ensure_range(&pool, 64 << 20, 4096, true);
+    assert_eq!(b1.len(), 1);
+    assert_eq!(sparse.tile_state_at(64 << 20), TILE_VRAM);
+
+    // 2. Bind 20 MiB of non-UAV tiles starting at 128 MiB -> first 16 MiB in VRAM, rest spills
+    //    seamlessly to HOST_VISIBLE on the same contiguous VkBuffer/BDA!
+    let b2 = sparse.ensure_range(&pool, 128 << 20, 20 << 20, false);
+    assert_eq!(b2.len(), 10);
+    assert_eq!(sparse.tile_state_at(128 << 20), TILE_VRAM);
+    assert_eq!(sparse.tile_state_at(146 << 20), TILE_HOST);
+
+    // 3. Flush sparse binds via vkQueueBindSparse and verify GPU timeline wait + fill + copy!
+    let (sem, val) = pool
+        .flush_pending_binds()
+        .expect("flush_pending_binds")
+        .expect("expected pending binds");
+
+    // Also verify VK_EXT_descriptor_buffer STORAGE_TEXEL_BUFFER descriptor write on sparse BDA.
+    let heap = DescriptorBufferHeap::new(
+        dev.clone(),
+        vk::DescriptorType::MUTABLE_EXT,
+        64,
+    )
+    .expect("desc heap");
+    heap.write_storage_texel_buffer(
+        0,
+        sparse.bda + (64 << 20) as u64,
+        4096,
+        vk::Format::R32G32B32A32_SFLOAT,
+    )
+    .expect("write_storage_texel_buffer on sparse BDA");
+
+    // Allocate a small host-visible readback buffer to verify GPU fill+copy on both VRAM & HOST tiles.
+    let rb_info = vk::BufferCreateInfo::default()
+        .size(8192)
+        .usage(vk::BufferUsageFlags::TRANSFER_DST)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE);
+    let rb_buf = unsafe { dev.device.create_buffer(&rb_info, None) }.expect("rb buf");
+    let rb_req = unsafe { dev.device.get_buffer_memory_requirements(rb_buf) };
+    let rb_mt = dev
+        .find_host_visible_coherent_memory_type(rb_req.memory_type_bits)
+        .expect("host mem type");
+    let rb_mem = unsafe {
+        dev.device.allocate_memory(
+            &vk::MemoryAllocateInfo::default()
+                .allocation_size(rb_req.size)
+                .memory_type_index(rb_mt),
+            None,
+        )
+    }
+    .expect("rb mem");
+    unsafe {
+        dev.device.bind_buffer_memory(rb_buf, rb_mem, 0).expect("bind rb");
+    }
+
+    let mut ring = CommandRing::new(dev.clone()).expect("ring");
+    {
+        let mut rec = ring.begin().expect("begin");
+        unsafe {
+            dev.device
+                .cmd_fill_buffer(rec.raw(), sparse.buffer, (64 << 20) as u64, 4096, 0xCAFE_BABE);
+            dev.device
+                .cmd_fill_buffer(rec.raw(), sparse.buffer, (146 << 20) as u64, 4096, 0xDEAD_BEEF);
+        }
+        rec.memory_barrier(
+            vk::PipelineStageFlags2::TRANSFER,
+            vk::AccessFlags2::TRANSFER_WRITE,
+            vk::PipelineStageFlags2::TRANSFER,
+            vk::AccessFlags2::TRANSFER_READ,
+        );
+        rec.copy_buffer(sparse.buffer, (64 << 20) as u64, rb_buf, 0, 4096);
+        rec.copy_buffer(sparse.buffer, (146 << 20) as u64, rb_buf, 4096, 4096);
+        rec.submit_and_wait_timeout_waiting_timeline(10_000_000_000, sem, val)
+            .expect("submit waiting on sparse timeline");
+    }
+
+    let ptr = unsafe {
+        dev.device
+            .map_memory(rb_mem, 0, 8192, vk::MemoryMapFlags::empty())
+    }
+    .expect("map rb")
+    .cast::<u32>();
+    let vram_word = unsafe { *ptr };
+    let host_word = unsafe { *ptr.add(1024) };
+    unsafe {
+        dev.device.unmap_memory(rb_mem);
+        dev.device.destroy_buffer(rb_buf, None);
+        dev.device.free_memory(rb_mem, None);
+    }
+
+    assert_eq!(vram_word, 0xCAFE_BABE, "VRAM sparse tile readback mismatch");
+    assert_eq!(host_word, 0xDEAD_BEEF, "HOST overflow sparse tile readback mismatch");
+    let stats = pool.stats();
+    eprintln!(
+        "M14 sparse BDA buffer PASS: bda={:#x} vram={}MiB host={}MiB tiles=({},{})",
+        sparse.bda,
+        stats.vram_bound_bytes >> 20,
+        stats.host_bound_bytes >> 20,
+        stats.vram_tiles,
+        stats.host_tiles
+    );
+}

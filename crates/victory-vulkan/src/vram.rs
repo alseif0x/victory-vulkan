@@ -190,10 +190,17 @@ impl VramAllocator {
         // render target or texture never fails permanently from a transient host hiccup.
         let mut allocated = None;
         let mut last_err = None;
-        for attempt in 0..8 {
+        for attempt in 0..32 {
             if attempt > 0 {
                 drop(inner);
-                std::thread::sleep(std::time::Duration::from_millis(15));
+                let delay_ms = if attempt < 8 {
+                    15
+                } else if attempt < 24 {
+                    50
+                } else {
+                    100
+                };
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
                 inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(blocks) = inner.pools.get_mut(&mem_type_index) {
                     for blk in blocks.iter_mut() {
@@ -215,6 +222,11 @@ impl VramAllocator {
                 }
             }
             for &(try_size, is_ded) in &candidates {
+                // Under host-commit pressure (`attempt >= 2`), skip full-size pooled blocks and
+                // request only the smaller stepped-down / exact-fit backing sizes.
+                if attempt >= 2 && !is_ded && try_size == self.block_size && candidates.len() > 1 {
+                    continue;
+                }
                 let alloc_info = vk::MemoryAllocateInfo::default()
                     .allocation_size(try_size)
                     .memory_type_index(mem_type_index);

@@ -1308,6 +1308,20 @@ impl<'a> CommandRecorder<'a> {
         self.submit_with_semaphores(None, None)
     }
 
+    /// Finishes recording and submits asynchronously, waiting on a timeline semaphore
+    /// value (e.g. a prior `vkQueueBindSparse` bind signal) before executing any commands.
+    pub fn submit_waiting_timeline(
+        mut self,
+        wait_sem: vk::Semaphore,
+        wait_val: u64,
+    ) -> Result<u64> {
+        self.submit_inner(
+            None,
+            Some((wait_sem, wait_val, vk::PipelineStageFlags2::ALL_COMMANDS)),
+            None,
+        )
+    }
+
     /// Finishes recording and submits asynchronously with optional binary wait/signal
     /// semaphores (e.g. swapchain `image_available` and `render_finished`).
     pub fn submit_with_semaphores(
@@ -1315,12 +1329,13 @@ impl<'a> CommandRecorder<'a> {
         wait_sem: Option<(vk::Semaphore, vk::PipelineStageFlags2)>,
         signal_sem: Option<(vk::Semaphore, vk::PipelineStageFlags2)>,
     ) -> Result<u64> {
-        self.submit_inner(wait_sem, signal_sem)
+        self.submit_inner(wait_sem, None, signal_sem)
     }
 
     fn submit_inner(
         &mut self,
         wait_sem: Option<(vk::Semaphore, vk::PipelineStageFlags2)>,
+        wait_timeline: Option<(vk::Semaphore, u64, vk::PipelineStageFlags2)>,
         signal_sem: Option<(vk::Semaphore, vk::PipelineStageFlags2)>,
     ) -> Result<u64> {
         if self.in_render_pass {
@@ -1332,15 +1347,21 @@ impl<'a> CommandRecorder<'a> {
             d.end_command_buffer(self.cmd)
                 .context("vkEndCommandBuffer failed")?;
 
-            let mut waits = [vk::SemaphoreSubmitInfo::default(); 1];
-            let wait_count = if let Some((sem, stage)) = wait_sem {
-                waits[0] = vk::SemaphoreSubmitInfo::default()
+            let mut waits = [vk::SemaphoreSubmitInfo::default(); 2];
+            let mut wait_count = 0usize;
+            if let Some((sem, stage)) = wait_sem {
+                waits[wait_count] = vk::SemaphoreSubmitInfo::default()
                     .semaphore(sem)
                     .stage_mask(stage);
-                1
-            } else {
-                0
-            };
+                wait_count += 1;
+            }
+            if let Some((sem, val, stage)) = wait_timeline {
+                waits[wait_count] = vk::SemaphoreSubmitInfo::default()
+                    .semaphore(sem)
+                    .value(val)
+                    .stage_mask(stage);
+                wait_count += 1;
+            }
 
             let mut signals = [vk::SemaphoreSubmitInfo::default(); 2];
             signals[0] = vk::SemaphoreSubmitInfo::default()
@@ -1371,14 +1392,31 @@ impl<'a> CommandRecorder<'a> {
 
     /// Finishes recording, submits, and waits synchronously on the host for completion.
     pub fn submit_and_wait(mut self) -> Result<u64> {
-        let val = self.submit_inner(None, None)?;
+        let val = self.submit_inner(None, None, None)?;
         self.ring.fence.wait_host(val, u64::MAX)?;
         Ok(val)
     }
 
     /// Finishes recording, submits, and waits up to `timeout_ns` nanoseconds for completion.
     pub fn submit_and_wait_timeout(mut self, timeout_ns: u64) -> Result<u64> {
-        let val = self.submit_inner(None, None)?;
+        let val = self.submit_inner(None, None, None)?;
+        self.ring.fence.wait_host(val, timeout_ns)?;
+        Ok(val)
+    }
+
+    /// Finishes recording, submits after waiting on a timeline semaphore value,
+    /// and waits up to `timeout_ns` nanoseconds for completion.
+    pub fn submit_and_wait_timeout_waiting_timeline(
+        mut self,
+        timeout_ns: u64,
+        wait_sem: vk::Semaphore,
+        wait_val: u64,
+    ) -> Result<u64> {
+        let val = self.submit_inner(
+            None,
+            Some((wait_sem, wait_val, vk::PipelineStageFlags2::ALL_COMMANDS)),
+            None,
+        )?;
         self.ring.fence.wait_host(val, timeout_ns)?;
         Ok(val)
     }

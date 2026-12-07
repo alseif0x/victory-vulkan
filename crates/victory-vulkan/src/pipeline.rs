@@ -41,6 +41,22 @@ impl PipelineCache {
         Self::new(dev, data.as_deref())
     }
 
+    /// Returns the driver's current serialized pipeline cache size in bytes without allocating.
+    pub fn data_size(&self) -> Result<usize> {
+        let mut size = 0usize;
+        let raw_dev = self.dev.device.handle();
+        let res = unsafe {
+            (self.dev.device.fp_v1_0().get_pipeline_cache_data)(
+                raw_dev,
+                self.handle,
+                &mut size,
+                std::ptr::null_mut(),
+            )
+        };
+        res.result().context("vkGetPipelineCacheData(size) failed")?;
+        Ok(size)
+    }
+
     /// Serializes the driver's compiled pipeline cache data to bytes.
     pub fn save_to_bytes(&self) -> Result<Vec<u8>> {
         unsafe {

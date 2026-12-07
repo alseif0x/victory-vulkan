@@ -19,6 +19,7 @@ pub mod pipeline;
 pub mod rt;
 pub mod rt_helpers;
 pub mod shader;
+pub mod sparse;
 pub mod swapchain;
 pub mod sync;
 pub mod texture;
@@ -52,6 +53,10 @@ pub use shader::{
     ShaderCompileCaps, ShaderStage, StageIoLinkage, StageIoSlot, VictoryAbiSpec,
     VictoryRootDescriptor, default_compile_caps, rewrite_ssbo_descriptor_indices,
     set_default_compile_caps,
+};
+pub use sparse::{
+    SPARSE_TILE_BYTES, SparseMemoryPool, SparsePoolStats, SparseVramBuffer, TILE_HOST,
+    TILE_UNBOUND, TILE_VRAM,
 };
 pub use swapchain::{AcquiredImage, SurfaceProbe, VulkanSwapchain};
 pub use sync::TimelineFence;

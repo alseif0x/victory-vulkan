@@ -48,6 +48,7 @@ pub struct DeviceCapabilities {
     pub has_quad_control: bool,
     pub has_float_controls2: bool,
     pub has_image_sliced_view_of_3d: bool,
+    pub has_sparse_buffer: bool,
     pub subgroup_min_size: u32,
     pub subgroup_max_size: u32,
 }
@@ -486,7 +487,23 @@ impl VulkanDevice {
             .shader_resource_min_lod(supported_base.shader_resource_min_lod == vk::TRUE)
             .shader_int16(supported_base.shader_int16 == vk::TRUE)
             .shader_int64(supported_base.shader_int64 == vk::TRUE)
-            .shader_float64(supported_base.shader_float64 == vk::TRUE);
+            .shader_float64(supported_base.shader_float64 == vk::TRUE)
+            .sparse_binding(
+                supported_base.sparse_binding == vk::TRUE
+                    && supported_base.sparse_residency_buffer == vk::TRUE
+                    && qfams[graphics_queue_family as usize]
+                        .queue_flags
+                        .contains(vk::QueueFlags::SPARSE_BINDING),
+            )
+            .sparse_residency_buffer(
+                supported_base.sparse_binding == vk::TRUE
+                    && supported_base.sparse_residency_buffer == vk::TRUE
+                    && qfams[graphics_queue_family as usize]
+                        .queue_flags
+                        .contains(vk::QueueFlags::SPARSE_BINDING),
+            );
+        let enable_sparse_buffer = base_features.sparse_binding == vk::TRUE
+            && base_features.sparse_residency_buffer == vk::TRUE;
 
         let mut dev_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queue_infos)
@@ -609,6 +626,7 @@ impl VulkanDevice {
             has_quad_control: enable_quad_control,
             has_float_controls2: enable_float_controls2,
             has_image_sliced_view_of_3d: enable_image_sliced_view_of_3d,
+            has_sparse_buffer: enable_sparse_buffer,
             subgroup_min_size,
             subgroup_max_size,
         };
