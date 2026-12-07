@@ -1566,13 +1566,11 @@ mod imp {
     }
 
     struct MappedSlabAlloc {
-        vram_idx: Option<usize>,
-        vram_cursor: usize,
+        vram_chunks: Vec<(usize, usize)>,
         vram_used: usize,
         vram_max_bytes: usize,
         vram_chunk_bytes: usize,
-        host_idx: Option<usize>,
-        host_cursor: usize,
+        host_chunks: Vec<(usize, usize)>,
         host_used: usize,
         max_bytes: usize,
         chunk_bytes: usize,
@@ -2938,7 +2936,7 @@ mod imp {
                         let max_mb: u64 = std::env::var("VICTORY_VK_MAX_MEM_MB")
                             .ok()
                             .and_then(|s| s.trim().parse().ok())
-                            .unwrap_or(6144);
+                            .unwrap_or(8192);
                         let max_tex_mb: u64 = std::env::var("VICTORY_VK_MAX_TEX_MB")
                             .ok()
                             .and_then(|s| s.trim().parse().ok())
@@ -3344,6 +3342,17 @@ mod imp {
                             .map(|_| AtomicU64::new(0))
                             .collect::<Vec<_>>()
                             .into_boxed_slice();
+                        let mut slab_uploads_init = SlabUploadQueue::default();
+                        if m == Mode::Vulkan {
+                            for _ in 0..4 {
+                                if let Some(chunk) = create_mapped_bda_buffer(
+                                    backend.device.clone(),
+                                    SLAB_STAGE_CHUNK,
+                                ) {
+                                    slab_uploads_init.free.push(Arc::new(chunk));
+                                }
+                            }
+                        }
                         Some(BridgeState {
                             backend,
                             desc_heap,
@@ -3417,18 +3426,16 @@ mod imp {
                             fault_neg_cache: Mutex::new((0, HashSet::new())),
                             mapped_slabs: RwLock::new(mapped_slabs_init),
                             mapped_slab_alloc: Mutex::new(MappedSlabAlloc {
-                                vram_idx: None,
-                                vram_cursor: 0,
+                                vram_chunks: Vec::new(),
                                 vram_used: 0,
                                 vram_max_bytes: vram_slab_mb << 20,
                                 vram_chunk_bytes: vram_slab_chunk_mb << 20,
-                                host_idx: None,
-                                host_cursor: 0,
+                                host_chunks: Vec::new(),
                                 host_used: 0,
                                 max_bytes: slab_max_mb << 20,
                                 chunk_bytes: slab_chunk_mb << 20,
                             }),
-                            slab_uploads: Mutex::new(SlabUploadQueue::default()),
+                            slab_uploads: Mutex::new(slab_uploads_init),
                             slab_uploads_pending: AtomicBool::new(false),
                             tex_staging: Mutex::new(TexStagingPool::new()),
                             tex_uploads_pending: AtomicBool::new(false),
@@ -3643,7 +3650,13 @@ mod imp {
             .push_next(&mut flags_info);
         let memory = match unsafe { dev.device.allocate_memory(&alloc_info, None) } {
             Ok(m) => m,
-            Err(_) => {
+            Err(e) => {
+                tracing::warn!(
+                    capacity_mb = capacity >> 20,
+                    capacity_bytes = capacity,
+                    error = ?e,
+                    "[victory-vulkan] create_mapped_bda_buffer allocate_memory failed"
+                );
                 unsafe { dev.device.destroy_buffer(buffer, None) };
                 return None;
             }
@@ -3784,10 +3797,49 @@ mod imp {
                 return Some((out, 0));
             }
         }
-        let fresh = Arc::new(create_mapped_bda_buffer(
-            st.backend.device.clone(),
-            piece.max(SLAB_STAGE_CHUNK),
-        )?);
+        let desired_cap = piece.max(SLAB_STAGE_CHUNK);
+        let exact_cap = piece.next_multiple_of(64 << 10).max(piece);
+        let mut fresh_opt = create_mapped_bda_buffer(st.backend.device.clone(), desired_cap);
+        if fresh_opt.is_none() && !VK_DEVICE_LOST.load(Ordering::Acquire) {
+            // Brief backoff before stepping down: recycle_slab_staging or transient host hiccups
+            // typically clear within a few ms, avoiding tight microsecond vkAllocateMemory storms.
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            if let Ok(mut q) = st.slab_uploads.lock() {
+                let need_align = q.cursor.next_multiple_of(16);
+                if let Some(active) = q.active.as_ref()
+                    && need_align.saturating_add(piece) <= active.capacity
+                {
+                    let out = Arc::clone(active);
+                    q.cursor = need_align + piece;
+                    return Some((out, need_align));
+                }
+                if let Some(pos) = q.free.iter().rposition(|c| c.capacity >= piece) {
+                    let chunk = q.free.swap_remove(pos);
+                    let out = Arc::clone(&chunk);
+                    q.active = Some(chunk);
+                    q.cursor = piece;
+                    return Some((out, 0));
+                }
+            }
+            let mut try_caps: Vec<usize> = Vec::with_capacity(4);
+            for &c in &[desired_cap, 8 << 20, 2 << 20, exact_cap] {
+                if c >= piece && !try_caps.contains(&c) {
+                    try_caps.push(c);
+                }
+            }
+            for try_cap in try_caps {
+                if let Some(buf) = create_mapped_bda_buffer(st.backend.device.clone(), try_cap) {
+                    fresh_opt = Some(buf);
+                    break;
+                }
+            }
+        }
+        let fresh = Arc::new(fresh_opt?);
+        // Never replace `q.active` or pollute `q.free` with tiny `< 4 MiB` emergency fallback
+        // chunks (which would immediately fill after a single copy and thrash `vkAllocateMemory`).
+        if fresh.capacity < (4 << 20) {
+            return Some((fresh, 0));
+        }
         let mut q = st.slab_uploads.lock().ok()?;
         let need_align = q.cursor.next_multiple_of(16);
         if let Some(active) = q.active.as_ref()
@@ -3795,7 +3847,7 @@ mod imp {
         {
             let out = Arc::clone(active);
             q.cursor = need_align + piece;
-            if q.free.len() < 6 {
+            if q.free.len() < 8 {
                 q.free.push(fresh);
             }
             return Some((out, need_align));
@@ -3854,8 +3906,30 @@ mod imp {
         let mut done = 0usize;
         let slab_buf = slab.buffer;
         while done < nbytes {
-            let piece = (nbytes - done).min(SLAB_STAGE_CHUNK);
-            let Some((chunk, off)) = reserve_slab_staging_slice(st, piece) else {
+            let mut piece = (nbytes - done).min(SLAB_STAGE_CHUNK);
+            let mut slice = reserve_slab_staging_slice(st, piece);
+            while slice.is_none() && piece > (64 << 10) && !VK_DEVICE_LOST.load(Ordering::Acquire) {
+                piece = (piece / 2).max(64 << 10);
+                slice = reserve_slab_staging_slice(st, piece);
+            }
+            if slice.is_none() {
+                for _ in 0..20 {
+                    if VK_DEVICE_LOST.load(Ordering::Acquire) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    slice = reserve_slab_staging_slice(st, piece);
+                    if slice.is_some() {
+                        break;
+                    }
+                }
+            }
+            let Some((chunk, off)) = slice else {
+                tracing::warn!(
+                    remaining = nbytes - done,
+                    piece,
+                    "[victory-vulkan] stage_slab_guest_copy dropped upload after split/retry"
+                );
                 return queued;
             };
             // SAFETY: `chunk` is exclusively owned in `[off, off + piece)` and ZERO
@@ -4798,12 +4872,14 @@ mod imp {
             alloc.vram_max_bytes.saturating_sub(reserve_bytes)
         };
         if vram_budget > 0 {
-            if let Some(vidx) = alloc.vram_idx {
-                let vbuf = {
-                    let slabs = st.mapped_slabs.read().unwrap_or_else(|e| e.into_inner());
-                    slabs.get(vidx).cloned()
-                };
-                if let Some(vbuf) = vbuf {
+            // Check ALL existing VRAM slab chunks (newest first, then earlier slack) so a single
+            // large slice forcing chunk 2 never permanently abandons tens of MiB of chunk 1 VRAM.
+            if !alloc.vram_chunks.is_empty() {
+                let slabs = st.mapped_slabs.read().unwrap_or_else(|e| e.into_inner());
+                for &mut (vidx, ref mut vcur) in alloc.vram_chunks.iter_mut().rev() {
+                    let Some(vbuf) = slabs.get(vidx) else {
+                        continue;
+                    };
                     let guard = if vbuf.capacity >= (64 << 20)
                         && alloc_bytes + (4 << 20) <= vbuf.capacity
                     {
@@ -4812,9 +4888,11 @@ mod imp {
                         0
                     };
                     let usable = vbuf.capacity.saturating_sub(guard);
-                    if alloc.vram_cursor.saturating_add(alloc_bytes) <= usable {
-                        let off = alloc.vram_cursor;
-                        alloc.vram_cursor = off + alloc_bytes;
+                    if vcur.saturating_add(alloc_bytes) <= usable {
+                        let off = *vcur;
+                        *vcur = off + alloc_bytes;
+                        let vbuf = Arc::clone(vbuf);
+                        drop(slabs);
                         let new_vram_total = st
                             .vram_shadow_bytes
                             .fetch_add(alloc_bytes as u64, Ordering::Relaxed)
@@ -4838,8 +4916,7 @@ mod imp {
                         slabs.push(Arc::clone(&new_arc));
                         idx
                     };
-                    alloc.vram_idx = Some(new_idx);
-                    alloc.vram_cursor = alloc_bytes;
+                    alloc.vram_chunks.push((new_idx, alloc_bytes));
                     alloc.vram_used += new_cap;
                     let new_vram_total = st
                         .vram_shadow_bytes
@@ -4862,12 +4939,13 @@ mod imp {
         if vram_only {
             return None;
         }
-        if let Some(hidx) = alloc.host_idx {
-            let hbuf = {
-                let slabs = st.mapped_slabs.read().unwrap_or_else(|e| e.into_inner());
-                slabs.get(hidx).cloned()
-            };
-            if let Some(hbuf) = hbuf {
+        // Check existing host slab chunks (newest first, then earlier slack) before growing.
+        if !alloc.host_chunks.is_empty() {
+            let slabs = st.mapped_slabs.read().unwrap_or_else(|e| e.into_inner());
+            for &mut (hidx, ref mut hcur) in alloc.host_chunks.iter_mut().rev() {
+                let Some(hbuf) = slabs.get(hidx) else {
+                    continue;
+                };
                 let guard = if hbuf.capacity >= (64 << 20)
                     && alloc_bytes + (4 << 20) <= hbuf.capacity
                 {
@@ -4876,9 +4954,11 @@ mod imp {
                     0
                 };
                 let usable = hbuf.capacity.saturating_sub(guard);
-                if alloc.host_cursor.saturating_add(alloc_bytes) <= usable {
-                    let off = alloc.host_cursor;
-                    alloc.host_cursor = off + alloc_bytes;
+                if hcur.saturating_add(alloc_bytes) <= usable {
+                    let off = *hcur;
+                    *hcur = off + alloc_bytes;
+                    let hbuf = Arc::clone(hbuf);
+                    drop(slabs);
                     alloc.host_used += alloc_bytes;
                     let vram_used = st.vram_shadow_bytes.load(Ordering::Relaxed);
                     st.mapped_shadow_bytes
@@ -4887,10 +4967,10 @@ mod imp {
                 }
             }
         }
-        let new_cap = alloc_bytes.max(alloc.chunk_bytes);
         let total_host_and_vram =
             alloc.host_used + (st.vram_shadow_bytes.load(Ordering::Relaxed) as usize);
-        if total_host_and_vram.saturating_add(new_cap) > alloc.max_bytes {
+        let avail_budget = alloc.max_bytes.saturating_sub(total_host_and_vram);
+        if alloc_bytes > avail_budget {
             static FULL_LOG: AtomicU64 = AtomicU64::new(0);
             if FULL_LOG.fetch_add(1, Ordering::Relaxed) < 4 {
                 tracing::warn!(
@@ -4902,8 +4982,43 @@ mod imp {
             }
             return None;
         }
-        let Some(new_chunk) = create_mapped_bda_buffer(st.backend.device.clone(), new_cap) else {
-            tracing::warn!(new_mb = new_cap >> 20, "[victory-vulkan] failed to allocate host mapped_slab chunk");
+        // Step down chunk size (512 -> 256 -> 128 -> 64 MiB) while ALWAYS preserving a >= 4 MiB
+        // guard tail so unbounded bindless shader reads past a slice end can never trigger an
+        // `Xid 13` GPU MMU fault (unlike tiny `< 64 MiB` exact-fit chunks with `guard = 0`).
+        let min_guarded = alloc_bytes
+            .saturating_add(4 << 20)
+            .next_multiple_of(64 << 10);
+        let desired_cap = min_guarded.max(alloc.chunk_bytes).min(avail_budget);
+        let mut try_caps: Vec<usize> = Vec::with_capacity(4);
+        let mut c = desired_cap;
+        while c >= (64 << 20) && c >= min_guarded {
+            try_caps.push(c);
+            c /= 2;
+        }
+        if try_caps.is_empty() && avail_budget >= alloc_bytes {
+            try_caps.push(min_guarded.min(avail_budget).max(alloc_bytes));
+        }
+        let mut allocated: Option<(usize, MappedBdaBuffer)> = None;
+        'slab_retry: for attempt in 0..8 {
+            if attempt > 0 {
+                if VK_DEVICE_LOST.load(Ordering::Acquire) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            for &try_cap in &try_caps {
+                if let Some(chunk) = create_mapped_bda_buffer(st.backend.device.clone(), try_cap) {
+                    allocated = Some((try_cap, chunk));
+                    break 'slab_retry;
+                }
+            }
+        }
+        let Some((new_cap, new_chunk)) = allocated else {
+            tracing::warn!(
+                new_mb = desired_cap >> 20,
+                req_bytes = alloc_bytes,
+                "[victory-vulkan] failed to allocate host mapped_slab chunk"
+            );
             return None;
         };
         let new_arc = Arc::new(new_chunk);
@@ -4913,8 +5028,7 @@ mod imp {
             slabs.push(Arc::clone(&new_arc));
             idx
         };
-        alloc.host_idx = Some(new_idx);
-        alloc.host_cursor = alloc_bytes;
+        alloc.host_chunks.push((new_idx, alloc_bytes));
         alloc.host_used += alloc_bytes;
         let vram_used = st.vram_shadow_bytes.load(Ordering::Relaxed);
         st.mapped_shadow_bytes
@@ -7669,6 +7783,8 @@ mod imp {
                         va = format_args!("{va:#x}"),
                         lo = format_args!("{lo:#x}"),
                         final_bytes,
+                        first_type = format_args!("{first_type:#x}"),
+                        protect = format_args!("{:#x}", info.Protect),
                         err_ms = format_args!("{:.2}", err_us as f64 / 1000.0),
                         error = %format!("{e:#}"),
                         "[victory-vulkan] on-demand register_host_memory failed (negative-cached)"
@@ -14549,7 +14665,8 @@ mod imp {
         {
             for chunk in retired {
                 if Arc::strong_count(&chunk) == 1
-                    && q.free.len() < 6
+                    && chunk.capacity >= (4 << 20)
+                    && q.free.len() < 8
                     && q.active.as_ref().is_none_or(|a| a.buffer != chunk.buffer)
                     && !in_flight.iter().any(|(_, c)| c.buffer == chunk.buffer)
                     && !q.free.iter().any(|f| f.buffer == chunk.buffer)
