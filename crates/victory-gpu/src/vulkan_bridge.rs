@@ -52,11 +52,18 @@ mod imp {
         })
     }
 
-    struct PsoSlowGuard(Arc<AtomicUsize>);
+    struct PsoSlowGuard {
+        pending: Arc<AtomicUsize>,
+        notify: Arc<(Mutex<()>, Condvar)>,
+    }
 
     impl Drop for PsoSlowGuard {
         fn drop(&mut self) {
-            let prev = self.0.fetch_sub(1, Ordering::AcqRel);
+            let prev = self.pending.fetch_sub(1, Ordering::AcqRel);
+            {
+                let _lock = self.notify.0.lock().unwrap_or_else(|e| e.into_inner());
+                self.notify.1.notify_all();
+            }
             if prev == 1 {
                 notify_pipeline_cache_save(false);
             }
@@ -2714,7 +2721,11 @@ mod imp {
         pso_gfx_tx: Option<SyncSender<PsoJob>>,
         pso_slow_tx: Option<SyncSender<PsoJob>>,
         pso_slow_pending: Arc<AtomicUsize>,
+        pso_slow_done: Arc<(Mutex<()>, Condvar)>,
         gate_rt_on_pso: bool,
+        gate_3d_pso: bool,
+        gate_3d_pso_timeout_ms: u64,
+        spv_cache_enabled: bool,
         cache_dir: Option<PathBuf>,
         max_host_bytes: u64,
         max_tex_bytes: u64,
@@ -3295,7 +3306,19 @@ mod imp {
                         let gate_rt_on_pso = std::env::var("VICTORY_VK_GATE_RT_ON_PSO")
                             .ok()
                             .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("false"));
+                        let gate_3d_pso = std::env::var("VICTORY_VK_GATE_3D_PSO")
+                            .ok()
+                            .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("false"));
+                        let gate_3d_pso_timeout_ms = std::env::var("VICTORY_VK_GATE_3D_PSO_TIMEOUT_MS")
+                            .ok()
+                            .and_then(|v| v.trim().parse::<u64>().ok())
+                            .unwrap_or(15_000)
+                            .clamp(500, 120_000);
+                        let spv_cache_enabled = std::env::var("VICTORY_VK_SPV_CACHE")
+                            .ok()
+                            .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("false"));
                         let pso_slow_pending = Arc::new(AtomicUsize::new(0));
+                        let pso_slow_done = Arc::new((Mutex::new(()), Condvar::new()));
                         let pso_fast_rx = Arc::new(Mutex::new(pso_fast_rx));
                         for idx in 0..2 {
                             let rx = pso_fast_rx.clone();
@@ -3478,7 +3501,11 @@ mod imp {
                             pso_gfx_tx: Some(pso_gfx_tx),
                             pso_slow_tx: Some(pso_slow_tx),
                             pso_slow_pending,
+                            pso_slow_done,
                             gate_rt_on_pso,
+                            gate_3d_pso,
+                            gate_3d_pso_timeout_ms,
+                            spv_cache_enabled,
                             cache_dir,
                             max_host_bytes: max_mb << 20,
                             max_tex_bytes: max_tex_mb << 20,
@@ -11102,6 +11129,397 @@ mod imp {
         }
     }
 
+    /// Content-addressed SPIR-V cache key for `run_pso_job` (`{blake3}.spv` in `vk-spv-cache/`):
+    /// captures DXIL bytes, `dxil-spirv` API version, device compile caps, VictoryABI layout,
+    /// sampler signature, raw-twin descriptor rewrite offset, and stage-I/O linkage so warm runs
+    /// skip DXIL->SPIR-V compilation safely without wiping existing `vk-spv-cache/` files.
+    fn pso_spv_cache_key(
+        stage_tag: &str,
+        dxil: &[u8],
+        spec: &VictoryAbiSpec,
+        samplers: &[StaticSamplerDesc],
+        use_raw_twins: bool,
+        vertex_inputs: Option<&[(String, u32)]>,
+        stage_inputs: Option<&HashMap<(String, u32), StageIoSlot>>,
+    ) -> String {
+        static SPV_ENV_FLAGS: OnceLock<[u8; 2]> = OnceLock::new();
+        let env_flags = *SPV_ENV_FLAGS.get_or_init(|| {
+            let extras = std::env::var_os("VICTORY_VK_SPV_EXTRAS").is_none_or(|v| v != "0");
+            let reconv = std::env::var_os("VICTORY_VK_RECONVERGENCE").is_none_or(|v| v != "0");
+            [u8::from(extras), u8::from(reconv)]
+        });
+        let (api_maj, api_min, api_pat) = DxilConverter::api_version();
+        let caps = victory_vulkan::default_compile_caps();
+
+        let mut h = blake3::Hasher::new();
+        h.update(b"victory-vk-pso-spv-v1\0");
+        h.update(&api_maj.to_le_bytes());
+        h.update(&api_min.to_le_bytes());
+        h.update(&api_pat.to_le_bytes());
+        h.update(&caps.subgroup_min_size.to_le_bytes());
+        h.update(&caps.subgroup_max_size.to_le_bytes());
+        h.update(&[
+            u8::from(caps.supports_maximal_reconvergence),
+            u8::from(caps.supports_quad_control),
+            u8::from(caps.supports_float_controls2),
+            env_flags[0],
+            env_flags[1],
+            u8::from(use_raw_twins),
+        ]);
+        if use_raw_twins {
+            h.update(&VK_RAW_TWIN_BASE.to_le_bytes());
+        }
+        h.update(stage_tag.as_bytes());
+        h.update(&[0]);
+        h.update(&(dxil.len() as u64).to_le_bytes());
+        h.update(dxil);
+
+        h.update(&spec.user_data_word_offset.to_le_bytes());
+        h.update(&spec.total_root_constant_words.to_le_bytes());
+        h.update(&spec.reserved_root_descriptors.to_le_bytes());
+        h.update(&[u8::from(spec.auto_assign_root_descriptors)]);
+        h.update(&spec.static_sampler_binding_base.to_le_bytes());
+        h.update(&(spec.root_descriptors.len() as u32).to_le_bytes());
+        for rd in &spec.root_descriptors {
+            h.update(&rd.slot.to_le_bytes());
+            h.update(&(rd.class as u32).to_le_bytes());
+        }
+
+        // Sampler signature: immutable sampler count and descriptors for this pipeline.
+        h.update(&(samplers.len() as u32).to_le_bytes());
+        for s in samplers {
+            for w in [
+                s.mag_filter.as_raw() as u32,
+                s.min_filter.as_raw() as u32,
+                s.mipmap_mode.as_raw() as u32,
+                s.address_u.as_raw() as u32,
+                s.address_v.as_raw() as u32,
+                s.address_w.as_raw() as u32,
+                s.mip_lod_bias.to_bits(),
+                u32::from(s.anisotropy_enable),
+                s.max_anisotropy.to_bits(),
+                u32::from(s.compare_enable),
+                s.compare_op.as_raw() as u32,
+                s.min_lod.to_bits(),
+                s.max_lod.to_bits(),
+                s.border_color.as_raw() as u32,
+                s.reduction_mode.as_raw() as u32,
+            ] {
+                h.update(&w.to_le_bytes());
+            }
+        }
+
+        if let Some(vins) = vertex_inputs {
+            h.update(&1u8.to_le_bytes());
+            h.update(&(vins.len() as u32).to_le_bytes());
+            for (name, idx) in vins {
+                h.update(&(name.len() as u32).to_le_bytes());
+                h.update(name.as_bytes());
+                h.update(&idx.to_le_bytes());
+            }
+        } else {
+            h.update(&0u8.to_le_bytes());
+        }
+
+        if let Some(sins) = stage_inputs {
+            h.update(&1u8.to_le_bytes());
+            let mut sorted: Vec<(&str, u32, StageIoSlot)> = sins
+                .iter()
+                .map(|((n, i), &slot)| (n.as_str(), *i, slot))
+                .collect();
+            sorted.sort_by(|a, b| a.0.cmp(b.0).then(a.1.cmp(&b.1)));
+            h.update(&(sorted.len() as u32).to_le_bytes());
+            for (name, idx, slot) in sorted {
+                h.update(&(name.len() as u32).to_le_bytes());
+                h.update(name.as_bytes());
+                h.update(&idx.to_le_bytes());
+                h.update(&slot.location.to_le_bytes());
+                h.update(&slot.component.to_le_bytes());
+                h.update(&slot.flags.to_le_bytes());
+            }
+        } else {
+            h.update(&0u8.to_le_bytes());
+        }
+
+        h.finalize().to_hex().to_string()
+    }
+
+    /// Reads the `OpEntryPoint` UTF-8 name from a SPIR-V word stream, defaulting to `"main"`.
+    fn extract_spirv_entry_point(words: &[u32]) -> String {
+        if words.len() < 5 || words[0] != 0x0723_0203 {
+            return "main".to_owned();
+        }
+        let mut idx = 5usize;
+        while idx < words.len() {
+            let hdr = words[idx];
+            let wc = (hdr >> 16) as usize;
+            let op = hdr & 0xffff;
+            if wc == 0 || idx + wc > words.len() {
+                break;
+            }
+            if op == 15 && wc >= 4 {
+                let mut bytes = Vec::with_capacity((wc - 3) * 4);
+                for &w in &words[idx + 3..idx + wc] {
+                    for b in w.to_le_bytes() {
+                        if b == 0 {
+                            if let Ok(s) = String::from_utf8(bytes)
+                                && !s.is_empty()
+                            {
+                                return s;
+                            }
+                            return "main".to_owned();
+                        }
+                        bytes.push(b);
+                    }
+                }
+            }
+            idx += wc;
+        }
+        "main".to_owned()
+    }
+
+    const SPV_IO_MAGIC: &[u8; 4] = b"VSIO";
+
+    fn encode_stage_io(io: &HashMap<(String, u32), StageIoSlot>) -> Vec<u8> {
+        let mut sorted: Vec<(&str, u32, StageIoSlot)> = io
+            .iter()
+            .map(|((n, i), &slot)| (n.as_str(), *i, slot))
+            .collect();
+        sorted.sort_by(|a, b| a.0.cmp(b.0).then(a.1.cmp(&b.1)));
+        let mut out = Vec::with_capacity(8 + sorted.len() * 32);
+        out.extend_from_slice(SPV_IO_MAGIC);
+        out.extend_from_slice(&(sorted.len() as u32).to_le_bytes());
+        for (name, idx, slot) in sorted {
+            out.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(&idx.to_le_bytes());
+            out.extend_from_slice(&slot.location.to_le_bytes());
+            out.extend_from_slice(&slot.component.to_le_bytes());
+            out.extend_from_slice(&slot.flags.to_le_bytes());
+        }
+        out
+    }
+
+    fn decode_stage_io(bytes: &[u8]) -> Option<HashMap<(String, u32), StageIoSlot>> {
+        let mut rem = bytes.strip_prefix(SPV_IO_MAGIC.as_slice())?;
+        let take_u32 = |r: &mut &[u8]| -> Option<u32> {
+            let (head, tail) = r.split_at_checked(4)?;
+            *r = tail;
+            Some(u32::from_le_bytes(head.try_into().ok()?))
+        };
+        let count = take_u32(&mut rem)? as usize;
+        if count > 4096 {
+            return None;
+        }
+        let mut map = HashMap::with_capacity(count);
+        for _ in 0..count {
+            let nlen = take_u32(&mut rem)? as usize;
+            let (nb, tail) = rem.split_at_checked(nlen)?;
+            rem = tail;
+            let name = std::str::from_utf8(nb).ok()?.to_owned();
+            let idx = take_u32(&mut rem)?;
+            let location = take_u32(&mut rem)?;
+            let component = take_u32(&mut rem)?;
+            let flags = take_u32(&mut rem)?;
+            map.insert(
+                (name, idx),
+                StageIoSlot {
+                    location,
+                    component,
+                    flags,
+                },
+            );
+        }
+        rem.is_empty().then_some(map)
+    }
+
+    fn write_file_atomic(path: &std::path::Path, bytes: &[u8]) {
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
+        tmp_name.push(format!(".tmp.{pid}.{seq}"));
+        let tmp = path.with_file_name(tmp_name);
+        if std::fs::write(&tmp, bytes).is_ok() {
+            if std::fs::rename(&tmp, path).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+
+    /// Loads content-addressed SPIR-V from `vk-spv-cache/{blake3}.spv` when warm, or
+    /// compiles DXIL -> SPIR-V (plus optional `rewrite_ssbo_descriptor_indices`) and
+    /// persists it atomically on miss.
+    #[allow(clippy::too_many_arguments)]
+    fn load_or_compile_victory_spirv(
+        st: &BridgeState,
+        stage_tag: &str,
+        dxil: &[u8],
+        spec: &VictoryAbiSpec,
+        samplers: &[StaticSamplerDesc],
+        use_raw_twins: bool,
+        vertex_inputs: Option<&[(String, u32)]>,
+        stage_inputs: Option<&HashMap<(String, u32), StageIoSlot>>,
+        mut stage_outputs_out: Option<&mut HashMap<(String, u32), StageIoSlot>>,
+    ) -> anyhow::Result<(Vec<u32>, String)> {
+        let cache_paths = if st.spv_cache_enabled
+            && let Some(dir) = &st.cache_dir
+        {
+            let hex = pso_spv_cache_key(
+                stage_tag,
+                dxil,
+                spec,
+                samplers,
+                use_raw_twins,
+                vertex_inputs,
+                stage_inputs,
+            );
+            let spv_path = dir.join(format!("{hex}.spv"));
+            let io_path = stage_outputs_out
+                .is_some()
+                .then(|| dir.join(format!("{hex}.io")));
+            if let Ok(bytes) = std::fs::read(&spv_path)
+                && bytes.len() >= 20
+                && bytes.len() % 4 == 0
+            {
+                let magic = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                if magic == 0x0723_0203 {
+                    let io_ok = match (&mut stage_outputs_out, &io_path) {
+                        (Some(out_map), Some(iop)) => std::fs::read(iop)
+                            .ok()
+                            .and_then(|b| decode_stage_io(&b))
+                            .map(|decoded| {
+                                **out_map = decoded;
+                                true
+                            })
+                            .unwrap_or(false),
+                        _ => true,
+                    };
+                    if io_ok {
+                        let words: Vec<u32> = bytes
+                            .chunks_exact(4)
+                            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                            .collect();
+                        let entry_point = extract_spirv_entry_point(&words);
+                        st.cache_hits.fetch_add(1, Ordering::Relaxed);
+                        return Ok((words, entry_point));
+                    }
+                }
+            }
+            Some((spv_path, io_path))
+        } else {
+            None
+        };
+
+        let mut compiled = if vertex_inputs.is_some()
+            || stage_inputs.is_some()
+            || stage_outputs_out.is_some()
+        {
+            DxilConverter::compile_victory_shader_with_io(
+                dxil,
+                spec,
+                Some(StageIoLinkage {
+                    vertex_inputs,
+                    stage_inputs,
+                    stage_outputs_out: stage_outputs_out.as_deref_mut(),
+                }),
+            )?
+        } else {
+            DxilConverter::compile_victory_shader(dxil, spec)?
+        };
+        if use_raw_twins {
+            rewrite_ssbo_descriptor_indices(&mut compiled.words, VK_RAW_TWIN_BASE);
+        }
+
+        if let Some((spv_path, io_path)) = cache_paths {
+            // Write `.io` before `.spv` so a concurrent reader that sees `.spv` also sees `.io`.
+            if let (Some(iop), Some(out_map)) = (io_path, stage_outputs_out.as_deref()) {
+                write_file_atomic(&iop, &encode_stage_io(out_map));
+            }
+            let raw: Vec<u8> = compiled
+                .words
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .collect();
+            write_file_atomic(&spv_path, &raw);
+        }
+
+        Ok((compiled.words, compiled.entry_point))
+    }
+
+    #[cfg(test)]
+    mod spv_cache_tests {
+        use super::*;
+
+        #[test]
+        fn spv_entry_point_and_stage_io_roundtrip() {
+            // Minimal valid SPIR-V header (5 words) + OpEntryPoint (op=15) for "CSMain".
+            let mut spv = vec![0x0723_0203u32, 0x0001_0600, 0, 1, 0];
+            // OpEntryPoint GLCompute(5) %1 "CSMain\0\0" -> 3 + 2 = 5 words.
+            spv.push((5u32 << 16) | 15);
+            spv.push(5);
+            spv.push(1);
+            spv.push(u32::from_le_bytes(*b"CSMa"));
+            spv.push(u32::from_le_bytes(*b"in\0\0"));
+            assert_eq!(extract_spirv_entry_point(&spv), "CSMain");
+            assert_eq!(extract_spirv_entry_point(&[0, 1, 2]), "main");
+
+            let mut io = HashMap::new();
+            io.insert(
+                ("TEXCOORD".to_owned(), 0),
+                StageIoSlot {
+                    location: 2,
+                    component: 0,
+                    flags: 1,
+                },
+            );
+            io.insert(
+                ("COLOR".to_owned(), 1),
+                StageIoSlot {
+                    location: 0,
+                    component: 2,
+                    flags: 0,
+                },
+            );
+            let encoded = encode_stage_io(&io);
+            assert_eq!(decode_stage_io(&encoded), Some(io));
+            assert_eq!(decode_stage_io(&encoded[..encoded.len() - 1]), None);
+            assert_eq!(decode_stage_io(b"BAD!"), None);
+        }
+
+        #[test]
+        fn pso_spv_cache_key_changes_with_dxil_abi_and_samplers() {
+            let spec = VictoryAbiSpec {
+                user_data_word_offset: 0,
+                total_root_constant_words: 8,
+                root_descriptors: vec![VictoryRootDescriptor {
+                    slot: 0,
+                    class: ResourceClass::Cbv,
+                }],
+                reserved_root_descriptors: 0,
+                auto_assign_root_descriptors: false,
+                static_sampler_binding_base: 0,
+            };
+            let s0 = [StaticSamplerDesc::default()];
+            let mut s1 = [StaticSamplerDesc::default()];
+            s1[0].max_anisotropy = 16.0;
+
+            let k_base = pso_spv_cache_key("cs", b"DXBC_A", &spec, &s0, true, None, None);
+            let k_same = pso_spv_cache_key("cs", b"DXBC_A", &spec, &s0, true, None, None);
+            let k_dxil = pso_spv_cache_key("cs", b"DXBC_B", &spec, &s0, true, None, None);
+            let k_samp = pso_spv_cache_key("cs", b"DXBC_A", &spec, &s1, true, None, None);
+            let k_twins = pso_spv_cache_key("cs", b"DXBC_A", &spec, &s0, false, None, None);
+
+            assert_eq!(k_base.len(), 64);
+            assert_eq!(k_base, k_same);
+            assert_ne!(k_base, k_dxil);
+            assert_ne!(k_base, k_samp);
+            assert_ne!(k_base, k_twins);
+        }
+    }
+
     fn run_pso_job(job: PsoJob, slow_cache: Option<&Mutex<PipelineCache>>) {
         let Some(st) = get() else {
             return;
@@ -11126,7 +11544,17 @@ mod imp {
                 if !st.seen_psos.lock().is_ok_and(|s| s.contains(&pso_id)) {
                     return;
                 }
-                let mut compiled = match DxilConverter::compile_victory_shader(&dxil, &spec) {
+                let (compiled_words, compiled_entry) = match load_or_compile_victory_spirv(
+                    st,
+                    "cs",
+                    &dxil,
+                    &spec,
+                    &samplers,
+                    use_raw_twins,
+                    None,
+                    None,
+                    None,
+                ) {
                     Ok(c) => c,
                     Err(e) => {
                         let errs = st.pso_compute_err.fetch_add(1, Ordering::Relaxed);
@@ -11136,9 +11564,6 @@ mod imp {
                         return;
                     }
                 };
-                if use_raw_twins {
-                    rewrite_ssbo_descriptor_indices(&mut compiled.words, VK_RAW_TWIN_BASE);
-                }
                 let pc_bytes = spec.push_constant_bytes();
                 let max_pc = st.backend.device.caps.max_push_constants_size;
                 if pc_bytes > max_pc {
@@ -11156,8 +11581,8 @@ mod imp {
                     return;
                 }
                 let create_info = ComputePipelineCreate {
-                    spirv: &compiled.words,
-                    entry_point: &compiled.entry_point,
+                    spirv: &compiled_words,
+                    entry_point: &compiled_entry,
                     push_constant_bytes: pc_bytes,
                     static_samplers: &samplers,
                 };
@@ -11260,15 +11685,16 @@ mod imp {
                     &st.pso_graphics_ok
                 };
                 let mut first_out_io: HashMap<(String, u32), StageIoSlot> = HashMap::new();
-                let mut first_spv = match DxilConverter::compile_victory_shader_with_io(
+                let (first_words, first_entry) = match load_or_compile_victory_spirv(
+                    st,
+                    prefix,
                     &first_dxil,
                     &first_spec,
-                    Some(StageIoLinkage {
-                        vertex_inputs: (!is_mesh && !vertex_inputs.is_empty())
-                            .then_some(vertex_inputs.as_slice()),
-                        stage_inputs: None,
-                        stage_outputs_out: Some(&mut first_out_io),
-                    }),
+                    &samplers,
+                    use_raw_twins,
+                    (!is_mesh && !vertex_inputs.is_empty()).then_some(vertex_inputs.as_slice()),
+                    None,
+                    Some(&mut first_out_io),
                 ) {
                     Ok(c) => c,
                     Err(e) => {
@@ -11279,26 +11705,20 @@ mod imp {
                         return;
                     }
                 };
-                if use_raw_twins {
-                    rewrite_ssbo_descriptor_indices(&mut first_spv.words, VK_RAW_TWIN_BASE);
-                }
                 let mut gs_out_io: HashMap<(String, u32), StageIoSlot> = HashMap::new();
                 let gs_spv = if let Some(gs_bytes) = gs_dxil {
-                    match DxilConverter::compile_victory_shader_with_io(
+                    match load_or_compile_victory_spirv(
+                        st,
+                        "gs",
                         &gs_bytes,
                         &VictoryAbiSpec::default(),
-                        Some(StageIoLinkage {
-                            vertex_inputs: None,
-                            stage_inputs: Some(&first_out_io),
-                            stage_outputs_out: Some(&mut gs_out_io),
-                        }),
+                        &[],
+                        use_raw_twins,
+                        None,
+                        Some(&first_out_io),
+                        Some(&mut gs_out_io),
                     ) {
-                        Ok(mut c) => {
-                            if use_raw_twins {
-                                rewrite_ssbo_descriptor_indices(&mut c.words, VK_RAW_TWIN_BASE);
-                            }
-                            Some(c)
-                        }
+                        Ok(c) => Some(c),
                         Err(e) => {
                             let errs = err_counter.fetch_add(1, Ordering::Relaxed);
                             if errs < 10 {
@@ -11328,21 +11748,18 @@ mod imp {
                     &first_out_io
                 };
                 let ps_spv = if let Some((ps_dxil, ps_spec)) = ps {
-                    match DxilConverter::compile_victory_shader_with_io(
+                    match load_or_compile_victory_spirv(
+                        st,
+                        "ps",
                         &ps_dxil,
                         &ps_spec,
-                        Some(StageIoLinkage {
-                            vertex_inputs: None,
-                            stage_inputs: Some(ps_in_io),
-                            stage_outputs_out: None,
-                        }),
+                        &samplers,
+                        use_raw_twins,
+                        None,
+                        Some(ps_in_io),
+                        None,
                     ) {
-                        Ok(mut c) => {
-                            if use_raw_twins {
-                                rewrite_ssbo_descriptor_indices(&mut c.words, VK_RAW_TWIN_BASE);
-                            }
-                            Some(c)
-                        }
+                        Ok(c) => Some(c),
                         Err(e) => {
                             let errs = err_counter.fetch_add(1, Ordering::Relaxed);
                             if errs < 10 {
@@ -11386,25 +11803,25 @@ mod imp {
                 }
                 let geometry = if is_mesh {
                     GeometryStage::Mesh {
-                        spirv: &first_spv.words,
-                        entry_point: &first_spv.entry_point,
+                        spirv: &first_words,
+                        entry_point: &first_entry,
                     }
-                } else if let Some(ref gs) = gs_spv {
+                } else if let Some((ref gs_words, ref gs_entry)) = gs_spv {
                     GeometryStage::VertexGeometry {
-                        vs_spirv: &first_spv.words,
-                        vs_entry: &first_spv.entry_point,
-                        gs_spirv: &gs.words,
-                        gs_entry: &gs.entry_point,
+                        vs_spirv: &first_words,
+                        vs_entry: &first_entry,
+                        gs_spirv: gs_words,
+                        gs_entry,
                     }
                 } else {
                     GeometryStage::Vertex {
-                        spirv: &first_spv.words,
-                        entry_point: &first_spv.entry_point,
+                        spirv: &first_words,
+                        entry_point: &first_entry,
                     }
                 };
                 let pixel = ps_spv
                     .as_ref()
-                    .map(|p| (p.words.as_slice(), p.entry_point.as_str()));
+                    .map(|(words, entry)| (words.as_slice(), entry.as_str()));
                 match VulkanPipeline::new_graphics(
                     st.backend.device.clone(),
                     st.fast_pipeline_cache.as_ref(),
@@ -11519,7 +11936,10 @@ mod imp {
             cs.static_samplers.iter().map(convert_static_sampler).collect();
         let slow_guard = if is_slow {
             st.pso_slow_pending.fetch_add(1, Ordering::AcqRel);
-            Some(PsoSlowGuard(Arc::clone(&st.pso_slow_pending)))
+            Some(PsoSlowGuard {
+                pending: Arc::clone(&st.pso_slow_pending),
+                notify: Arc::clone(&st.pso_slow_done),
+            })
         } else {
             None
         };
@@ -15255,6 +15675,86 @@ mod imp {
         &scratch[..want_words]
     }
 
+    /// Safe 3D PSO readiness gate (`VICTORY_VK_GATE_3D_PSO`, default `1`):
+    /// when entering or running 3D compute/RT/draw passes while slow compute PSOs
+    /// (`>= 96 KiB`) are still compiling in the background (`pso_slow_pending > 0`),
+    /// drain/wait on `pso_slow_done` with bounded logging and stall/hard timeouts so
+    /// we never dispatch broken half-frames (preventing NVIDIA `Xid 109`) and never deadlock.
+    fn wait_for_3d_pso_readiness(st: &BridgeState, lists: &[VkCmdList]) {
+        if !st.gate_3d_pso
+            || VK_DEVICE_LOST.load(Ordering::Acquire)
+            || st.pso_slow_pending.load(Ordering::Acquire) == 0
+            || st.buf_srv_writes_ok.load(Ordering::Relaxed) == 0
+        {
+            return;
+        }
+        let has_3d_pass = lists.iter().any(|l| {
+            l.cmds.iter().any(|c| {
+                matches!(
+                    c,
+                    VkCmd::Dispatch { .. } | VkCmd::DispatchIndirect { .. } | VkCmd::Draw(_)
+                )
+            })
+        });
+        if !has_3d_pass {
+            return;
+        }
+        let initial_pending = st.pso_slow_pending.load(Ordering::Acquire);
+        if initial_pending == 0 {
+            return;
+        }
+        static GATE_LOG_COUNT: AtomicU64 = AtomicU64::new(0);
+        let should_log = GATE_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 16;
+        if should_log {
+            tracing::info!(
+                pending = initial_pending,
+                timeout_ms = st.gate_3d_pso_timeout_ms,
+                "[victory-vulkan] 3D PSO gate: draining pending slow compute PSOs before 3D submit"
+            );
+        }
+        let t0 = Instant::now();
+        let mut last_pending = initial_pending;
+        let mut last_progress = t0;
+        let stall_limit = std::time::Duration::from_millis(st.gate_3d_pso_timeout_ms);
+        let hard_limit = std::time::Duration::from_millis(
+            st.gate_3d_pso_timeout_ms
+                .saturating_mul(4)
+                .clamp(15_000, 120_000),
+        );
+        let (lock, cv) = &*st.pso_slow_done;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let cur = st.pso_slow_pending.load(Ordering::Acquire);
+            if cur == 0 || VK_DEVICE_LOST.load(Ordering::Acquire) {
+                if should_log {
+                    tracing::info!(
+                        drained = initial_pending,
+                        waited_ms = t0.elapsed().as_millis() as u64,
+                        "[victory-vulkan] 3D PSO gate: slow compute PSOs ready"
+                    );
+                }
+                break;
+            }
+            if cur < last_pending {
+                last_pending = cur;
+                last_progress = Instant::now();
+            }
+            if last_progress.elapsed() >= stall_limit || t0.elapsed() >= hard_limit {
+                tracing::warn!(
+                    initial_pending,
+                    remaining = cur,
+                    waited_ms = t0.elapsed().as_millis() as u64,
+                    "[victory-vulkan] 3D PSO gate timed out; proceeding to avoid deadlock"
+                );
+                break;
+            }
+            let (g, _) = cv
+                .wait_timeout(guard, std::time::Duration::from_millis(250))
+                .unwrap_or_else(|e| e.into_inner());
+            guard = g;
+        }
+    }
+
     /// Flushes and executes all Vulkan commands recorded into `list_ids` in exact
     /// submission order on the 3-slot async `CommandRing`.
     pub(crate) fn on_lists_submitted(list_ids: &[usize]) {
@@ -15296,6 +15796,8 @@ mod imp {
         // guest-RAM-mutating dispatches/buffer-copies from Vulkan unless Vulkan owns execution
         // (`VICTORY_VK_BYPASS_D3D12=1`) or `VICTORY_VK_EXEC_COMPUTE=1` is explicitly set.
         let allow_host_writes = st.bypass_d3d12 || st.exec_shadow_compute;
+        // Drain pending slow compute PSOs before locking `st.cmd_ring` on 3D batches.
+        wait_for_3d_pso_readiness(st, &lists_out);
         {
             let Ok(mut ring_guard) = st.cmd_ring.lock() else {
                 let mut pool = st.cmd_lists.lock().unwrap_or_else(|e| e.into_inner());

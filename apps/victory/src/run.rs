@@ -7,6 +7,9 @@ use crate::{Console, Unimplemented};
 #[path = "native_1440p.rs"]
 mod native_1440p;
 
+#[path = "output_mode.rs"]
+mod output_mode;
+
 #[path = "heap_budget.rs"]
 mod heap_budget;
 
@@ -589,6 +592,68 @@ pub fn run(
     // render-target heap and its scene pool made bigger, each in a folder of
     // its own beside the others.
     let series_x = matches!(console, Console::SeriesX);
+    let series_s = !series_x;
+    if let Some(skip_bink) = output_mode::normalize_skip_bink_env() {
+        println!("movies         skipping Bink movies (VICTORY_SKIP_BINK={skip_bink})");
+    }
+    let requested_res = output_mode::requested_resolution()?;
+    let requested_scale = output_mode::requested_render_scale()?;
+    let images = if let Some((w, h)) = requested_res {
+        output_mode::set_present_size(w, h);
+        if native_1440p {
+            println!("resolution     VICTORY_RESOLUTION={w}x{h} left out: VICTORY_NATIVE_1440P / VICTORY_DISPLAY_WIDE is active");
+            images
+        } else {
+            match output_mode::prepare_resolution(&mut prepared, series_s, (w, h)) {
+                Ok(true) => {
+                    // SAFETY: nothing else runs yet; DXGI display mode queries read this later.
+                    if std::env::var_os("VICTORY_DISPLAY_MODE").is_none() {
+                        unsafe { std::env::set_var("VICTORY_DISPLAY_MODE", format!("{w}x{h}")) };
+                    }
+                    let pool_mb = output_mode::ui_pool_bytes_for(w, h) >> 20;
+                    println!(
+                        "resolution     {w}x{h}, UI memory pool {pool_mb} MiB (VICTORY_RESOLUTION)"
+                    );
+                    image_folder_with(&images, &format!("res-{w}x{h}"))?
+                }
+                Ok(false) => {
+                    println!("resolution     {w}x{h} (console stock output)");
+                    images
+                }
+                Err(e) => {
+                    println!("resolution     custom {w}x{h} output was not patched: {e:#}");
+                    images
+                }
+            }
+        }
+    } else {
+        if series_s {
+            output_mode::set_default_present_cap(1920, 1080);
+        }
+        images
+    };
+    let images = if let Some(scale) = requested_scale {
+        match output_mode::prepare_render_scale(&mut prepared, series_s, scale, upscaler.is_some()) {
+            Ok(applied) => {
+                let extra = if applied.series_s_upscaler {
+                    " + Series S upscaler"
+                } else {
+                    ""
+                };
+                println!(
+                    "render scale   {scale:.3} (TEMPORAL_SCALE +0x28F1E7E{extra}, VICTORY_RENDER_SCALE)"
+                );
+                let tag = (scale * 1000.0).round() as u32;
+                image_folder_with(&images, &format!("scale-{tag:03}"))?
+            }
+            Err(e) => {
+                println!("render scale   {scale:.3} was not patched: {e:#}");
+                images
+            }
+        }
+    } else {
+        images
+    };
     let images = match heap_budget::rt_heap_asked().filter(|_| series_x) {
         Some(bytes) => match heap_budget::prepare_rt_heap(&mut prepared, bytes) {
             Ok(()) => {

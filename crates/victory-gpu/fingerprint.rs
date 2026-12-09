@@ -238,6 +238,326 @@ pub(crate) fn tests_only(path: &std::path::Path) -> bool {
     })
 }
 
+/// Whether `rel_unix` (path relative to `victory-shader/src`, forward-slash separated)
+/// is a per-hash shader rule data table (`emit/by_hash/*.rs` or `emit/sites/table.rs`).
+///
+/// Changes to these files are scoped to the individual shader hashes they name rather
+/// than invalidating the global `VICTORY_TRANSLATOR` fingerprint for all ~3,200 shaders.
+pub(crate) fn is_scoped_rule_table(rel_unix: &str) -> bool {
+    rel_unix == "emit/sites/table.rs"
+        || (rel_unix.starts_with("emit/by_hash/") && rel_unix.ends_with(".rs"))
+}
+
+/// Parsed per-hash rule data from a single comment-stripped table file.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct ScopedTable {
+    /// Per-64-bit-hash normalized entry code snippets found in the table's top-level slice.
+    pub entries: BTreeMap<u64, Vec<String>>,
+    /// Any code outside the top-level entry slice (e.g. file-local helper `const` arrays
+    /// in `by_hash/code.rs`, or the entire file for shared helper tables like `defrag_scan.rs`).
+    pub prelude: String,
+}
+
+/// Parses a comment-stripped (`code(&text)`) Rust data-table file into per-hash entries.
+pub(crate) fn parse_scoped_table(stripped: &str) -> ScopedTable {
+    let Some((slice_open, slice_close)) = find_last_top_level_slice(stripped) else {
+        return ScopedTable {
+            entries: BTreeMap::new(),
+            prelude: normalize_ws(stripped),
+        };
+    };
+    let prelude_raw = format!("{}\n{}", &stripped[..slice_open], &stripped[slice_close + 1..]);
+    let prelude = normalize_ws(&prelude_raw);
+    let body = &stripped[slice_open + 2..slice_close];
+    let mut entries: BTreeMap<u64, Vec<String>> = BTreeMap::new();
+    for raw_item in split_top_level_commas(body) {
+        let item = normalize_ws(raw_item);
+        if item.is_empty() {
+            continue;
+        }
+        let hashes = extract_hashes_from_entry(&item);
+        for h in hashes {
+            entries.entry(h).or_default().push(item.clone());
+        }
+    }
+    if entries.is_empty() {
+        return ScopedTable {
+            entries,
+            prelude: normalize_ws(stripped),
+        };
+    }
+    ScopedTable { entries, prelude }
+}
+
+/// Computes canonical per-hash rule digests from `(rel_unix_path, stripped_code)` pairs.
+///
+/// The resulting list is sorted by `u64` hash for O(log N) binary search at runtime.
+/// Entry order within a file and comments/blank lines do not affect any digest; editing,
+/// adding, or removing a rule for one hash changes only that hash's digest.
+pub(crate) fn compute_scoped_rule_digests(files: &[(String, String)]) -> Vec<(u64, [u8; 32])> {
+    let mut shared_helpers: Vec<(&str, String)> = Vec::new();
+    let mut per_hash: BTreeMap<u64, Vec<(&str, String, String)>> = BTreeMap::new();
+
+    for (rel, stripped) in files {
+        let parsed = parse_scoped_table(stripped);
+        if parsed.entries.is_empty() {
+            if !parsed.prelude.is_empty() {
+                shared_helpers.push((rel.as_str(), parsed.prelude));
+            }
+            continue;
+        }
+        for (h, items) in parsed.entries {
+            let slot = per_hash.entry(h).or_default();
+            for item in items {
+                slot.push((rel.as_str(), parsed.prelude.clone(), item));
+            }
+        }
+    }
+
+    shared_helpers.sort();
+    let mut shared_hash = blake3::Hasher::new();
+    for (rel, content) in &shared_helpers {
+        shared_hash.update(rel.as_bytes());
+        shared_hash.update(&[0]);
+        shared_hash.update(&(content.len() as u64).to_le_bytes());
+        shared_hash.update(content.as_bytes());
+    }
+    let shared_digest = *shared_hash.finalize().as_bytes();
+
+    per_hash
+        .into_iter()
+        .map(|(h, mut items)| {
+            items.sort();
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(b"victory-scoped-by-hash-v1\0");
+            hasher.update(&h.to_le_bytes());
+            if !shared_helpers.is_empty() {
+                hasher.update(&shared_digest);
+            }
+            for (rel, prelude, item) in items {
+                hasher.update(rel.as_bytes());
+                hasher.update(&[0]);
+                hasher.update(&(prelude.len() as u64).to_le_bytes());
+                hasher.update(prelude.as_bytes());
+                hasher.update(&(item.len() as u64).to_le_bytes());
+                hasher.update(item.as_bytes());
+            }
+            (h, *hasher.finalize().as_bytes())
+        })
+        .collect()
+}
+
+/// Finds the `(start_of_&[, matching_])` byte offsets of the final top-level `&[ ... ]`
+/// slice expression (allowing a single outer `{ ... }` block as in `by_hash/code.rs`).
+fn find_last_top_level_slice(s: &str) -> Option<(usize, usize)> {
+    let b = s.as_bytes();
+    let mut i = 0;
+    let mut brace_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut outer_block = false;
+    // Detect a single outer `{ ... }` block (e.g. `by_hash/code.rs`).
+    let trimmed = s.trim();
+    if trimmed.starts_with('{') && trimmed.ends_with('}') {
+        outer_block = true;
+    }
+    let target_brace = usize::from(outer_block);
+    let mut last_slice: Option<(usize, usize)> = None;
+    let mut active_slice_start: Option<usize> = None;
+
+    while i < b.len() {
+        let c = b[i];
+        if c == b'"' {
+            i = skip_string(b, i);
+            continue;
+        }
+        if c == b'\'' {
+            i = skip_char_or_lifetime(b, i);
+            continue;
+        }
+        if c == b'&'
+            && b.get(i + 1) == Some(&b'[')
+            && active_slice_start.is_none()
+            && brace_depth == target_brace
+            && paren_depth == 0
+            && bracket_depth == 0
+        {
+            // Ignore `&[T]` type annotations (followed by `]` without a `,` or inside `:` before `=`),
+            // by checking whether this `&[` starts a value expression rather than a type after `:`.
+            let before = s[..i].trim_end();
+            if !before.ends_with(':') {
+                active_slice_start = Some(i);
+                bracket_depth = 1;
+                i += 2;
+                continue;
+            }
+        }
+        match c {
+            b'{' => brace_depth += 1,
+            b'}' => brace_depth = brace_depth.saturating_sub(1),
+            b'(' => paren_depth += 1,
+            b')' => paren_depth = paren_depth.saturating_sub(1),
+            b'[' => bracket_depth += 1,
+            b']' => {
+                bracket_depth = bracket_depth.saturating_sub(1);
+                if bracket_depth == 0
+                    && let Some(start) = active_slice_start.take()
+                {
+                    last_slice = Some((start, i));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    last_slice
+}
+
+/// Splits `s` on commas at delimiter depth 0 (outside strings, char literals, `()`, `[]`, `{}`).
+fn split_top_level_commas(s: &str) -> Vec<&str> {
+    let b = s.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'"' {
+            i = skip_string(b, i);
+            continue;
+        }
+        if c == b'\'' {
+            i = skip_char_or_lifetime(b, i);
+            continue;
+        }
+        match c {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                out.push(&s[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if start < s.len() {
+        out.push(&s[start..]);
+    }
+    out
+}
+
+/// Extracts unique 64-bit shader hashes referenced in a single table entry:
+/// - `0x<12..=16 hex digits>` integer literals (ignoring `_`)
+/// - `"<16 hex digits>..."` string prefixes (as in `by_hash/rules.rs` or hash arrays)
+fn extract_hashes_from_entry(entry: &str) -> BTreeSet<u64> {
+    let b = entry.as_bytes();
+    let mut found = BTreeSet::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'"' {
+            let start = i + 1;
+            let end = skip_string(b, i);
+            if end > start + 1 {
+                let inner = &entry[start..end - 1];
+                if let Some(tok) = inner.split_whitespace().next()
+                    && tok.len() == 16
+                    && tok.bytes().all(|c| c.is_ascii_hexdigit())
+                    && let Ok(v) = u64::from_str_radix(tok, 16)
+                {
+                    found.insert(v);
+                }
+            }
+            i = end;
+            continue;
+        }
+        if b[i] == b'0'
+            && matches!(b.get(i + 1), Some(b'x' | b'X'))
+            && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_'))
+        {
+            let mut j = i + 2;
+            let mut digits = String::new();
+            while j < b.len() && (b[j].is_ascii_hexdigit() || b[j] == b'_') {
+                if b[j] != b'_' {
+                    digits.push(b[j] as char);
+                }
+                j += 1;
+            }
+            // Skip any integer type suffix like `u64`.
+            let suffix_start = j;
+            while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
+                j += 1;
+            }
+            let suffix = &entry[suffix_start..j];
+            if (12..=16).contains(&digits.len())
+                && (suffix.is_empty() || suffix == "u64")
+                && let Ok(v) = u64::from_str_radix(&digits, 16)
+            {
+                found.insert(v);
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    found
+}
+
+fn skip_string(b: &[u8], start: usize) -> usize {
+    let mut i = start + 1;
+    while i < b.len() && b[i] != b'"' {
+        i += if b[i] == b'\\' { 2 } else { 1 };
+    }
+    (i + 1).min(b.len())
+}
+
+fn skip_char_or_lifetime(b: &[u8], start: usize) -> usize {
+    if b.get(start + 1) == Some(&b'\\') {
+        let mut i = start + 3;
+        while i < b.len() && b[i] != b'\'' {
+            i += 1;
+        }
+        return (i + 1).min(b.len());
+    }
+    if b.get(start + 2) == Some(&b'\'') {
+        return (start + 3).min(b.len());
+    }
+    start + 1
+}
+
+/// Normalizes whitespace outside string literals so formatting changes do not alter digests.
+fn normalize_ws(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    let mut pending_space = false;
+    while i < b.len() {
+        if b[i] == b'"' {
+            if pending_space && !out.is_empty() {
+                out.push(' ');
+            }
+            pending_space = false;
+            let end = skip_string(b, i);
+            out.push_str(&s[i..end]);
+            i = end;
+            continue;
+        }
+        if b[i].is_ascii_whitespace() {
+            pending_space = true;
+            i += 1;
+            continue;
+        }
+        if pending_space && !out.is_empty() {
+            out.push(' ');
+        }
+        pending_space = false;
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -538,5 +858,106 @@ version = "0.1.0"
             seen > 50 && with_tests > 10,
             "{seen} sources, {with_tests} with test modules"
         );
+    }
+
+    #[test]
+    fn scoped_rule_table_classification() {
+        assert!(is_scoped_rule_table("emit/by_hash/stripped_gone.rs"));
+        assert!(is_scoped_rule_table("emit/by_hash/whole.rs"));
+        assert!(is_scoped_rule_table("emit/by_hash/rules.rs"));
+        assert!(is_scoped_rule_table("emit/by_hash/code.rs"));
+        assert!(is_scoped_rule_table("emit/sites/table.rs"));
+        assert!(!is_scoped_rule_table("emit/by_hash.rs"));
+        assert!(!is_scoped_rule_table("emit/sites.rs"));
+        assert!(!is_scoped_rule_table("emit/lower.rs"));
+    }
+
+    #[test]
+    fn scoped_rule_digests_isolate_single_hash_edits_and_ignore_order_or_comments() {
+        let whole_a = code(
+            r#"
+            // comment
+            &[
+                (0x804b342cb4b9d1e9, Rule::LanePairs),
+                (0x0a5ecfee6b79e13b, Rule::WaveWide),
+            ]
+            "#,
+        );
+        // Same entries in opposite order with extra comments/whitespace.
+        let whole_reordered = code(
+            r#"
+            &[
+                // moved up
+                (0x0a5ecfee6b79e13b, Rule::WaveWide),
+                (0x804b342cb4b9d1e9,   Rule::LanePairs),
+            ]
+            "#,
+        );
+        let d1 = compute_scoped_rule_digests(&[("emit/by_hash/whole.rs".into(), whole_a.clone())]);
+        let d2 = compute_scoped_rule_digests(&[("emit/by_hash/whole.rs".into(), whole_reordered)]);
+        assert_eq!(d1, d2, "reordering or comments must not change any digest");
+
+        // Tweak only one hash's rule and add a third hash.
+        let whole_edited = code(
+            r#"
+            &[
+                (0x804b342cb4b9d1e9, Rule::WaveWide),
+                (0x0a5ecfee6b79e13b, Rule::WaveWide),
+                (0x369cbe906ea72764, Rule::LocalWaves),
+            ]
+            "#,
+        );
+        let d3 = compute_scoped_rule_digests(&[("emit/by_hash/whole.rs".into(), whole_edited)]);
+        let map1: BTreeMap<u64, [u8; 32]> = d1.into_iter().collect();
+        let map3: BTreeMap<u64, [u8; 32]> = d3.into_iter().collect();
+        assert_eq!(
+            map1[&0x0a5ecfee6b79e13b], map3[&0x0a5ecfee6b79e13b],
+            "untouched shader hash must keep identical digest"
+        );
+        assert_ne!(
+            map1[&0x804b342cb4b9d1e9], map3[&0x804b342cb4b9d1e9],
+            "modified shader hash must get a new digest"
+        );
+        assert!(map3.contains_key(&0x369cbe906ea72764));
+    }
+
+    #[test]
+    fn scoped_rule_digests_handle_code_blocks_rules_strings_and_sites_entries() {
+        let code_file = code(
+            r#"
+            {
+                const HELPER: &[u32] = &[0xBF80_0000];
+                &[
+                    Code { len: 100, fnv: 0x1122_3344_5566_7788, from: 0, to: 4, words: HELPER, every_host: true },
+                ]
+            }
+            "#,
+        );
+        let rules_file = code(
+            r#"
+            &[
+                (0x1009_d116_6a92_7375, "0ae69044bfd15035 CS_Test", Rules { swizzle_exec: true, unread: &[] }),
+            ]
+            "#,
+        );
+        let sites_file = code(
+            r#"
+            &[
+                Entry { hash: 0xf607_780a_a8e5_02d0, sites: &[] },
+            ]
+            "#,
+        );
+        let digests = compute_scoped_rule_digests(&[
+            ("emit/by_hash/code.rs".into(), code_file),
+            ("emit/by_hash/rules.rs".into(), rules_file),
+            ("emit/sites/table.rs".into(), sites_file),
+        ]);
+        let keys: BTreeSet<u64> = digests.iter().map(|(k, _)| *k).collect();
+        assert!(keys.contains(&0x1122_3344_5566_7788));
+        assert!(keys.contains(&0x1009_d116_6a92_7375));
+        assert!(keys.contains(&0x0ae6_9044_bfd1_5035));
+        assert!(keys.contains(&0xf607_780a_a8e5_02d0));
+        // 32-bit opcode constant 0xBF80_0000 must not be mistaken for a 64-bit hash.
+        assert!(!keys.contains(&0xBF80_0000));
     }
 }
