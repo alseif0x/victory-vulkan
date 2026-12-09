@@ -69,6 +69,7 @@ pub use victory_gpu::replay;
 pub use victory_gpu::pipeline::known as known_pipelines;
 #[cfg(windows)]
 pub use victory_gpu::heap_hooks;
+pub use victory_gpu::vk_vram_residency;
 
 use victory_loader::{ImportResolver, Provenance, Resolution};
 use victory_pe::ImportSymbol;

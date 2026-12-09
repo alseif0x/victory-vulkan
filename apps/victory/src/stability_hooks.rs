@@ -217,8 +217,7 @@ static VIEW_FINISH_AFTER: AtomicUsize = AtomicUsize::new(0);
 static UNHELD_COUNT: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(windows)]
-struct ViewFinishRestore {
-    ret: u64,
+struct ViewFinishSwapped {
     entries_at: *mut usize,
     count_at: *mut u32,
     orig_entries: usize,
@@ -226,6 +225,13 @@ struct ViewFinishRestore {
     /// Filtered list kept alive on the heap until `on_view_finish_leave` restores
     /// the title's original list globals.
     _kept: Vec<u64>,
+}
+
+#[cfg(windows)]
+struct ViewFinishRestore {
+    ret: u64,
+    vis: usize,
+    swapped: Option<ViewFinishSwapped>,
 }
 
 #[cfg(windows)]
@@ -363,6 +369,17 @@ unsafe extern "C" fn on_view_finish_enter(regs: *mut victory_loader::callhook::R
             (!map_holds(image, key)).then_some((object, key, pool))
         };
         let Some(first) = (0..count).find(|&i| unheld(i).is_some()) else {
+            if victory_hle::vk_vram_residency::heapfeed_is_hooked() {
+                let orig_ret = (*regs).ret;
+                VIEW_FINISH_RESTORE.with(|stack| {
+                    stack.borrow_mut().push(ViewFinishRestore {
+                        ret: orig_ret,
+                        vis,
+                        swapped: None,
+                    });
+                });
+                (*regs).ret = after as u64;
+            }
             return;
         };
         let words = VIEW_ENTRY_BYTES / size_of::<u64>();
@@ -401,11 +418,14 @@ unsafe extern "C" fn on_view_finish_enter(regs: *mut victory_loader::callhook::R
         VIEW_FINISH_RESTORE.with(|stack| {
             stack.borrow_mut().push(ViewFinishRestore {
                 ret: orig_ret,
-                entries_at,
-                count_at,
-                orig_entries: entries,
-                orig_count: count as u32,
-                _kept: kept,
+                vis,
+                swapped: Some(ViewFinishSwapped {
+                    entries_at,
+                    count_at,
+                    orig_entries: entries,
+                    orig_count: count as u32,
+                    _kept: kept,
+                }),
             });
         });
         entries_at.write_volatile(kept_ptr);
@@ -420,11 +440,15 @@ unsafe extern "C" fn on_view_finish_leave(_rax: u64, ret_slot: *mut u64) {
     let Some(restore) = restore else {
         return;
     };
-    // SAFETY: restoring the title's own view-list globals before dropping `_kept`,
-    // then writing the original return address into `after_stub`'s return slot.
+    let image = IMAGE_BASE.load(Ordering::Acquire);
+    // SAFETY: restoring the title's own view-list globals before announcing
+    // per-LOD `InstanceLists` to `heapfeed` and dropping `_kept`.
     unsafe {
-        restore.entries_at.write_volatile(restore.orig_entries);
-        restore.count_at.write_volatile(restore.orig_count);
+        if let Some(ref sw) = restore.swapped {
+            sw.entries_at.write_volatile(sw.orig_entries);
+            sw.count_at.write_volatile(sw.orig_count);
+        }
+        super::vram_hooks::on_view_finish_returned(image, restore.vis);
         if !ret_slot.is_null() {
             *ret_slot = restore.ret;
         }
@@ -433,12 +457,12 @@ unsafe extern "C" fn on_view_finish_leave(_rax: u64, ret_slot: *mut u64) {
 }
 
 #[cfg(windows)]
-unsafe fn install_view_finish_guard(base: usize) {
+unsafe fn install_view_finish_guard(base: usize) -> bool {
     let stub = match victory_loader::callhook::after_stub(on_view_finish_leave) {
         Ok(stub) => stub,
         Err(e) => {
             eprintln!("stability_hooks: view-finish after_stub failed: {e:#}");
-            return;
+            return false;
         }
     };
     IMAGE_BASE.store(base, Ordering::Release);
@@ -456,9 +480,11 @@ unsafe fn install_view_finish_guard(base: usize) {
             println!(
                 "stability hook view-finish spin guard armed (+{RVA_VIEW_FINISH:#x})"
             );
+            true
         }
         Err(e) => {
             eprintln!("stability_hooks: view-finish guard at +{RVA_VIEW_FINISH:#x} skipped: {e:#}");
+            false
         }
     }
 }
@@ -526,7 +552,8 @@ pub(super) unsafe fn install(original_hash_hex: &str, image_base: usize) {
     unsafe {
         install_audio_mix_unlock(image_base);
         install_spatial_audio_fallback(image_base);
-        install_view_finish_guard(image_base);
+        let view_finish_ok = install_view_finish_guard(image_base);
+        super::vram_hooks::install(image_base, view_finish_ok);
     }
 }
 

@@ -4701,6 +4701,10 @@ fn hand_out_resource(
     if desc.dimension == BUFFER {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
         crate::shadow::register(at, resource.data() as u64, desc.width);
+        crate::vk_vram_residency::on_buffer_registered(
+            resource.data() as usize,
+            desc.width as usize,
+        );
     }
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
 }
@@ -4708,6 +4712,9 @@ fn hand_out_resource(
 #[cfg(windows)]
 impl Drop for Resource {
     fn drop(&mut self) {
+        if self.desc.dimension == BUFFER {
+            crate::vk_vram_residency::on_buffer_resource_dropped(self.data() as usize);
+        }
         // Out of the table of textures first: the sweep looks at the ones
         // in it, under its lock.
         if self.desc.dimension != BUFFER {

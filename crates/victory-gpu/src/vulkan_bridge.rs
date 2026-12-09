@@ -2929,7 +2929,7 @@ mod imp {
         if mode() == Mode::D3d12 {
             return None;
         }
-        BRIDGE
+        let st = BRIDGE
             .get_or_init(|| {
                 let m = mode();
                 match VulkanBackend::new(65_536) {
@@ -3218,16 +3218,8 @@ mod imp {
                                     .then_some(h.size)
                             })
                             .sum();
-                        let vram_slab_default_mb = if dev_local_bytes >= (7u64 << 30) {
-                            256usize
-                        } else {
-                            0usize
-                        };
-                        let vram_slab_mb: usize = std::env::var("VICTORY_VK_VRAM_SLAB_MB")
-                            .ok()
-                            .and_then(|s| s.trim().parse().ok())
-                            .unwrap_or(vram_slab_default_mb)
-                            .min(4096);
+                        let vram_slab_mb: usize =
+                            crate::vk_vram_residency::vram_slab_cap_mb(dev_local_bytes);
                         // Sparse `DEVICE_LOCAL` WC promotion is opt-in via `VICTORY_VK_SPARSE_WC_MB`
                         // (default 0) because GTA 6's `WRITE_COMBINED` heaps include CPU-readback
                         // and placed-texture ranges that require GPU->CPU write-back for full
@@ -3732,7 +3724,154 @@ mod imp {
                     }
                 }
             })
+            .as_ref();
+        if let Some(st) = st {
+            static VRAM_RES_INIT: std::sync::Once = std::sync::Once::new();
+            VRAM_RES_INIT.call_once(|| {
+                let dev_local_bytes: u64 = (0..st
+                    .backend
+                    .device
+                    .memory_properties
+                    .memory_heap_count as usize)
+                    .filter_map(|i| {
+                        let h = st.backend.device.memory_properties.memory_heaps[i];
+                        (h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
+                            && h.size >= (1 << 30))
+                            .then_some(h.size)
+                    })
+                    .sum();
+                let cfg = crate::vk_vram_residency::VramResidencyConfig::from_env(dev_local_bytes);
+                crate::vk_vram_residency::init(
+                    st.backend.device.clone(),
+                    cfg,
+                    crate::vk_vram_residency::BridgeCallbacks {
+                        stage_upload: vram_res_stage_upload,
+                        stage_zero_fill: vram_res_stage_zero_fill,
+                        external_vram_bytes: vram_res_external_vram_bytes,
+                        completed_seq: vram_res_completed_seq,
+                        last_submit_seq: vram_res_last_submit_seq,
+                        stamp_mem_dir: vram_res_stamp_mem_dir,
+                    },
+                );
+            });
+        }
+        st
+    }
+
+    fn vram_res_stage_upload(dst_buf: vk::Buffer, dst_off: u64, src: &[u8]) -> bool {
+        let Some(st) = BRIDGE.get().and_then(|o| o.as_ref()) else {
+            return false;
+        };
+        let nbytes = src.len();
+        if nbytes == 0 || VK_DEVICE_LOST.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut pending: Vec<SlabHostCopy> = Vec::with_capacity(4);
+        let mut done = 0usize;
+        while done < nbytes {
+            let mut piece = (nbytes - done).min(SLAB_STAGE_CHUNK);
+            let mut slice = reserve_slab_staging_slice(st, piece);
+            while slice.is_none() && piece > (64 << 10) && !VK_DEVICE_LOST.load(Ordering::Acquire) {
+                piece = (piece / 2).max(64 << 10);
+                slice = reserve_slab_staging_slice(st, piece);
+            }
+            let Some((chunk, off)) = slice else {
+                commit_slab_pending_host(st, &mut pending);
+                return false;
+            };
+            // SAFETY: `chunk` is exclusively owned in `[off, off + piece)` and `src` is valid RAM.
+            unsafe {
+                std::ptr::copy_nonoverlapping(src.as_ptr().add(done), chunk.mapped.add(off), piece);
+            }
+            pending.push((
+                chunk,
+                off as u64,
+                dst_buf,
+                dst_off + done as u64,
+                piece as u64,
+            ));
+            done += piece;
+        }
+        commit_slab_pending_host(st, &mut pending);
+        true
+    }
+
+    fn vram_res_stage_zero_fill(dst_buf: vk::Buffer, dst_off: u64, len: u64) {
+        let Some(st) = BRIDGE.get().and_then(|o| o.as_ref()) else {
+            return;
+        };
+        if len == 0 || VK_DEVICE_LOST.load(Ordering::Acquire) {
+            return;
+        }
+        // `vkCmdFillBuffer` requires 4-byte aligned offset and size.
+        let aligned_len = len & !3;
+        if aligned_len == 0 || (dst_off & 3) != 0 {
+            return;
+        }
+        if let Ok(mut q) = st.slab_uploads.lock() {
+            q.pending_zero_fills.push((dst_buf, dst_off, aligned_len));
+            st.slab_uploads_pending.store(true, Ordering::Release);
+        }
+    }
+
+    fn vram_res_external_vram_bytes() -> usize {
+        let Some(st) = BRIDGE.get().and_then(|o| o.as_ref()) else {
+            return 0;
+        };
+        let tex_vram = st.backend.device.vram.stats().total_block_bytes as usize;
+        let legacy_slab_vram = st.vram_shadow_bytes.load(Ordering::Relaxed) as usize;
+        tex_vram.saturating_add(legacy_slab_vram)
+    }
+
+    fn vram_res_completed_seq() -> u64 {
+        let Some(st) = BRIDGE.get().and_then(|o| o.as_ref()) else {
+            return 0;
+        };
+        st.completions
             .as_ref()
+            .map_or(0, |h| h.semaphore_value())
+            .max(st.last_completed_seq.load(Ordering::Acquire))
+    }
+
+    fn vram_res_last_submit_seq() -> u64 {
+        let Some(st) = BRIDGE.get().and_then(|o| o.as_ref()) else {
+            return 0;
+        };
+        st.last_submit_seq.load(Ordering::Acquire)
+    }
+
+    fn vram_res_stamp_mem_dir(
+        lo: usize,
+        len: usize,
+        buf: &Arc<crate::vk_vram_residency::VkDeviceLocalBuffer>,
+        off: usize,
+    ) {
+        let Some(st) = BRIDGE.get().and_then(|o| o.as_ref()) else {
+            return;
+        };
+        let mut copy_id = buf.mem_dir_copy_id.load(Ordering::Acquire) as u32;
+        if copy_id == 0 {
+            let Ok(mut md) = st.mem_dir.lock() else {
+                return;
+            };
+            copy_id = buf.mem_dir_copy_id.load(Ordering::Acquire) as u32;
+            if copy_id == 0 {
+                let Some(id) = alloc_mem_dir_copy_id(st, &mut md, buf.bda, buf.capacity as u64)
+                else {
+                    return;
+                };
+                buf.mem_dir_copy_id.store(u64::from(id), Ordering::Release);
+                copy_id = id;
+            }
+        }
+        stamp_mem_dir_pages(
+            st,
+            lo as u64,
+            len as u64,
+            copy_id,
+            off as u64,
+            buf.capacity as u64,
+        );
     }
 
     fn create_staging_buffer(
@@ -5452,8 +5591,17 @@ mod imp {
             if alloc.vram_used.saturating_add(alloc_bytes) <= vram_budget {
                 let avail = vram_budget - alloc.vram_used;
                 let new_cap = alloc_bytes.max(alloc.vram_chunk_bytes.min(avail));
-                if let Some(new_chunk) =
-                    create_device_local_bda_buffer(st.backend.device.clone(), new_cap)
+                let hard_budget = crate::vk_vram_residency::vram_budget_bytes();
+                let res_vram = crate::vk_vram_residency::manager()
+                    .map_or(0, |m| m.allocated_vram_bytes());
+                let tex_vram = st.backend.device.vram.stats().total_block_bytes as usize;
+                let total_after = tex_vram
+                    .saturating_add(alloc.vram_used)
+                    .saturating_add(res_vram)
+                    .saturating_add(new_cap);
+                if total_after <= hard_budget
+                    && let Some(new_chunk) =
+                        create_device_local_bda_buffer(st.backend.device.clone(), new_cap)
                 {
                     let new_arc = Arc::new(new_chunk);
                     let new_idx = {
@@ -7827,6 +7975,11 @@ mod imp {
         if va < 0x10000 || len == 0 {
             return ImportStatus::Unmapped;
         }
+        if let Some(mgr) = crate::vk_vram_residency::manager()
+            && mgr.lookup_or_promote(va, len, prefer_vram).is_some()
+        {
+            return ImportStatus::HostZeroCopy;
+        }
         if lookup_region_bda(st, va, len).is_some() {
             return ImportStatus::HostZeroCopy;
         }
@@ -9424,6 +9577,14 @@ mod imp {
         allow_watch: bool,
         prefer_vram: bool,
     ) -> Option<(vk::DeviceAddress, u8)> {
+        if let Some(mgr) = crate::vk_vram_residency::manager()
+            && let Some(hit) = mgr.lookup_or_promote(va, len, prefer_vram)
+        {
+            if prefer_vram {
+                mgr.note_gpu_write(va, len, false);
+            }
+            return Some((hit.bda, 2));
+        }
         if let Some(bda) = lookup_region_bda(st, va, len) {
             return Some((bda, 0));
         }
@@ -9834,6 +9995,11 @@ mod imp {
         va: usize,
         len: usize,
     ) -> Option<(vk::Buffer, u64)> {
+        if let Some(mgr) = crate::vk_vram_residency::manager()
+            && let Some(hit) = mgr.lookup_or_promote(va, len, false)
+        {
+            return Some((hit.buffer, hit.offset));
+        }
         if let Some(b) = lookup_region_buffer(st, va, len)
             .or_else(|| lookup_mapped_shadow_buf(st, va, len))
         {
@@ -12793,6 +12959,7 @@ mod imp {
     /// Forgets any mirrored Vulkan host-memory imports overlapping `[at, at + len)`
     /// before the title frees, decommits, or changes page protection.
     pub(crate) fn on_host_memory_freeing(at: usize, len: usize) {
+        crate::vk_vram_residency::on_host_memory_freeing(at, len);
         let Some(st) = get() else {
             return;
         };
@@ -17609,7 +17776,8 @@ mod imp {
                         mark_mem_dir_writable(st, va, wlen);
                         16
                     };
-                    let res = translate_bda_or_import(st, va as usize, req_len);
+                    let res = translate_bda_or_import_kind(st, va as usize, req_len, false, true)
+                        .map(|(bda, _)| bda);
                     batch_bda_cache.insert((va, true), res);
                     res
                 }
@@ -19449,10 +19617,15 @@ mod imp {
                     dst_va,
                     size,
                 } => {
+                    if allow_host_writes {
+                        if let Some(mgr) = crate::vk_vram_residency::manager() {
+                            mgr.note_gpu_write(dst_va as usize, size as usize, true);
+                        }
+                    }
                     if allow_host_writes
                         && let (Some((sb, so)), Some((db, doff))) = (
                             translate_buf_cached(src_va as usize, size as usize),
-                            translate_buf_cached(dst_va as usize, size as usize),
+                            translate_buffer_or_import(st, dst_va as usize, size as usize),
                         )
                     {
                         let src_end = src_va.saturating_add(size);
@@ -22188,6 +22361,9 @@ mod imp {
         batch_tex_cache.clear();
         batch_bda_cache.clear();
         batch_buf_cache.clear();
+        let vram_copybacks = crate::vk_vram_residency::manager().map_or_else(Vec::new, |mgr| {
+            mgr.record_behind_submit_copybacks(rec.raw(), &mut recorded_gpu_work)
+        });
         st.vk_rec_us
             .fetch_add(rec_t0.elapsed().as_micros() as u64, Ordering::Relaxed);
 
@@ -22309,6 +22485,25 @@ mod imp {
                         if !batch_tex_staging.is_empty() {
                             let done = rs.ring.completed_value().unwrap_or(0);
                             track_in_flight_tex_staging(st, seq, batch_tex_staging, done);
+                        }
+                    }
+                    if !vram_copybacks.is_empty() {
+                        if let Some(mgr) = crate::vk_vram_residency::manager() {
+                            mgr.on_copybacks_submitted(seq, &vram_copybacks);
+                        }
+                        if need_wait {
+                            for it in &vram_copybacks {
+                                crate::vk_vram_residency::VramResidencyManager::land_completed(it);
+                            }
+                        } else if let Some(hub) = &st.completions {
+                            hub.enqueue_batch(std::iter::once(PendingVkCompletion {
+                                seq,
+                                action: VkCompletionAction::Callback(Box::new(move || {
+                                    for it in &vram_copybacks {
+                                        crate::vk_vram_residency::VramResidencyManager::land_completed(it);
+                                    }
+                                })),
+                            }));
                         }
                     }
                     if !pending_readbacks.is_empty() {
@@ -23203,7 +23398,9 @@ mod imp {
         let img_bar = st.vk_img_barriers_emitted.swap(0, Ordering::Relaxed);
         let bar_calls = st.vk_barrier_calls.swap(0, Ordering::Relaxed);
         let slab_mb = st.mapped_shadow_bytes.load(Ordering::Relaxed) >> 20;
-        let vram_slab_mb = st.vram_shadow_bytes.load(Ordering::Relaxed) >> 20;
+        let vram_res_t = crate::vk_vram_residency::telemetry_snapshot();
+        let vram_slab_mb =
+            (st.vram_shadow_bytes.load(Ordering::Relaxed) >> 20) + vram_res_t.total_vram_mb as u64;
         let uav_v = st.uav_loc_vram.swap(0, Ordering::Relaxed);
         let uav_h = st.uav_loc_host.swap(0, Ordering::Relaxed);
         let uav_r = st.uav_loc_reg.swap(0, Ordering::Relaxed);
@@ -23328,6 +23525,8 @@ mod imp {
             bar_calls,
             slab_mb,
             vram_slab_mb,
+            vram_res_classes = %vram_res_t.format_classes(),
+            vram_res_cb = %format!("{}/{}({}K)", vram_res_t.cb_landed, vram_res_t.cb_copies, vram_res_t.cb_landed_kb),
             slab_ch,
             sparse = %st.sparse_pool.as_ref().map_or_else(
                 || "off".to_owned(),
