@@ -2642,7 +2642,7 @@ static FAULTS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::A
 /// protection could not be changed).
 fn open_unlocked(block: usize) -> bool {
     use std::sync::atomic::Ordering::{Relaxed, SeqCst};
-    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
     if OPENING.swap_on(block) {
@@ -2674,10 +2674,10 @@ fn open_unlocked(block: usize) -> bool {
     let mut old = 0;
     // SAFETY: a block we made read-only.
     let mut done = unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) } != 0;
-    // `old == PAGE_READWRITE`: another fault had already made it writable,
+    // `base_prot(old) == PAGE_READWRITE`: another fault had already made it writable,
     // and this one found it so; a guard taken since must be kept.
-    let mut took = !(done && old == PAGE_READWRITE);
-    if done && !matches!(old, PAGE_READONLY | PAGE_READWRITE) {
+    let mut took = !(done && base_prot(old) == PAGE_READWRITE);
+    if done && !is_guardable_prot(old) {
         // Not what we left there (as in `unguard`): other memory's, which
         // keeps its protection.
         // SAFETY: as above.
@@ -2898,7 +2898,9 @@ pub(crate) fn opened_for_writing(at: usize) {
 fn publish(pages: &[usize]) {
     let g = guards();
     for &page in pages {
-        if (g.clean.contains(page) || g.held.contains(page)) && !unsettled(page, page + 1) {
+        if (g.clean.contains(page) || g.held.contains(page) || g.unprotectable_ro.contains(page))
+            && !unsettled(page, page + 1)
+        {
             PUBLISHED.set(page);
             // (Put there since, or opened by a fault since: whoever did
             // clears the bit after this is set, or its own bit is found
@@ -2922,7 +2924,11 @@ fn publish_ranges(ranges: &[(usize, usize)]) {
             }
             for bit in BitsOf(unpub) {
                 let page = word * 64 + bit;
-                if (g.clean.contains(page) || g.held.contains(page)) && !unsettled(page, page + 1) {
+                if (g.clean.contains(page)
+                    || g.held.contains(page)
+                    || g.unprotectable_ro.contains(page))
+                    && !unsettled(page, page + 1)
+                {
                     PUBLISHED.set(page);
                     if BESIDE.any(page, page + 1) || unsettled(page, page + 1) {
                         PUBLISHED.clear(page);
@@ -3411,6 +3417,16 @@ struct Guards {
     /// Blocks that were absent and turned out to be other memory than views
     /// when something was there again: never guarded, copied every time.
     foreign: BTreeSet<usize>,
+    /// Committed blocks where `VirtualProtect(..., PAGE_READONLY)` permanently
+    /// failed (non-guardable protection or unprotectable mapping): skipped by
+    /// `protect` / `protect_alias` until remapped or freed so `guard_batch`
+    /// never loops re-protecting them every batch.
+    unprotectable: Blocks,
+    /// Subset of `unprotectable` whose committed sub-regions are all
+    /// non-writable (`PAGE_READONLY` / `PAGE_NOACCESS` / `PAGE_EXECUTE_READ`):
+    /// cannot be modified by CPU writes without remapping/reprotecting, so
+    /// treated as clean/publishable after the initial copy.
+    unprotectable_ro: Blocks,
     /// Blocks (first, past the last) the kernel writes now
     /// ([`kernel_writing`]), and blocks the runtime has unmapped in a change
     /// not yet done ([`title_memory_unmapping`]). Not in the sets above, and
@@ -3483,6 +3499,8 @@ static GUARDS: Mutex<Guards> = Mutex::new(Guards {
     absent: Blocks::new(),
     held: Blocks::new(),
     foreign: BTreeSet::new(),
+    unprotectable: Blocks::new(),
+    unprotectable_ro: Blocks::new(),
     kernel: Vec::new(),
     changing: Vec::new(),
     aliased: Blocks::new(),
@@ -3692,8 +3710,12 @@ pub(crate) fn written_since_taken(at: usize, len: usize) -> bool {
         return false;
     }
     let g = guards();
-    (at / BLOCK..=(at + len - 1) / BLOCK)
-        .all(|b| !g.clean.contains(b) && !g.absent.contains(b) && !g.protected.contains(b))
+    (at / BLOCK..=(at + len - 1) / BLOCK).all(|b| {
+        !g.clean.contains(b)
+            && !g.absent.contains(b)
+            && !g.protected.contains(b)
+            && !g.unprotectable_ro.contains(b)
+    })
 }
 
 /// For view memory: the pages of `[start, end)`'s blocks written since
@@ -3767,7 +3789,11 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // clean.
     let mut written = Vec::new();
     for word in first / 64..last.div_ceil(64) {
-        let known = (g.clean.word(word) & !BESIDE.word(word) | g.absent.word(word)) & !OPENING.word(word) & !TOLD.word(word);
+        let known = (g.clean.word(word) & !BESIDE.word(word)
+            | g.absent.word(word)
+            | g.unprotectable_ro.word(word))
+            & !OPENING.word(word)
+            & !TOLD.word(word);
         written.extend(BitsOf(!known & in_word(word * 64, first, last)).map(|bit| word * 64 + bit));
     }
     // For [`guard_line`]: blocks resting open, and runs made read-only
@@ -3833,7 +3859,8 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             // Foreign or left alone is asked once: under the guards' lock,
             // which the title's write faults wait for, and the count of the
             // resting blocks below reuses it.
-            let kept_out = g.foreign.contains(&block) || g.left_alone(block);
+            let kept_out =
+                g.foreign.contains(&block) || g.unprotectable.contains(block) || g.left_alone(block);
             if !kept_out && !g.rests(block, rest) {
                 run = Some((run.map_or(block, |r| r.0), block + 1));
             } else {
@@ -3964,7 +3991,9 @@ fn guard_batch(ranges: &[(usize, usize)]) -> Vec<Option<Vec<usize>>> {
         let soft = soft_runs(first * BLOCK, (last - first) * BLOCK);
         let mut written = Vec::new();
         for word in first / 64..last.div_ceil(64) {
-            let known = (g.clean.word(word) & !BESIDE.word(word) | g.absent.word(word))
+            let known = (g.clean.word(word) & !BESIDE.word(word)
+                | g.absent.word(word)
+                | g.unprotectable_ro.word(word))
                 & !OPENING.word(word)
                 & !TOLD.word(word);
             written.extend(BitsOf(!known & in_word(word * 64, first, last)).map(|bit| word * 64 + bit));
@@ -4022,7 +4051,8 @@ fn guard_batch(ranges: &[(usize, usize)]) -> Vec<Option<Vec<usize>>> {
                     g.clean.insert(block);
                 }
             } else {
-                let kept_out = g.foreign.contains(&block) || g.left_alone(block);
+                let kept_out =
+                g.foreign.contains(&block) || g.unprotectable.contains(block) || g.left_alone(block);
                 if !kept_out && !g.rests(block, rest) {
                     run = Some((run.map_or(block, |r| r.0), block + 1));
                 } else {
@@ -4229,6 +4259,7 @@ fn protect_named(g: &mut Guards, from: usize, to: usize, view_mask: u8) -> usize
         let due = is_v
             && !g.absent.contains(block)
             && !g.foreign.contains(&block)
+            && !g.unprotectable.contains(block)
             && !g.left_alone(block)
             && !g.rests(block, rest);
         if due {
@@ -4281,11 +4312,88 @@ fn view_guard() -> bool {
 #[cfg(feature = "diagnostics")]
 pub(crate) static ALIASES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// Strips Win32 caching modifier flags (`PAGE_NOCACHE` / `PAGE_WRITECOMBINE`)
+/// from a page protection mask while keeping access, execute, and `PAGE_GUARD` bits.
+#[inline]
+const fn base_prot(prot: u32) -> u32 {
+    use windows_sys::Win32::System::Memory::{PAGE_NOCACHE, PAGE_WRITECOMBINE};
+    prot & !(PAGE_NOCACHE | PAGE_WRITECOMBINE)
+}
+
+#[inline]
+const fn is_guardable_prot(prot: u32) -> bool {
+    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE};
+    matches!(base_prot(prot), PAGE_READWRITE | PAGE_READONLY)
+}
+
+#[inline]
+const fn is_writable_prot(prot: u32) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_READWRITE, PAGE_WRITECOPY,
+    };
+    matches!(
+        base_prot(prot),
+        PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY
+    )
+}
+
+/// Whether every sub-region of 64 KiB `block` is either uncommitted
+/// (`MEM_RESERVE | MEM_FREE`) or committed with a non-writable protection
+/// (`PAGE_NOACCESS`, `PAGE_READONLY`, `PAGE_EXECUTE`, `PAGE_EXECUTE_READ`),
+/// meaning no CPU write can occur without remapping or changing protection.
+fn is_unwritable_or_uncommitted_block(block: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery,
+    };
+    let Some(start) = block.checked_mul(BLOCK) else {
+        return false;
+    };
+    let Some(end) = start.checked_add(BLOCK) else {
+        return false;
+    };
+    let mut cur = start;
+    for _ in 0..16 {
+        if cur >= end {
+            return true;
+        }
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let q = unsafe { VirtualQuery(cur as *const _, &mut info, size_of_val(&info)) };
+        if q == 0 || info.RegionSize == 0 {
+            return false;
+        }
+        let seg_end = (info.BaseAddress as usize)
+            .saturating_add(info.RegionSize)
+            .min(end);
+        if seg_end <= cur {
+            return false;
+        }
+        if info.State == MEM_COMMIT && is_writable_prot(info.Protect) {
+            return false;
+        }
+        cur = seg_end;
+    }
+    cur >= end
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AliasCover {
+    /// Alias is guarded read-only (or soft-guarded in runtime books).
+    Covered,
+    /// Alias is transiently busy (`OPENING`, `left_alone`, `rests`): writes may
+    /// happen through it right now, so the primary block cannot be marked clean.
+    TransientBusy,
+    /// Alias is permanently unprotectable / non-writable / uncommitted: never
+    /// retry `VirtualProtect` and do not clear `g.clean` on the primary block.
+    PermanentUnprotectable,
+}
+
 /// Of the blocks `[from, to)`, which are read-only by our hand where they
 /// can be: every other view of their pages is made read-only too. Where one
-/// cannot be (the kernel writes through it now, or the runtime is changing
-/// it), a write through it would not be seen: that block is not clean, and
-/// told as written at every asking, until it can. Whether all are covered.
+/// is transiently busy (the kernel writes through it now, a fault is opening
+/// it, or it is resting open), a write through it would not be seen: that
+/// block is not clean, and told as written at every asking, until it can.
+/// Permanently unprotectable or non-writable aliases do not clear `g.clean`,
+/// avoiding endless re-guards on clean pages. Whether all are covered.
 fn cover(g: &mut Guards, from: usize, to: usize) -> bool {
     let mut all = true;
     for (page, others) in elsewhere(from * BLOCK, (to - from) * BLOCK) {
@@ -4296,11 +4404,13 @@ fn cover(g: &mut Guards, from: usize, to: usize) -> bool {
         #[cfg(feature = "diagnostics")]
         ALIASES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         g.alias(block);
-        let mut covered = true;
+        let mut transient_fail = false;
         for other in others {
-            covered &= protect_alias(g, other / BLOCK);
+            if protect_alias_status(g, other / BLOCK) == AliasCover::TransientBusy {
+                transient_fail = true;
+            }
         }
-        if !covered {
+        if transient_fail {
             all = false;
             g.clean.remove(block);
         }
@@ -4314,19 +4424,27 @@ fn cover(g: &mut Guards, from: usize, to: usize) -> bool {
 /// page ([`guard`] tells such a block as written, then notes it clean).
 /// One that is clean stays so: had the page been written since its copies
 /// took it, [`open`] would have opened it. Whether it is read-only now.
+#[cfg_attr(not(test), allow(dead_code))]
 fn protect_alias(g: &mut Guards, block: usize) -> bool {
-    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    protect_alias_status(g, block) == AliasCover::Covered
+}
+
+fn protect_alias_status(g: &mut Guards, block: usize) -> AliasCover {
+    use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
     g.alias(block);
     // (After its `ALIASED` bit: a fault that did not see that one is seen
     // here.) Being opened: writable, whatever the notes say.
     if OPENING.any(block, block + 1) {
-        return false;
+        return AliasCover::TransientBusy;
     }
     if g.protected.contains(block) {
-        return true;
+        return AliasCover::Covered;
     }
     if g.left_alone(block) {
-        return false;
+        return AliasCover::TransientBusy;
+    }
+    if g.unprotectable.contains(block) {
+        return AliasCover::PermanentUnprotectable;
     }
     // A view in the runtime's books alone ([`use_soft_views`]): nothing
     // writes through it before a fault makes it a mapping of the host's,
@@ -4340,10 +4458,10 @@ fn protect_alias(g: &mut Guards, block: usize) -> bool {
         PROTECTED.set(block);
         g.protected.insert(block);
         SOFT_GUARDS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        return true;
+        return AliasCover::Covered;
     }
     if g.rests(block, rest()) {
-        return false;
+        return AliasCover::TransientBusy;
     }
     // Ahead of the protection.
     PROTECTED.set(block);
@@ -4357,11 +4475,11 @@ fn protect_alias(g: &mut Guards, block: usize) -> bool {
         tally(5, 1);
         tally(8, started.elapsed().as_nanos() as u64);
     }
-    if done && matches!(old, PAGE_READWRITE | PAGE_READONLY) {
+    if done && is_guardable_prot(old) {
         g.protected.insert(block);
         #[cfg(feature = "diagnostics")]
         crate::faultbook::note(crate::faultbook::What::Alias, block, 0, 0);
-        return true;
+        return AliasCover::Covered;
     }
     if done {
         // Not for us to guard: as it was.
@@ -4371,10 +4489,16 @@ fn protect_alias(g: &mut Guards, block: usize) -> bool {
         g.protected.insert(block);
         #[cfg(feature = "diagnostics")]
         crate::faultbook::note(crate::faultbook::What::Alias, block, 0, 0);
-        return true;
+        return AliasCover::Covered;
     }
     PROTECTED.clear(block);
-    false
+    if !is_unwritable_or_uncommitted_block(block) {
+        g.unprotectable.insert(block);
+    } else {
+        g.unprotectable.insert(block);
+        g.unprotectable_ro.insert(block);
+    }
+    AliasCover::PermanentUnprotectable
 }
 
 /// Fallback for a 64 KiB `block` spanning a partial sub-64 KiB `MEM_MAPPED` view
@@ -4382,14 +4506,15 @@ fn protect_alias(g: &mut Guards, block: usize) -> bool {
 /// separate view): walks `VirtualQuery` across `[block * BLOCK, (block + 1) * BLOCK)`
 /// using stack-only storage (100% VEH-signal-safe) and applies `new_prot`
 /// (`PAGE_READONLY` or `PAGE_READWRITE`) to every committed `MEM_MAPPED`
-/// `PAGE_READWRITE | PAGE_READONLY` sub-region.
+/// `PAGE_READWRITE | PAGE_READONLY` (modulo `PAGE_WRITECOMBINE | PAGE_NOCACHE`)
+/// sub-region, skipping uncommitted `MEM_RESERVE | MEM_FREE` holes.
 ///
-/// Returns `Some(saw_readonly)` iff at least one sub-region was updated and EVERY
-/// committed sub-region in the 64 KiB block succeeded (otherwise rolls back all
-/// sub-regions updated so far and returns `None`).
+/// Returns `Some(saw_readonly)` iff at least one committed `MEM_MAPPED` sub-region
+/// was updated and EVERY committed sub-region in the 64 KiB block succeeded
+/// (otherwise rolls back all sub-regions updated so far and returns `None`).
 fn protect_partial_block(block: usize, new_prot: u32) -> Option<bool> {
     use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEM_MAPPED, MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE,
+        MEM_COMMIT, MEM_FREE, MEM_MAPPED, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_READONLY,
         VirtualProtect, VirtualQuery,
     };
     let start = block.checked_mul(BLOCK)?;
@@ -4418,9 +4543,13 @@ fn protect_partial_block(block: usize, new_prot: u32) -> Option<bool> {
             }
             return None;
         }
+        if matches!(info.State, MEM_RESERVE | MEM_FREE) {
+            cur = seg_end;
+            continue;
+        }
         if info.State != MEM_COMMIT
             || info.Type != MEM_MAPPED
-            || !matches!(info.Protect, PAGE_READWRITE | PAGE_READONLY)
+            || !is_guardable_prot(info.Protect)
             || n_changed >= changed.len()
         {
             for &(a, n, prev) in &changed[..n_changed] {
@@ -4432,7 +4561,7 @@ fn protect_partial_block(block: usize, new_prot: u32) -> Option<bool> {
         let seg_len = seg_end - cur;
         let mut old = 0u32;
         let ok = unsafe { VirtualProtect(cur as *const _, seg_len, new_prot, &mut old) } != 0;
-        if !ok || !matches!(old, PAGE_READWRITE | PAGE_READONLY) {
+        if !ok || !is_guardable_prot(old) {
             if ok {
                 let mut tmp = 0;
                 unsafe { VirtualProtect(cur as *const _, seg_len, old, &mut tmp) };
@@ -4443,7 +4572,7 @@ fn protect_partial_block(block: usize, new_prot: u32) -> Option<bool> {
             }
             return None;
         }
-        if old == PAGE_READONLY {
+        if base_prot(old) == PAGE_READONLY {
             saw_ro = true;
         }
         changed[n_changed] = (cur, seg_len, old);
@@ -4462,7 +4591,7 @@ fn protect_here_as(
     soft: &[(usize, usize)],
     clean: bool,
 ) {
-    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
     let set = |from: usize, to: usize| {
         let mut old = 0;
         #[cfg(feature = "diagnostics")]
@@ -4476,7 +4605,7 @@ fn protect_here_as(
                 &mut old,
             ) != 0
         };
-        if done && !matches!(old, PAGE_READWRITE | PAGE_READONLY) {
+        if done && !is_guardable_prot(old) {
             // What is there is not for us to guard (code, or memory the
             // title protects itself): as it was.
             // SAFETY: as above.
@@ -4533,6 +4662,14 @@ fn protect_here_as(
             g.absent.insert(block);
             if known_holes() && placeholder(block) {
                 g.held.insert(block);
+            }
+        } else {
+            // Permanently unprotectable committed block (neither full-block nor
+            // partial-block `VirtualProtect` succeeded): record so `guard_batch`
+            // never loops re-protecting it every batch (`run=19K/10s`).
+            g.unprotectable.insert(block);
+            if is_unwritable_or_uncommitted_block(block) {
+                g.unprotectable_ro.insert(block);
             }
         }
     }
@@ -4609,7 +4746,7 @@ fn open(g: &mut Guards, start: usize, end: usize) -> usize {
 
 /// Gives write access back to `blocks`, guarded ones.
 fn unguard(g: &mut Guards, blocks: &[usize]) {
-    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     // All of them before the first can be written: a write through one is a
@@ -4624,7 +4761,7 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
         // SAFETY: a block we made read-only.
         unsafe {
             if VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) != 0 {
-                if !matches!(old, PAGE_READONLY | PAGE_READWRITE) {
+                if !is_guardable_prot(old) {
                     // Not what we left there: the address is other memory's
                     // (code's, say), which keeps its protection.
                     VirtualProtect((block * BLOCK) as *const _, BLOCK, old, &mut old);
@@ -5088,7 +5225,7 @@ fn came_back(at: usize, write: bool) -> bool {
 /// Whether `at` is in a committed page of a view that can be read.
 fn readable_view(at: usize) -> bool {
     use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEM_MAPPED, MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE, VirtualQuery,
+        MEM_COMMIT, MEM_MAPPED, MEMORY_BASIC_INFORMATION, VirtualQuery,
     };
     // SAFETY: plain data filled in by the query.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
@@ -5097,7 +5234,7 @@ fn readable_view(at: usize) -> bool {
     n != 0
         && info.State == MEM_COMMIT
         && info.Type == MEM_MAPPED
-        && matches!(info.Protect, PAGE_READONLY | PAGE_READWRITE)
+        && is_guardable_prot(info.Protect)
 }
 
 /// Title memory that could not be written with what was to go there (what a
@@ -5282,7 +5419,7 @@ pub fn title_memory_freed(at: usize, len: usize) {
     // free a heap opened on the old memory still answered for the address.
     // (Its heap goes when the last list and slot that hold it do; until
     // then the title's call fails, as it did.)
-    if crate::inplace::holds_any() {
+    if crate::inplace::holds_any() || crate::vulkan_bridge::is_active() {
         let bytes = if len != 0 { len } else { allocation_end(at, at).saturating_sub(at) };
         if bytes != 0 {
             crate::inplace::title_memory_freeing(at, bytes);
@@ -5291,7 +5428,12 @@ pub fn title_memory_freed(at: usize, len: usize) {
     placeholders_freed(at, len);
     let mut g = guards();
     let first = at / BLOCK;
-    let noted = [g.protected.range(first..).next(), g.absent.range(first..).next(), g.foreign.range(first..).next().copied()];
+    let noted = [
+        g.protected.range(first..).next(),
+        g.absent.range(first..).next(),
+        g.unprotectable.range(first..).next(),
+        g.foreign.range(first..).next().copied(),
+    ];
     let Some(noted) = noted.into_iter().flatten().min() else {
         return;
     };
@@ -5307,6 +5449,13 @@ pub fn title_memory_freed(at: usize, len: usize) {
     for block in absent {
         g.absent.remove(block);
         if g.held.remove(block) {
+            PUBLISHED.clear(block);
+        }
+    }
+    let unprot: Vec<usize> = g.unprotectable.range(first..end).collect();
+    for block in unprot {
+        g.unprotectable.remove(block);
+        if g.unprotectable_ro.remove(block) {
             PUBLISHED.clear(block);
         }
     }
@@ -5365,6 +5514,9 @@ fn title_memory_changed(at: usize, len: usize) -> std::sync::MutexGuard<'static,
         if g.absent.remove(first) && g.held.remove(first) {
             PUBLISHED.clear(first);
         }
+        if g.unprotectable.remove(first) && g.unprotectable_ro.remove(first) {
+            PUBLISHED.clear(first);
+        }
         if !g.foreign.is_empty() {
             g.foreign.remove(&first);
         }
@@ -5383,6 +5535,13 @@ fn title_memory_changed(at: usize, len: usize) -> std::sync::MutexGuard<'static,
     for block in absent {
         g.absent.remove(block);
         if g.held.remove(block) {
+            PUBLISHED.clear(block);
+        }
+    }
+    let unprot: Vec<usize> = g.unprotectable.range(range.clone()).collect();
+    for block in unprot {
+        g.unprotectable.remove(block);
+        if g.unprotectable_ro.remove(block) {
             PUBLISHED.clear(block);
         }
     }
@@ -7071,6 +7230,45 @@ mod tests {
         drop_views(section, &[guarded, other], SIZE);
     }
 
+    /// A `MEM_MAPPED` view with `PAGE_WRITECOMBINE` or `PAGE_NOCACHE` modifier
+    /// bits (`0x400 | 0x200`) must be guarded cleanly instead of restoring `old`
+    /// and looping forever; and a non-writable alias (`PAGE_NOACCESS`) must not
+    /// clear `g.clean` on the primary guarded view in `cover()`.
+    #[test]
+    fn writecombine_view_guards_cleanly_and_unwritable_alias_preserves_clean() {
+        let _one = crate::watch::one_view_test();
+        use windows_sys::Win32::System::Memory::{
+            PAGE_NOACCESS, PAGE_NOCACHE, PAGE_WRITECOMBINE, VirtualProtect,
+        };
+        let (section, one, two) = two_views(BLOCK);
+        // Set `PAGE_READWRITE | PAGE_WRITECOMBINE` on view `one` if supported by host/Wine.
+        let mut old = 0u32;
+        unsafe {
+            let _ = VirtualProtect(one as *const _, BLOCK, PAGE_READWRITE | PAGE_WRITECOMBINE, &mut old);
+        }
+        // Make alias `two` non-writable (`PAGE_NOACCESS`): `cover()` must NOT clear
+        // `g.clean` on `one`, so the second `guard()` reports zero written blocks.
+        assert_ne!(
+            unsafe { VirtualProtect(two as *const _, BLOCK, PAGE_NOACCESS, &mut old) },
+            0
+        );
+        assert_eq!(guard(one, one + BLOCK), Some(vec![one / PAGE]));
+        assert_eq!(
+            guard(one, one + BLOCK),
+            Some(Vec::new()),
+            "clean view must not re-guard/recopy on unwritable alias or WC protection"
+        );
+        // Restore `two` before unmapping and verify `PAGE_NOCACHE` also guards cleanly.
+        unsafe {
+            let _ = VirtualProtect(two as *const _, BLOCK, PAGE_READWRITE, &mut old);
+            let _ = VirtualProtect(one as *const _, BLOCK, PAGE_READWRITE | PAGE_NOCACHE, &mut old);
+        }
+        title_memory_remapped(one, BLOCK);
+        assert_eq!(guard(one, one + BLOCK), Some(vec![one / PAGE]));
+        assert_eq!(guard(one, one + BLOCK), Some(Vec::new()));
+        drop_views(section, &[one, two], BLOCK);
+    }
+
     use super::test_books::{IN_BOOKS, books};
 
     /// A view the runtime keeps in its books alone (`VICTORY_SOFT_VIEWS`): a
@@ -8616,5 +8814,44 @@ mod blocks_all_tests {
         }
         assert!(Blocks::new().all(5, 5));
         assert!(!Blocks::new().all(5, 6));
+    }
+
+    #[test]
+    fn writecombine_and_nocache_modifier_masking_preserves_access_and_guard_bits() {
+        const PAGE_NOACCESS: u32 = 0x01;
+        const PAGE_READONLY: u32 = 0x02;
+        const PAGE_READWRITE: u32 = 0x04;
+        const PAGE_WRITECOPY: u32 = 0x08;
+        const PAGE_EXECUTE_READ: u32 = 0x20;
+        const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+        const PAGE_GUARD: u32 = 0x100;
+        const PAGE_NOCACHE: u32 = 0x200;
+        const PAGE_WRITECOMBINE: u32 = 0x400;
+
+        #[cfg(windows)]
+        let guardable = super::is_guardable_prot;
+        #[cfg(not(windows))]
+        let guardable = |p: u32| {
+            matches!(
+                p & !(PAGE_NOCACHE | PAGE_WRITECOMBINE),
+                PAGE_READWRITE | PAGE_READONLY
+            )
+        };
+
+        assert!(guardable(PAGE_READWRITE));
+        assert!(guardable(PAGE_READONLY));
+        assert!(guardable(PAGE_READWRITE | PAGE_WRITECOMBINE));
+        assert!(guardable(PAGE_READONLY | PAGE_WRITECOMBINE));
+        assert!(guardable(PAGE_READWRITE | PAGE_NOCACHE));
+        assert!(guardable(PAGE_READONLY | PAGE_NOCACHE));
+        assert!(guardable(PAGE_READWRITE | PAGE_NOCACHE | PAGE_WRITECOMBINE));
+
+        // Guard pages, code pages, no-access, and copy-on-write MUST NOT be guarded.
+        assert!(!guardable(PAGE_READWRITE | PAGE_GUARD));
+        assert!(!guardable(PAGE_READWRITE | PAGE_GUARD | PAGE_WRITECOMBINE));
+        assert!(!guardable(PAGE_NOACCESS));
+        assert!(!guardable(PAGE_WRITECOPY));
+        assert!(!guardable(PAGE_EXECUTE_READ));
+        assert!(!guardable(PAGE_EXECUTE_READWRITE));
     }
 }
