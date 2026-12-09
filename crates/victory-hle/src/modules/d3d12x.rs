@@ -173,6 +173,8 @@ pub fn cached_already(container: &[u8]) -> bool {
     }
 }
 
+pub use victory_gpu::shader_replace;
+
 #[cfg(windows)]
 pub use victory_gpu::shader_cache::{Precompiled, ShaderKey, Twin};
 

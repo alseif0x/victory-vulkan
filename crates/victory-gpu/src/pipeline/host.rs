@@ -1061,10 +1061,13 @@ impl HostPipeline {
                     // address and its fault notes, and the hardware walks'
                     // slot table and counts (`crate::rt`).
                     let ours = if uav {
-                        slot == victory_shader::emit::SLOT_FAULTS || slot == victory_shader::emit::SLOT_RT_COUNTS
+                        slot == victory_shader::emit::SLOT_FAULTS
+                            || slot == victory_shader::emit::SLOT_RT_COUNTS
                             || slot == victory_shader::emit::SLOT_SAMPLED
                             || slot == victory_shader::emit::SLOT_MEET
                             || slot == victory_shader::emit::SLOT_PAIR_MISSES
+                            || crate::shader_replace::is_positions_slot(slot)
+                            || slot == crate::shader_replace::SLOT_RT_COUNTS
                     } else {
                         slot == victory_shader::emit::SLOT_STRIDES
                             || slot == victory_shader::emit::SLOT_TABLE_STRIDES
@@ -1073,6 +1076,9 @@ impl HostPipeline {
                             || slot == victory_shader::emit::SLOT_RT_TABLE
                             || slot == victory_shader::emit::SLOT_CODE_TABLE
                             || slot == victory_shader::emit::SLOT_CODE_TABLE_PS
+                            || crate::shader_replace::is_rtas_slot(slot)
+                            || slot == crate::shader_replace::SLOT_SHIFTS
+                            || slot == crate::shader_replace::SLOT_TABLES
                     };
                     if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV) && !ours && bounded_root_srvs() {
                         // A one-view table: the view's size bounds the
@@ -2766,6 +2772,9 @@ mod tests {
             stores_by_address: false,
             writes: stores,
             picks: Default::default(),
+            replaced: false,
+            rtas_views: [None; crate::shader_replace::RTAS_VIEWS as usize],
+            heap_structures: false,
         }));
         Arc::new(Shader {
             stage,
