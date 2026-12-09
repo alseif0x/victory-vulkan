@@ -1,5 +1,5 @@
 //! Runtime stability hooks ported surgically from `gamingwithhomie/larp`
-//! (`1822959` + `cf2ef8f`) for the supported retail build (`RETAIL_BUILD`):
+//! (`1822959` + `cf2ef8f` + `#3179`) for the supported retail build (`RETAIL_BUILD`):
 //!
 //! 1. **Audio mix lock leak (`1822959`)**: When no usable playback device is
 //!    present (e.g. Wine/PipeWire or spatial audio setup failure), the title's
@@ -18,6 +18,12 @@
 //!    the map with empty-slot termination; if any listed object is absent, we
 //!    temporarily swap in a filtered list (restoring the title's original list
 //!    via `victory_loader::callhook::after_stub` on return) and log the case.
+//! 3. **Spatial audio fallback & COM diagnostics (`#3179`)**: Detours
+//!    `aud_spatial_init_q` (`+0x1E7_F580`) via `victory_hle::spatial_fallback`
+//!    so failed spatial endpoint initialization logs the exact COM step and
+//!    `HRESULT`, retries with `*force_stereo = 1` (`+0x9AE_A534`), and falls
+//!    back to ranked physical active render endpoints (toggled by
+//!    `VICTORY_AUDIO_SPATIAL_FALLBACK`, default `1`).
 
 #[cfg(windows)]
 use std::cell::RefCell;
@@ -457,9 +463,54 @@ unsafe fn install_view_finish_guard(base: usize) {
     }
 }
 
-/// Installs stability hooks for `RETAIL_BUILD` (audio mix unlock patch and
-/// view-finish unheld-object spin guard). Fails soft with a warning on any
-/// build or byte mismatch.
+// ---------------------------------------------------------------------------
+// 3. Spatial audio fallback & COM diagnostics (`#3179`)
+// ---------------------------------------------------------------------------
+
+/// `aud_spatial_init_q` (`title+0x1E7_F580`) and its `force_stereo` flag
+/// (`title+0x9AE_A534`) on `RETAIL_BUILD`.
+#[cfg(any(windows, test))]
+const SPATIAL_AUDIO_INIT_SPEC: victory_hle::spatial_fallback::SpatialAudioInitSpec =
+    victory_hle::spatial_fallback::SpatialAudioInitSpec {
+        // push rbp; push r15; push r14; push r13; push r12; push rsi; push rdi; push rbx.
+        init_rva: 0x1E7_F580,
+        init_entry: &[
+            0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53,
+        ],
+        init_rip_relative: &[],
+        force_stereo_rva: 0x9AE_A534,
+    };
+
+#[cfg(windows)]
+unsafe fn install_spatial_audio_fallback(base: usize) {
+    if !victory_hle::spatial_fallback::enabled() {
+        println!(
+            "stability_hooks: spatial audio fallback disabled ({}=0)",
+            victory_hle::spatial_fallback::ENV_SPATIAL_FALLBACK
+        );
+        return;
+    }
+    // SAFETY: caller guarantees mapped `RETAIL_BUILD` code with no title threads running yet;
+    // `victory_loader::detour` verifies exact prologue bytes before patching.
+    match unsafe { victory_hle::spatial_fallback::install(base, &SPATIAL_AUDIO_INIT_SPEC) } {
+        Ok(()) => {
+            println!(
+                "stability hook spatial audio fallback armed (+{:#x}, force_stereo +{:#x})",
+                SPATIAL_AUDIO_INIT_SPEC.init_rva, SPATIAL_AUDIO_INIT_SPEC.force_stereo_rva
+            );
+        }
+        Err(e) => {
+            eprintln!(
+                "stability_hooks: spatial audio fallback at +{:#x} skipped: {e}",
+                SPATIAL_AUDIO_INIT_SPEC.init_rva
+            );
+        }
+    }
+}
+
+/// Installs stability hooks for `RETAIL_BUILD` (audio mix unlock patch,
+/// spatial audio fallback detour, and view-finish unheld-object spin guard).
+/// Fails soft with a warning on any build or byte mismatch.
 ///
 /// # Safety
 /// `image_base` must be the mapped title image with no title threads running yet.
@@ -474,6 +525,7 @@ pub(super) unsafe fn install(original_hash_hex: &str, image_base: usize) {
     // SAFETY: verified `RETAIL_BUILD` mapped at `image_base`, no title threads running yet.
     unsafe {
         install_audio_mix_unlock(image_base);
+        install_spatial_audio_fallback(image_base);
         install_view_finish_guard(image_base);
     }
 }
@@ -481,6 +533,18 @@ pub(super) unsafe fn install(original_hash_hex: &str, image_base: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spatial_audio_init_spec_validates_for_detour() {
+        assert_eq!(SPATIAL_AUDIO_INIT_SPEC.init_rva, 0x1E7_F580);
+        assert_eq!(SPATIAL_AUDIO_INIT_SPEC.force_stereo_rva, 0x9AE_A534);
+        assert_eq!(SPATIAL_AUDIO_INIT_SPEC.init_entry.len(), 12);
+        victory_loader::detour::validate_displaced(
+            SPATIAL_AUDIO_INIT_SPEC.init_entry,
+            SPATIAL_AUDIO_INIT_SPEC.init_rip_relative,
+        )
+        .expect("retail aud_spatial_init_q prologue must be valid for detour");
+    }
 
     #[test]
     fn audio_mix_early_return_retargets_to_unlocking_exit() {
