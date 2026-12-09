@@ -2572,10 +2572,18 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
     {
         with_state(this, |_, state| state.synced());
         if crate::vulkan_bridge::bypass_d3d12() {
+            if sync_flags_need_uav(flags)
+                && let Some(list) = host_list(this)
+            {
+                crate::vulkan_bridge::record_barrier(list.vk_id());
+            }
             return;
         }
         if let Some(list) = host_list(this) {
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+            if crate::vulkan_bridge::is_active() && sync_flags_need_uav(flags) {
+                crate::vulkan_bridge::record_barrier(list.vk_id());
+            }
             #[cfg(feature = "diagnostics")]
             {
                 // The shapes of the title's calls, each once.

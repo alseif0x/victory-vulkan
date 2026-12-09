@@ -878,6 +878,27 @@ pub fn defrag_lds_sites() -> (u32, u32) {
 /// wave together ([`loops_wave`]) is tried once more without them, as before that step: the
 /// underwater picture's program (`926c46bab3b86bd6`) translated before it and no longer did, so
 /// its dispatch was dropped and diving showed a field of white flares (#539, #570).
+/// Programs whose stripped forms (`ir::without_early_outs`, `ir::without_skips`) keep each
+/// `s_cbranch_execz` they leave out as a mark and keep a wave with no lane left there from
+/// running scalar loads/loops behind it (`ir::gone_on`, `lower::Lower::gone`).
+///
+/// Keyed strictly by full-container BLAKE3 prefix hash so unrelated shaders are 100% untouched.
+const STRIPPED_GONE: &[u64] = &[
+    0x369cbe906ea72764, // CS_Visibility (wave-wide branches; 5 s_cbranch_execz branches left out)
+];
+
+fn stripped_container_hash(c: &Container) -> u64 {
+    if c.raw.is_empty() {
+        return 0;
+    }
+    let h = blake3::hash(c.raw);
+    u64::from_be_bytes(h.as_bytes()[..8].try_into().expect("8 bytes"))
+}
+
+pub(crate) fn is_stripped_gone(c: &Container) -> bool {
+    STRIPPED_GONE.contains(&stripped_container_hash(c))
+}
+
 pub fn emit(
     c: &Container,
     native: &NativeProgram,
@@ -886,22 +907,24 @@ pub fn emit(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
-    let first = emit_with_loop_retry(c, native, p, st, io, res);
-    if matches!(&first, Err(ShaderError::Unsupported { what, .. }) if *what == NO_WAVE32_LOWERING)
-        && native.stage == HwStage::Cs
-        && native.wave64
-        && lower::host_max_wave() == 32
-        && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64)
-        && known_write_only_kernel(c.digest)
-        && env_once!("VICTORY_LDS_WRITE_ONLY_OK").is_none()
-        && let Ok(shader) = lds::with_known_write_only_retry(|| emit_with_loop_retry(c, native, p, st, io, res))
-    {
-        if wave_why() {
-            eprintln!("WAVE64-RETRY known write-only LDS kernel: wave Some(32)");
+    ir::with_gone(is_stripped_gone(c), || {
+        let first = emit_with_loop_retry(c, native, p, st, io, res);
+        if matches!(&first, Err(ShaderError::Unsupported { what, .. }) if *what == NO_WAVE32_LOWERING)
+            && native.stage == HwStage::Cs
+            && native.wave64
+            && lower::host_max_wave() == 32
+            && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64)
+            && known_write_only_kernel(c.digest)
+            && env_once!("VICTORY_LDS_WRITE_ONLY_OK").is_none()
+            && let Ok(shader) = lds::with_known_write_only_retry(|| emit_with_loop_retry(c, native, p, st, io, res))
+        {
+            if wave_why() {
+                eprintln!("WAVE64-RETRY known write-only LDS kernel: wave Some(32)");
+            }
+            return Ok(shader);
         }
-        return Ok(shader);
-    }
-    first
+        first
+    })
 }
 
 const NO_WAVE32_LOWERING: &str = "no wave32 lowering for this wave64 program";

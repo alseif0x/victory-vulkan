@@ -345,6 +345,7 @@ pub(super) fn translate_case(case: &Case) -> Result<(Vec<u8>, Vec<u8>), String> 
         digest: [0; 16],
         version: (0, 0),
         parts: Vec::new(),
+        raw: &[],
     };
     let native = &case.native;
     let run = || -> Result<(Vec<u8>, Vec<u8>), crate::ShaderError> {

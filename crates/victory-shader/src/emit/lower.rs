@@ -136,6 +136,11 @@ pub(crate) struct Parts<'a> {
 enum Stop {
     /// A phi whose incoming value has no DXIL form was read: redo with it missing.
     Retry(Value, Why),
+    /// Branches a stripped form left out (by block) with a meeting of the group behind
+    /// them: redo with the whole group asked there whether a lane is left ([`Lower::gone`]);
+    /// those behind which lanes may not leave loops on their own ([`Lower::exit`]);
+    /// and those where each console wave can answer for itself ([`Lower::gone`]).
+    Ask(Vec<usize>, Vec<usize>, Vec<usize>),
     Fail(ShaderError),
 }
 
@@ -211,14 +216,28 @@ pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, Sha
 /// tracing cores where they begin (`walks`), or none.
 pub(super) fn lower_walks(parts: &Parts, counted: bool, walks: Option<&super::walks::Walks>) -> Result<Lowered, ShaderError> {
     let mut bad = HashMap::default();
+    let (mut ask, mut together, mut wavewise) =
+        (HashSet::default(), HashSet::default(), HashSet::default());
     loop {
-        match Lower::new(parts, &bad, walks).run(counted) {
+        match Lower::new(parts, &bad, walks, &ask, &together, &wavewise).run(counted) {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
                 if bad.insert(v, why).is_some() {
                     return Err(ShaderError::Unsupported {
                         offset: 0,
                         what: "a phi that does not settle",
+                    });
+                }
+            }
+            Err(Stop::Ask(sites, held, own)) => {
+                let before = ask.len() + together.len() + wavewise.len();
+                ask.extend(sites);
+                together.extend(held);
+                wavewise.extend(own);
+                if ask.len() + together.len() + wavewise.len() == before {
+                    return Err(ShaderError::Unsupported {
+                        offset: 0,
+                        what: "branches left out that do not settle",
                     });
                 }
             }
@@ -590,12 +609,57 @@ struct Lower<'a> {
     /// threads past the count stay for barriers or two-wave exchanges instead
     /// of returning at entry.
     partial_active: Option<V>,
+    /// Branches a stripped form left out (`ir::gone_on`, `ir::left`).
+    left: Vec<crate::ir::Left>,
+    /// Per IR block whether every lane of the wave runs it (only when `!left.is_empty()`).
+    every_left: Option<Vec<bool>>,
+    /// Per IR block: index in `left` of the innermost stripped branch covering it.
+    inner: Vec<Option<usize>>,
+    /// Per IR block: loop exit way for a gone wave/lane (`ir::ways`).
+    ways: Vec<Option<crate::ir::Way>>,
+    /// Computed `Gone` state per index in `left`.
+    gone: HashMap<usize, Gone>,
+    /// Stripped branch blocks whose region holds a group meeting (ask the group via LDS).
+    ask: &'a HashSet<usize>,
+    /// Stripped branch blocks behind which lanes must leave loops together with their wave.
+    together: &'a HashSet<usize>,
+    /// Stripped branch blocks in `ask` where each console wave can answer for itself.
+    wavewise: &'a HashSet<usize>,
+    /// First LDS dword reserved for per-host-wave `gone` ballots (`group > 32 && !left.is_empty()`).
+    gone_slot: Option<u32>,
+    /// This host wave's LDS dword index for `gone` ballots (made in entry block).
+    gone_own: Option<V>,
+    /// Open load-skipping span behind a stripped branch.
+    span: Option<Span>,
+    /// Cached `guard && stays` per `(dxil_block, guard)` to avoid duplicate `and`s.
+    live_guards: HashMap<(usize, V), V>,
+    /// IR blocks where a group meeting (`group_sync` / `s_barrier`) was emitted.
+    meet_blocks: Vec<usize>,
     #[cfg(test)]
     group_barriers: u32,
     #[cfg(test)]
     half_meet_count: u32,
     #[cfg(test)]
     group_sync_blocks: Vec<usize>,
+}
+
+/// What a thread knows behind a branch a stripped form left out ([`Lower::gone`]).
+#[derive(Debug, Clone, Copy)]
+struct Gone {
+    gone: V,
+    live: V,
+    leaves: V,
+    stays: V,
+    ended: bool,
+}
+
+/// A run of memory loads in a region a stripped form's branch would have skipped
+/// ([`Lower::gone`]): lowered into a block of their own that a wave with no lane left
+/// does not enter.
+struct Span {
+    head: usize,
+    join: usize,
+    written: Vec<(Value, V)>,
 }
 
 /// One look in the directory of title memory ([`Lower::memory_near`]): what
@@ -1330,8 +1394,26 @@ pub(super) fn code_table_after() -> bool {
 }
 
 impl<'a> Lower<'a> {
-    fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>, walks: Option<&'a super::walks::Walks>) -> Self {
+    fn new(
+        x: &'a Parts<'a>,
+        bad: &'a HashMap<Value, Why>,
+        walks: Option<&'a super::walks::Walks>,
+        ask: &'a HashSet<usize>,
+        together: &'a HashSet<usize>,
+        wavewise: &'a HashSet<usize>,
+    ) -> Self {
         let p = x.p;
+        let left = if crate::ir::gone_on() {
+            crate::ir::left(p)
+        } else {
+            Vec::new()
+        };
+        let every_left = if left.is_empty() {
+            None
+        } else {
+            all_lane_blocks(x.st)
+        };
+        let mut gone_slot = None;
         let mut phi_at = HashMap::default();
         for (b, block) in p.blocks.iter().enumerate() {
             for (i, phi) in block.phis.iter().enumerate() {
@@ -1512,6 +1594,10 @@ impl<'a> Lower<'a> {
                 // takes it and is refused past the host's 32 KiB (`run`).
                 ticket = Some(s.lds_dwords);
                 s.lds_dwords += 1;
+            }
+            if group > 32 && !left.is_empty() {
+                gone_slot = Some(s.lds_dwords);
+                s.lds_dwords += group.div_ceil(32);
             }
             if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
@@ -1799,6 +1885,19 @@ impl<'a> Lower<'a> {
             #[cfg(test)]
             group_sync_blocks: Vec::new(),
             partial_active: None,
+            left,
+            every_left,
+            inner: vec![None; p.blocks.len()],
+            ways: Vec::new(),
+            gone: HashMap::default(),
+            ask,
+            together,
+            wavewise,
+            gone_slot,
+            gone_own: None,
+            span: None,
+            live_guards: HashMap::default(),
+            meet_blocks: Vec::new(),
         }
     }
 
@@ -2525,6 +2624,17 @@ impl<'a> Lower<'a> {
         if self.s.mesh.is_some() {
             self.find_exit_caps(&order);
         }
+        if !self.left.is_empty() {
+            for (k, site) in self.left.iter().enumerate() {
+                for b in (0..p.blocks.len()).filter(|&b| site.region[b]) {
+                    let later = |o: usize| self.rpo[self.left[o].block] < self.rpo[site.block];
+                    if self.rpo[site.block] != usize::MAX && self.inner[b].is_none_or(later) {
+                        self.inner[b] = Some(k);
+                    }
+                }
+            }
+            self.ways = crate::ir::ways(p);
+        }
         self.cur = self.s.entry;
         self.hw_entry();
         self.hoist_lds_inits();
@@ -2576,6 +2686,7 @@ impl<'a> Lower<'a> {
                     self.mode16 = round16::after(&p.blocks[b].insts[i], self.mode16);
                 }
                 if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
+                    self.close_span();
                     for j in i + 1..end {
                         let inst = &p.blocks[b].insts[j];
                         if whole_wave_side_effect(inst) {
@@ -2591,6 +2702,7 @@ impl<'a> Lower<'a> {
                 }
                 i += 1;
             }
+            self.close_span();
             self.mask_ok = self.mask_data == MaskData::Console;
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].1) {
                 self.lds_meeting();
@@ -2607,6 +2719,7 @@ impl<'a> Lower<'a> {
             self.tail[b] = Some(self.cur);
         }
         self.fill_phis()?;
+        self.settle_left()?;
         #[cfg(test)]
         if let Some(inspect) = tests::INSPECT_OFFSETS.take() {
             inspect(&self.s.m);
@@ -4953,6 +5066,7 @@ impl<'a> Lower<'a> {
 
     /// A group barrier with an LDS fence in `block`.
     fn group_sync(&mut self, block: usize) {
+        self.meet_blocks.push(self.ir_block(block));
         #[cfg(test)]
         {
             self.group_barriers += 1;
@@ -4960,6 +5074,16 @@ impl<'a> Lower<'a> {
         let mode = self.s.m.i32(meeting_mode());
         let void = self.s.t.void;
         self.s.op(block, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+    }
+
+    /// The IR block whose lowering made DXIL block `block`.
+    fn ir_block(&self, block: usize) -> usize {
+        if block == self.cur {
+            return self.cur_ir;
+        }
+        (0..self.tail.len())
+            .find(|&b| self.tail[b] == Some(block) || self.block[b] == Some(block))
+            .unwrap_or(self.cur_ir)
     }
 
     /// Every thread of the group runs the IR block now being lowered.
@@ -5436,10 +5560,330 @@ impl<'a> Lower<'a> {
     }
 
     fn guard(&mut self, b: usize, i: usize) -> Result<Option<V>, Why> {
-        match self.x.st.guards[b][i] {
-            None => Ok(None),
-            Some(g) => Ok(Some(self.boolean(g, self.cur)?)),
+        let g = match self.x.st.guards[b][i] {
+            None => None,
+            Some(g) => Some(self.boolean(g, self.cur)?),
+        };
+        let Some(Gone { stays, .. }) = self.gone(b)? else {
+            return Ok(g);
+        };
+        let Some(g) = g else {
+            return Ok(Some(stays));
+        };
+        if let Some(&both) = self.live_guards.get(&(self.cur, g)) {
+            return Ok(Some(both));
         }
+        let both = self.s.m.bin(self.cur, Bin::And, g, stays);
+        self.live_guards.insert((self.cur, g), both);
+        Ok(Some(both))
+    }
+
+    /// Whether this thread's wave is gone in IR block `b`, and its lane ([`Gone`]): `None`
+    /// where no branch left out by a stripped form lies before `b` ([`crate::ir::left`]).
+    fn gone(&mut self, b: usize) -> Result<Option<Gone>, Why> {
+        let Some(k) = self.inner.get(b).copied().flatten() else {
+            return Ok(None);
+        };
+        self.gone_site(k)
+    }
+
+    /// [`Self::gone`] behind branch `k` of `left`.
+    fn gone_site(&mut self, k: usize) -> Result<Option<Gone>, Why> {
+        if let Some(&r) = self.gone.get(&k) {
+            return Ok(Some(r));
+        }
+        let site = self.left[k].block;
+        let around = self.gone(site)?;
+        let at = self.tail[site].ok_or("a branch left out that is lowered after its region")?;
+        let &left = self
+            .x
+            .st
+            .left
+            .get(&site)
+            .ok_or("a branch left out without its lane mask")?;
+        let mut leaves = self.boolean(left, at)?;
+        if let Some(around) = around {
+            leaves = self.s.m.bin(at, Bin::Or, leaves, around.leaves);
+        }
+        let t = self.s.m.bool(true);
+        let stays = self.s.m.bin(at, Bin::Xor, leaves, t);
+        let i1t = self.s.t.i1;
+        let mut some = self.s.op(at, "waveAnyTrue", Attr::NoUnwind, i1t, 113, &[stays]);
+        self.s.flags |= flags::WAVE_OPS;
+        let whole = self.every_left.as_ref().is_some_and(|e| e[site]);
+        let ends = self.left[k].ends
+            && whole
+            && !self.s.pixel
+            && matches!(self.s.m.term(at), Some(Term::Br(_)));
+        if self.ask.contains(&site)
+            && let Some(slot) = self.gone_slot
+        {
+            if !whole {
+                NEEDS.with_borrow_mut(|n| n.push(site));
+                return Err("a branch left out before a meeting where not every lane runs");
+            }
+            let group = self.s.threads.map_or(0, |t| t.iter().product::<u32>());
+            let console =
+                group > 64 && group.is_multiple_of(64) && (ends || self.wavewise.contains(&site));
+            let own = match self.gone_own {
+                Some(v) => v,
+                None => {
+                    let e = self.s.entry;
+                    let thread = self.console_thread();
+                    let five = self.s.m.i32(5);
+                    let wave = self.s.m.bin(e, Bin::LShr, thread, five);
+                    let base = self.s.m.i32(slot);
+                    let v = self.s.m.bin(e, Bin::Add, base, wave);
+                    self.gone_own = Some(v);
+                    v
+                }
+            };
+            let i32t = self.s.t.i32;
+            let lds = self.s.lds();
+            let mine = self.s.m.cast(at, Cast::ZExt, some, i32t);
+            let ptr = self.s.m.element(at, lds, own);
+            self.s.m.store(at, ptr, mine);
+            self.group_sync(at);
+            let mut all = self.s.m.i32(0);
+            if console {
+                let base = self.s.m.i32(slot);
+                let wave = self.s.m.bin(at, Bin::Sub, own, base);
+                let one = self.s.m.i32(1);
+                let other = self.s.m.bin(at, Bin::Xor, wave, one);
+                let other = self.s.m.bin(at, Bin::Add, base, other);
+                for idx in [own, other] {
+                    let ptr = self.s.m.element(at, lds, idx);
+                    let x = self.s.m.load(at, ptr);
+                    all = self.s.m.bin(at, Bin::Or, all, x);
+                }
+            } else {
+                for w in 0..group.div_ceil(32) {
+                    let idx = self.s.m.i32(slot + w);
+                    let ptr = self.s.m.element(at, lds, idx);
+                    let x = self.s.m.load(at, ptr);
+                    all = self.s.m.bin(at, Bin::Or, all, x);
+                }
+            }
+            self.group_sync(at);
+            let z = self.s.m.i32(0);
+            some = self.s.m.cmp(at, pred::NE, all, z);
+        }
+        let mut gone = self.s.m.bin(at, Bin::Xor, some, t);
+        if let Some(around) = around
+            && !around.ended
+        {
+            gone = self.s.m.bin(at, Bin::Or, gone, around.gone);
+        }
+        let live = self.s.m.bin(at, Bin::Xor, gone, t);
+        if ends && let Some(&Term::Br(next)) = self.s.m.term(at) {
+            let end = self.s.m.new_block();
+            self.s.m.terminate(end, Term::Ret);
+            self.s.m.terminate(at, Term::CondBr(gone, end, next));
+            let f = self.s.m.bool(false);
+            let r = Gone { gone: f, live: t, leaves, stays, ended: true };
+            self.gone.insert(k, r);
+            return Ok(Some(r));
+        }
+        let r = Gone { gone, live, leaves, stays, ended: false };
+        self.gone.insert(k, r);
+        Ok(Some(r))
+    }
+
+    fn open_span(&mut self, live: V) {
+        if self.span.is_some() {
+            return;
+        }
+        let (then, join) = (self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(self.cur, Term::CondBr(live, then, join));
+        self.span = Some(Span { head: self.cur, join, written: Vec::new() });
+        self.cur = then;
+    }
+
+    fn close_span(&mut self) {
+        let Some(span) = self.span.take() else {
+            return;
+        };
+        let tail = self.cur;
+        self.s.m.terminate(tail, Term::Br(span.join));
+        self.cur = span.join;
+        for (v, other) in span.written {
+            let inside = match self.vals.get(&v) {
+                Some(&Val::I32(x)) | Some(&Val::Bit(x)) => x,
+                _ => continue,
+            };
+            let ty = self.s.m.type_of(inside);
+            let phi = self.s.m.phi(span.join, ty);
+            self.s.m.set_phi(phi, vec![(inside, tail), (other, span.head)]);
+            let val = match self.vals[&v] {
+                Val::Bit(_) => Val::Bit(phi),
+                _ => Val::I32(phi),
+            };
+            self.vals.insert(v, val);
+            self.floats.remove(&v);
+        }
+    }
+
+    fn spanned(
+        &mut self,
+        inst: &Inst,
+        live: V,
+        lower: impl FnOnce(&mut Self) -> Result<(), Why>,
+    ) -> Result<(), Why> {
+        self.open_span(live);
+        let mut others = Vec::new();
+        for &(reg, new) in &inst.writes {
+            let old = match reg {
+                Reg::V(_) => inst.read(reg),
+                _ => None,
+            };
+            let span = self.span.as_ref().expect("open");
+            let kept = old.and_then(|old| {
+                span.written
+                    .iter()
+                    .find(|w| w.0 == old)
+                    .map(|w| w.1)
+                    .or(match self.vals.get(&old) {
+                        Some(&Val::I32(x)) => Some(x),
+                        _ => None,
+                    })
+            });
+            others.push((new, reg, kept));
+        }
+        let meets = self.meet_blocks.len();
+        let r = lower(self);
+        if self.meet_blocks.len() != meets {
+            return Err("a meeting inside a load that a wave with no lane left skips");
+        }
+        for (new, reg, kept) in others {
+            let other = match (self.vals.get(&new), reg) {
+                (Some(Val::Bit(_)), _) => self.s.m.bool(false),
+                (Some(Val::I32(_)), _) => kept.unwrap_or_else(|| self.s.m.i32(0)),
+                _ => continue,
+            };
+            if let Some(span) = self.span.as_mut() {
+                span.written.push((new, other));
+            }
+        }
+        r
+    }
+
+    fn settle_left(&mut self) -> Result<(), Stop> {
+        if self.left.is_empty() {
+            return Ok(());
+        }
+        let p = self.x.p;
+        let offset = |b: usize| {
+            p.blocks[b]
+                .insts
+                .last()
+                .map_or(p.blocks[b].offset, |i| i.machine.offset)
+        };
+        for site in &self.left {
+            let woken = self.x.st.revived.iter().any(|&(x, i)| {
+                site.region[x]
+                    && !self
+                        .sections
+                        .get(&x)
+                        .is_some_and(|s| s.iter().any(|(start, sec)| i >= *start && i < sec.end))
+            });
+            if woken || self.x.st.leaks.contains(&site.block) {
+                return Err(unsupported(
+                    offset(site.block),
+                    "a branch left out whose region wakes lanes it had masked",
+                ));
+            }
+        }
+        let mut more: Vec<usize> = Vec::new();
+        loop {
+            let before = more.len();
+            for (k, site) in self.left.iter().enumerate() {
+                if !self.gone.contains_key(&k)
+                    || self.ask.contains(&site.block)
+                    || more.contains(&site.block)
+                {
+                    continue;
+                }
+                let meets = self.meet_blocks.iter().chain(&more).any(|&m| site.region[m]);
+                if meets {
+                    more.push(site.block);
+                }
+            }
+            if more.len() == before {
+                break;
+            }
+        }
+        let held: Vec<usize> = (0..self.left.len())
+            .filter(|&k| self.gone.contains_key(&k) && self.alone(k) && !self.steady(k, &more))
+            .map(|k| self.left[k].block)
+            .collect();
+        if !more.is_empty() || !held.is_empty() {
+            return Err(Stop::Ask(more, held, Vec::new()));
+        }
+        let group = self.s.threads.map_or(0, |t| t.iter().product::<u32>());
+        let own: Vec<usize> = (0..self.left.len())
+            .filter(|&k| {
+                let site = self.left[k].block;
+                group > 64
+                    && group.is_multiple_of(64)
+                    && self.gone.contains_key(&k)
+                    && self.ask.contains(&site)
+                    && !self.wavewise.contains(&site)
+                    && self.steady(k, &[])
+            })
+            .map(|k| self.left[k].block)
+            .collect();
+        if own.is_empty() {
+            Ok(())
+        } else {
+            Err(Stop::Ask(Vec::new(), Vec::new(), own))
+        }
+    }
+
+    fn alone(&self, k: usize) -> bool {
+        !self.console_lanes && !self.together.contains(&self.left[k].block)
+    }
+
+    fn steady(&self, k: usize, more: &[usize]) -> bool {
+        let p = self.x.p;
+        let n = p.blocks.len();
+        let site = &self.left[k];
+        let Exit::Jump(first) = p.blocks[site.block].exit else {
+            return false;
+        };
+        let meets: Vec<usize> = self
+            .meet_blocks
+            .iter()
+            .chain(more)
+            .copied()
+            .filter(|&m| site.region[m])
+            .collect();
+        meets.iter().all(|&m| {
+            let mut seen = vec![false; n];
+            let mut stack = p.blocks[m].exit.successors();
+            while let Some(x) = stack.pop() {
+                if x == m {
+                    return false;
+                }
+                if seen[x] || !site.region[x] {
+                    continue;
+                }
+                seen[x] = true;
+                stack.extend(p.blocks[x].exit.successors());
+            }
+            let mut seen = vec![false; n];
+            let mut stack = vec![first];
+            while let Some(x) = stack.pop() {
+                if x == m || seen[x] {
+                    continue;
+                }
+                if !site.region[x] || p.blocks[x].exit.successors().is_empty() {
+                    return false;
+                }
+                seen[x] = true;
+                stack.extend(p.blocks[x].exit.successors());
+            }
+            true
+        })
     }
 
     /// Guard for instructions with an observable effect (memory, LDS access,
@@ -6680,11 +7124,30 @@ impl<'a> Lower<'a> {
             self.exchange_first(inst);
         }
         let effect = has_memory_or_export_side_effect(inst) || name == "s_barrier";
-        if self.split_lds
+        let load = !self.left.is_empty()
+            && !effect
+            && match &inst.fields {
+                Fields::Smem { .. } | Fields::Buffer { .. } | Fields::Image { .. } => true,
+                Fields::Flat { .. } => name.starts_with("global_load_"),
+                Fields::Ds { .. } => name.starts_with("ds_read"),
+                _ => false,
+            };
+        let live = if load {
+            self.gone(b)
+                .map_err(|why| unsupported(offset, why))?
+                .filter(|g| !g.ended)
+                .map(|g| g.live)
+        } else {
+            None
+        };
+        let needs_lds_sync = self.split_lds
             && matches!(inst.fields, Fields::Ds { .. })
             && !(name.starts_with("ds_swizzle") || name.contains("permute"))
-            && !self.lds_unordered.contains(&(b, i))
-        {
+            && !self.lds_unordered.contains(&(b, i));
+        if live.is_none() || needs_lds_sync {
+            self.close_span();
+        }
+        if needs_lds_sync {
             if self.lds_looped.contains(&(b, i)) {
                 // (in a loop the host waves take each on its own: a fence, no wait)
                 let (fence, void) = (self.s.m.i32(8), self.s.t.void);
@@ -6714,6 +7177,27 @@ impl<'a> Lower<'a> {
                     self.meet();
                 }
             }
+        }
+        if let Some(live) = live {
+            let r = match &inst.fields {
+                Fields::Image { .. } if name.starts_with("image_bvh") => {
+                    self.spanned(inst, live, |l| l.bvh(inst, b, i))
+                        .map_err(|why| unsupported(offset, why))?;
+                    return Ok(());
+                }
+                Fields::Smem { .. } => self.spanned(inst, live, |l| l.smem(inst, (b, i))),
+                Fields::Image { .. } => self.spanned(inst, live, |l| l.image(inst, b, i)),
+                Fields::Buffer { .. } => self.spanned(inst, live, |l| l.buffer(inst, b, i)),
+                Fields::Ds { .. } => self.spanned(inst, live, |l| l.ds(inst, b, i)),
+                _ => self.spanned(inst, live, |l| l.flat(inst, b, i)),
+            };
+            if let Err(why) = r {
+                for &(_, v) in &inst.writes {
+                    self.vals.insert(v, Val::Missing(why));
+                    self.floats.remove(&v);
+                }
+            }
+            return Ok(());
         }
         // The structure builder's threads take turns through atomics (a tree
         // built from its leaves up): what one wrote before its atomic is
@@ -6752,6 +7236,9 @@ impl<'a> Lower<'a> {
                 } else {
                     let mode = self.s.m.i32(mode);
                     let void = self.s.t.void;
+                    if waits {
+                        self.meet_blocks.push(b);
+                    }
                     self.s
                         .op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
                     if waits {
@@ -14271,6 +14758,56 @@ impl<'a> Lower<'a> {
                         (c, taken, not_taken)
                     }
                 };
+                // Behind a branch a stripped form left out, a wave with no lane left takes
+                // the way out of the loop (`ir::ways`), whatever the branch tests.
+                let way = self.ways.get(b).copied().flatten();
+                let site = way.and_then(|w| {
+                    (0..self.left.len())
+                        .filter(|&k| self.left[k].region[b] && self.left[k].region[w.header])
+                        .filter(|&k| self.rpo[self.left[k].block] != usize::MAX)
+                        .max_by_key(|&k| self.rpo[self.left[k].block])
+                });
+                let g = match site {
+                    Some(k) => self.gone_site(k).map_err(|w| unsupported(offset, w))?,
+                    None => None,
+                };
+                let g = g.filter(|g| !g.ended || site.is_some_and(|k| self.alone(k)));
+                let cond = match (way, site, g) {
+                    (Some(way), Some(k), Some(g)) => {
+                        let alone = self.alone(k);
+                        if way.against && !(alone && self.left[k].ends) {
+                            return Err(unsupported(
+                                offset,
+                                "a loop a lane outside its masks cannot leave by them",
+                            ));
+                        }
+                        let out = if alone { g.leaves } else { g.gone };
+                        if let Some((Atom::Uniform(scc), lo, hi)) = self.x.st.bools.node(when)
+                            && matches!((lo, hi), (Bool::FALSE, Bool::TRUE) | (Bool::TRUE, Bool::FALSE))
+                            && self.def_block.get(&scc) == Some(&b)
+                            && !self.phi_at.contains_key(&scc)
+                            && let Some(&Val::Bit(x)) = self.vals.get(&scc)
+                        {
+                            let set = (hi == Bool::TRUE)
+                                == (way.to
+                                    == match self.x.st.exits[b] {
+                                        LaneExit::Branch { taken, .. } => taken,
+                                        _ => way.to,
+                                    });
+                            let forced = self.s.m.bool(set);
+                            let v = self.s.m.select(self.cur, out, forced, x);
+                            self.vals.insert(scc, Val::Bit(v));
+                        }
+                        if way.to == taken {
+                            self.s.m.bin(self.cur, Bin::Or, cond, out)
+                        } else {
+                            let t = self.s.m.bool(true);
+                            let stay = self.s.m.bin(self.cur, Bin::Xor, out, t);
+                            self.s.m.bin(self.cur, Bin::And, cond, stay)
+                        }
+                    }
+                    _ => cond,
+                };
                 // A back edge is taken only below the iteration limit.
                 let back =
                     |l: &Self, to: usize| l.counters.contains_key(&to) && l.rpo[to] <= l.rpo[b];
@@ -14538,7 +15075,14 @@ impl<'a> Lower<'a> {
             for (n, &q) in p.blocks[b].preds.iter().enumerate() {
                 let Some(qb) = self.tail[q] else { continue };
                 let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
-                let x = self.boolean(args[n], qb).map_err(|w| unsupported(offset, w))?;
+                let mut x = self.boolean(args[n], qb).map_err(|w| unsupported(offset, w))?;
+                if matches!(phi.reg, Reg::S(c) if c == EXEC || c == EXEC + 1)
+                    && let Some(k) = self.inner[q]
+                    && !self.left[k].region[b]
+                    && let Some(g) = self.gone(q).map_err(|w| unsupported(offset, w))?
+                {
+                    x = self.s.m.bin(qb, Bin::And, x, g.stays);
+                }
                 incoming.push((x, qb));
             }
             self.s.m.set_phi(v, incoming);

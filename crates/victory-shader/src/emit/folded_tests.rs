@@ -170,7 +170,7 @@ fn folded(native: &NativeProgram) -> HostShader {
 /// `native` through the translation's own folding (`super::folded`: its structure, its
 /// retries), as a title's program goes.
 fn folded_as_translated(native: &NativeProgram) -> HostShader {
-    let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), parts: Vec::new() };
+    let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), parts: Vec::new(), raw: &[] };
     let was = lower::TEST_HOST_WAVE.replace(Some(32));
     let shader = super::folded(&c, native, false);
     lower::TEST_HOST_WAVE.set(was);
