@@ -170,7 +170,9 @@ pub struct Interpose<'a> {
 impl ImportResolver for Interpose<'_> {
     fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
         let found = self.inner.resolve(dll, symbol);
-        if !dll.eq_ignore_ascii_case(LOADER_DLL) || !(streamline::serving() || pc::active()) {
+        if !dll.eq_ignore_ascii_case(LOADER_DLL)
+            || !(streamline::serving() || pc::active() || victory_gpu::vk_upscale::intercept_active())
+        {
             return found;
         }
         match (&found, symbol) {
@@ -188,7 +190,10 @@ impl ImportResolver for Interpose<'_> {
 /// `GetProcAddress` (`modules::kernel`), so that a title that looks the
 /// API up rather than importing it is served the same.
 pub fn wrap(dll: &str, name: &str, address: usize) -> usize {
-    if address == 0 || !dll.eq_ignore_ascii_case(LOADER_DLL) || !streamline::serving() {
+    if address == 0
+        || !dll.eq_ignore_ascii_case(LOADER_DLL)
+        || !(streamline::serving() || pc::active() || victory_gpu::vk_upscale::intercept_active())
+    {
         return address;
     }
     interpose(name, address).unwrap_or(address)
@@ -266,6 +271,21 @@ extern "C" fn ffxCreateContext(context: *mut *mut c_void, desc: *mut Header, mem
     if pc::active() && !streamline::upscaling() {
         return pc::create(context, asked, memory);
     }
+    if victory_gpu::vk_upscale::intercept_active() && !streamline::upscaling() {
+        if let Some(handle) = victory_gpu::vk_upscale::ffx_create_context(
+            victory_gpu::vk_upscale::VkFfxCreateDesc {
+                flags: asked.flags,
+                max_render: asked.max_render,
+                max_output: asked.max_output,
+            },
+        ) {
+            if !context.is_null() {
+                // SAFETY: caller supplied a writable context output slot.
+                unsafe { *context = handle as *mut c_void };
+            }
+            return OK;
+        }
+    }
     // With DLSS taking the upscalings, the title's own context only has to
     // exist (for its queries and our bookkeeping): it is made at a size its
     // shipping tables accept, and DLSS gets the sizes the title asked for.
@@ -324,6 +344,15 @@ extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void
     if let Some(code) = pc::destroy(context) {
         return code;
     }
+    if !context.is_null() {
+        // SAFETY: title passes its context slot.
+        let handle = unsafe { *context } as usize;
+        if victory_gpu::vk_upscale::ffx_destroy_context(handle) {
+            // SAFETY: title owns the writable context slot per destroy ABI.
+            unsafe { *context = std::ptr::null_mut() };
+            return OK;
+        }
+    }
     let Some(destroy) = original(1) else { return PARAMETER };
     if !context.is_null() {
         // SAFETY: the title passes its context.
@@ -340,6 +369,12 @@ extern "C" fn ffxConfigure(context: *mut *mut c_void, desc: *mut Header) -> u32 
     if let Some(code) = pc::call(context, desc, false) {
         return code;
     }
+    if !context.is_null() {
+        // SAFETY: title passes its context slot.
+        if let Some(code) = victory_gpu::vk_upscale::ffx_configure(unsafe { *context } as usize, desc.cast()) {
+            return code;
+        }
+    }
     let Some(configure) = original(2) else { return PARAMETER };
     // SAFETY: the title's own function, with its arguments.
     unsafe { std::mem::transmute::<*const (), Call>(configure)(context, desc) }
@@ -348,6 +383,12 @@ extern "C" fn ffxConfigure(context: *mut *mut c_void, desc: *mut Header) -> u32 
 extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     if let Some(code) = pc::call(context, desc, true) {
         return code;
+    }
+    if !context.is_null() {
+        // SAFETY: title passes its context slot.
+        if let Some(code) = victory_gpu::vk_upscale::ffx_query(unsafe { *context } as usize, desc.cast()) {
+            return code;
+        }
     }
     let Some(query) = original(3) else { return PARAMETER };
     if !desc.is_null() {
@@ -416,6 +457,47 @@ fn answer_phase_count(q: QueryJitterPhaseCount, code: u32) -> u32 {
 extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     if let Some(code) = pc::dispatch(context, desc) {
         return code;
+    }
+    if !context.is_null() && !desc.is_null() {
+        // SAFETY: title passes its context slot.
+        let handle = unsafe { *context } as usize;
+        if victory_gpu::vk_upscale::ffx_is_vk_context(handle) {
+            let Some(asked) = find(desc, DISPATCH_UPSCALE) else {
+                return PARAMETER;
+            };
+            // SAFETY: an upscale dispatch, by its verified header kind.
+            let d = unsafe { asked.cast::<DispatchUpscale>().read() };
+            let created = victory_gpu::vk_upscale::ffx_context_desc(handle);
+            let output = if d.upscale_size == [0, 0] {
+                created.map_or(d.render_size, |c| c.max_output)
+            } else {
+                d.upscale_size
+            };
+            let vk_disp = victory_gpu::vk_upscale::VkUpscaleDispatch {
+                context_handle: handle,
+                resources: d.resources.map(|r| (r.resource as usize, r.state)),
+                jitter: d.jitter,
+                motion_scale: d.motion_scale,
+                render_size: d.render_size,
+                upscale_size: output,
+                enable_sharpening: d.enable_sharpening != 0,
+                sharpness: d.sharpness,
+                frame_time_delta: d.frame_time_delta,
+                pre_exposure: d.pre_exposure,
+                reset: d.reset != 0,
+                camera_near: d.camera_near,
+                camera_far: d.camera_far,
+                camera_fov_y: d.camera_fov_angle_vertical,
+                view_space_to_meters: d.view_space_to_meters_factor,
+                create_flags: created.map_or(0, |c| c.flags),
+                dispatch_flags: d.flags,
+            };
+            return if victory_gpu::vk_upscale::ffx_dispatch(d.list as usize, vk_disp) {
+                OK
+            } else {
+                PARAMETER
+            };
+        }
     }
     let Some(dispatch) = original(4) else { return PARAMETER };
     // SAFETY: the title's own function, with its arguments.
