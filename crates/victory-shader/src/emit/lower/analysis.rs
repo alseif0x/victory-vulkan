@@ -107,15 +107,9 @@ pub(super) fn every_thread_blocks(st: &Structured) -> Option<Vec<bool>> {
 }
 
 /// Per-lane branch regions. `skip_wide` leaves out branches the wave takes together.
-/// With `every`, every branch (including scalar/uniform and wave-wide branches) is returned,
-/// for [`crate::emit::alike`] which decides itself which branches the wave takes together.
 /// A branch that closes a loop (the code leads back to it) is in its own region: a lane
 /// that left the loop does not run it again.
-fn control_regions_of(
-    st: &Structured,
-    skip_wide: bool,
-    every: bool,
-) -> Option<Vec<(usize, Vec<bool>)>> {
+fn control_regions(st: &Structured, skip_wide: bool) -> Option<Vec<(usize, Vec<bool>)>> {
     let n = st.exits.len();
     let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (b, e) in st.exits.iter().enumerate() {
@@ -132,17 +126,7 @@ fn control_regions_of(
     // post-dominators (bitsets; a virtual exit after every End)
     let words = n.div_ceil(64);
     let full = vec![u64::MAX; words];
-    let mut pdom: Vec<Vec<u64>> = (0..n)
-        .map(|b| {
-            if succ[b].is_empty() {
-                let mut v = vec![0; words];
-                v[b / 64] |= 1 << (b % 64);
-                v
-            } else {
-                full.clone()
-            }
-        })
-        .collect();
+    let mut pdom: Vec<Vec<u64>> = (0..n).map(|b| if succ[b].is_empty() { let mut v = vec![0; words]; v[b / 64] |= 1 << (b % 64); v } else { full.clone() }).collect();
     let mut changed = true;
     while changed {
         changed = false;
@@ -167,9 +151,8 @@ fn control_regions_of(
     for (d, e) in st.exits.iter().enumerate() {
         let LaneExit::Branch { when, .. } = *e else { continue };
         // (a branch each host wave takes for itself separates the halves of a console wave)
-        if !every
-            && (st.wide.contains(&d) && !st.host_wide.contains(&d) && skip_wide
-                || st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_))))
+        if st.wide.contains(&d) && !st.host_wide.contains(&d) && skip_wide
+            || st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_)))
         {
             continue; // a wave-wide or uniform branch: all lanes go the same way
         }
@@ -188,70 +171,6 @@ fn control_regions_of(
     Some(regions)
 }
 
-fn control_regions(st: &Structured, skip_wide: bool) -> Option<Vec<(usize, Vec<bool>)>> {
-    control_regions_of(st, skip_wide, false)
-}
-
-/// Branch regions for [`crate::emit::alike`] (`every = true` includes scalar and wave-wide branches).
-pub(in crate::emit) fn branch_regions(st: &Structured, every: bool) -> Option<Vec<(usize, Vec<bool>)>> {
-    control_regions_of(st, true, every)
-}
-
-/// Scalars (SGPR values that are not lane masks, and SCC) written where only some lanes run
-/// (in the region of a per-lane branch) and read where the others run too: (code offset of
-/// the block that writes, of the block that reads). None with an indirect exit.
-pub(in crate::emit) fn scalar_escapes(p: &Program, st: &Structured) -> Option<Vec<(usize, usize)>> {
-    let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
-    let scalar = |r: Reg, v: Value| match r {
-        Reg::S(c) => c != EXEC && c != EXEC + 1 && !is_mask(v),
-        Reg::Scc => !st.scc_some.contains_key(&v),
-        _ => false,
-    };
-    let mut def: HashMap<Value, usize> = HashMap::default();
-    for (b, block) in p.blocks.iter().enumerate() {
-        for phi in &block.phis {
-            if scalar(phi.reg, phi.value) {
-                def.insert(phi.value, b);
-            }
-        }
-        for inst in &block.insts {
-            for &(r, w) in &inst.writes {
-                if scalar(r, w) {
-                    def.insert(w, b);
-                }
-            }
-        }
-    }
-    let mut out = Vec::new();
-    for (_, region) in lane_regions(st)? {
-        let inside = |b: usize| region.get(b).copied().unwrap_or(false);
-        for (b, block) in p.blocks.iter().enumerate() {
-            if inside(b) {
-                continue;
-            }
-            for phi in &block.phis {
-                for &q in &block.preds {
-                    if inside(q) && scalar(phi.reg, phi.value) {
-                        out.push((p.blocks[q].offset, p.blocks[b].offset));
-                    }
-                }
-            }
-            for inst in &block.insts {
-                for &(_, v) in &inst.reads {
-                    if let Some(&d) = def.get(&v)
-                        && inside(d)
-                    {
-                        out.push((p.blocks[d].offset, p.blocks[b].offset));
-                    }
-                }
-            }
-        }
-    }
-    out.sort_unstable();
-    out.dedup();
-    Some(out)
-}
-
 /// The per-lane branches (by block) whose regions hold a block of `needs` (blocks where two
 /// host waves must meet, [`take_needs`]): the ones to take wave-wide
 /// ([`crate::structure::structure_wide`]) so that every lane runs those blocks. None if one
@@ -265,21 +184,6 @@ pub(in crate::emit) fn branches_around(st: &Structured, needs: &[usize]) -> Opti
         }
     }
     Some(out)
-}
-
-/// [`branches_around`] for the program being emitted: with `by_hash::ALIKE`, the branches
-/// at which lanes may part are those [`crate::emit::alike`] finds (including maker-aware
-/// widening for not-alike scalar branches such as `CS_IrradianceCache_Shade`).
-pub(in crate::emit) fn branches_around_of(
-    p: &Program,
-    st: &Structured,
-    res: &crate::resource::Resources,
-    needs: &[usize],
-) -> Option<Vec<usize>> {
-    if crate::emit::by_hash::current_lowering().alike {
-        return crate::emit::alike::find(p, st, &res.waterfall.reads)?.branches_around(p, st, needs);
-    }
-    branches_around(st, needs)
 }
 
 /// The per-lane branches (by block) that close a loop or leave one, whose wave-wide meaning
@@ -391,19 +295,6 @@ pub fn with_program<T>(hash: &str, f: impl FnOnce() -> T) -> T {
     let out = f();
     PROGRAM.with(|p| p.borrow_mut().clear());
     out
-}
-
-/// Shadow and raster tile classifier compute shaders that access packed tile
-/// flags through a scalar `R32_UINT` UAV at table user-data 4, dword 480
-/// (`larp-upstream` `1903165d`, `b7a19c6c`, `eae4837e`).
-pub(super) fn uint_buffer_entry() -> Option<(u8, u32)> {
-    PROGRAM.with(|p| {
-        matches!(
-            p.borrow().as_str(),
-            "9991e29feaa26e3e" | "67353810417f6c19" | "4e9b58cc637d9272"
-        )
-        .then_some((4, 480))
-    })
 }
 
 /// The reflections' programs (`sr_tracing:CS_RayPrePass_Opaque_SSR`, `sr_denoising:CS_TemporalResolve*`):

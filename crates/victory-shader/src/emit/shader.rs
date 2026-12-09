@@ -789,31 +789,6 @@ impl Shader {
         }
     }
 
-    /// A compute shader written for waves of 64 lanes, rewritten for host waves of 32 whose
-    /// threads each carry console lanes `n` and `n + 32` ([`super::bitcode`]'s lane pairs): it
-    /// then requires waves of 32 and declares half the console's threads, in one row (a
-    /// width that is a multiple of the wave size, so the host fills its waves). A group of
-    /// several console waves gets one dword of group memory, from which its host waves take
-    /// their console wave's number behind a group barrier of `mode` in the entry block.
-    pub fn pair_lanes(&mut self, mode: u32) -> Result<(), &'static str> {
-        let threads = self.threads.map(|t| t.iter().product::<u32>());
-        let group = match (threads, self.wave_size, self.mesh) {
-            (Some(g), Some(64), None) if g % 64 == 0 && self.lds_dwords == 0 && self.lds.is_none() => g,
-            _ => return Err("lane pairs: not a compute program of whole 64-lane waves without group memory"),
-        };
-        let counter = if group > 64 {
-            self.lds_dwords = 1;
-            Some((self.lds(), 0, mode))
-        } else {
-            None
-        };
-        self.m.pair_lanes(counter)?;
-        self.threads = Some([group / 2, 1, 1]);
-        self.wave_size = Some(32);
-        self.flags |= flags::WAVE_OPS;
-        Ok(())
-    }
-
     /// The thread-group shared memory: `[lds_dwords x i32]` in address
     /// space 3.
     pub fn lds(&mut self) -> V {
@@ -836,8 +811,6 @@ impl Shader {
         opcode: u32,
         args: &[V],
     ) -> V {
-        #[cfg(test)]
-        record(|| name.to_owned());
         let mut params = vec![self.t.i32];
         params.extend(args.iter().map(|&a| self.m.type_of(a)));
         let fty = self.m.func_ty(ret, params);
@@ -974,8 +947,6 @@ impl Shader {
     }
 
     pub fn annotate(&mut self, block: usize, h: V, props0: u32, props1: u32) -> V {
-        #[cfg(test)]
-        record(|| format!("handle {props0:#x} {props1:#x}"));
         let p = [self.m.i32(props0), self.m.i32(props1)];
         let p = self.m.aggregate(self.t.props, &p);
         self.op(
@@ -1043,8 +1014,6 @@ impl Shader {
             flags::RESOURCE_HEAP
         };
         self.nonuniform_handles += u32::from(nonuniform);
-        #[cfg(test)]
-        HEAP_HANDLES.with(|h| h.borrow_mut().push((sampler, nonuniform)));
         let (s, n) = (self.m.bool(sampler), self.m.bool(nonuniform));
         let h = self.op(
             block,
@@ -1785,33 +1754,4 @@ mod tests {
             assert_eq!(s.m.address_value(calls[1][1], &[1_000_032]), Some(1_000_074));
         });
     }
-}
-
-#[cfg(test)]
-thread_local! {
-    /// `(sampler, nonuniform)` of each view-heap handle made on this thread
-    /// ([`Shader::heap_handle_at`]), for tests.
-    pub(crate) static HEAP_HANDLES: std::cell::RefCell<Vec<(bool, bool)>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-    /// While set ([`recording`]): the `dx.op` calls a translation on this
-    /// thread emits, by name, and its handles' properties, in order.
-    static RECORDED: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(test)]
-fn record(what: impl FnOnce() -> String) {
-    RECORDED.with(|r| {
-        if let Some(all) = r.borrow_mut().as_mut() {
-            all.push(what());
-        }
-    });
-}
-
-/// Runs `f`, and gives what it emitted ([`RECORDED`]) with its result.
-#[cfg(test)]
-pub(crate) fn recording<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
-    RECORDED.with(|r| *r.borrow_mut() = Some(Vec::new()));
-    let out = f();
-    let all = RECORDED.with(|r| r.borrow_mut().take()).unwrap_or_default();
-    (out, all)
 }
