@@ -10,12 +10,21 @@
 
 use std::path::PathBuf;
 use std::sync::{Condvar, Mutex, OnceLock};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use victory_pipeline::{Cache, CacheKey, Converter};
 use victory_shader::emit::{HostShader, RayTracing, StaticSampler, UserData};
 use victory_shader::resource::RootIndexedView;
-use victory_shader::{HwStage, RootType};
+use victory_shader::{Container, FourCC, HwStage, RootType, native_programs};
+
+/// Per-shader rule digests generated at build time (`build.rs`) from
+/// `victory-shader/src/emit/by_hash/*.rs` and `emit/sites/table.rs`.
+mod by_hash_rules {
+    include!(concat!(env!("OUT_DIR"), "/by_hash_rules.rs"));
+}
+
+/// Sentinel digest when no per-shader rule or scoped hash-list switch applies.
+const NO_RULES: [u8; 32] = [0; 32];
 
 /// The form of an entry. The fingerprint (`build.rs`) reads this file without its
 /// comments, but an `encode` or `decode` change can leave old entries readable and
@@ -78,7 +87,13 @@ pub(crate) fn counts() -> (u64, u64) {
 /// were. (Upstream's order: this list was put in it at the merge, so every
 /// entry was named anew once.) The other switches the translator reads are in the key another way or
 /// change no translation: the tests check each of them.
-const KEYED: [&str; 47] = [
+/// Switches whose values list specific shader hashes: evaluated per-container in
+/// [`scoped_rules_for`] rather than mixed globally into [`build`], so adding or
+/// tweaking a hash does not invalidate all ~3,200 unrelated cached shaders.
+#[cfg(test)]
+const SCOPED_SWITCHES: [&str; 1] = ["VICTORY_WAVE_PAIR_NOT"];
+
+const KEYED: [&str; 46] = [
     "VICTORY_WAVE_WIDE",
     "VICTORY_WATER_VOLUME_PORTALS",
     "VICTORY_WAVE_DEEP_SKIPS",
@@ -122,7 +137,6 @@ const KEYED: [&str; 47] = [
     "VICTORY_WAVE_FOLDED_ONLY",
     "VICTORY_WAVE_FOLDED_SKIP",
     "VICTORY_WAVE_PAIR",
-    "VICTORY_WAVE_PAIR_NOT",
     "VICTORY_MINMAX_NONZERO",
     "VICTORY_MED3_CLAMP",
     // Whether a program made from pieces gets the resource heap's base as a
@@ -234,14 +248,107 @@ pub(crate) fn translation() -> [u8; 32] {
 
 /// What names a container that did not translate, for the list of them that
 /// pipelines from pieces keep between runs (`pipeline::pieces`): the
-/// container's BLAKE3 under the translator's identity ([`build`]), so that a
-/// changed translator or setting never meets an entry of an older one.
+/// container's BLAKE3 under the translator's identity ([`build`]) and any
+/// per-shader scoped rules ([`scoped_rules_for`]), so that a changed translator,
+/// setting, or per-hash rule never meets an entry of an older one.
 /// Hashes only: nothing of the title's bytes goes into the list.
 pub(crate) fn untranslated_key(container: &[u8]) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash.update(&build());
+    let rules = scoped_rules_for(container);
+    if rules != NO_RULES {
+        hash.update(b"scoped-rules\0");
+        hash.update(&rules);
+    }
     hash.update(blake3::hash(container).as_bytes());
     *hash.finalize().as_bytes()
+}
+
+/// FNV-1a 64-bit hash of a program's stored GFX10 code (matches `by_hash::code_key`).
+fn code_key_fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+/// Whether `list` (comma/space/semicolon-separated hex prefixes) matches `hex`.
+fn listed_hash(list: &str, hex: &str) -> bool {
+    list.split([',', ' ', ';'])
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .any(|h| hex.starts_with(h.to_ascii_lowercase().as_str()))
+}
+
+/// Per-shader rule digest for `container` from `by_hash/` + `sites/table.rs`
+/// (`by_hash_rules::BY_HASH_RULES`) and [`SCOPED_SWITCHES`].
+/// Returns [`NO_RULES`] when no per-shader rule or scoped switch applies,
+/// preserving exact backwards-compatible cache keys for unaffected shaders.
+fn scoped_rules_for(container: &[u8]) -> [u8; 32] {
+    static PAIR_NOT: OnceLock<String> = OnceLock::new();
+    let pair_not = PAIR_NOT.get_or_init(|| std::env::var("VICTORY_WAVE_PAIR_NOT").unwrap_or_default());
+    scoped_rules_with(by_hash_rules::BY_HASH_RULES, pair_not, container)
+}
+
+fn scoped_rules_with(table: &[(u64, [u8; 32])], pair_not: &str, container: &[u8]) -> [u8; 32] {
+    let has_pair_not = !pair_not.trim().is_empty();
+    if table.is_empty() && !has_pair_not {
+        return NO_RULES;
+    }
+    let container_hash = blake3::hash(container);
+    let mut hasher = blake3::Hasher::new();
+    let mut any = false;
+
+    if !table.is_empty() {
+        let mut first = [0u8; 8];
+        first.copy_from_slice(&container_hash.as_bytes()[..8]);
+        let ch64 = u64::from_be_bytes(first);
+        if let Ok(idx) = table.binary_search_by_key(&ch64, |&(k, _)| k) {
+            hasher.update(&1u64.to_le_bytes());
+            hasher.update(&table[idx].1);
+            any = true;
+        }
+        if let Ok(parsed) = Container::parse(container) {
+            if let Some(dxil) = parsed.part(FourCC::DXIL) {
+                let dh = blake3::hash(dxil.data);
+                let mut df = [0u8; 8];
+                df.copy_from_slice(&dh.as_bytes()[..8]);
+                let dh64 = u64::from_be_bytes(df);
+                if dh64 != ch64
+                    && let Ok(idx) = table.binary_search_by_key(&dh64, |&(k, _)| k)
+                {
+                    hasher.update(&2u64.to_le_bytes());
+                    hasher.update(&table[idx].1);
+                    any = true;
+                }
+                if let Ok(programs) = native_programs(dxil.data) {
+                    for prog in programs {
+                        let ck = code_key_fnv1a(&prog.code);
+                        if let Ok(idx) = table.binary_search_by_key(&ck, |&(k, _)| k) {
+                            hasher.update(&3u64.to_le_bytes());
+                            hasher.update(&ck.to_le_bytes());
+                            hasher.update(&table[idx].1);
+                            any = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if has_pair_not {
+        let hex = container_hash.to_hex();
+        if listed_hash(pair_not, hex.as_str()) {
+            hasher.update(&4u64.to_le_bytes());
+            hasher.update(b"VICTORY_WAVE_PAIR_NOT=1\0");
+            any = true;
+        }
+    }
+
+    if any {
+        *hasher.finalize().as_bytes()
+    } else {
+        NO_RULES
+    }
 }
 
 /// Puts the translation of `container` into the cache before any title asks
@@ -824,18 +931,28 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     }
 }
 
-/// The key of the translation of `container` under `build` (the converter's
-/// name and version, then the build, then the container), worked out from
-/// the pieces: the container is hashed where it lies, not copied behind the
-/// build first.
+/// The key of the translation of `container` under `build` and any per-shader
+/// scoped rules (`scoped_rules_for(container)`): worked out from the pieces so
+/// the container is hashed where it lies, not copied behind the build first.
+///
+/// When no scoped rule applies (`NO_RULES`), the key is identical to the legacy
+/// `[build, container]` form for full backwards compatibility with warm caches.
 fn key_of(build: &[u8; 32], container: &[u8]) -> CacheKey {
+    key_of_with_rules(build, &scoped_rules_for(container), container)
+}
+
+fn key_of_with_rules(build: &[u8; 32], rules: &[u8; 32], container: &[u8]) -> CacheKey {
     let converter = Translate {
         translate: |_: &[u8]| Err::<HostShader, String>(String::new()),
         produced: Mutex::new(None),
         keep: false,
         kept: Mutex::new(None),
     };
-    CacheKey::from_parts(&converter, &[&build[..], container])
+    if rules == &NO_RULES {
+        CacheKey::from_parts(&converter, &[&build[..], container])
+    } else {
+        CacheKey::from_parts(&converter, &[&build[..], b"scoped-rules\0", &rules[..], container])
+    }
 }
 
 /// Where the cache keeps the translation of `container` under `build`,
@@ -1442,16 +1559,18 @@ mod tests {
             read += 1;
             let places = [
                 KEYED.contains(&name),
+                SCOPED_SWITCHES.contains(&name),
                 OWN_READER.contains(&name),
                 NOT_A_TRANSLATION.contains(&name),
             ];
             assert_eq!(
                 places.iter().filter(|&&p| p).count(),
                 1,
-                "{name}: read by the translator; it belongs in KEYED if it changes emitted code, else in this test's list (keyed {}, own reader {}, no change {})",
+                "{name}: read by the translator; it belongs in KEYED or SCOPED_SWITCHES if it changes emitted code, else in this test's list (keyed {}, scoped {}, own reader {}, no change {})",
                 places[0],
                 places[1],
-                places[2]
+                places[2],
+                places[3]
             );
         }
         // (An empty list would pass everything above.)
@@ -1459,6 +1578,7 @@ mod tests {
         // And the key names nothing twice: each name once, in one order.
         for (i, name) in KEYED.iter().enumerate() {
             assert!(!KEYED[..i].contains(name), "{name} is keyed twice");
+            assert!(!SCOPED_SWITCHES.contains(name), "{name} is in both KEYED and SCOPED_SWITCHES");
         }
     }
 
@@ -1621,11 +1741,21 @@ mod tests {
         let unkeyed: Vec<&str> = read
             .iter()
             .copied()
-            .filter(|s| !KEYED.contains(s) && !ELSEWHERE.contains(s) && !NOT_TRANSLATION.contains(s))
+            .filter(|s| {
+                !KEYED.contains(s)
+                    && !SCOPED_SWITCHES.contains(s)
+                    && !ELSEWHERE.contains(s)
+                    && !NOT_TRANSLATION.contains(s)
+            })
             .collect();
         assert!(unkeyed.is_empty(), "switches the translator reads that the shader cache's key leaves out: {unkeyed:?}");
         // And no name above is one the translator no longer reads.
-        for name in KEYED.iter().chain(ELSEWHERE).chain(NOT_TRANSLATION) {
+        for name in KEYED
+            .iter()
+            .chain(SCOPED_SWITCHES.iter())
+            .chain(ELSEWHERE)
+            .chain(NOT_TRANSLATION)
+        {
             assert!(read.contains(name), "{name} is not read by the translator any more");
         }
     }
@@ -1936,5 +2066,52 @@ mod tests {
             assert_eq!(done.copied, [true, true]);
             assert_eq!(done.different, expect);
         }
+    }
+
+    /// Scoped per-hash rules invalidate only the named shader, leaving all
+    /// unrelated shaders on their exact legacy cache keys.
+    #[test]
+    fn scoped_rules_only_invalidate_matching_shader_keys() {
+        let build = [42u8; 32];
+        let shader_a = b"synthetic shader container A".as_slice();
+        let shader_b = b"synthetic shader container B".as_slice();
+
+        let hash_u64 = |bytes: &[u8]| {
+            let h = blake3::hash(bytes);
+            let mut first = [0u8; 8];
+            first.copy_from_slice(&h.as_bytes()[..8]);
+            u64::from_be_bytes(first)
+        };
+        let ha = hash_u64(shader_a);
+        let hex_a = blake3::hash(shader_a).to_hex();
+
+        let base_a = key_of_with_rules(&build, &NO_RULES, shader_a);
+        let base_b = key_of_with_rules(&build, &NO_RULES, shader_b);
+
+        // Adding a by_hash rule for shader A changes ONLY shader A's key.
+        let table_v1 = [(ha, [1u8; 32])];
+        let r_a1 = scoped_rules_with(&table_v1, "", shader_a);
+        let r_b1 = scoped_rules_with(&table_v1, "", shader_b);
+        assert_ne!(r_a1, NO_RULES);
+        assert_eq!(r_b1, NO_RULES);
+        let key_a1 = key_of_with_rules(&build, &r_a1, shader_a);
+        let key_b1 = key_of_with_rules(&build, &r_b1, shader_b);
+        assert_ne!(key_a1, base_a, "shader A must retranslate when its rule is added");
+        assert_eq!(key_b1, base_b, "shader B must keep its warm cache key");
+
+        // Tweaking shader A's rule changes shader A again, still leaving shader B untouched.
+        let table_v2 = [(ha, [2u8; 32])];
+        let key_a2 = key_of_with_rules(&build, &scoped_rules_with(&table_v2, "", shader_a), shader_a);
+        let key_b2 = key_of_with_rules(&build, &scoped_rules_with(&table_v2, "", shader_b), shader_b);
+        assert_ne!(key_a2, key_a1);
+        assert_eq!(key_b2, base_b);
+
+        // VICTORY_WAVE_PAIR_NOT scoped to shader A's prefix changes only shader A.
+        let r_pa = scoped_rules_with(&[], &hex_a[..16], shader_a);
+        let r_pb = scoped_rules_with(&[], &hex_a[..16], shader_b);
+        assert_ne!(r_pa, NO_RULES);
+        assert_eq!(r_pb, NO_RULES);
+        assert_ne!(key_of_with_rules(&build, &r_pa, shader_a), base_a);
+        assert_eq!(key_of_with_rules(&build, &r_pb, shader_b), base_b);
     }
 }
