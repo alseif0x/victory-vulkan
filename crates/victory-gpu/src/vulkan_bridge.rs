@@ -687,6 +687,7 @@ mod imp {
         },
         RtLeaves(Box<crate::vk_rt::VkRtLeavesCmd>),
         RtSeal(Box<crate::vk_rt::VkRtSealCmd>),
+        Upscale(Box<crate::vk_upscale::VkUpscaleDispatch>),
         Barrier,
     }
 
@@ -2704,6 +2705,7 @@ mod imp {
         compositor: Mutex<Option<PlaneCompositor>>,
         depth_blitter: Mutex<Option<DepthPlaneBlitter>>,
         ambient_filter: Mutex<Option<IndirectLightFilter>>,
+        upscaler: Mutex<Option<crate::vk_upscale::VkUpscaler>>,
         indirect_clamper: Option<IndirectClamper>,
         aux_strides: Option<MappedBdaBuffer>,
         aux_memory_dir: Option<MappedBdaBuffer>,
@@ -3493,6 +3495,7 @@ mod imp {
                             compositor: Mutex::new(None),
                             depth_blitter: Mutex::new(None),
                             ambient_filter: Mutex::new(None),
+                            upscaler: Mutex::new(None),
                             indirect_clamper,
                             aux_strides,
                             aux_memory_dir,
@@ -5262,6 +5265,14 @@ mod imp {
         };
         if let Ok(mut pool) = st.cmd_lists.lock() {
             pool.entry_mut(list_id).cmds.push(VkCmd::RtSeal(Box::new(cmd)));
+            st.vk_cmds_recorded.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn record_upscale(list_id: usize, cmd: crate::vk_upscale::VkUpscaleDispatch) {
+        let Some(st) = get() else { return; };
+        if let Ok(mut pool) = st.cmd_lists.lock() {
+            pool.entry_mut(list_id).cmds.push(VkCmd::Upscale(Box::new(cmd)));
             st.vk_cmds_recorded.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -22010,6 +22021,24 @@ mod imp {
                     mark_dirty_compute_write(dirty_gpu_write, dirty_compute_dst);
                     *dirty_compute_sync = false;
                 }
+                VkCmd::Upscale(cmd) => {
+                    queue_close_active_pass(&mut rec, layouts, mem_bars, img_bars, &mut active_pass, st, profiler.as_deref_mut(), breadcrumbs.as_deref_mut(), diag_ctx.as_mut());
+                    let texs: [Option<Arc<VulkanTexture>>; 7] = std::array::from_fn(|i| {
+                        let raw_id = cmd.resources[i].0;
+                        if raw_id == 0 { return None; }
+                        let id = crate::resource::alias_of(raw_id as _).map_or(raw_id, |h| h.get() as usize);
+                        let th = materialize_tex_cached(id, false)?;
+                        let want = if i == 6 { vk::ImageLayout::GENERAL } else { vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL };
+                        queue_tex_transition(&mut rec, layouts, mem_bars, img_bars, id, &th.tex, want, st);
+                        Some(th.tex)
+                    });
+                    flush_barriers(&mut rec, mem_bars, img_bars, st);
+                    if crate::vk_upscale::execute_upscale(&st.backend.device, &st.upscaler, &mut rec, &cmd, &texs) {
+                        mark_dirty_compute_write(dirty_gpu_write, dirty_compute_dst);
+                        *dirty_compute_sync = false;
+                        recorded_gpu_work = true;
+                    }
+                }
                 VkCmd::Barrier => {}
             }
             }
@@ -22675,12 +22704,15 @@ mod imp {
                 st,
             );
             flush_barriers(&mut rec, &mut rs.mem_bars, &mut rs.img_bars, st);
+            let sharp_base_view = crate::vk_upscale::maybe_sharpen_present_base(
+                &st.backend.device, &st.upscaler, &mut rec, base_tex.as_deref(),
+            );
             let comp_sq = rs.profiler.as_mut().and_then(|p| p.begin_span(&mut rec));
             comp.compose(
                 &mut rec,
                 acq.view,
                 acq.extent,
-                base_tex.as_ref().map(|t| t.view),
+                sharp_base_view.or_else(|| base_tex.as_ref().map(|t| t.view)),
                 base_rect,
                 over_tex.as_ref().map(|t| t.view),
                 over_rect,
@@ -23690,6 +23722,7 @@ pub(crate) use imp::{has_hardware_rt, vk_rt_table_bda, write_acceleration_struct
 #[cfg(feature = "vulkan")]
 pub(crate) use imp::{
     VkCopyRef, record_rt_batch, record_rt_copy_as, record_rt_leaves, record_rt_seal,
+    record_upscale,
     vk_card_pages_readonly, vk_completed_seq, vk_desc_heap_write_leaf_view,
     vk_desc_heap_write_tlas, vk_device, vk_find_copy, vk_mark_gpu_written,
     vk_pipeline_cache, vk_submit_init_cmd, vk_write_rt_table,

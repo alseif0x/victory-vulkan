@@ -73,6 +73,7 @@ mod host;
 mod vulkan_bridge;
 #[cfg(all(windows, feature = "vulkan"))]
 mod vk_rt;
+pub mod vk_upscale;
 #[cfg(windows)]
 pub use host::{settings_pad_capture, settings_pad_key};
 /// Controller access to the in-process settings menu.

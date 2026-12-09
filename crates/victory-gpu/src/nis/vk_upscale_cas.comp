@@ -1,0 +1,123 @@
+// Built-in Vulkan 1.3 spatial Catmull-Rom upscale + Contrast-Adaptive Sharpening (CAS)
+// compute pass for `VICTORY_VK_UPSCALE=nis` fallback when FidelityFX is intercepted
+// under `VICTORY_VK_BYPASS_D3D12=1`.
+//
+// Compiled with:
+//   glslangValidator -V --target-env vulkan1.3 vk_upscale_cas.comp -o vk_upscale_cas.spv
+//   spirv-val --target-env vulkan1.3 vk_upscale_cas.spv
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform UpscaleParams {
+    vec2 uv_scale;      // (render_w / src_w, render_h / src_h)
+    vec2 uv_min;        // (0.5 / src_w, 0.5 / src_h)
+    vec2 uv_max;        // ((render_w - 0.5) / src_w, (render_h - 0.5) / src_h)
+    vec2 src_texel;     // (1.0 / src_w, 1.0 / src_h)
+    uvec2 out_size;     // (upscale_w, upscale_h)
+    float sharpness;    // 0.0..=1.0
+    uint flags;         // bit 0: HDR linear mode (no upper clamp to 1.0)
+};
+
+layout(set = 0, binding = 0) uniform sampler samplerLinearClamp;
+layout(set = 0, binding = 1) uniform texture2D in_texture;
+// Formatless write-only storage image (Vulkan 1.3 StorageImageWriteWithoutFormat) so
+// the same pipeline writes cleanly into R16G16B16A16_SFLOAT, R11G11B10_FLOAT,
+// A2B10G10R10_UNORM_PACK32, or R8G8B8A8_UNORM title upscale output textures.
+layout(set = 0, binding = 2) writeonly uniform image2D out_texture;
+
+vec4 safe_sample(vec2 uv) {
+    vec4 v = textureLod(sampler2D(in_texture, samplerLinearClamp), clamp(uv, uv_min, uv_max), 0.0);
+    vec4 fallback = vec4(0.0, 0.0, 0.0, 1.0);
+    v = mix(v, fallback, isnan(v));
+    v = mix(v, fallback, isinf(v));
+    return v;
+}
+
+// Fast 5-tap Catmull-Rom bicubic reconstruction using hardware bilinear filtering.
+// Reduces aliasing and preserves detail far better than plain bilinear while staying
+// strictly clamped within the active render viewport [uv_min, uv_max].
+vec4 sample_catmull_rom(vec2 uv) {
+    vec2 src_dim = 1.0 / src_texel;
+    vec2 sample_pos = uv * src_dim;
+    vec2 tc1 = floor(sample_pos - 0.5) + 0.5;
+    vec2 f = sample_pos - tc1;
+    vec2 f2 = f * f;
+    vec2 f3 = f2 * f;
+
+    vec2 w0 = f2 - 0.5 * (f3 + f);
+    vec2 w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
+    vec2 w3 = 0.5 * (f3 - f2);
+    vec2 w2 = 1.0 - w0 - w1 - w3;
+
+    vec2 w12 = w1 + w2;
+    vec2 offset12 = w2 / max(w12, vec2(1e-5));
+
+    vec2 tc0 = (tc1 - 1.0) * src_texel;
+    vec2 tc3 = (tc1 + 2.0) * src_texel;
+    vec2 tc12 = (tc1 + offset12) * src_texel;
+
+    vec4 c0 = safe_sample(vec2(tc12.x, tc0.y));
+    vec4 c1 = safe_sample(vec2(tc0.x, tc12.y));
+    vec4 c2 = safe_sample(vec2(tc12.x, tc12.y));
+    vec4 c3 = safe_sample(vec2(tc3.x, tc12.y));
+    vec4 c4 = safe_sample(vec2(tc12.x, tc3.y));
+
+    float cw0 = w12.x * w0.y;
+    float cw1 = w0.x * w12.y;
+    float cw2 = w12.x * w12.y;
+    float cw3 = w3.x * w12.y;
+    float cw4 = w12.x * w3.y;
+    float wsum = cw0 + cw1 + cw2 + cw3 + cw4;
+
+    vec4 res = (c0 * cw0 + c1 * cw1 + c2 * cw2 + c3 * cw3 + c4 * cw4) / max(wsum, 1e-5);
+    // Guard against negative ringing lobes from Catmull-Rom on sharp HDR edges.
+    vec3 lo = min(min(min(c0.rgb, c1.rgb), min(c2.rgb, c3.rgb)), c4.rgb);
+    vec3 hi = max(max(max(c0.rgb, c1.rgb), max(c2.rgb, c3.rgb)), c4.rgb);
+    res.rgb = clamp(res.rgb, max(lo, vec3(0.0)), hi);
+    return res;
+}
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= out_size.x || gid.y >= out_size.y) {
+        return;
+    }
+
+    vec2 out_step = uv_scale / vec2(out_size);
+    vec2 uv = (vec2(gid) + 0.5) * out_step;
+
+    vec4 center = sample_catmull_rom(uv);
+    vec3 col = center.rgb;
+
+    if (sharpness > 0.001) {
+        // 4-neighbor Contrast-Adaptive Sharpening (CAS) in output pixel space.
+        vec3 n = safe_sample(uv + vec2(0.0, -out_step.y)).rgb;
+        vec3 s = safe_sample(uv + vec2(0.0,  out_step.y)).rgb;
+        vec3 w = safe_sample(uv + vec2(-out_step.x, 0.0)).rgb;
+        vec3 e = safe_sample(uv + vec2( out_step.x, 0.0)).rgb;
+
+        vec3 mn = min(min(min(n, s), min(w, e)), col);
+        vec3 mx = max(max(max(n, s), max(w, e)), col);
+
+        // Normalize headroom cleanly for both SDR [0, 1] and linear HDR (> 1.0).
+        vec3 ceiling = max(mx, vec3(1.0));
+        vec3 inv_mx = 1.0 / max(mx, vec3(1e-4));
+        vec3 amp = clamp(min(mn, max(2.0 * ceiling - mx, vec3(0.0))) * inv_mx, vec3(0.0), vec3(1.0));
+        amp = sqrt(amp);
+
+        // Peak negative lobe matches AMD FidelityFX CAS curve (-1/8 .. -1/5).
+        float peak = -1.0 / mix(8.0, 5.0, clamp(sharpness, 0.0, 1.0));
+        vec3 wt = amp * peak;
+        vec3 rcp_w = 1.0 / (1.0 + 4.0 * wt);
+        vec3 sharp = ((n + s + w + e) * wt + col) * rcp_w;
+        col = clamp(sharp, max(mn, vec3(0.0)), mx);
+    }
+
+    if ((flags & 1u) == 0u) {
+        col = clamp(col, vec3(0.0), vec3(1.0));
+    } else {
+        col = max(col, vec3(0.0));
+    }
+    imageStore(out_texture, ivec2(gid), vec4(col, center.a));
+}
