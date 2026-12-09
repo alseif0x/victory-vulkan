@@ -215,6 +215,11 @@ pub(crate) struct HostHeap {
     /// waited for most (5.6 % of their time, profile waits-1: each descriptor
     /// made for a draw takes it, and lets go of what the slot held under it).
     kept: Box<[Mutex<Option<ID3D12Resource>>]>,
+    /// Lock-free presence bitmap mirroring `kept[i].is_some()` under
+    /// `bypass_d3d12()` (avoids per-slot Mutex + D3D12 COM AddRef/Release
+    /// while preserving exact `texture_slot_made_from` / `texture_slot_shows`
+    /// semantics for deferred/neutral slots).
+    vk_kept: Box<[std::sync::atomic::AtomicU64]>,
     /// Two-level 64-bit bitmap allocator for dynamic slots (taken by lists
     /// not yet reset), with its next-fit cursor and `too_long` watermark.
     next: Mutex<DynamicSlots>,
@@ -3368,6 +3373,9 @@ impl HostHeap {
             away: Mutex::default(),
             gone_slots: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
+            vk_kept: (0..(count + extra).div_ceil(64))
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
             next: Mutex::new(DynamicSlots::new(extra)),
             free: std::sync::atomic::AtomicU32::new(extra),
             strides,
@@ -4003,7 +4011,11 @@ impl HostHeap {
         }
         let _made = self.made.lock(index);
         self.made.get(index) == Some(key)
-            && (crate::vulkan_bridge::bypass_d3d12() || self.kept_in(index).is_some())
+            && if crate::vulkan_bridge::bypass_d3d12() {
+                self.vk_kept_is_some(index)
+            } else {
+                self.kept_in(index).is_some()
+            }
     }
 
     /// [`Self::texture_slot_made_from`] for ordering only: the same test without the slot's
@@ -4022,7 +4034,7 @@ impl HostHeap {
             return false;
         }
         if crate::vulkan_bridge::bypass_d3d12() {
-            return true;
+            return self.vk_kept_is_some(index);
         }
         // A slot noted as made from a view the host could not make keeps nothing and shows
         // nothing: a lock held by another thread is not waited for and counts as keeping.
@@ -5418,9 +5430,34 @@ impl HostHeap {
         }
     }
 
+    #[inline]
+    fn vk_kept_set(&self, index: u32, present: bool) {
+        let i = index as usize;
+        if let Some(word) = self.vk_kept.get(i >> 6) {
+            let bit = 1u64 << (i & 63);
+            if present {
+                word.fetch_or(bit, std::sync::atomic::Ordering::Release);
+            } else {
+                word.fetch_and(!bit, std::sync::atomic::Ordering::Release);
+            }
+        }
+    }
+
+    #[inline]
+    fn vk_kept_is_some(&self, index: u32) -> bool {
+        let i = index as usize;
+        self.vk_kept.get(i >> 6).is_some_and(|w| {
+            (w.load(std::sync::atomic::Ordering::Acquire) & (1u64 << (i & 63))) != 0
+        })
+    }
+
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
-        if crate::vulkan_bridge::bypass_d3d12() || (vk_bypass_buf_views() && index >= self.count) {
+        if crate::vulkan_bridge::bypass_d3d12() {
+            self.vk_kept_set(index, resource.is_some());
+            return;
+        }
+        if vk_bypass_buf_views() && index >= self.count {
             return;
         }
         let Some(slot) = self.kept.get(index as usize) else {
@@ -5445,7 +5482,11 @@ impl HostHeap {
     /// As [`HostHeap::keep`], borrowing `resource` so a slot that already
     /// holds the same COM object returns without cloning (`AddRef`/`Release`).
     fn keep_ref(&self, index: u32, resource: Option<&ID3D12Resource>) {
-        if crate::vulkan_bridge::bypass_d3d12() || (vk_bypass_buf_views() && index >= self.count) {
+        if crate::vulkan_bridge::bypass_d3d12() {
+            self.vk_kept_set(index, resource.is_some());
+            return;
+        }
+        if vk_bypass_buf_views() && index >= self.count {
             return;
         }
         let Some(slot) = self.kept.get(index as usize) else {
