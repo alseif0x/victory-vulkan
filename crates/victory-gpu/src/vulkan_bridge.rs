@@ -21,14 +21,15 @@ mod imp {
 
     use victory_shader::emit::{HostShader, RayTracing, StaticSampler};
     use victory_vulkan::{
-        ColorAttachment, CommandRecorder, CommandRing, ComputePipelineCreate, DepthAttachment,
-        DepthPlaneBlitter, DescriptorBufferHeap, DxilConverter, GeometryStage, GpuBackend,
-        GraphicsPipelineCreate, GraphicsPipelineState, HostImportRegion, IndirectClamper,
-        IndirectKind, IndirectLightFilter, PipelineCache, PlaneCompositor, ResourceClass,
-        SparseMemoryPool, SparseVramBuffer, StageIoLinkage, StageIoSlot, StaticSamplerDesc,
-        TextureDesc, TextureKind, VictoryAbiSpec, VictoryRootDescriptor, VulkanBackend,
-        VulkanPipeline, VulkanSwapchain, VulkanTexture, dxgi_to_vk_format, has_stencil_aspect,
-        is_depth_format, rewrite_ssbo_descriptor_indices, shader::create_shader_module, vk,
+        AsyncComputeRing, AsyncTransferRing, ColorAttachment, CommandRecorder, CommandRing,
+        ComputePipelineCreate, DepthAttachment, DepthPlaneBlitter, DescriptorBufferHeap,
+        DxilConverter, GeometryStage, GpuBackend, GraphicsPipelineCreate, GraphicsPipelineState,
+        HostImportRegion, IndirectClamper, IndirectKind, IndirectLightFilter, LatencyMarker,
+        PipelineCache, PlaneCompositor, ResourceClass, SparseMemoryPool, SparseVramBuffer,
+        StageIoLinkage, StageIoSlot, StaticSamplerDesc, TextureDesc, TextureKind, VictoryAbiSpec,
+        VictoryRootDescriptor, VulkanBackend, VulkanPipeline, VulkanSwapchain, VulkanTexture,
+        dxgi_to_vk_format, has_stencil_aspect, is_depth_format, is_host_image_copy_enabled,
+        rewrite_ssbo_descriptor_indices, shader::create_shader_module, vk,
     };
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -2715,6 +2716,19 @@ mod imp {
         cache_save_lock: Mutex<()>,
         cache_save_signal: Option<Arc<(Mutex<CacheSaveReq>, std::sync::Condvar)>>,
         cmd_ring: Mutex<Option<RingState>>,
+        /// Phase I3: Dedicated DMA transfer engine (`Fam 1`) ring when available.
+        #[allow(dead_code)]
+        async_transfer: Option<Mutex<AsyncTransferRing>>,
+        /// Phase I3: Dedicated Async Compute engine (`Fam 2`) ring when available.
+        #[allow(dead_code)]
+        async_compute: Option<Mutex<AsyncComputeRing>>,
+        /// Phase I3: Textures uploaded directly on CPU via `VK_EXT_host_image_copy` whose
+        /// layout (`SHADER_READ_ONLY_OPTIMAL`) must be synced into `rs.tex_layouts`.
+        pending_hic_layouts: Mutex<Vec<usize>>,
+        pending_hic_layouts_flag: AtomicBool,
+        hic_uploads_ok: AtomicU64,
+        ll2_active: AtomicBool,
+        present_wait_active: AtomicBool,
         completions: Option<Arc<CompletionHub>>,
         swapchain: Mutex<Option<VulkanSwapchain>>,
         compositor: Mutex<Option<PlaneCompositor>>,
@@ -3314,6 +3328,12 @@ mod imp {
                             max_tex_mb,
                             bvh_no_hit = victory_shader::emit::bvh_no_hit(),
                             pipelined = is_pipelined(),
+                            dma_fam = ?backend.device.transfer_queue_family,
+                            ac_fam = backend.device.compute_queue_family,
+                            ofa = backend.device.supports_optical_flow(),
+                            hic = is_host_image_copy_enabled(&backend.device),
+                            ll2 = c.has_low_latency2,
+                            present_wait = c.has_present_wait,
                             "[victory-vulkan] initialized native Vulkan bridge"
                         );
                         if m == Mode::Vulkan && !victory_shader::emit::bvh_no_hit() {
@@ -3515,6 +3535,18 @@ mod imp {
                         } else {
                             None
                         };
+                        let async_transfer = if m == Mode::Vulkan && backend.device.transfer_queue_family.is_some() {
+                            AsyncTransferRing::new(backend.device.clone()).ok().map(Mutex::new)
+                        } else {
+                            None
+                        };
+                        let async_compute = if m == Mode::Vulkan
+                            && backend.device.compute_queue_family != backend.device.graphics_queue_family
+                        {
+                            AsyncComputeRing::new(backend.device.clone()).ok().map(Mutex::new)
+                        } else {
+                            None
+                        };
                         Some(BridgeState {
                             backend,
                             desc_heap,
@@ -3526,6 +3558,13 @@ mod imp {
                             cache_save_lock: Mutex::new(()),
                             cache_save_signal,
                             cmd_ring: Mutex::new(cmd_ring),
+                            async_transfer,
+                            async_compute,
+                            pending_hic_layouts: Mutex::new(Vec::new()),
+                            pending_hic_layouts_flag: AtomicBool::new(false),
+                            hic_uploads_ok: AtomicU64::new(0),
+                            ll2_active: AtomicBool::new(false),
+                            present_wait_active: AtomicBool::new(false),
                             completions,
                             swapchain: Mutex::new(None),
                             compositor: Mutex::new(None),
@@ -11083,6 +11122,13 @@ mod imp {
             }
         };
         let layouts = &mut rs.tex_layouts;
+        if st.pending_hic_layouts_flag.swap(false, Ordering::AcqRel)
+            && let Ok(mut hic) = st.pending_hic_layouts.lock()
+        {
+            for id in hic.drain(..) {
+                layouts.insert(id, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+            }
+        }
         rs.mem_bars.clear();
         rs.img_bars.clear();
         record_pending_promotes(
@@ -11314,6 +11360,48 @@ mod imp {
         if total_bytes == 0 {
             return true;
         }
+        // Phase I3: `VK_EXT_host_image_copy` direct CPU-to-VRAM upload for brand-new small
+        // 2D textures (`<= 64x64`, `<= 64 KiB`, `UNDEFINED` layout): zero staging buffer,
+        // zero GPU queue submission, zero CPU->GPU transfer barrier.
+        let mut fill_opt = Some(fill);
+        let mut hic_fallback_buf: Option<Vec<u8>> = None;
+        if copy_d == 1
+            && copy_w == mip_w
+            && copy_h == mip_h
+            && copy_w <= 64
+            && copy_h <= 64
+            && total_bytes <= 65536
+            && tex.usage.contains(vk::ImageUsageFlags::HOST_TRANSFER_EXT)
+            && th.min_uploaded_mip.load(Ordering::Acquire) == u32::MAX
+            && is_host_image_copy_enabled(&st.backend.device)
+            && let Some(f) = fill_opt.take()
+        {
+            let mut host_buf = vec![0u8; total_bytes];
+            f(host_buf.as_mut_ptr(), total_bytes);
+            if matches!(
+                tex.upload_from_host_memory_direct(
+                    local_mip,
+                    array_layer,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    row_texels,
+                    &host_buf,
+                ),
+                Ok(true)
+            ) {
+                th.min_uploaded_mip.fetch_min(mip_level, Ordering::AcqRel);
+                if let Ok(mut hic) = st.pending_hic_layouts.lock() {
+                    hic.push(res_id);
+                    st.pending_hic_layouts_flag.store(true, Ordering::Release);
+                }
+                st.hic_uploads_ok.fetch_add(1, Ordering::Relaxed);
+                st.tex_uploads_ok.fetch_add(1, Ordering::Relaxed);
+                st.vk_upload_us
+                    .fetch_add(up_t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+                return true;
+            }
+            hic_fallback_buf = Some(host_buf);
+        }
         let Some((chunk, aligned)) = alloc_tex_staging_slice(st, total_bytes) else {
             if total_bytes > TEX_STAGE_MAX_SINGLE {
                 static OVERSIZE: AtomicU64 = AtomicU64::new(0);
@@ -11334,7 +11422,13 @@ mod imp {
         // SAFETY: `chunk.mapped + aligned` is persistently mapped `HOST_COHERENT` staging memory
         // exclusively owned by this bump slice with at least `total_bytes` capacity.
         // Neither `cmd_ring` nor `tex_staging` is held during CPU detile/memcpy.
-        fill(unsafe { chunk.mapped.add(aligned) }, total_bytes);
+        if let Some(buf) = hic_fallback_buf {
+            unsafe {
+                std::ptr::copy_nonoverlapping(buf.as_ptr(), chunk.mapped.add(aligned), total_bytes);
+            }
+        } else if let Some(f) = fill_opt.take() {
+            f(unsafe { chunk.mapped.add(aligned) }, total_bytes);
+        }
         let img_height = if copy_d > 1 {
             rows.saturating_mul(block)
         } else {
@@ -12580,17 +12674,22 @@ mod imp {
         vertex_inputs: Option<&[(String, u32)]>,
         stage_inputs: Option<&HashMap<(String, u32), StageIoSlot>>,
     ) -> String {
-        static SPV_ENV_FLAGS: OnceLock<[u8; 2]> = OnceLock::new();
+        static SPV_ENV_FLAGS: OnceLock<[u8; 3]> = OnceLock::new();
         let env_flags = *SPV_ENV_FLAGS.get_or_init(|| {
             let extras = std::env::var_os("VICTORY_VK_SPV_EXTRAS").is_none_or(|v| v != "0");
             let reconv = std::env::var_os("VICTORY_VK_RECONVERGENCE").is_none_or(|v| v != "0");
-            [u8::from(extras), u8::from(reconv)]
+            let sg_props = std::env::var_os("VICTORY_VK_SUBGROUP_PROPS")
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            [u8::from(extras), u8::from(reconv), u8::from(sg_props)]
         });
         let (api_maj, api_min, api_pat) = DxilConverter::api_version();
         let caps = victory_vulkan::default_compile_caps();
 
         let mut h = blake3::Hasher::new();
         h.update(b"victory-vk-pso-spv-v1\0");
+        if env_flags[2] != 0 {
+            h.update(b"sg32\0");
+        }
         h.update(&api_maj.to_le_bytes());
         h.update(&api_min.to_le_bytes());
         h.update(&api_pat.to_le_bytes());
@@ -13374,7 +13473,16 @@ mod imp {
         let rds = collect_root_descriptors(&[cs]);
         // DXIL `cbufferLoadLegacy` accesses 4-dword rows; round up to a 4-dword boundary
         // (matching D3D12 cbuffer padding) so replaced shaders never fail `N > N` bounds checks.
-        let cs_words = (cs.user_data_dwords().max(1).div_ceil(4) * 4).min(60);
+        // Replaced compute shaders (`SLOT_TABLES` / `SLOT_SHIFTS`, e.g. `CS_ProjDecalResolve`)
+        // may declare `uint4 ud[3]` (12 dwords, including `ud[2].x` / `s8`).
+        let min_words = if cs.root_srvs.contains(&crate::shader_replace::SLOT_TABLES)
+            || cs.root_srvs.contains(&crate::shader_replace::SLOT_SHIFTS)
+        {
+            12
+        } else {
+            1
+        };
+        let cs_words = (cs.user_data_dwords().max(min_words).div_ceil(4) * 4).min(60);
         let spec = VictoryAbiSpec {
             user_data_word_offset: 0,
             total_root_constant_words: cs_words,
@@ -15056,7 +15164,7 @@ mod imp {
             _ => vk::SampleCountFlags::TYPE_1,
         };
         let mutable_format = !is_depth_format(vk_fmt) && format_compat_class(vk_fmt) != 0;
-        let desc = TextureDesc {
+        let mut desc = TextureDesc {
             kind,
             width: alloc_w,
             height: alloc_h,
@@ -15068,6 +15176,18 @@ mod imp {
             samples,
             mutable_format,
         };
+        if !is_gpu_target
+            && !is_depth_format(vk_fmt)
+            && samples == vk::SampleCountFlags::TYPE_1
+            && alloc_w <= 64
+            && alloc_h <= 64
+            && matches!(
+                kind,
+                TextureKind::Tex2D | TextureKind::Tex2DArray | TextureKind::Cube | TextureKind::CubeArray
+            )
+        {
+            desc = desc.with_host_transfer(&st.backend.device);
+        }
         let mut texs = st.textures.write().ok()?;
         let mut promoting_info: Option<(u64, u32, u32, bool)> = None;
         if let Some(existing) = texs.get(&res_id) {
@@ -18214,6 +18334,13 @@ mod imp {
         let batch_buf_cache = &mut rs.batch_buf_cache;
         let batch_tex_cache = &mut rs.batch_tex_cache;
         let layouts = &mut rs.tex_layouts;
+        if st.pending_hic_layouts_flag.swap(false, Ordering::AcqRel)
+            && let Ok(mut hic) = st.pending_hic_layouts.lock()
+        {
+            for id in hic.drain(..) {
+                layouts.insert(id, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+            }
+        }
         let pending_promotes = &mut rs.pending_promotes;
         let mut pending_uploads = drain_pending_tex_uploads(st);
         let dirty_gpu_write = &mut rs.dirty_gpu_write;
@@ -23460,13 +23587,20 @@ mod imp {
                     height.max(64),
                 )
             } {
-                Ok(sc) => {
+                Ok(mut sc) => {
+                    let _ = sc.set_latency_sleep_mode(true, true, 0);
+                    let ll2 = sc.is_low_latency_enabled();
+                    let pw = sc.is_present_wait_enabled();
+                    st.ll2_active.store(ll2, Ordering::Relaxed);
+                    st.present_wait_active.store(pw, Ordering::Relaxed);
                     st.hwnd_surface_ok.store(true, Ordering::Relaxed);
                     tracing::info!(
                         format = ?sc.format,
                         width = sc.extent.width,
                         height = sc.extent.height,
                         images = sc.images.len(),
+                        low_latency2 = ll2,
+                        present_wait = pw,
                         "[victory-vulkan] native VulkanSwapchain::from_win32 live"
                     );
                     *sc_guard = Some(sc);
@@ -23480,6 +23614,16 @@ mod imp {
         let Some(sc) = sc_guard.as_mut() else {
             return false;
         };
+        if sc.is_low_latency_enabled() {
+            static LL2_SLEEP: OnceLock<bool> = OnceLock::new();
+            if *LL2_SLEEP.get_or_init(|| {
+                std::env::var_os("VICTORY_VK_LL2_SLEEP")
+                    .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            }) {
+                let _ = sc.latency_sleep();
+            }
+            sc.set_latency_marker(LatencyMarker::SimulationStart);
+        }
         let Ok(mut acq) = sc.acquire_next() else {
             let _ = sc.recreate(width.max(64), height.max(64));
             return false;
@@ -24267,6 +24411,19 @@ mod imp {
             rt_builds = %format!("b={},t={},h={}", rt_t.blas_builds, rt_t.tlas_builds, rt_t.helper_dispatches),
             rt_unread = rt_t.leaves_unread,
             rt_veto = rt_t.records_veto,
+            detile = % {
+                let dt = crate::vk_gpu_detile::telemetry_snapshot();
+                format!("tex={},disp={},kb={},fb={}", dt.textures, dt.dispatches, dt.bytes_kb, dt.fallbacks)
+            },
+            mq = %format!(
+                "dma={},ac={},ofa={},hic={},ll2={},pw={}",
+                u8::from(st.async_transfer.is_some()),
+                u8::from(st.async_compute.is_some()),
+                u8::from(st.backend.device.supports_optical_flow()),
+                st.hic_uploads_ok.load(Ordering::Relaxed),
+                u8::from(st.ll2_active.load(Ordering::Relaxed)),
+                u8::from(st.present_wait_active.load(Ordering::Relaxed)),
+            ),
             mvfg = %crate::vk_mvfg::telemetry_summary(),
             hwnd_surface,
             "[victory-vulkan] live telemetry"
