@@ -272,6 +272,8 @@ pub fn run(
     }
     // `VICTORY_HOST_RDNA=1`: as for an AMD RDNA card (`VICTORY_RDNA_FLOAT`).
     victory_shader::emit::set_host_rdna(std::env::var_os("VICTORY_HOST_RDNA").is_some_and(|v| v == "1"));
+    // Load compiled replacement shaders if present; falls back cleanly if absent.
+    let _ = victory_hle::modules::d3d12x::shader_replace::open();
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;

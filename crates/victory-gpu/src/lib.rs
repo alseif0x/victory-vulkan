@@ -149,6 +149,7 @@ mod sampler;
 mod sampled;
 #[cfg(windows)]
 pub mod shader_cache;
+pub mod shader_replace;
 #[cfg(windows)]
 mod memory;
 #[cfg(windows)]

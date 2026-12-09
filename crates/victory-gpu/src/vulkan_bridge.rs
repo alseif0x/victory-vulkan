@@ -294,9 +294,14 @@ mod imp {
         GuestUav(u64),
         StridesTable,
         ViewAddressesTable,
+        ViewShiftsTable,
+        IdentityTableLists,
         MemoryDirectory,
         RtTable,
         RtCounts,
+        RtStructure(u64),
+        RtInstances(u64),
+        RtPositionsPool,
         MemoryFaults,
         CodeTable(u64),
         ScratchNull,
@@ -2706,6 +2711,8 @@ mod imp {
         ambient_filter: Mutex<Option<IndirectLightFilter>>,
         indirect_clamper: Option<IndirectClamper>,
         aux_strides: Option<MappedBdaBuffer>,
+        aux_view_shifts: Option<MappedBdaBuffer>,
+        aux_identity_tables: Option<MappedBdaBuffer>,
         aux_memory_dir: Option<MappedBdaBuffer>,
         aux_faults: Option<MappedBdaBuffer>,
         aux_rt_table: Option<MappedBdaBuffer>,
@@ -3097,12 +3104,30 @@ mod imp {
                         });
                         // Synthetic victory-shader tables (zeroed HOST_VISIBLE | BDA):
                         // - aux_strides: 8 MiB SLOT_STRIDES + 8 MiB SLOT_VIEW_ADDRESSES (16 MiB)
+                        // - aux_view_shifts: 8 MiB SLOT_SHIFTS (`t253`, 0 for buffers, 0x80 for heap TLASes)
+                        // - aux_identity_tables: 8 MiB SLOT_TABLES (`t252` for replaced shaders, [0..2M))
                         // - aux_memory_dir: 16 MiB SLOT_MEMORY directory (MEMORY_PAGES * 8)
                         // - aux_faults: 16 KiB SLOT_FAULTS (MEMORY_FAULTS * 4)
                         // - aux_rt_table: 256 B SLOT_RT_TABLE (16 * 16 B, zeroed = no slots traced)
-                        // - aux_rt_counts: ~92 KiB SLOT_RT_COUNTS (check modes)
+                        // - aux_rt_counts: >= 36 KiB SLOT_RT_COUNTS (covers check modes + byte 34000 position counts)
                         // - aux_scratch: 1 MiB isolated scratch / null-view sentinel
                         let aux_strides = create_mapped_bda_buffer(backend.device.clone(), 16 << 20);
+                        let aux_view_shifts = create_mapped_bda_buffer(
+                            backend.device.clone(),
+                            (victory_shader::emit::SLOT_STRIDES_COUNT as usize) * 4,
+                        );
+                        let aux_identity_tables = create_mapped_bda_buffer(
+                            backend.device.clone(),
+                            (victory_shader::emit::SLOT_STRIDES_COUNT as usize) * 4,
+                        );
+                        if let Some(ref tbl) = aux_identity_tables {
+                            let count = victory_shader::emit::SLOT_STRIDES_COUNT as usize;
+                            let ptr = tbl.mapped.cast::<u32>();
+                            for i in 0..count {
+                                // SAFETY: aligned write within `count * 4` mapped host buffer.
+                                unsafe { ptr.add(i).write(i as u32) };
+                            }
+                        }
                         let aux_memory_dir = create_mapped_bda_buffer(
                             backend.device.clone(),
                             (victory_shader::emit::MEMORY_PAGES as usize) * 8,
@@ -3117,7 +3142,7 @@ mod imp {
                         );
                         let aux_rt_counts = create_mapped_bda_buffer(
                             backend.device.clone(),
-                            (crate::rt::CHECK_BYTES as usize).max(4096),
+                            (crate::rt::CHECK_BYTES as usize).max(36_864),
                         );
                         let aux_scratch = create_mapped_bda_buffer(backend.device.clone(), 1 << 20);
                         // Reserve slot 999_999 (the top clamp index of victory-shader raw-memory
@@ -3495,6 +3520,8 @@ mod imp {
                             ambient_filter: Mutex::new(None),
                             indirect_clamper,
                             aux_strides,
+                            aux_view_shifts,
+                            aux_identity_tables,
                             aux_memory_dir,
                             aux_faults,
                             aux_rt_table,
@@ -11569,7 +11596,7 @@ mod imp {
         if st.bypass_d3d12 && !st.validate_shaders_in_bypass {
             return;
         }
-        if dxil_bytes.len() < 4 {
+        if dxil_bytes.len() < 4 || crate::shader_replace::is_spirv_bytes(dxil_bytes) {
             return;
         }
         {
@@ -11950,6 +11977,16 @@ mod imp {
         stage_inputs: Option<&HashMap<(String, u32), StageIoSlot>>,
         mut stage_outputs_out: Option<&mut HashMap<(String, u32), StageIoSlot>>,
     ) -> anyhow::Result<(Vec<u32>, String)> {
+        // Direct precompiled SPIR-V replacement (`<hash>.<stage>.spv` from `shader_replace`):
+        // bypass `dxil-spirv` and feed directly into Vulkan pipeline creation.
+        if crate::shader_replace::is_spirv_bytes(dxil) {
+            let words: Vec<u32> = dxil
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            let entry_point = extract_spirv_entry_point(&words);
+            return Ok((words, entry_point));
+        }
         let cache_paths = if st.spv_cache_enabled
             && let Some(dir) = &st.cache_dir
         {
@@ -12227,7 +12264,7 @@ mod imp {
                                     has_root_uav: spec
                                         .root_descriptors
                                         .iter()
-                                        .any(|rd| matches!(rd.class, ResourceClass::Uav) && rd.slot < 250),
+                                        .any(|rd| matches!(rd.class, ResourceClass::Uav) && rd.slot < 248),
                                     has_ray_queries: uses_rt,
                                     uses_raw_memory,
                                     uses_rt_table,
@@ -12468,7 +12505,7 @@ mod imp {
                                     has_root_uav: first_spec
                                         .root_descriptors
                                         .iter()
-                                        .any(|rd| matches!(rd.class, ResourceClass::Uav) && rd.slot < 250),
+                                        .any(|rd| matches!(rd.class, ResourceClass::Uav) && rd.slot < 248),
                                     has_ray_queries: uses_rt,
                                     uses_raw_memory,
                                     uses_rt_table,
@@ -14977,6 +15014,30 @@ mod imp {
     /// Clears a shader-visible resource descriptor slot (and optional raw twin slot)
     /// to an all-zero null descriptor so reused dynamic slots can never retain a stale
     /// `STORAGE_BUFFER` / `CBV` BDA when a texture or deferred view is evicted or skipped.
+    #[inline]
+    fn set_view_shift_slot(st: &BridgeState, slot: u32, val: u32) {
+        if let Some(ref shifts) = st.aux_view_shifts
+            && (slot as usize) * 4 + 4 <= shifts.capacity
+        {
+            // SAFETY: aligned write inside persistently mapped `aux_view_shifts`.
+            unsafe { shifts.mapped.cast::<u32>().add(slot as usize).write(val) };
+        }
+    }
+
+    #[inline]
+    fn clear_heap_tlas_if_set(st: &BridgeState, slot: u32) {
+        if let Some(ref shifts) = st.aux_view_shifts
+            && (slot as usize) * 4 + 4 <= shifts.capacity
+        {
+            // SAFETY: aligned read inside persistently mapped `aux_view_shifts`.
+            let cur = unsafe { shifts.mapped.cast::<u32>().add(slot as usize).read() };
+            if cur != 0 {
+                unsafe { shifts.mapped.cast::<u32>().add(slot as usize).write(0) };
+                crate::vk_rt::unbind_heap_tlas_slot(slot);
+            }
+        }
+    }
+
     pub(crate) fn on_descriptor_cleared(slot: u32, raw_slot: Option<u32>) {
         static NO_CLEAR: OnceLock<bool> = OnceLock::new();
         if *NO_CLEAR.get_or_init(|| std::env::var("VICTORY_VK_NO_CLEAR_HOOK").is_ok_and(|v| v == "1")) {
@@ -14989,6 +15050,7 @@ mod imp {
             return;
         };
         unlink_tex_slot(st, slot);
+        clear_heap_tlas_if_set(st, slot);
         let raw_slot = effective_raw_slot(st, slot, raw_slot);
         if slot < heap.slot_count {
             let _ = heap.write_null(slot);
@@ -15179,6 +15241,10 @@ mod imp {
         want_cache: bool,
     ) -> Option<VkCachedSlot> {
         let st = get()?;
+        let is_rtas_view = matches!(view, View::Shader(_, Some(d)) if d[1] == 11);
+        if !is_sampler_heap && !is_rtas_view {
+            clear_heap_tlas_if_set(st, slot);
+        }
         let raw_slot = effective_raw_slot(st, slot, raw_slot);
         let placed = crate::descriptor::host::placed_texture(view)
             .or_else(|| crate::descriptor::host::placed_texture_uav(view));
@@ -15289,21 +15355,25 @@ mod imp {
                     return None;
                 }
                 // `D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE` (= 11):
-                // `d[4..6]` carries the 64-bit TLAS device address.
+                // `d[4..6]` carries the 64-bit console TLAS address. Map it through `vk_rt`
+                // to the live Vulkan `VkAccelerationStructureKHR` BDA (or `empty_tlas` for a
+                // clean miss) and stamp `SHIFT_STRUCTURE` (`0x80`) in `aux_view_shifts[slot]`
+                // so `shows_structure(slot)` in `shader_replace` HLSL works natively.
                 if let Some(d) = desc
                     && d[1] == 11
                 {
                     unlink_tex_slot(st, slot);
                     let loc = u64::from(d[4]) | (u64::from(d[5]) << 32);
-                    if loc != 0 && st.backend.device.caps.has_acceleration_structure {
-                        if let Some((bda, _)) =
-                            translate_bda_or_import_kind(st, loc as usize, 256, true, false)
-                        {
-                            let _ = heap.write_acceleration_structure(slot, bda);
+                    if st.backend.device.caps.has_acceleration_structure {
+                        let tlas_bda = crate::vk_rt::bind_heap_tlas_slot(slot, loc);
+                        if tlas_bda != 0 && heap.write_acceleration_structure(slot, tlas_bda).is_ok() {
+                            set_view_shift_slot(st, slot, crate::shader_replace::SHIFT_STRUCTURE);
                         } else {
+                            set_view_shift_slot(st, slot, 0);
                             clear_slot_pair(heap, slot, raw_slot);
                         }
                     } else {
+                        set_view_shift_slot(st, slot, 0);
                         clear_slot_pair(heap, slot, raw_slot);
                     }
                     return None;
@@ -17537,9 +17607,26 @@ mod imp {
                     .aux_strides
                     .as_ref()
                     .map(|b| b.bda + crate::descriptor::host::VIEW_ADDRESSES_OFFSET),
+                VkRootSource::ViewShiftsTable => st.aux_view_shifts.as_ref().map(|b| b.bda),
+                VkRootSource::IdentityTableLists => st.aux_identity_tables.as_ref().map(|b| b.bda),
                 VkRootSource::MemoryDirectory => st.aux_memory_dir.as_ref().map(|b| b.bda),
                 VkRootSource::RtTable => st.aux_rt_table.as_ref().map(|b| b.bda),
                 VkRootSource::RtCounts => st.aux_rt_counts.as_ref().map(|b| b.bda),
+                VkRootSource::RtStructure(bda) => (bda != 0)
+                    .then_some(bda)
+                    .or_else(|| {
+                        let empty = crate::vk_rt::empty_tlas_bda();
+                        (empty != 0).then_some(empty)
+                    }),
+                VkRootSource::RtInstances(bda) => (bda != 0)
+                    .then_some(bda)
+                    .or_else(|| st.aux_scratch.as_ref().map(|b| b.bda)),
+                VkRootSource::RtPositionsPool => {
+                    let bda = crate::vk_rt::positions_pool_bda();
+                    (bda != 0)
+                        .then_some(bda)
+                        .or_else(|| st.aux_scratch.as_ref().map(|b| b.bda))
+                }
                 VkRootSource::MemoryFaults => st.aux_faults.as_ref().map(|b| b.bda),
                 VkRootSource::CodeTable(bda) => (bda != 0).then_some(bda),
                 VkRootSource::ScratchNull => st.aux_scratch.as_ref().map(|b| b.bda),
@@ -23230,6 +23317,13 @@ mod imp {
             rt_mode = if rt_t.active { rt_t.mode } else { "off" },
             rt_blas = rt_t.blas_live,
             rt_tlas = rt_t.tlas_tied,
+            rt_replace = %format!(
+                "r={},v={},h={},p={}",
+                crate::shader_replace::active_rt_replacements(),
+                rt_t.rt_views_bound,
+                rt_t.rt_heap_slots,
+                rt_t.rt_positions_copies
+            ),
             rt_compacted = rt_t.compacted,
             rt_saved_mb = rt_t.saved_mb,
             rt_pool_mb = rt_t.pool_mb,
@@ -23294,9 +23388,14 @@ mod imp {
         GuestUav(u64),
         StridesTable,
         ViewAddressesTable,
+        ViewShiftsTable,
+        IdentityTableLists,
         MemoryDirectory,
         RtTable,
         RtCounts,
+        RtStructure(u64),
+        RtInstances(u64),
+        RtPositionsPool,
         MemoryFaults,
         CodeTable(u64),
         ScratchNull,

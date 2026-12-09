@@ -180,6 +180,386 @@ pub(crate) struct VkRtTelemetry {
     pub helper_dispatches: u64,
     pub leaves_unread: u64,
     pub records_veto: u64,
+    pub rt_views_bound: u64,
+    pub rt_heap_slots: usize,
+    pub rt_positions_copies: u64,
+}
+
+/// Default host-visible triangle positions pool size (0 MiB device-local VRAM) for
+/// replacement shaders declaring `positions` in `<hash>.<stage>.views`.
+const DEFAULT_POSITIONS_POOL_MB: u64 = 64;
+const SENTINEL_INSTANCES_DWORDS: usize = 1024;
+const POS_NONE: u32 = u32::MAX;
+
+/// Host-visible BDA buffers backing `shader_replace` `.views` `positions` bindings:
+/// - `tlas_instance_arrays`: `TOP_SLOTS × TOP_CAPACITY × 4` (2 MiB, 0 MiB VRAM),
+///   slice `s` bound at `u<SLOT_INSTANCES + k> space1` holding per-instance byte offsets
+///   into `positions_pool` (or `0xFFFF_FFFF` when absent).
+/// - `sentinel_instances`: 4 KiB filled with `0xFFFF_FFFF` for untied/empty TLASes.
+/// - `sentinel_pool`: 4 KiB zeroed (`G = 0`) when the pool is disabled or empty.
+/// - `positions_pool`: lazily allocated ring/bump pool holding `[G, first[0..=G], float3*3*tris]`
+///   copies in BLAS object space (matching `shaders/replace/README.md` "The hit triangle's positions").
+struct PositionsPoolState {
+    tlas_instance_arrays: RtBuffer,
+    sentinel_instances: RtBuffer,
+    sentinel_pool: RtBuffer,
+    pool: Option<RtBuffer>,
+    pool_cap: u64,
+    next_off: u64,
+    /// Map from BLAS title address -> byte offset in `pool`.
+    blas_offsets: HashMap<u64, u32>,
+    copies_written: u64,
+}
+
+impl PositionsPoolState {
+    fn new(dev: &Arc<VulkanDevice>) -> Option<Self> {
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER
+            | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+        let inst_bytes = (TOP_SLOTS as u64) * (TOP_CAPACITY as u64) * 4;
+        let tlas_instance_arrays = RtBuffer::new_host_visible(dev.clone(), inst_bytes, usage).ok()?;
+        let sentinel_instances =
+            RtBuffer::new_host_visible(dev.clone(), (SENTINEL_INSTANCES_DWORDS * 4) as u64, usage)
+                .ok()?;
+        let sentinel_pool = RtBuffer::new_host_visible(dev.clone(), 4096, usage).ok()?;
+        if !tlas_instance_arrays.mapped.is_null() {
+            // Initialize every instance slot to `POS_NONE` (`0xFFFF_FFFF`).
+            unsafe {
+                std::ptr::write_bytes(tlas_instance_arrays.mapped, 0xFF, inst_bytes as usize);
+            }
+        }
+        if !sentinel_instances.mapped.is_null() {
+            unsafe {
+                std::ptr::write_bytes(
+                    sentinel_instances.mapped,
+                    0xFF,
+                    SENTINEL_INSTANCES_DWORDS * 4,
+                );
+            }
+        }
+        if !sentinel_pool.mapped.is_null() {
+            unsafe {
+                std::ptr::write_bytes(sentinel_pool.mapped, 0, 4096);
+            }
+        }
+        let mb = std::env::var("VICTORY_VK_RT_POSITIONS_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(DEFAULT_POSITIONS_POOL_MB);
+        Some(Self {
+            tlas_instance_arrays,
+            sentinel_instances,
+            sentinel_pool,
+            pool: None,
+            pool_cap: mb << 20,
+            next_off: 0,
+            blas_offsets: HashMap::with_capacity(2048),
+            copies_written: 0,
+        })
+    }
+
+    fn ensure_pool(&mut self, dev: &Arc<VulkanDevice>) -> bool {
+        if self.pool.is_some() {
+            return true;
+        }
+        if self.pool_cap < 4096 {
+            return false;
+        }
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER
+            | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+        match RtBuffer::new_host_visible(dev.clone(), self.pool_cap, usage) {
+            Ok(buf) => {
+                if !buf.mapped.is_null() {
+                    unsafe {
+                        std::ptr::write_bytes(buf.mapped, 0, 4096);
+                    }
+                }
+                self.pool = Some(buf);
+                self.next_off = 64; // reserve offset 0..64 as zero header
+                true
+            }
+            Err(e) => {
+                tracing::warn!(
+                    mb = self.pool_cap >> 20,
+                    error = %format!("{e:#}"),
+                    "[victory-vulkan][rt] failed to allocate host-visible positions pool; falling back to sentinel"
+                );
+                self.pool_cap = 0;
+                false
+            }
+        }
+    }
+
+    fn pool_bda(&self) -> u64 {
+        self.pool
+            .as_ref()
+            .map_or(self.sentinel_pool.device_address, |b| b.device_address)
+    }
+
+    fn slot_instances_bda(&self, slot: usize) -> u64 {
+        if slot >= TOP_SLOTS {
+            return self.sentinel_instances.device_address;
+        }
+        self.tlas_instance_arrays.device_address + (slot as u64) * (TOP_CAPACITY as u64) * 4
+    }
+
+    fn clear_slot_instances(&self, slot: usize, count: usize) {
+        if slot >= TOP_SLOTS || self.tlas_instance_arrays.mapped.is_null() {
+            return;
+        }
+        let n = count.min(TOP_CAPACITY as usize);
+        let base_off = slot * (TOP_CAPACITY as usize) * 4;
+        unsafe {
+            std::ptr::write_bytes(self.tlas_instance_arrays.mapped.add(base_off), 0xFF, n * 4);
+        }
+    }
+
+    fn write_slot_instances(&self, slot: usize, title_blases: &[u64]) {
+        if slot >= TOP_SLOTS || self.tlas_instance_arrays.mapped.is_null() {
+            return;
+        }
+        let n = title_blases.len().min(TOP_CAPACITY as usize);
+        let base_off = slot * (TOP_CAPACITY as usize) * 4;
+        let dst = unsafe { self.tlas_instance_arrays.mapped.add(base_off).cast::<u32>() };
+        for (i, &blas_addr) in title_blases.iter().take(n).enumerate() {
+            let off = self.blas_offsets.get(&blas_addr).copied().unwrap_or(POS_NONE);
+            unsafe { dst.add(i).write(off) };
+        }
+    }
+}
+
+/// Decodes IEEE-754 half-precision (`f16`) bits into `f32`.
+#[inline]
+fn f16_to_f32(h: u16) -> f32 {
+    let sign = u32::from(h >> 15) << 31;
+    let exp = u32::from((h >> 10) & 0x1F);
+    let mant = u32::from(h & 0x3FF);
+    let bits = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            let mut m = mant;
+            let mut e = 127i32 - 14;
+            while (m & 0x400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x3FF;
+            sign | ((e as u32) << 23) | (m << 13)
+        }
+    } else if exp == 31 {
+        sign | (0xFF << 23) | (mant << 13)
+    } else {
+        sign | ((exp + 112) << 23) | (mant << 13)
+    };
+    f32::from_bits(bits)
+}
+
+#[inline]
+fn read_vertex_pos(vtx_base: u64, stride: u64, format: u32, idx: u32) -> Option<[f32; 3]> {
+    let addr = vtx_base.checked_add(u64::from(idx).checked_mul(stride)?)?;
+    match format {
+        // R32G32B32_SFLOAT
+        6 => {
+            let mut buf = [0u8; 12];
+            if !crate::memory::read_title_memory(addr, &mut buf) {
+                return None;
+            }
+            Some([
+                f32::from_le_bytes(buf[0..4].try_into().ok()?),
+                f32::from_le_bytes(buf[4..8].try_into().ok()?),
+                f32::from_le_bytes(buf[8..12].try_into().ok()?),
+            ])
+        }
+        // R16G16B16A16_SFLOAT
+        10 => {
+            let mut buf = [0u8; 6];
+            if !crate::memory::read_title_memory(addr, &mut buf) {
+                return None;
+            }
+            Some([
+                f16_to_f32(u16::from_le_bytes([buf[0], buf[1]])),
+                f16_to_f32(u16::from_le_bytes([buf[2], buf[3]])),
+                f16_to_f32(u16::from_le_bytes([buf[4], buf[5]])),
+            ])
+        }
+        // R16G16B16A16_SNORM
+        13 => {
+            let mut buf = [0u8; 6];
+            if !crate::memory::read_title_memory(addr, &mut buf) {
+                return None;
+            }
+            let s = |b0, b1| (f32::from(i16::from_le_bytes([b0, b1])) / 32767.0).clamp(-1.0, 1.0);
+            Some([s(buf[0], buf[1]), s(buf[2], buf[3]), s(buf[4], buf[5])])
+        }
+        // R16G16_SFLOAT (z = 0)
+        34 => {
+            let mut buf = [0u8; 4];
+            if !crate::memory::read_title_memory(addr, &mut buf) {
+                return None;
+            }
+            Some([
+                f16_to_f32(u16::from_le_bytes([buf[0], buf[1]])),
+                f16_to_f32(u16::from_le_bytes([buf[2], buf[3]])),
+                0.0,
+            ])
+        }
+        // R16G16_SNORM (z = 0)
+        37 => {
+            let mut buf = [0u8; 4];
+            if !crate::memory::read_title_memory(addr, &mut buf) {
+                return None;
+            }
+            let s = |b0, b1| (f32::from(i16::from_le_bytes([b0, b1])) / 32767.0).clamp(-1.0, 1.0);
+            Some([s(buf[0], buf[1]), s(buf[2], buf[3]), 0.0])
+        }
+        _ => None,
+    }
+}
+
+/// Copies CPU-accessible triangle positions of `geometries` into the host-visible positions
+/// pool for BLAS `dest` in the exact `larp` header+triangles layout:
+/// `[G, first[0..=G], float3(v0,v1,v2) * total_tris]`.
+/// Only runs when RT replacements are loaded (zero overhead otherwise).
+fn populate_blas_positions(rt: &VkRtState, dest: u64, geometries: &[GeometryDesc]) {
+    if !crate::shader_replace::has_rt_replacements() || geometries.is_empty() {
+        return;
+    }
+    // Check all geometries are plain triangle lists with CPU-decodable formats.
+    let mut first = Vec::with_capacity(geometries.len() + 1);
+    let mut total_tris: u32 = 0;
+    for g in geometries {
+        if g.kind != 0 || vk_vertex_format(g.vertex_format).is_none() || g.vertices == 0 {
+            return;
+        }
+        let tris = if g.index_count != 0 {
+            if !matches!(g.index_format, 42 | 57) || g.indices == 0 {
+                return;
+            }
+            g.index_count / 3
+        } else {
+            g.vertex_count / 3
+        };
+        first.push(total_tris);
+        let Some(next) = total_tris.checked_add(tris) else {
+            return;
+        };
+        total_tris = next;
+    }
+    first.push(total_tris);
+    if total_tris == 0 || total_tris > 250_000 {
+        return;
+    }
+    let header_bytes = 4 * (geometries.len() + 2);
+    let total_bytes = (header_bytes + (total_tris as usize) * 36).next_multiple_of(16);
+
+    let mut scratch = vec![0u8; total_bytes];
+    scratch[0..4].copy_from_slice(&(geometries.len() as u32).to_le_bytes());
+    for (i, &f) in first.iter().enumerate() {
+        let at = 4 + i * 4;
+        scratch[at..at + 4].copy_from_slice(&f.to_le_bytes());
+    }
+
+    let mut out_off = header_bytes;
+    for g in geometries {
+        let xf: Option<[f32; 12]> = if g.transform != 0 {
+            let mut tb = [0u8; 48];
+            if !crate::memory::read_title_memory(g.transform, &mut tb) {
+                return;
+            }
+            let mut m = [0.0f32; 12];
+            for (k, chunk) in tb.chunks_exact(4).enumerate() {
+                m[k] = f32::from_le_bytes(chunk.try_into().unwrap());
+            }
+            Some(m)
+        } else {
+            None
+        };
+        let apply_xf = |p: [f32; 3]| -> [f32; 3] {
+            if let Some(m) = xf {
+                [
+                    m[0] * p[0] + m[1] * p[1] + m[2] * p[2] + m[3],
+                    m[4] * p[0] + m[5] * p[1] + m[6] * p[2] + m[7],
+                    m[8] * p[0] + m[9] * p[1] + m[10] * p[2] + m[11],
+                ]
+            } else {
+                p
+            }
+        };
+        let tris = if g.index_count != 0 {
+            g.index_count / 3
+        } else {
+            g.vertex_count / 3
+        };
+        for t in 0..tris {
+            let tri_indices = if g.index_count != 0 {
+                match g.index_format {
+                    57 => {
+                        let mut ib = [0u8; 6];
+                        if !crate::memory::read_title_memory(g.indices + u64::from(t) * 6, &mut ib)
+                        {
+                            return;
+                        }
+                        [
+                            u32::from(u16::from_le_bytes([ib[0], ib[1]])),
+                            u32::from(u16::from_le_bytes([ib[2], ib[3]])),
+                            u32::from(u16::from_le_bytes([ib[4], ib[5]])),
+                        ]
+                    }
+                    42 => {
+                        let mut ib = [0u8; 12];
+                        if !crate::memory::read_title_memory(g.indices + u64::from(t) * 12, &mut ib)
+                        {
+                            return;
+                        }
+                        [
+                            u32::from_le_bytes([ib[0], ib[1], ib[2], ib[3]]),
+                            u32::from_le_bytes([ib[4], ib[5], ib[6], ib[7]]),
+                            u32::from_le_bytes([ib[8], ib[9], ib[10], ib[11]]),
+                        ]
+                    }
+                    _ => return,
+                }
+            } else {
+                [t * 3, t * 3 + 1, t * 3 + 2]
+            };
+            for idx in tri_indices {
+                let Some(pos) = read_vertex_pos(g.vertices, g.vertex_stride, g.vertex_format, idx)
+                else {
+                    return;
+                };
+                let p = apply_xf(pos);
+                for c in p {
+                    scratch[out_off..out_off + 4].copy_from_slice(&c.to_le_bytes());
+                    out_off += 4;
+                }
+            }
+        }
+    }
+
+    let mut guard = rt.positions.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(ps) = guard.as_mut() else {
+        return;
+    };
+    if !ps.ensure_pool(&rt.dev) {
+        return;
+    }
+    let need = total_bytes as u64;
+    if ps.next_off.saturating_add(need) > ps.pool_cap {
+        // Simple ring wrap when full (old offsets invalidated).
+        ps.next_off = 64;
+        ps.blas_offsets.clear();
+        if ps.next_off.saturating_add(need) > ps.pool_cap {
+            return;
+        }
+    }
+    let off = ps.next_off;
+    if let Some(pool) = ps.pool.as_ref()
+        && pool.write_bytes(off as usize, &scratch).is_ok()
+    {
+        ps.next_off = off + need;
+        ps.blas_offsets.insert(dest, off as u32);
+        ps.copies_written += 1;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -924,7 +1304,10 @@ struct VkRtState {
     tlas_slots: [Arc<PooledAccelerationStructure>; TOP_SLOTS],
     veto_blas: Arc<PooledAccelerationStructure>,
     veto_tlas: Arc<PooledAccelerationStructure>,
-    _empty_tlas: Arc<PooledAccelerationStructure>,
+    empty_tlas: Arc<PooledAccelerationStructure>,
+    positions: Mutex<Option<PositionsPoolState>>,
+    /// Map from Set 0 view-heap descriptor slot -> title TLAS address for `heap` RT replacements.
+    heap_tlas_slots: Mutex<HashMap<u32, u64>>,
     leaves_seal_buf: Option<RtBuffer>,
     leaves_pool: Mutex<Option<LeavesPoolState>>,
     decode_verdicts: Mutex<DecodeVerdictRing>,
@@ -941,6 +1324,7 @@ struct VkRtState {
     helper_dispatches: AtomicU64,
     leaves_unread_count: AtomicU64,
     records_veto_count: AtomicU64,
+    rt_views_bound: AtomicU64,
 }
 
 static VK_RT: OnceLock<VkRtState> = OnceLock::new();
@@ -952,6 +1336,105 @@ fn rt_state() -> Option<&'static VkRtState> {
 
 pub(crate) fn is_working() -> bool {
     rt_state().is_some()
+}
+
+/// Returns the 64-bit `VkAccelerationStructureKHR` device address of the empty TLAS
+/// (clean miss when a title structure view has no built host TLAS yet).
+pub(crate) fn empty_tlas_bda() -> u64 {
+    rt_state().map_or(0, |rt| rt.empty_tlas.device_address)
+}
+
+/// Resolves a title TLAS address (from `<hash>.<stage>.views` root table descriptor) to
+/// its live Vulkan `VkAccelerationStructureKHR` BDA, falling back to `empty_tlas` so
+/// `TraceRayInline` cleanly misses instead of faulting.
+pub(crate) fn tlas_bda_for_title(title_addr: u64) -> u64 {
+    let Some(rt) = rt_state() else {
+        return 0;
+    };
+    rt.rt_views_bound.fetch_add(1, Relaxed);
+    if title_addr != 0
+        && let Some(slot) = mirror().slots.slot_for(title_addr)
+    {
+        return rt.tlas_slots[slot].device_address;
+    }
+    rt.empty_tlas.device_address
+}
+
+/// Returns the BDA of the triangle positions pool (`u<SLOT_POOL> space1`) or its
+/// zeroed sentinel buffer when disabled/unpopulated.
+pub(crate) fn positions_pool_bda() -> u64 {
+    let Some(rt) = rt_state() else {
+        return 0;
+    };
+    rt.positions
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map_or(0, PositionsPoolState::pool_bda)
+}
+
+/// Returns the BDA of the per-TLAS instance positions-offset array (`u<SLOT_INSTANCES + k> space1`)
+/// for `title_addr`, or the `0xFFFF_FFFF` sentinel array when no host TLAS is bound.
+pub(crate) fn instances_bda_for_title(title_addr: u64) -> u64 {
+    let Some(rt) = rt_state() else {
+        return 0;
+    };
+    let slot = (title_addr != 0).then(|| mirror().slots.slot_for(title_addr)).flatten();
+    let guard = rt.positions.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(ps) = guard.as_ref() else {
+        return 0;
+    };
+    match slot {
+        Some(s) => ps.slot_instances_bda(s),
+        None => ps.sentinel_instances.device_address,
+    }
+}
+
+/// Registers view-heap slot `slot` as holding a `RaytracingAccelerationStructure` view
+/// targeting `title_addr`, returning the real Vulkan TLAS BDA to write into Set 0
+/// (`tlas_slots[s]` if tied, else `empty_tlas`).
+pub(crate) fn bind_heap_tlas_slot(slot: u32, title_addr: u64) -> u64 {
+    let Some(rt) = rt_state() else {
+        return 0;
+    };
+    rt.heap_tlas_slots
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(slot, title_addr);
+    if title_addr != 0
+        && let Some(tlas_slot) = mirror().slots.slot_for(title_addr)
+    {
+        return rt.tlas_slots[tlas_slot].device_address;
+    }
+    rt.empty_tlas.device_address
+}
+
+/// Unregisters view-heap slot `slot` when overwritten by a non-RTAS view or cleared.
+pub(crate) fn unbind_heap_tlas_slot(slot: u32) {
+    let Some(rt) = rt_state() else {
+        return;
+    };
+    if let Ok(mut map) = rt.heap_tlas_slots.lock() {
+        map.remove(&slot);
+    }
+}
+
+/// Refreshes any registered view-heap RTAS slots targeting `title_addr` with the live
+/// Vulkan TLAS BDA whenever a TLAS is tied or rebuilt.
+fn refresh_heap_tlas_slots_for(rt: &VkRtState, title_addr: u64, tlas_bda: u64) {
+    if title_addr == 0 || tlas_bda == 0 {
+        return;
+    }
+    let slots: Vec<u32> = rt
+        .heap_tlas_slots
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter_map(|(&slot, &target)| (target == title_addr).then_some(slot))
+        .collect();
+    for slot in slots {
+        let _ = vulkan_bridge::write_acceleration_structure_slot(slot, tlas_bda);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1317,6 +1800,8 @@ pub(crate) fn init(rt_mode: crate::rt::Mode, places: bool) -> bool {
         "[victory-vulkan][rt] initialized native Vulkan hardware RT bridge"
     );
 
+    let positions_state = PositionsPoolState::new(&dev);
+
     let state = VkRtState {
         dev,
         engine,
@@ -1337,7 +1822,9 @@ pub(crate) fn init(rt_mode: crate::rt::Mode, places: bool) -> bool {
         tlas_slots,
         veto_blas,
         veto_tlas,
-        _empty_tlas: empty_tlas,
+        empty_tlas,
+        positions: Mutex::new(positions_state),
+        heap_tlas_slots: Mutex::new(HashMap::new()),
         leaves_seal_buf,
         leaves_pool: Mutex::new(leaves_pool),
         decode_verdicts: Mutex::new(decode_verdicts),
@@ -1353,6 +1840,7 @@ pub(crate) fn init(rt_mode: crate::rt::Mode, places: bool) -> bool {
         helper_dispatches: AtomicU64::new(0),
         leaves_unread_count: AtomicU64::new(0),
         records_veto_count: AtomicU64::new(0),
+        rt_views_bound: AtomicU64::new(0),
     };
     let _ = VK_RT.set(state);
     is_working()
@@ -1815,6 +2303,9 @@ fn built_vk_bottom(
             Ok(p) => p,
             Err(why) => return refuse(held, why),
         };
+    if decode_parts.is_empty() {
+        populate_blas_positions(rt, want.dest, geometries);
+    }
     if want.title_len == 0 {
         return refuse(held, Refused::Unread);
     }
@@ -2156,10 +2647,21 @@ fn top_job_whole(
         };
         count as usize
     ];
+    let mut title_blases: Vec<u64> = if crate::shader_replace::has_rt_replacements() {
+        Vec::with_capacity(count as usize)
+    } else {
+        Vec::new()
+    };
     let (patched, found) = {
         let mut m = mirror();
         // SAFETY: `records_in_upload` proved `[at, at + bytes)` lies inside the title's upload block.
         let src: &[u8] = unsafe { std::slice::from_raw_parts(at as *const u8, bytes) };
+        if crate::shader_replace::has_rt_replacements() {
+            for chunk in src.chunks_exact(INSTANCE_BYTES) {
+                let blas_va = u64::from_le_bytes(chunk[56..64].try_into().unwrap());
+                title_blases.push(blas_va);
+            }
+        }
         let patched = patch_instances(src, &mut dst, |structure| m.map.named(structure, frame, slot));
         let found = if patched.missing_active != 0 && missing_trace::wanted() {
             missing_trace::targets(&m, src, at, frame)
@@ -2168,6 +2670,12 @@ fn top_job_whole(
         };
         (patched, found)
     };
+    if !title_blases.is_empty()
+        && let Ok(guard) = rt.positions.lock()
+        && let Some(ps) = guard.as_ref()
+    {
+        ps.write_slot_instances(slot, &title_blases);
+    }
     if !found.is_empty() {
         missing_trace::said(found, "in upload memory, as patched (Vulkan)");
     }
@@ -2283,15 +2791,33 @@ fn top_job(rt: &VkRtState, top: &TopBuild, frame: u64) -> Result<(usize, VkTopJo
         },
     };
     let mut job = match (as_, job) {
-        (TopAs::Whole(_) | TopAs::Card(_), Some(job)) => job,
-        _ => VkTopJob {
-            slot: tie.slot,
-            dst_as,
-            scratch_size: 0,
-            kind: VkTopJobKind::VetoClone,
-            seal: None,
-        },
+        (TopAs::Whole(_) | TopAs::Card(_), Some(job)) => {
+            if matches!(job.kind, VkTopJobKind::Card { .. })
+                && let Ok(guard) = rt.positions.lock()
+                && let Some(ps) = guard.as_ref()
+            {
+                ps.clear_slot_instances(tie.slot, TOP_CAPACITY as usize);
+            }
+            job
+        }
+        _ => {
+            if let Ok(guard) = rt.positions.lock()
+                && let Some(ps) = guard.as_ref()
+            {
+                ps.clear_slot_instances(tie.slot, TOP_CAPACITY as usize);
+            }
+            VkTopJob {
+                slot: tie.slot,
+                dst_as,
+                scratch_size: 0,
+                kind: VkTopJobKind::VetoClone,
+                seal: None,
+            }
+        }
     };
+    // Refresh any view-heap RTAS slots targeting `top.dest` so `heap` replacement shaders
+    // immediately observe the tied Vulkan TLAS BDA.
+    refresh_heap_tlas_slots_for(rt, top.dest, rt.tlas_slots[tie.slot].device_address);
     if native(rt.mode) && !matches!(job.kind, VkTopJobKind::Card { .. }) {
         job.seal = Some(seal::Item::Row {
             slot: tie.slot as u32,
@@ -2977,9 +3503,15 @@ fn record_leaves_pass(
     if crate::pipeline::vk_skip_sw_bvh() {
         static LOGGED: std::sync::Once = std::sync::Once::new();
         LOGGED.call_once(|| {
-            tracing::warn!(
-                "[victory-vulkan][rt] VICTORY_VK_SKIP_SW_BVH=1: skipping rt_leaves scatter pass (console BLAS memory is not populated by XboxBvhBuilder; pure-RayQuery replacement shaders with SLOT_MEM=0 are required for RT hits)"
-            );
+            if crate::shader_replace::has_rt_replacements() {
+                tracing::info!(
+                    "[victory-vulkan][rt] VICTORY_VK_SKIP_SW_BVH=1: skipping SW BVH rt_leaves scatter pass; native TraceRayInline replacement shaders active (SLOT_MEM=0)"
+                );
+            } else {
+                tracing::warn!(
+                    "[victory-vulkan][rt] VICTORY_VK_SKIP_SW_BVH=1: skipping rt_leaves scatter pass (console BLAS memory is not populated by XboxBvhBuilder; pure-RayQuery replacement shaders with SLOT_MEM=0 are required for RT hits)"
+                );
+            }
         });
         return false;
     }
@@ -4061,6 +4593,14 @@ pub(crate) fn telemetry_snapshot() -> VkRtTelemetry {
         .blas_pool
         .try_lock()
         .map_or(0, |bp| bp.made_bytes >> 20);
+    let rt_heap_slots = rt
+        .heap_tlas_slots
+        .try_lock()
+        .map_or(0, |m| m.len());
+    let rt_positions_copies = rt
+        .positions
+        .try_lock()
+        .map_or(0, |p| p.as_ref().map_or(0, |ps| ps.copies_written));
     VkRtTelemetry {
         mode: mode_str,
         active: true,
@@ -4074,5 +4614,8 @@ pub(crate) fn telemetry_snapshot() -> VkRtTelemetry {
         helper_dispatches: rt.helper_dispatches.load(Relaxed),
         leaves_unread: rt.leaves_unread_count.load(Relaxed),
         records_veto: rt.records_veto_count.load(Relaxed),
+        rt_views_bound: rt.rt_views_bound.load(Relaxed),
+        rt_heap_slots,
+        rt_positions_copies,
     }
 }

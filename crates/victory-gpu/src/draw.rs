@@ -2699,6 +2699,14 @@ impl State {
                 _ => 0,
             };
         }
+        // Replacement shader declared structure-view metadata (never read by shader code)
+        // and `.interface` group-base word.
+        if kind.wrapping_sub(crate::shader_replace::USER_RTAS)
+            < u32::from(crate::shader_replace::RTAS_VIEWS)
+            || kind == crate::shader_replace::USER_GROUP_BASE
+        {
+            return 0;
+        }
         if kind != USER_VIEW_ADDRESS && kind != USER_VIEW_ADDRESS + 1 {
             once!(kind, "a shader reads a host value this build does not know");
             return 0;
@@ -8267,6 +8275,15 @@ impl State {
             .stages
             .iter()
             .any(|s| s.translated().host.root_srvs.contains(&SLOT_RT_TABLE));
+        let has_replaced = p.stages.iter().any(|s| s.translated().replaced);
+        let mut rtas_views = [None; crate::shader_replace::RTAS_VIEWS as usize];
+        for s in &p.stages {
+            for (k, v) in s.translated().rtas_views.iter().enumerate() {
+                if v.is_some() && rtas_views[k].is_none() {
+                    rtas_views[k] = *v;
+                }
+            }
+        }
         let mut keys: Few<(u32, u8), 16> = Few::default();
         for s in &p.stages {
             let h = &s.translated().host;
@@ -8289,6 +8306,28 @@ impl State {
         for &(slot, class) in keys.iter() {
             let src = 'src: {
                 if class == 1 {
+                    if let Ok(slot_u8) = u8::try_from(slot)
+                        && crate::shader_replace::is_rtas_slot(slot_u8)
+                    {
+                        let k = usize::from(slot_u8 - crate::shader_replace::SLOT_RTAS);
+                        if let Some((root_slot, dword, _)) = rtas_views[k] {
+                            let title_addr = self.view_address(compute, root_slot, dword);
+                            #[cfg(feature = "vulkan")]
+                            let tlas_bda = crate::vk_rt::tlas_bda_for_title(title_addr);
+                            #[cfg(not(feature = "vulkan"))]
+                            let tlas_bda = {
+                                let _ = title_addr;
+                                0u64
+                            };
+                            break 'src VkRootSource::RtStructure(tlas_bda);
+                        }
+                    }
+                    if slot == u32::from(crate::shader_replace::SLOT_SHIFTS) {
+                        break 'src VkRootSource::ViewShiftsTable;
+                    }
+                    if has_replaced && slot == u32::from(crate::shader_replace::SLOT_TABLES) {
+                        break 'src VkRootSource::IdentityTableLists;
+                    }
                     if slot == u32::from(SLOT_STRIDES) || slot == u32::from(SLOT_TABLE_STRIDES) {
                         break 'src VkRootSource::StridesTable;
                     }
@@ -8332,15 +8371,38 @@ impl State {
                         };
                     }
                 }
-                if class == 2 && slot >= 250 {
-                    // Synthetic host diagnostic/fault/RT UAVs.
-                    if slot == u32::from(SLOT_FAULTS) {
-                        break 'src VkRootSource::MemoryFaults;
+                if class == 2 {
+                    if let Ok(slot_u8) = u8::try_from(slot) {
+                        if let Some(k) = crate::shader_replace::instances_view(slot_u8)
+                            && let Some((root_slot, dword, true)) = rtas_views[k]
+                        {
+                            let title_addr = self.view_address(compute, root_slot, dword);
+                            #[cfg(feature = "vulkan")]
+                            let inst_bda = crate::vk_rt::instances_bda_for_title(title_addr);
+                            #[cfg(not(feature = "vulkan"))]
+                            let inst_bda = {
+                                let _ = title_addr;
+                                0u64
+                            };
+                            break 'src VkRootSource::RtInstances(inst_bda);
+                        }
+                        if has_replaced && slot_u8 == crate::shader_replace::SLOT_POOL {
+                            break 'src VkRootSource::RtPositionsPool;
+                        }
+                        if has_replaced && slot_u8 == crate::shader_replace::SLOT_RT_COUNTS {
+                            break 'src VkRootSource::RtCounts;
+                        }
                     }
-                    if slot == u32::from(SLOT_RT_COUNTS) && has_rt_table {
-                        break 'src VkRootSource::RtCounts;
+                    if slot >= 250 {
+                        // Synthetic host diagnostic/fault/RT UAVs.
+                        if slot == u32::from(SLOT_FAULTS) {
+                            break 'src VkRootSource::MemoryFaults;
+                        }
+                        if slot == u32::from(SLOT_RT_COUNTS) && has_rt_table {
+                            break 'src VkRootSource::RtCounts;
+                        }
+                        break 'src VkRootSource::ScratchNull;
                     }
-                    break 'src VkRootSource::ScratchNull;
                 }
                 match roots.get(slot as usize) {
                     Some(&Root::View(va)) if va >= 0x10000 => {

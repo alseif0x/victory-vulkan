@@ -285,6 +285,13 @@ pub(crate) struct Translated {
     /// Whether it stores through a view it picks from the heap by an index,
     /// once asked (`crate::picked`).
     pub(crate) picks: std::sync::atomic::AtomicU8,
+    /// Whether this stage's code was replaced by `crate::shader_replace`.
+    pub(crate) replaced: bool,
+    /// Structure views declared in `<hash>.<stage>.views` (`k = 0..RTAS_VIEWS`):
+    /// `(root_param_slot, table_dword, positions)`.
+    pub(crate) rtas_views: [Option<(u8, u32, bool)>; crate::shader_replace::RTAS_VIEWS as usize],
+    /// Whether `<hash>.<stage>.views` declared `heap` (picks TLAS slots from the view heap).
+    pub(crate) heap_structures: bool,
 }
 
 #[cfg(windows)]
@@ -297,10 +304,10 @@ impl Shader {
                 // Time spent here is part of a slow pipeline's time
                 // (`slow-pipelines.txt`); this tells it from the driver's.
                 let began = std::time::Instant::now();
-                let done = translate(&self.container, self.masked);
+                let mut done = translate(&self.container, self.masked);
                 let ms = began.elapsed().as_millis() as u64;
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
-                // translated (`.dxil`), by the hash crash reports name it with
+                // translated (`.dxil`), by the hash crash reports name it with (before replacement)
                 if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
                     let dir = std::path::PathBuf::from(dir);
                     let _ = std::fs::create_dir_all(&dir);
@@ -309,6 +316,27 @@ impl Shader {
                     if let Ok(t) = &done {
                         let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
                     }
+                }
+                // Programs that do not translate can still run if the replacement folder has an
+                // `.interface` file beside `<hash>.<stage>.<dxil|spv>`.
+                if done.is_err()
+                    && let Some(built) =
+                        translate_without_translation(&self.hash, self.stage, &self.container)
+                {
+                    done = Ok(built);
+                }
+                match &mut done {
+                    Ok(t) => {
+                        if let Some(applied) =
+                            crate::shader_replace::apply(&self.hash, self.stage, &mut t.host)
+                        {
+                            t.replaced = true;
+                            t.rtas_views = applied.views;
+                            t.heap_structures = applied.heap;
+                            t.mesh_requires_link = false;
+                        }
+                    }
+                    Err(_) => crate::shader_replace::untranslated(&self.hash, self.stage),
                 }
                 if let Ok(t) = &done {
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -563,6 +591,57 @@ fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
         stores_by_address,
         writes,
         picks: Default::default(),
+        replaced: false,
+        rtas_views: [None; crate::shader_replace::RTAS_VIEWS as usize],
+        heap_structures: false,
+    })
+}
+
+/// Builds a [`Translated`] shell for a program that did not translate, using
+/// the console layout and `<hash>.<stage>.interface` via
+/// [`crate::shader_replace::without_translation`].
+#[cfg(windows)]
+fn translate_without_translation(
+    hash: &str,
+    stage: &'static str,
+    container: &[u8],
+) -> Option<Translated> {
+    use victory_shader::{Container, HwStage};
+    let c = Container::parse(container).ok()?;
+    let programs = victory_shader::native_programs(c.native_part()?.data).ok()?;
+    let native = programs.iter().find(|p| {
+        matches!(
+            p.stage,
+            HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs
+        )
+    })?;
+    let host = crate::shader_replace::without_translation(hash, stage, native)?;
+    let (stores, stores_by_address) = programs.iter().fold((false, false), |(s, sa), prog| {
+        let (ps, psa) = classify_stores(prog);
+        (s || ps, sa || psa)
+    });
+    let threads = programs.iter().find_map(|p| match &p.io {
+        victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => {
+            Some(cs.threads)
+        }
+        _ => None,
+    });
+    let writes = stores || programs.iter().any(writes);
+    let used = native.used.clone();
+    let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views);
+    Some(Translated {
+        mesh_requires_link: false,
+        host,
+        threads,
+        used,
+        tables,
+        stores,
+        stores_by_address,
+        writes,
+        picks: Default::default(),
+        replaced: false,
+        rtas_views: [None; crate::shader_replace::RTAS_VIEWS as usize],
+        heap_structures: false,
     })
 }
 

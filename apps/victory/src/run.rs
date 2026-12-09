@@ -360,6 +360,10 @@ pub fn run(
     if execute {
         check_cpu_features()?;
     }
+    // Load compiled replacement shaders if present (`VICTORY_SHADER_REPLACE`,
+    // `shader-replace/` beside `victory.exe`, or `target/shader-replace`);
+    // falls back cleanly to translated shaders with a warning if absent.
+    let _ = victory_hle::modules::d3d12x::shader_replace::open();
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
     let cfg = victory_core::Config::load()?;

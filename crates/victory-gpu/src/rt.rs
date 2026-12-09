@@ -1720,6 +1720,14 @@ impl TopSlots {
         self.slots.iter().filter(|s| s.tied).count()
     }
 
+    /// Returns the tied top-level slot currently holding title TLAS address `start`, if any.
+    pub(crate) fn slot_for(&self, start: u64) -> Option<usize> {
+        if start == 0 {
+            return None;
+        }
+        self.slots.iter().position(|s| s.tied && s.start == start)
+    }
+
     /// A build into `slot` was recorded in `frame`, the title's top level
     /// `whole`, built on the card from its records there (`card`: not known
     /// whole until its verdict, [`TopSlots::card_verdict`]) or the veto:
