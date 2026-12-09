@@ -1298,7 +1298,14 @@ impl<'a> Lower<'a> {
         // `static`). Made after the guide's variables, whose `extent`, `root`,
         // `instance`, `root_pointer`, `bottom` and `leaf` it shares.
         let native = (native_mode && lanes && guided.is_some()).then(|| {
-            let query = self.s.ray_query(ray_flags::FORCE_NON_OPAQUE);
+            // Sealed whole slots hold triangle BLASes only (no procedural
+            // veto AABBs, see `native.rs`), so `SKIP_PROCEDURAL_PRIMITIVES`
+            // enables the RT-core triangle-only traversal fast path.
+            // (`made.query` above intentionally omits it because unsealed
+            // `hw_trace` slots can still contain procedural veto boxes.)
+            let query = self.s.ray_query(
+                ray_flags::FORCE_NON_OPAQUE | ray_flags::SKIP_PROCEDURAL_PRIMITIVES,
+            );
             let (start, minus, word, none) = (self.s.m.i32(bvh::NAT_START), self.s.m.i32(u32::MAX), self.s.m.i32(0), self.s.m.i32(bvh::NONE));
             HardwareNative {
                 query,

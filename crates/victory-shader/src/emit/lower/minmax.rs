@@ -28,7 +28,7 @@ impl Lower<'_> {
     pub(super) fn max_min(&mut self, max: bool, a: V, b: V) -> V {
         let c = self.cur;
         let r = self.binary(if max { 35 } else { 36 }, a, b);
-        if host_rdna() & super::super::rdna::MAX_MIN != 0 {
+        if host_rdna() & super::super::rdna::MAX_MIN != 0 || host_float_bits() & 1 != 0 {
             return r;
         }
         let nonzero = |m: &Module, v: V| m.float_k(v).is_some_and(|k| k.to_bits() & 0x7FFF_FFFF != 0);
@@ -70,6 +70,27 @@ impl Lower<'_> {
                 let (low, high) = if x < y { (p, q) } else { (q, p) };
                 let t = self.binary(35, v, low);
                 return self.binary(36, t, high);
+            }
+        }
+        if host_float_bits() & 4 != 0 {
+            let k = [a, b, third].map(|x| self.s.m.float_k(x));
+            let ordered = match k {
+                [None, Some(x), Some(y)] => Some((a, b, third, x, y)),
+                [Some(x), None, Some(y)] => Some((b, a, third, x, y)),
+                [Some(x), Some(y), None] => Some((third, a, b, x, y)),
+                _ => None,
+            };
+            if let Some((v, k1, k2, x, y)) = ordered
+                && !x.is_nan()
+                && !y.is_nan()
+            {
+                let (lo, hi) = if x.total_cmp(&y).is_le() {
+                    (k1, k2)
+                } else {
+                    (k2, k1)
+                };
+                let raised = self.binary(35, v, lo);
+                return self.binary(36, raised, hi);
             }
         }
         if cost::on(Rewrite::Med3Clamp)

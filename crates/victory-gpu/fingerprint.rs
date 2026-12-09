@@ -960,4 +960,73 @@ version = "0.1.0"
         // 32-bit opcode constant 0xBF80_0000 must not be mistaken for a 64-bit hash.
         assert!(!keys.contains(&0xBF80_0000));
     }
+
+    #[test]
+    fn real_by_hash_tables_parse_cleanly_without_global_invalidation() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../victory-shader/src");
+        let by_hash_dir = src.join("emit/by_hash");
+        let mut scoped_files: Vec<(String, String)> = Vec::new();
+        for entry in std::fs::read_dir(&by_hash_dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.extension().is_none_or(|e| e != "rs") {
+                continue;
+            }
+            let rel = format!(
+                "emit/by_hash/{}",
+                path.file_name().unwrap().to_string_lossy()
+            );
+            assert!(is_scoped_rule_table(&rel), "{rel} must be scoped");
+            let text = std::fs::read_to_string(&path).unwrap().replace('\r', "");
+            let stripped = untested(&code(&text));
+            let parsed = parse_scoped_table(&stripped);
+            assert!(
+                !parsed.entries.is_empty(),
+                "{rel} must parse per-hash entries"
+            );
+            assert!(
+                parsed.prelude.is_empty(),
+                "{rel} must not leak prelude into shared helpers: {:?}",
+                parsed.prelude
+            );
+            scoped_files.push((rel, stripped));
+        }
+        assert!(
+            scoped_files.len() >= 4,
+            "expected whole, alike, idle_lds_reads, stripped_gone tables"
+        );
+        let digests = compute_scoped_rule_digests(&scoped_files);
+        let map: BTreeMap<u64, [u8; 32]> = digests.into_iter().collect();
+
+        // Spot-check key hashes from Phase I1, #1691, and #2586.
+        for h in [
+            0x369cbe906ea72764u64, // CS_Visibility (stripped_gone)
+            0x40bc5fd052acfdf4,    // CS_DeferredFallback_Fallback (#1691)
+            0x55d2bce91ec9abcc,    // CS_ClusterLightsWorldSpaceIntensityBased (#1691)
+            0xb2711644ca5566cc,    // CS_Gather (#1691)
+            0xa893b565f10994b2,    // CS_ResolveVBuffer_Voxels (#1691)
+            0xbc76c37f9fa3672b,    // CS_GenerateShadowMasks (#1691)
+            0xa53a7977fe762268,    // CS_IrradianceCache_Shade (#1691)
+            0x5dc3b25986622949,    // CS_TV_Tiled (#1691 idle_lds_reads)
+            0x65de113e23fa4fdd,    // CS_ShadowRenderTiledMisc (#2586)
+            0xd7db57731ada919b,    // CS_ShadowRenderTiledCascadesAlphaPPPC (#2586)
+        ] {
+            assert!(map.contains_key(&h), "missing scoped digest for {h:016x}");
+        }
+
+        // Modifying a single hash in whole.rs must not alter any other hash's digest.
+        let mut edited = scoped_files.clone();
+        let whole = edited
+            .iter_mut()
+            .find(|(rel, _)| rel == "emit/by_hash/whole.rs")
+            .expect("whole.rs");
+        whole.1 = whole.1.replace(
+            "(0x65de113e23fa4fdd, Rule::LanePairs)",
+            "(0x65de113e23fa4fdd, Rule::WaveWide)",
+        );
+        let map2: BTreeMap<u64, [u8; 32]> = compute_scoped_rule_digests(&edited).into_iter().collect();
+        assert_ne!(map[&0x65de113e23fa4fdd], map2[&0x65de113e23fa4fdd]);
+        assert_eq!(map[&0xa53a7977fe762268], map2[&0xa53a7977fe762268]);
+        assert_eq!(map[&0x369cbe906ea72764], map2[&0x369cbe906ea72764]);
+        assert_eq!(map[&0x5dc3b25986622949], map2[&0x5dc3b25986622949]);
+    }
 }

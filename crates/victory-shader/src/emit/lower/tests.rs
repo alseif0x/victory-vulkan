@@ -1430,3 +1430,1010 @@ fn memory_base_handles_are_not_clamped_at_view_heap_limit() {
         );
     });
 }
+
+mod upstream_ports_tests {
+    use super::super::{
+        Parts, TEST_HOST_WAVE, lower, rcp_rounded_bits, resolve_host_float_bits,
+        set_test_host_float_bits, with_program, with_split_joins,
+    };
+    use crate::native::{
+        ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
+    };
+    use crate::{io, ir, resource, structure};
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+
+    const fn s_mov_b32(sdst: u8, src0: u8) -> u32 {
+        0xBE80_0000 | (sdst as u32) << 16 | 0x03 << 8 | src0 as u32
+    }
+
+    const fn s_load_dwordx4(dst: u8, base: u8) -> [u32; 2] {
+        [
+            0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1),
+            125 << 25,
+        ]
+    }
+
+    const fn s_load_dwordx4_off(dst: u8, base: u8, byte_off: u32) -> [u32; 2] {
+        [
+            0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1),
+            125 << 25 | (byte_off & 0x1F_FFFF),
+        ]
+    }
+
+    const fn s_load_dwordx4_at(dst: u8, base: u8, soff: u8) -> [u32; 2] {
+        [
+            0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1),
+            (soff as u32) << 25,
+        ]
+    }
+
+    const fn s_load_dwordx8(dst: u8, base: u8) -> [u32; 2] {
+        [
+            0x3D << 26 | 0x03 << 18 | (dst as u32) << 6 | (base as u32 >> 1),
+            125 << 25,
+        ]
+    }
+
+    const fn vop1(op: u16, vdst: u8, src0: u16) -> u32 {
+        0x7E00_0000 | (vdst as u32) << 17 | (op as u32) << 9 | (src0 as u32 & 0x1FF)
+    }
+
+    const fn vop2(op: u8, vdst: u8, vsrc1: u8, src0: u16) -> u32 {
+        (op as u32) << 25 | (vdst as u32) << 17 | (vsrc1 as u32) << 9 | (src0 as u32 & 0x1FF)
+    }
+
+    const fn vop3(op: u16, vdst: u8, src0: u16, src1: u16, src2: u16) -> [u32; 2] {
+        [
+            0x35 << 26 | (op as u32 & 0x3FF) << 16 | vdst as u32,
+            (src2 as u32 & 0x1FF) << 18 | (src1 as u32 & 0x1FF) << 9 | (src0 as u32 & 0x1FF),
+        ]
+    }
+
+    const fn s_cmp_eq_u32(src0: u8, src1: u8) -> u32 {
+        0xBF00_0000 | 0x06 << 16 | (src1 as u32) << 8 | src0 as u32
+    }
+
+    const fn s_cbranch_scc0(rel_dwords: i16) -> u32 {
+        0xBF80_0000 | 0x04 << 16 | (rel_dwords as u16) as u32
+    }
+
+    const fn image_load_2d(vdata: u8, vaddr: u8, srsrc: u8, dmask: u8) -> [u32; 2] {
+        [
+            0x3C << 26 | (dmask as u32 & 0xF) << 8 | 1 << 3,
+            ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8 | vaddr as u32,
+        ]
+    }
+
+    const fn image_load_mip_2d(vdata: u8, vaddr: u8, srsrc: u8, dmask: u8) -> [u32; 2] {
+        [
+            0x3C << 26 | 1 << 18 | (dmask as u32 & 0xF) << 8 | 1 << 3,
+            ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8 | vaddr as u32,
+        ]
+    }
+
+    const fn mubuf(op: u8, vdata: u8, vaddr: u8, srsrc: u8, idxen: bool, byte_off: u16) -> [u32; 2] {
+        [
+            0x38 << 26
+                | (op as u32 & 0x7F) << 18
+                | (idxen as u32) << 13
+                | (byte_off as u32 & 0xFFF),
+            0x80 << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8 | vaddr as u32,
+        ]
+    }
+
+    const fn buffer_store_dword(vdata: u8, srsrc: u8, byte_off: u16) -> [u32; 2] {
+        mubuf(0x1C, vdata, 0, srsrc, false, byte_off)
+    }
+
+    const fn buffer_atomic(
+        op: u8,
+        vdata: u8,
+        vaddr: u8,
+        srsrc: u8,
+        idxen: bool,
+        glc: bool,
+    ) -> [u32; 2] {
+        let [w0, w1] = mubuf(op, vdata, vaddr, srsrc, idxen, 0);
+        [w0 | (glc as u32) << 14, w1]
+    }
+
+    fn emit_image_load_cs_with(load: [u32; 2], body: &[u32]) -> Vec<u8> {
+        let mut words = vec![s_mov_b32(5, 0x80), s_mov_b32(7, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        words.extend_from_slice(&s_load_dwordx8(16, 6));
+        for i in 0..4u8 {
+            words.push(vop1(0x001, i + 1, i as u16));
+        }
+        words.extend_from_slice(&load);
+        words.extend_from_slice(body);
+        words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+        words.push(S_ENDPGM);
+
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 6,
+                    slot: 2,
+                },
+            ],
+            used: vec![
+                UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 1,
+                },
+                UsedResource {
+                    kind: ResourceType::Srv,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 8,
+                    user_data: 6,
+                    slot: 2,
+                },
+            ],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 7 << 1,
+                threads: [1, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let lowered = lower(&Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower");
+        lowered.dxil
+    }
+
+    fn emit_image_load_cs(body: &[u32]) -> Vec<u8> {
+        emit_image_load_cs_with(image_load_2d(5, 1, 16, 1), body)
+    }
+
+    fn dxil_records(dxil: &[u8], mut record: impl FnMut(Option<u64>, u64, &[u64])) {
+        let start = dxil
+            .windows(4)
+            .position(|w| w == b"BC\xc0\xde")
+            .expect("BC magic in DXIL");
+        let bc = &dxil[start + 4..];
+        struct Bits<'a> {
+            data: &'a [u8],
+            pos: usize,
+        }
+        impl Bits<'_> {
+            fn read(&mut self, n: usize) -> u64 {
+                let mut v = 0u64;
+                for i in 0..n {
+                    let byte = self.data[self.pos / 8];
+                    let bit = (byte >> (self.pos % 8)) & 1;
+                    v |= u64::from(bit) << i;
+                    self.pos += 1;
+                }
+                v
+            }
+            fn vbr(&mut self, width: usize) -> u64 {
+                let mask = (1u64 << (width - 1)) - 1;
+                let mut v = 0u64;
+                let mut shift = 0;
+                loop {
+                    let chunk = self.read(width);
+                    v |= (chunk & mask) << shift;
+                    if chunk >> (width - 1) == 0 {
+                        return v;
+                    }
+                    shift += width - 1;
+                }
+            }
+            fn align32(&mut self) {
+                let rem = self.pos % 32;
+                if rem != 0 {
+                    self.pos += 32 - rem;
+                }
+            }
+        }
+        let mut b = Bits { data: bc, pos: 0 };
+        let mut stack: Vec<(u64, usize)> = Vec::new();
+        while b.pos + 2 <= bc.len() * 8 {
+            let width = stack.last().map_or(2, |s| s.1);
+            let abbrev = b.read(width);
+            match abbrev {
+                0 => {
+                    b.align32();
+                    if stack.pop().is_none() {
+                        break;
+                    }
+                }
+                1 => {
+                    let id = b.vbr(8);
+                    let new_width = b.vbr(4) as usize;
+                    b.align32();
+                    let _len_words = b.read(32);
+                    stack.push((id, new_width));
+                }
+                3 => {
+                    let code = b.vbr(6);
+                    let n = b.vbr(6) as usize;
+                    let mut ops = Vec::with_capacity(n);
+                    for _ in 0..n {
+                        ops.push(b.vbr(6));
+                    }
+                    record(stack.last().map(|s| s.0), code, &ops);
+                }
+                _ => break,
+            }
+        }
+    }
+
+    fn dxil_names(dxil: &[u8]) -> Vec<String> {
+        let mut names = Vec::new();
+        dxil_records(dxil, |blk, code, ops| {
+            if blk == Some(14) && code == 1 && ops.len() > 1 {
+                names.push(ops[1..].iter().map(|&c| c as u8 as char).collect());
+            } else if blk == Some(17) && code == 19 && !ops.is_empty() {
+                names.push(ops.iter().map(|&c| c as u8 as char).collect());
+            }
+        });
+        names
+    }
+
+    fn binops(dxil: &[u8]) -> usize {
+        let mut n = 0;
+        dxil_records(dxil, |blk, code, _| {
+            n += usize::from(blk == Some(12) && code == 2)
+        });
+        n
+    }
+
+    #[test]
+    fn int_image_load_emits_texture_load_i32() {
+        let names = dxil_names(&emit_image_load_cs(&[vop1(0x006, 0, 256 + 5)]));
+        assert!(names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+        assert!(names.iter().any(|n| n == "dx.types.ResRet.i32"), "{names:?}");
+        assert!(!names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
+    }
+
+    #[test]
+    fn int_image_load_signed_cvt_emits_texture_load_i32() {
+        let names = dxil_names(&emit_image_load_cs(&[vop1(0x005, 0, 256 + 5)]));
+        assert!(names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+        assert!(!names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
+    }
+
+    #[test]
+    fn int_image_load_mip_emits_texture_load_i32() {
+        let names = dxil_names(&emit_image_load_cs_with(
+            image_load_mip_2d(5, 1, 16, 1),
+            &[vop1(0x006, 0, 256 + 5)],
+        ));
+        assert!(names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+        assert!(!names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
+    }
+
+    #[test]
+    fn int_image_load_sparse_dmask_emits_texture_load_i32() {
+        let names = dxil_names(&emit_image_load_cs_with(
+            image_load_2d(5, 1, 16, 0xA),
+            &[vop2(0x25, 0, 6, 256 + 5)],
+        ));
+        assert!(names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+        assert!(!names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
+    }
+
+    #[test]
+    fn int_image_load_through_bitwise_mask_emits_texture_load_i32() {
+        let names = dxil_names(&emit_image_load_cs(&[
+            vop2(0x1b, 6, 5, 255),
+            0xff,
+            vop1(0x006, 0, 256 + 6),
+        ]));
+        assert!(names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+        assert!(!names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
+    }
+
+    #[test]
+    fn int_image_load_through_permlanex16_wave_or_emits_texture_load_i32() {
+        let mut body = vec![vop2(0x1c, 6, 3, 256 + 5)];
+        body.extend_from_slice(&vop3(0x378, 7, 256 + 6, 128, 128));
+        body.push(vop2(0x1c, 6, 6, 256 + 7));
+        body.extend_from_slice(&vop3(0x360, 2, 256 + 6, 128, 0));
+        body.push(s_cmp_eq_u32(2, 128));
+        body.push(vop1(0x006, 0, 2));
+        let names = dxil_names(&emit_image_load_cs(&body));
+        assert!(names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+        assert!(!names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
+    }
+
+    #[test]
+    fn int_image_load_through_branch_phi_emits_texture_load_i32() {
+        let names = dxil_names(&emit_image_load_cs(&[
+            s_cmp_eq_u32(0, 128),
+            s_cbranch_scc0(1),
+            vop1(0x001, 5, 256 + 3),
+            vop1(0x006, 0, 256 + 5),
+        ]));
+        assert!(names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+        assert!(!names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
+    }
+
+    #[test]
+    fn float_image_load_stays_texture_load_f32() {
+        let names = dxil_names(&emit_image_load_cs(&[vop2(0x03, 0, 3, 256 + 5)]));
+        assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
+        assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+    }
+
+    #[test]
+    fn float_abs_bit_hack_stays_texture_load_f32() {
+        let names = dxil_names(&emit_image_load_cs(&[
+            vop2(0x1b, 6, 5, 255),
+            0x7fff_ffff,
+            vop2(0x03, 0, 3, 256 + 6),
+        ]));
+        assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
+        assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+    }
+
+    #[test]
+    fn float_bfi_and_or_sign_ops_stay_texture_load_f32() {
+        let mut bfi_body = Vec::new();
+        bfi_body.extend_from_slice(&vop3(0x14a, 6, 255, 256 + 5, 256 + 3));
+        bfi_body.push(0x7fff_ffff);
+        bfi_body.push(vop2(0x03, 0, 4, 256 + 6));
+        let names = dxil_names(&emit_image_load_cs(&bfi_body));
+        assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
+        assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+
+        let mut and_or_body = Vec::new();
+        and_or_body.extend_from_slice(&vop3(0x371, 6, 256 + 5, 255, 256 + 3));
+        and_or_body.push(0x7fff_ffff);
+        and_or_body.push(vop2(0x03, 0, 4, 256 + 6));
+        let names = dxil_names(&emit_image_load_cs(&and_or_body));
+        assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
+        assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+    }
+
+    #[test]
+    fn mixed_shift_and_float_stays_texture_load_f32() {
+        let names = dxil_names(&emit_image_load_cs(&[
+            vop2(0x16, 6, 5, 128 + 16),
+            vop2(0x03, 0, 6, 256 + 5),
+        ]));
+        assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
+        assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+    }
+
+    fn rounded_rcp(a: f32) -> u32 {
+        ((1.0 / f64::from(a)) as f32).to_bits()
+    }
+
+    #[test]
+    fn a_quotient_a_few_ulps_off_is_moved_to_the_rounded_reciprocal() {
+        let mut values = vec![984.0f32, 992.0, 1000.0, 1.0, 2.0, 0.5, 3.0, 0.1, -7.3];
+        values.extend([1.0f32.next_up(), 2.0f32.next_down(), 2.0f32.next_up()]);
+        values.extend([
+            f32::MIN_POSITIVE,
+            f32::MIN_POSITIVE * 1.5,
+            2.0f32.powi(124) * 1.7,
+        ]);
+        let mut x = 0x1234_5678u32;
+        for _ in 0..20_000 {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            let e = 1 + x % 251;
+            values.push(f32::from_bits(x & 0x807F_FFFF | e << 23));
+        }
+        for a in values {
+            let want = rounded_rcp(a);
+            let exact = 1.0 / f64::from(a);
+            let ulp = f64::from_bits(exact.abs().to_bits() >> 52 << 52) / f64::from(1 << 23);
+            for off in -6i32..=6 {
+                let r = want.wrapping_add_signed(off);
+                let err = (f64::from(f32::from_bits(r)) - exact).abs();
+                if r & 0x7F80_0000 != 0 && err <= 2.5 * ulp {
+                    assert_eq!(rcp_rounded_bits(a.to_bits(), r), want, "1/{a:e}, {off} off");
+                }
+            }
+        }
+        assert_eq!(rcp_rounded_bits(984.0f32.to_bits(), 0x3A85_3409), 0x3A85_3408);
+        assert_eq!(rcp_rounded_bits(2.0f32.to_bits(), 0x3EFF_FFFB), 0x3F00_0000);
+    }
+
+    #[test]
+    fn zero_denormals_infinities_and_nans_keep_the_quotient() {
+        for a in [
+            0.0f32,
+            -0.0,
+            1e-40,
+            f32::INFINITY,
+            f32::NAN,
+            2.0f32.powi(125),
+            f32::MAX,
+        ] {
+            let r = (1.0 / a).to_bits();
+            assert_eq!(rcp_rounded_bits(a.to_bits(), r), r, "1/{a:e}");
+        }
+        let a = 1.5 * 2.0f32.powi(125);
+        let r = rounded_rcp(a) + 1;
+        assert_eq!(rcp_rounded_bits(a.to_bits(), r), r, "1/{a:e}, one off");
+    }
+
+    #[test]
+    fn a_reciprocal_is_corrected_only_where_a_rounding_reads_it_soon() {
+        const V: u16 = 256;
+        let rcp = |op| vop1(op, 6, V + 1);
+        let mul = vop2(0x08, 6, 2, V + 6);
+        let ceil = vop1(0x22, 0, V + 6);
+        let mov = vop1(0x01, 0, V + 6);
+        let ceiled = binops(&emit_image_load_cs(&[rcp(0x2A), mul, ceil]));
+        let plain = binops(&emit_image_load_cs(&[rcp(0x2A), mul, mov]));
+        let far = binops(&emit_image_load_cs(&[rcp(0x2A), mul, mul, ceil]));
+        let iflag = binops(&emit_image_load_cs(&[rcp(0x2B), mul, ceil]));
+        let mk = vop2(0x21, 6, 2, V + 6);
+        let madak = binops(&emit_image_load_cs(&[rcp(0x2A), mk, 0x3F00_0000, ceil]));
+        let madak_plain = binops(&emit_image_load_cs(&[rcp(0x2A), mk, 0x3F00_0000, mov]));
+        let cmp = 0x7C00_0000 | 0x04 << 17 | 2 << 9 | (V + 1) as u32;
+        let sel = vop2(0x01, 6, 7, V + 6);
+        let selected = binops(&emit_image_load_cs(&[cmp, rcp(0x2A), sel, mul, sel, ceil]));
+        let sel_plain = binops(&emit_image_load_cs(&[cmp, rcp(0x2A), sel, mul, sel, mov]));
+        const CORRECTION: usize = 21;
+        assert_eq!(ceiled - plain, CORRECTION, "ceil(x * rcp(y)): {ceiled} vs {plain}");
+        assert_eq!(selected - sel_plain, CORRECTION, "rcp, select, mul, select, ceil");
+        assert!(far <= plain + 2, "two multiplies before ceil: {far} vs {plain}");
+        assert!(iflag <= plain + 2, "v_rcp_iflag_f32: {iflag} vs {plain}");
+        assert_eq!(madak - madak_plain, CORRECTION, "ceil(x * rcp(y) + k)");
+    }
+
+    fn lower_cs_with_heap(body: &[u32], heap: bool, threads: [u32; 3], wave64: bool) -> Vec<u8> {
+        let mut words = vec![s_mov_b32(5, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        for i in 0..4u8 {
+            words.push(vop1(0x001, i + 1, i as u16));
+        }
+        words.extend_from_slice(body);
+        words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+        words.push(S_ENDPGM);
+        let mut native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64,
+            vgprs: 8,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: if heap { 8 << 1 } else { 5 << 1 },
+                threads,
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        if heap {
+            native.layout.push(RootParam {
+                root: RootType::ResourceHeap,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 6,
+                slot: 2,
+            });
+        }
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        lower(&Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower")
+        .dxil
+    }
+
+    fn after<'a>(ops: &'a [String], handle: &str) -> Vec<&'a str> {
+        let at = ops
+            .iter()
+            .position(|o| o == handle)
+            .unwrap_or_else(|| panic!("no {handle} in {ops:?}"));
+        ops[at + 1..].iter().map(String::as_str).collect()
+    }
+
+    #[test]
+    fn heap_atomics_go_typed_through_integer_views_and_raw_elsewhere() {
+        for (op, name) in [(0x32u8, "atomicBinOp.i32"), (0x31, "atomicCompareExchange.i32")] {
+            let mut body_heap = vec![
+                s_mov_b32(7, 0x80),
+                vop1(0x001, 5, 129),
+                vop1(0x001, 0, 135),
+                vop1(0x001, 1, 131),
+            ];
+            body_heap.extend_from_slice(&s_load_dwordx4_at(12, 6, 3));
+            body_heap.extend_from_slice(&buffer_atomic(op, 0, 5, 12, true, true));
+            let (_, ops) = crate::emit::shader::recording(|| {
+                lower_cs_with_heap(&body_heap, true, [1, 1, 1], false)
+            });
+            for handle in ["handle 0x100a 0x105", "handle 0x100a 0x104"] {
+                let typed = after(&ops, handle);
+                assert_eq!(
+                    typed.iter().find(|o| o.starts_with("atomic")),
+                    Some(&name),
+                    "{handle}: {ops:?}"
+                );
+            }
+            assert_eq!(
+                ops.iter().filter(|o| *o == name).count(),
+                3,
+                "two typed and a raw {name}: {ops:?}"
+            );
+            assert!(ops.iter().any(|o| o == "handle 0x100b 0x0"), "{ops:?}");
+
+            let mut body_table = vec![
+                s_mov_b32(7, 0x80),
+                vop1(0x001, 5, 129),
+                vop1(0x001, 0, 135),
+                vop1(0x001, 1, 131),
+            ];
+            body_table.extend_from_slice(&buffer_atomic(op, 0, 5, 8, false, true));
+            let (_, ops) = crate::emit::shader::recording(|| {
+                lower_cs_with_heap(&body_table, false, [1, 1, 1], false)
+            });
+            assert!(!ops.iter().any(|o| o.starts_with("handle 0x100a")), "{ops:?}");
+            assert_eq!(ops.iter().filter(|o| *o == name).count(), 1, "{ops:?}");
+        }
+    }
+
+    #[test]
+    fn classifier_uint_buffer_uav_lowering_matches_only_confirmed_hash_and_offset() {
+        let lower_at = |hash: &str, load_dword: u32| -> Vec<String> {
+            let mut words = vec![s_mov_b32(5, 0x80), vop1(0x001, 5, 128), vop1(0x001, 0, 129)];
+            words.extend_from_slice(&s_load_dwordx4_off(12, 4, load_dword * 4));
+            // buffer_store_format_xyzw v[0:3], v5, s[12:15], 0 idxen (op 0x07)
+            words.extend_from_slice(&mubuf(0x07, 0, 5, 12, true, 0));
+            // buffer_load_format_x v0, v5, s[12:15], 0 idxen (op 0x00)
+            words.extend_from_slice(&mubuf(0x00, 0, 5, 12, true, 0));
+            words.push(S_ENDPGM);
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: 8,
+                layout: vec![
+                    RootParam {
+                        root: RootType::Constants,
+                        table_offset_dwords: 0,
+                        sgprs: 4,
+                        base_register: 0,
+                        user_data: 0,
+                        slot: 0,
+                    },
+                    RootParam {
+                        root: RootType::Table,
+                        table_offset_dwords: 0,
+                        sgprs: 1,
+                        base_register: 0,
+                        user_data: 4,
+                        slot: 1,
+                    },
+                ],
+                used: vec![UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 480,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 8,
+                    user_data: 4,
+                    slot: 1,
+                }],
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2: 5 << 1,
+                    threads: [1, 1, 1],
+                }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+            let st = structure::structure(&p).expect("structure");
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+                .expect("resource::track");
+            let stage_io = io::raise(&p, &native).expect("io::raise");
+            let (_, ops) = crate::emit::shader::recording(|| {
+                with_program(hash, || {
+                    lower(&Parts {
+                        native: &native,
+                        p: &p,
+                        st: &st,
+                        io: &stage_io,
+                        res: &res,
+                        inputs: Vec::new(),
+                        outputs: Vec::new(),
+                        prims: Vec::new(),
+                        mesh_stride: 0,
+                    })
+                    .expect("lower")
+                })
+            });
+            ops
+        };
+
+        for hash in ["9991e29feaa26e3e", "67353810417f6c19", "4e9b58cc637d9272"] {
+            let ops = lower_at(hash, 480);
+            assert!(ops.iter().any(|o| o == "handle 0x100a 0x105"), "{hash}: {ops:?}");
+            assert!(ops.iter().any(|o| o == "bufferStore.i32"), "{hash}: {ops:?}");
+            assert!(ops.iter().any(|o| o == "bufferLoad.i32"), "{hash}: {ops:?}");
+
+            // Neighboring descriptor at dword 484 in the same declared UAV range stays float.
+            let neighbor = lower_at(hash, 484);
+            assert!(neighbor.iter().any(|o| o == "bufferStore.f32"), "{hash}: {neighbor:?}");
+            assert!(neighbor.iter().any(|o| o == "bufferLoad.f32"), "{hash}: {neighbor:?}");
+        }
+        let other = lower_at("0000000000000000", 480);
+        assert!(other.iter().any(|o| o == "bufferStore.f32"), "{other:?}");
+        assert!(other.iter().any(|o| o == "bufferLoad.f32"), "{other:?}");
+    }
+
+    #[test]
+    fn host_float_bitmask_isolates_each_fast_path_in_emitted_dxil() {
+        struct Reset(Option<u32>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                set_test_host_float_bits(self.0);
+            }
+        }
+        let with_bits = |bits: u32, body: &[u32]| -> Vec<u8> {
+            let _g = Reset(set_test_host_float_bits(Some(bits)));
+            lower_cs_with_heap(body, false, [1, 1, 1], false)
+        };
+        assert_eq!(resolve_host_float_bits(0b111, false), 0);
+        assert_eq!(resolve_host_float_bits(0b111, true), 0b111);
+        assert_eq!(
+            super::super::host_float_bits(),
+            0,
+            "VICTORY_HOST_FLOAT must default OFF (0)"
+        );
+
+        // Bit 0: v_max_f32
+        let max_body = [vop2(0x10, 0, 2, 256 + 1)];
+        let d0 = with_bits(0, &max_body);
+        let d1 = with_bits(1, &max_body);
+        let d2 = with_bits(2, &max_body);
+        let d4 = with_bits(4, &max_body);
+        assert_ne!(d0, d1, "bit 0 must affect v_max_f32 lowering");
+        assert_eq!(d0, d2, "bit 1 must not affect v_max_f32 lowering");
+        assert_eq!(d0, d4, "bit 2 must not affect v_max_f32 lowering");
+
+        // Bit 1: legacy_mul with normal constant vs dynamic (checked with bitcode opt off
+        // because opt.rs otherwise constant-folds the 2.0 == 0.0 compare away as well).
+        let dyn_mul = [vop2(0x07, 0, 2, 256 + 1)];
+        assert_eq!(with_bits(0, &dyn_mul), with_bits(2, &dyn_mul));
+        let norm_const_mul = [vop2(0x07, 0, 1, 244)]; // 2.0 inline float
+        let (m0, m2) = crate::emit::with_shader_opt(0, || {
+            (with_bits(0, &norm_const_mul), with_bits(2, &norm_const_mul))
+        });
+        assert_ne!(m0, m2, "bit 1 must optimize normal-constant v_mul_legacy_f32 at lowering");
+        assert!(m2.len() < m0.len(), "bit 1 must shrink unoptimized DXIL");
+
+        // Bit 2: med3 with 0.0 and 1.0 bounds
+        let med_body = vop3(0x157, 0, 256 + 1, 128, 242);
+        let md0 = with_bits(0, &med_body);
+        let md4 = with_bits(4, &med_body);
+        assert_ne!(md0, md4, "bit 2 must optimize med3(v, 0.0, 1.0)");
+    }
+
+    const VCC_LO: u32 = 106;
+    const EXEC_LO: u32 = 126;
+
+    const fn v_cmp_eq_v0(k: u32) -> u32 {
+        0x7C00_0000 | 0xC2 << 17 | (128 + k)
+    }
+    const fn s_and_saveexec_vcc(sdst: u32) -> u32 {
+        0xBE80_0000 | sdst << 16 | 0x3C << 8 | VCC_LO
+    }
+    const fn s_or_exec(s: u32) -> u32 {
+        0x8000_0000 | 0x10 << 23 | EXEC_LO << 16 | s << 8 | EXEC_LO
+    }
+    const fn s_cbranch_execz(skip: u32) -> u32 {
+        0xBF80_0000 | 8 << 16 | skip
+    }
+    const fn s_and_saveexec_vcc64(sdst: u32) -> u32 {
+        0xBE80_0000 | sdst << 16 | 0x24 << 8 | VCC_LO
+    }
+    const fn s_or_exec64(s: u32) -> u32 {
+        0x8000_0000 | 0x11 << 23 | EXEC_LO << 16 | s << 8 | EXEC_LO
+    }
+
+    fn translated_split_join(
+        body: &[u32],
+        threads: u32,
+        wave64: bool,
+        host_wave: u32,
+    ) -> (Vec<(bool, bool)>, usize) {
+        let mut words = vec![s_mov_b32(5, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        for i in 0..4u8 {
+            words.push(vop1(0x001, i + 1, i as u16));
+        }
+        words.extend_from_slice(body);
+        words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+        words.push(S_ENDPGM);
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64,
+            vgprs: 8,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 5 << 1,
+                threads: [threads, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let c = crate::dxbc::Container {
+            raw: &[],
+            digest: [0; 16],
+            version: (0, 0),
+            parts: Vec::new(),
+        };
+        crate::emit::shader::HEAP_HANDLES.with(|h| h.borrow_mut().clear());
+        crate::emit::WIDENED.set(0);
+        let prev = TEST_HOST_WAVE.replace(Some(host_wave));
+        crate::emit::emit(&c, &native, &p, &st, &stage_io, &res).expect("emit");
+        TEST_HOST_WAVE.set(prev);
+        let handles = crate::emit::shader::HEAP_HANDLES.with(|h| h.take());
+        assert!(!handles.is_empty(), "no heap handle made");
+        (handles, crate::emit::WIDENED.get())
+    }
+
+    fn per_lane_skip() -> Vec<u32> {
+        let mut body = vec![v_cmp_eq_v0(0), s_and_saveexec_vcc(20), s_cbranch_execz(2)];
+        body.extend_from_slice(&s_load_dwordx4(8, 4));
+        body.push(s_or_exec(20));
+        body
+    }
+
+    fn per_lane_skip64() -> Vec<u32> {
+        let mut body = vec![v_cmp_eq_v0(0), s_and_saveexec_vcc64(20), s_cbranch_execz(2)];
+        body.extend_from_slice(&s_load_dwordx4(8, 4));
+        body.push(s_or_exec64(20));
+        body
+    }
+
+    #[test]
+    fn split_join_widens_single_wave_and_falls_back_to_nonuniform_in_multi_wave_or_wave32_split() {
+        // Single wave32 group on wave32 or wave64 host: widens and stays uniform.
+        for host_wave in [32, 64] {
+            let (handles, widened) = translated_split_join(&per_lane_skip(), 32, false, host_wave);
+            assert_eq!(widened, 1, "host_wave={host_wave}: {handles:?}");
+            assert!(handles.iter().all(|&(_, nu)| !nu), "{handles:?}");
+        }
+
+        // Single wave64 group on wave64 host: widens and stays uniform.
+        let (handles, widened) = translated_split_join(&per_lane_skip64(), 64, true, 64);
+        assert_eq!(widened, 1, "{handles:?}");
+        assert!(handles.iter().all(|&(_, nu)| !nu), "{handles:?}");
+
+        // Multi-wave groups (128 threads): joined descriptor handle falls back to
+        // NonUniformResourceIndex without widening.
+        let (handles, widened) = translated_split_join(&per_lane_skip(), 128, false, 32);
+        assert_eq!(widened, 0, "{handles:?}");
+        assert_eq!(handles.last(), Some(&(false, true)), "{handles:?}");
+
+        // Wave64 on wave32 host: joined descriptor handle falls back to
+        // NonUniformResourceIndex without widening.
+        for threads in [64, 128] {
+            let (handles, widened) = translated_split_join(&per_lane_skip64(), threads, true, 32);
+            assert_eq!(widened, 0, "threads={threads}: {handles:?}");
+            assert_eq!(
+                handles.last(),
+                Some(&(false, true)),
+                "threads={threads}: {handles:?}"
+            );
+        }
+
+        // Scalar branch stays uniform without widening.
+        let mut scalar_body = vec![s_cmp_eq_u32(0, 128), s_cbranch_scc0(2)];
+        scalar_body.extend_from_slice(&s_load_dwordx4(8, 4));
+        let (handles, widened) = translated_split_join(&scalar_body, 32, false, 32);
+        assert_eq!(widened, 0, "{handles:?}");
+        assert!(handles.iter().all(|&(_, nu)| !nu), "{handles:?}");
+
+        // Panic inside with_split_joins restores SPLIT_JOINS via Drop guard.
+        let _ = std::panic::catch_unwind(|| {
+            with_split_joins(|| panic!("intentional unwind"));
+        });
+        let (handles, widened) = translated_split_join(&per_lane_skip(), 32, false, 32);
+        assert_eq!(widened, 1, "Drop guard must restore SPLIT_JOINS: {handles:?}");
+        assert!(handles.iter().all(|&(_, nu)| !nu), "{handles:?}");
+    }
+
+    #[test]
+    fn lane_pairs_rewrites_wave64_compute_with_ballot_to_wave32() {
+        // Synthetic 128-thread (2 console wave64s) compute shader with a per-lane compare,
+        // `s_bcnt1_i32_b64` ballot count, and guarded buffer store — same wave-op pattern
+        // as `CS_ShadowRenderTiledMisc*` (#2586).
+        const S_BCNT1_I32_B64: u32 = 0xBE80_0000 | 14 << 16 | 0x10 << 8 | VCC_LO;
+        let mut words = vec![s_mov_b32(5, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        words.push(v_cmp_eq_v0(0));
+        words.push(S_BCNT1_I32_B64);
+        words.push(vop1(0x001, 2, 14)); // v_mov_b32 v2, s14
+        words.push(s_and_saveexec_vcc64(20));
+        words.push(s_cbranch_execz(2));
+        words.extend_from_slice(&buffer_store_dword(2, 8, 0));
+        words.push(s_or_exec64(20));
+        words.push(S_ENDPGM);
+
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 8,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 5 << 1,
+                threads: [8, 16, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let per_lane = structure::structure(&p).expect("structure");
+        let wide: crate::structure::Set<usize> = (0..p.blocks.len())
+            .filter(|&b| per_lane.wave_any.get(b).copied().flatten().is_some())
+            .collect();
+        let st = structure::structure_wide(&p, &wide).expect("structure_wide");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let prev = TEST_HOST_WAVE.replace(Some(32));
+        let lowered = super::super::with_lane_pairs(|| {
+            lower(&Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+        })
+        .expect("lane_pairs lower");
+        TEST_HOST_WAVE.set(prev);
+        assert_eq!(lowered.wave_size, Some(32), "paired shader must target wave32");
+        assert!(lowered.wave_ops, "paired shader must declare wave ops");
+        let names = dxil_names(&lowered.dxil);
+        assert!(
+            names.iter().any(|n| n == "dx.op.waveActiveBallot"),
+            "paired ballot must remain waveActiveBallot: {names:?}"
+        );
+    }
+}

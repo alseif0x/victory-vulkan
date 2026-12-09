@@ -11,6 +11,7 @@ use crate::structure::Map as HashMap;
 
 pub mod census;
 pub mod opt;
+mod pairs;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(u32);
@@ -775,6 +776,77 @@ impl Module {
         successors(self.blocks[b].term)
     }
 
+    /// Reverse postorder from the entry, predecessors, immediate dominators
+    /// (Cooper, Harvey and Kennedy; `usize::MAX` for unreachable blocks).
+    fn analyze(&self) -> (Vec<usize>, Vec<Vec<usize>>, Vec<usize>) {
+        let n = self.blocks.len();
+        let succs = |b: usize| successors(self.blocks[b].term);
+        let mut seen = vec![false; n];
+        let mut post = Vec::new();
+        let mut stack = vec![(0usize, 0usize)];
+        seen[0] = true;
+        while let Some(top) = stack.last_mut() {
+            let (b, k) = *top;
+            top.1 += 1;
+            match succs(b).get(k) {
+                Some(&s) if !seen[s] => {
+                    seen[s] = true;
+                    stack.push((s, 0));
+                }
+                Some(_) => {}
+                None => {
+                    post.push(b);
+                    stack.pop();
+                }
+            }
+        }
+        post.reverse();
+        let rpo = post;
+        let mut order = vec![usize::MAX; n];
+        for (i, &b) in rpo.iter().enumerate() {
+            order[b] = i;
+        }
+        let mut preds = vec![Vec::new(); n];
+        for &b in &rpo {
+            for &s in succs(b).iter() {
+                preds[s].push(b);
+            }
+        }
+        let mut idom = vec![usize::MAX; n];
+        idom[0] = 0;
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &b in rpo.iter().skip(1) {
+                let mut new = usize::MAX;
+                for &p in &preds[b] {
+                    if idom[p] == usize::MAX {
+                        continue;
+                    }
+                    new = if new == usize::MAX {
+                        p
+                    } else {
+                        let (mut x, mut y) = (p, new);
+                        while x != y {
+                            while order[x] > order[y] {
+                                x = idom[x];
+                            }
+                            while order[y] > order[x] {
+                                y = idom[y];
+                            }
+                        }
+                        x
+                    };
+                }
+                if new != idom[b] {
+                    idom[b] = new;
+                    changed = true;
+                }
+            }
+        }
+        (rpo, preds, idom)
+    }
+
     /// Makes `b`'s edges to `from` go to `to`.
     fn redirect(&mut self, b: usize, from: usize, to: usize) {
         let redirect = |t: usize| if t == from { to } else { t };
@@ -1237,6 +1309,27 @@ fn for_each_operand(op: &Op, mut f: impl FnMut(V)) {
         Op::Gep(_, p, idx) => {
             f(*p);
             idx.iter().copied().for_each(f);
+        }
+    }
+}
+
+fn map_operands(op: &mut Op, mut f: impl FnMut(&mut V)) {
+    match op {
+        Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
+            f(a);
+            f(b);
+        }
+        Op::Cast(_, v) | Op::Extract(v, _) | Op::Load(v) | Op::VolatileLoad(v) => f(v),
+        Op::Select(a, b, c) | Op::CmpXchg(a, b, c) => {
+            f(a);
+            f(b);
+            f(c);
+        }
+        Op::Call(_, args) => args.iter_mut().for_each(f),
+        Op::Phi(inc) => inc.iter_mut().for_each(|x| f(&mut x.0)),
+        Op::Gep(_, p, idx) => {
+            f(p);
+            idx.iter_mut().for_each(f);
         }
     }
 }
