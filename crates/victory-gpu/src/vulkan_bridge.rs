@@ -11360,12 +11360,17 @@ mod imp {
         if total_bytes == 0 {
             return true;
         }
-        // Phase I3: `VK_EXT_host_image_copy` direct CPU-to-VRAM upload for brand-new small
-        // 2D textures (`<= 64x64`, `<= 64 KiB`, `UNDEFINED` layout): zero staging buffer,
-        // zero GPU queue submission, zero CPU->GPU transfer barrier.
+        // Phase I3: `VK_EXT_host_image_copy` direct CPU-to-VRAM upload strictly for
+        // brand-new single-mip, single-layer 2D textures (`mip_levels == 1 && array_layers == 1`,
+        // `<= 64x64`, `<= 64 KiB`, `UNDEFINED` layout): transitioning `(0, 0)` covers 100% of
+        // the `VkImage` so `rs.tex_layouts` never marks un-uploaded mips/layers as valid.
         let mut fill_opt = Some(fill);
         let mut hic_fallback_buf: Option<Vec<u8>> = None;
         if copy_d == 1
+            && tex.mip_levels == 1
+            && tex.array_layers == 1
+            && local_mip == 0
+            && array_layer == 0
             && copy_w == mip_w
             && copy_h == mip_h
             && copy_w <= 64
@@ -11380,8 +11385,8 @@ mod imp {
             f(host_buf.as_mut_ptr(), total_bytes);
             if matches!(
                 tex.upload_from_host_memory_direct(
-                    local_mip,
-                    array_layer,
+                    0,
+                    0,
                     vk::ImageLayout::UNDEFINED,
                     vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                     row_texels,
@@ -11389,7 +11394,13 @@ mod imp {
                 ),
                 Ok(true)
             ) {
-                th.min_uploaded_mip.fetch_min(mip_level, Ordering::AcqRel);
+                let prev = th.min_uploaded_mip.fetch_min(mip_level, Ordering::AcqRel);
+                if th.is_srv_clamped_tex()
+                    && mip_level < prev
+                    && (prev != u32::MAX || mip_level > 0)
+                {
+                    refresh_tex_srv_slots(st, res_id, &th);
+                }
                 if let Ok(mut hic) = st.pending_hic_layouts.lock() {
                     hic.push(res_id);
                     st.pending_hic_layouts_flag.store(true, Ordering::Release);
@@ -15179,12 +15190,11 @@ mod imp {
         if !is_gpu_target
             && !is_depth_format(vk_fmt)
             && samples == vk::SampleCountFlags::TYPE_1
+            && alloc_mips == 1
+            && layers == 1
             && alloc_w <= 64
             && alloc_h <= 64
-            && matches!(
-                kind,
-                TextureKind::Tex2D | TextureKind::Tex2DArray | TextureKind::Cube | TextureKind::CubeArray
-            )
+            && matches!(kind, TextureKind::Tex2D)
         {
             desc = desc.with_host_transfer(&st.backend.device);
         }

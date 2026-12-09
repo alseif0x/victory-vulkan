@@ -82,7 +82,10 @@ impl VramResidencyConfig {
             hard_budget_bytes: budget_bytes,
             chunk_bytes: chunk_mb << 20,
             aliaspool_enabled: env_flag_default_on("VICTORY_VK_VRAM_ALIASPOOL"),
-            heapfeed_enabled: env_flag_default_on("VICTORY_VK_VRAM_HEAPFEED"),
+            // Opt-in until `Step::Copy` / `Fill` (`layer_wrote`) and `fed_reads` are wired for
+            // the 174 MiB graphics heap; prevents missing vertex/skinning updates when excluded from `wsync`.
+            heapfeed_enabled: std::env::var_os("VICTORY_VK_VRAM_HEAPFEED")
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
             wcheap_enabled: env_flag_default_on("VICTORY_VK_VRAM_WCHEAP"),
             copyback_enabled: env_flag_default_on("VICTORY_VK_VRAM_COPYBACK"),
         }
@@ -96,7 +99,10 @@ pub fn aliaspool_env_on() -> bool {
 
 pub fn heapfeed_env_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| env_flag_default_on("VICTORY_VK_VRAM_HEAPFEED"))
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_VK_VRAM_HEAPFEED")
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    })
 }
 
 pub fn wcheap_env_on() -> bool {
@@ -2042,8 +2048,9 @@ mod vk_impl {
         map: RwLock<ResidencyMap<Arc<VkDeviceLocalBuffer>>>,
         rb_pool: Mutex<ReadbackStagingPool>,
         pending_cb: Mutex<CopyBackScheduler>,
-        /// Dedicated fast-path reference to the active `HeapFeed` buffer once created.
-        heapfeed_buf: RwLock<Option<(usize, usize, Arc<VkDeviceLocalBuffer>)>>,
+        /// Dedicated fast-path reference to the active `HeapFeed` buffer once created:
+        /// `(guest_start, guest_end, vram_chunk_offset, vram_chunk_buffer)`.
+        heapfeed_buf: RwLock<Option<(usize, usize, usize, Arc<VkDeviceLocalBuffer>)>>,
     }
 
     static MANAGER: OnceLock<VramResidencyManager> = OnceLock::new();
@@ -2078,6 +2085,39 @@ mod vk_impl {
     #[inline]
     pub fn manager() -> Option<&'static VramResidencyManager> {
         MANAGER.get()
+    }
+
+    /// Variant of [`copy_title_and_stage`] for buffers freshly cleared with `stage_zero_fill`:
+    /// skips all-zero 64 KiB chunks so promoting large heaps (e.g. 174 MiB `HeapFeed`) never
+    /// exhausts the 128 MiB `SlabUploadQueue` staging ring.
+    fn copy_title_and_stage_nonzero(
+        cb: &BridgeCallbacks,
+        dst_buf: vk::Buffer,
+        dst_off: u64,
+        src_va: usize,
+        len: usize,
+    ) -> bool {
+        if len == 0 {
+            return true;
+        }
+        const CHUNK: usize = 64 << 10;
+        let mut scratch = vec![0u8; len.min(CHUNK)];
+        let mut done = 0usize;
+        let mut ok = true;
+        while done < len {
+            let piece = (len - done).min(scratch.len());
+            let slice = &mut scratch[..piece];
+            if read_title_safe(src_va + done, slice) && slice.iter().any(|&b| b != 0) {
+                if !(cb.stage_upload)(dst_buf, dst_off + done as u64, slice) {
+                    ok = false;
+                    break;
+                }
+                METRICS.uploads.fetch_add(1, Ordering::Relaxed);
+                METRICS.upload_bytes.fetch_add(piece as u64, Ordering::Relaxed);
+            }
+            done += piece;
+        }
+        ok
     }
 
     /// Reads live guest bytes safely (no locks held!) and submits them to `SlabUploadQueue`.
@@ -2378,20 +2418,26 @@ mod vk_impl {
                 }
                 return false;
             }
-            // Zero-fill entire buffer first, then upload initial non-card-owned contents once.
+            // Zero-fill entire buffer first, then upload initial non-zero, non-card-owned pages.
             (self.cb.stage_zero_fill)(buf_vk, buf_off as u64, len as u64);
             let excluded = HEAPFEED_CARDS_OWN
                 .read()
                 .map(|g| g.heap4_and_5.clone())
                 .unwrap_or_default();
             for (a, b) in subtract_intervals(start, end, &excluded) {
-                copy_title_and_stage(&self.cb, buf_vk, (buf_off + (a - start)) as u64, a, b - a);
+                copy_title_and_stage_nonzero(
+                    &self.cb,
+                    buf_vk,
+                    (buf_off + (a - start)) as u64,
+                    a,
+                    b - a,
+                );
             }
             // Stamp `aux_memory_dir` for `SLOT_MEMORY` shaders.
             (self.cb.stamp_mem_dir)(start, len, &buf_arc, buf_off);
             {
                 let mut hf = self.heapfeed_buf.write().unwrap_or_else(|e| e.into_inner());
-                *hf = Some((start, end, buf_arc));
+                *hf = Some((start, end, buf_off, buf_arc));
             }
             HEAPFEED_START.store(start, Ordering::Release);
             HEAPFEED_END.store(end, Ordering::Release);
@@ -2498,15 +2544,15 @@ mod vk_impl {
             if from >= to {
                 return;
             }
-            let buf_vk = {
+            let (buf_vk, buf_off) = {
                 let hf = self.heapfeed_buf.read().unwrap_or_else(|e| e.into_inner());
-                let Some((s, _, ref b)) = *hf else {
+                let Some((s, _, off, ref b)) = *hf else {
                     return;
                 };
                 if s != h_start {
                     return;
                 }
-                b.buffer
+                (b.buffer, off)
             };
             // Frame heap 4 is strictly GPU-only for ALL events; frame heap 5 is strictly
             // GPU-only for all events EXCEPT explicit `InstanceLists` from `view_finish`.
@@ -2520,7 +2566,13 @@ mod vk_impl {
                 subtract_intervals(from, to, excl)
             };
             for (a, b) in pieces {
-                if copy_title_and_stage(&self.cb, buf_vk, (a - h_start) as u64, a, b - a) {
+                if copy_title_and_stage(
+                    &self.cb,
+                    buf_vk,
+                    (buf_off + (a - h_start)) as u64,
+                    a,
+                    b - a,
+                ) {
                     METRICS.heapfeed_events[event as usize].fetch_add(1, Ordering::Relaxed);
                 }
             }

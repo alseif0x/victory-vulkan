@@ -21,11 +21,15 @@ pub const VK_GPU_DETILE_SPV: &[u8] = include_bytes!("detile/vk_gpu_detile.spv");
 /// fast on CPU LUT without compute dispatch overhead).
 pub const MIN_GPU_DETILE_DIM: u32 = 64;
 
-/// Returns whether `VICTORY_VK_GPU_DETILE` is enabled (default `true`; `"0"` disables).
+/// Returns whether `VICTORY_VK_GPU_DETILE` is enabled (opt-in `"1"`; default `false`
+/// while live `HostImportRegion` streaming snapshot isolation is hardened).
 #[inline]
 pub fn is_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_VK_GPU_DETILE").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_VK_GPU_DETILE")
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    })
 }
 
 /// Converts little-endian SPIR-V bytes into aligned `u32` words.
