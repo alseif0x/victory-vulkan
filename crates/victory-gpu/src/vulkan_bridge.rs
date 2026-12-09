@@ -3337,7 +3337,7 @@ mod imp {
                             .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("false"));
                         let gate_3d_pso = std::env::var("VICTORY_VK_GATE_3D_PSO")
                             .ok()
-                            .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("false"));
+                            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
                         let gate_3d_pso_timeout_ms = std::env::var("VICTORY_VK_GATE_3D_PSO_TIMEOUT_MS")
                             .ok()
                             .and_then(|v| v.trim().parse::<u64>().ok())
@@ -12724,9 +12724,12 @@ mod imp {
         }
 
         let rds = collect_root_descriptors(&[cs]);
+        // DXIL `cbufferLoadLegacy` accesses 4-dword rows; round up to a 4-dword boundary
+        // (matching D3D12 cbuffer padding) so replaced shaders never fail `N > N` bounds checks.
+        let cs_words = (cs.user_data_dwords().max(1).div_ceil(4) * 4).min(60);
         let spec = VictoryAbiSpec {
             user_data_word_offset: 0,
-            total_root_constant_words: cs.user_data_dwords().max(1),
+            total_root_constant_words: cs_words,
             root_descriptors: rds,
             reserved_root_descriptors: 0,
             auto_assign_root_descriptors: false,
