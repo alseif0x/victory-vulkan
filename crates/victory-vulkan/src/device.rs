@@ -741,6 +741,26 @@ impl VulkanDevice {
         }
         self.find_host_memory_type(type_bits)
     }
+
+    /// Selects a `HOST_VISIBLE | HOST_COHERENT | HOST_CACHED` memory type (CPU-cached system
+    /// RAM, avoiding uncached ~20 MB/s Write-Combining stalls when the CPU reads back or diffs
+    /// against mapped slabs), falling back to `HOST_VISIBLE | HOST_COHERENT`.
+    pub fn find_host_visible_cached_coherent_memory_type(&self, type_bits: u32) -> Option<u32> {
+        let want = vk::MemoryPropertyFlags::HOST_VISIBLE
+            | vk::MemoryPropertyFlags::HOST_COHERENT
+            | vk::MemoryPropertyFlags::HOST_CACHED;
+        let count = self.memory_properties.memory_type_count;
+        for i in 0..count {
+            if (type_bits & (1u32 << i)) != 0
+                && self.memory_properties.memory_types[i as usize]
+                    .property_flags
+                    .contains(want)
+            {
+                return Some(i);
+            }
+        }
+        self.find_host_visible_coherent_memory_type(type_bits)
+    }
 }
 
 impl Drop for VulkanDevice {
