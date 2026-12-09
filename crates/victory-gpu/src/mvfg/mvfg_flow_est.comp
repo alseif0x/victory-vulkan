@@ -1,0 +1,171 @@
+// mvfg_flow_est.comp - Coarse-to-fine optical flow estimator + optional external
+// NVIDIA VK_NV_optical_flow (OFA) hardware flow input blend.
+//
+// Estimates motion vector m(p) in current-level pixels such that:
+//   tgt_luma(p + m(p)) ~= ref_luma(p)
+// - Backward pass (is_forward == 0): ref = curr_luma (B), tgt = prev_luma (A),
+//   so m points B -> A (matching mvfg.hlsl's A(p + m(p)) = B(p) convention).
+// - Forward pass  (is_forward == 1): ref = prev_luma (A), tgt = curr_luma (B),
+//   so m points A -> B (used for forward-backward occlusion/disocclusion confidence).
+//
+// Compiled with:
+//   glslangValidator -V --target-env vulkan1.3 mvfg_flow_est.comp -o mvfg_flow_est.spv
+//   spirv-val --target-env vulkan1.3 mvfg_flow_est.spv
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform FlowEstParams {
+    uvec2 level_size;
+    uvec2 coarse_size;
+    vec2 ofa_scale;    // converts external OFA flow sample to current level pixels
+    float ofa_blend;   // blend weight for verified external OFA flow (0.0..1.0)
+    uint flags;        // bit 0: has_coarse, bit 1: has_ofa_flow, bit 2: is_forward, bit 3: ofa_invert_sign
+    float max_flow;    // max flow vector component in level pixels
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
+};
+
+#define F_HAS_COARSE 1u
+#define F_HAS_OFA    2u
+#define F_IS_FORWARD 4u
+#define F_OFA_INVERT 8u
+
+layout(set = 0, binding = 0) uniform sampler sampLinearClamp;
+layout(set = 0, binding = 1) uniform texture2D ref_luma;
+layout(set = 0, binding = 2) uniform texture2D tgt_luma;
+layout(set = 0, binding = 3) uniform texture2D coarse_flow;
+layout(set = 0, binding = 4) uniform texture2D ofa_flow;
+layout(set = 0, binding = 5, rgba16f) writeonly uniform image2D dst_flow;
+
+vec2 sample_tgt(vec2 pos, vec2 inv_sz) {
+    vec2 uv = clamp((pos + 0.5) * inv_sz, vec2(0.0), vec2(1.0));
+    return textureLod(sampler2D(tgt_luma, sampLinearClamp), uv, 0.0).rg;
+}
+
+// 3x3 patch cost (luma + structural gradient SAD) around center `p` shifted by `mv`.
+float patch_cost(ivec2 p, vec2 mv, vec2 ref_patch[9], vec2 inv_sz) {
+    float cost = 0.0;
+    int idx = 0;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            vec2 r = ref_patch[idx++];
+            vec2 t = sample_tgt(vec2(p + ivec2(dx, dy)) + mv, inv_sz);
+            float w = (dx == 0 && dy == 0) ? 1.5 : 1.0;
+            cost += w * (0.72 * abs(r.r - t.r) + 0.28 * abs(r.g - t.g));
+        }
+    }
+    return cost / 9.5;
+}
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= level_size.x || gid.y >= level_size.y) {
+        return;
+    }
+
+    ivec2 p = ivec2(gid);
+    ivec2 max_p = ivec2(level_size) - ivec2(1);
+    vec2 inv_sz = 1.0 / max(vec2(level_size), vec2(1.0));
+
+    // Preload 3x3 reference luma+gradient patch once into registers.
+    vec2 ref_patch[9];
+    int k = 0;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            ref_patch[k++] = texelFetch(ref_luma, clamp(p + ivec2(dx, dy), ivec2(0), max_p), 0).rg;
+        }
+    }
+
+    vec2 prior_mv = vec2(0.0);
+    vec2 best_mv = vec2(0.0);
+    float best_cost = patch_cost(p, vec2(0.0), ref_patch, inv_sz);
+
+    if ((flags & F_HAS_COARSE) != 0u) {
+        // Test 5 coarse candidates (center + 4 cardinals) for spatial propagation across
+        // motion boundaries, plus (0, 0) already evaluated above.
+        ivec2 cp = min(p / 2, ivec2(coarse_size) - ivec2(1));
+        ivec2 max_c = ivec2(coarse_size) - ivec2(1);
+        const ivec2 OFF[5] = ivec2[5](
+            ivec2(0, 0), ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1)
+        );
+        for (int i = 0; i < 5; ++i) {
+            vec2 cmv = texelFetch(coarse_flow, clamp(cp + OFF[i], ivec2(0), max_c), 0).xy * 2.0;
+            cmv = clamp(cmv, vec2(-max_flow), vec2(max_flow));
+            if (i == 0) {
+                prior_mv = cmv;
+            }
+            float c = patch_cost(p, cmv, ref_patch, inv_sz) + 0.0008 * length(cmv - prior_mv);
+            if (c < best_cost) {
+                best_cost = c;
+                best_mv = cmv;
+            }
+        }
+    } else {
+        // Coarsest pyramid level: wide radius search (+/- 6 coarse cells in step 2).
+        for (int dy = -6; dy <= 6; dy += 2) {
+            for (int dx = -6; dx <= 6; dx += 2) {
+                if (dx == 0 && dy == 0) continue;
+                vec2 cand = vec2(float(dx), float(dy));
+                float c = patch_cost(p, cand, ref_patch, inv_sz) + 0.0015 * length(cand);
+                if (c < best_cost) {
+                    best_cost = c;
+                    best_mv = cand;
+                }
+            }
+        }
+        prior_mv = best_mv;
+    }
+
+    // Two-stage diamond/box refinement (step 2, then step 1).
+    const ivec2 DIRS[8] = ivec2[8](
+        ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1),
+        ivec2(1, 1), ivec2(-1, 1), ivec2(1, -1), ivec2(-1, -1)
+    );
+    for (int step = 2; step >= 1; --step) {
+        vec2 center = best_mv;
+        for (int i = 0; i < 8; ++i) {
+            vec2 cand = clamp(center + vec2(DIRS[i]) * float(step), vec2(-max_flow), vec2(max_flow));
+            float c = patch_cost(p, cand, ref_patch, inv_sz) + 0.0012 * length(cand - prior_mv);
+            if (c < best_cost) {
+                best_cost = c;
+                best_mv = cand;
+            }
+        }
+    }
+
+    // Parabolic sub-pixel refinement along X and Y (+/- 0.5 px).
+    float cx_m = patch_cost(p, best_mv + vec2(-0.5, 0.0), ref_patch, inv_sz);
+    float cx_p = patch_cost(p, best_mv + vec2( 0.5, 0.0), ref_patch, inv_sz);
+    float cy_m = patch_cost(p, best_mv + vec2(0.0, -0.5), ref_patch, inv_sz);
+    float cy_p = patch_cost(p, best_mv + vec2(0.0,  0.5), ref_patch, inv_sz);
+    float dx_sub = 0.25 * (cx_m - cx_p) / max(cx_m + cx_p - 2.0 * best_cost, 1e-4);
+    float dy_sub = 0.25 * (cy_m - cy_p) / max(cy_m + cy_p - 2.0 * best_cost, 1e-4);
+    best_mv += clamp(vec2(dx_sub, dy_sub), vec2(-0.5), vec2(0.5));
+    best_mv = clamp(best_mv, vec2(-max_flow), vec2(max_flow));
+
+    // Optional external NVIDIA VK_NV_optical_flow (OFA) hardware motion-vector blend.
+    if ((flags & F_HAS_OFA) != 0u && ofa_blend > 0.0) {
+        vec2 uv = (vec2(gid) + 0.5) * inv_sz;
+        vec2 ofa_raw = textureLod(sampler2D(ofa_flow, sampLinearClamp), uv, 0.0).xy;
+        vec2 ofa_mv = ofa_raw * ofa_scale;
+        bool flip = ((flags & F_IS_FORWARD) != 0u) != ((flags & F_OFA_INVERT) != 0u);
+        if (flip) {
+            ofa_mv = -ofa_mv;
+        }
+        ofa_mv = mix(ofa_mv, best_mv, isnan(ofa_mv));
+        ofa_mv = mix(ofa_mv, best_mv, isinf(ofa_mv));
+        ofa_mv = clamp(ofa_mv, vec2(-max_flow), vec2(max_flow));
+
+        float ofa_cost = patch_cost(p, ofa_mv, ref_patch, inv_sz);
+        if (ofa_cost <= best_cost * 1.2 + 0.015) {
+            best_mv = mix(best_mv, ofa_mv, clamp(ofa_blend, 0.0, 1.0));
+            best_cost = min(best_cost, ofa_cost);
+        }
+    }
+
+    float conf = clamp(1.0 - best_cost * 4.5, 0.0, 1.0);
+    imageStore(dst_flow, p, vec4(best_mv, conf, 1.0));
+}

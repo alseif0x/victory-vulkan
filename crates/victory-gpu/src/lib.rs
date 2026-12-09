@@ -76,6 +76,7 @@ pub mod vk_vram_residency;
 #[cfg(all(windows, feature = "vulkan"))]
 mod vk_rt;
 pub mod vk_upscale;
+pub mod vk_mvfg;
 #[cfg(windows)]
 pub use host::{settings_pad_capture, settings_pad_key};
 /// Controller access to the in-process settings menu.
