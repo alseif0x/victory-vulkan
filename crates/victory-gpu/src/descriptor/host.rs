@@ -555,6 +555,11 @@ fn clear_vk_slot_for(slot: u32, raw_slot: Option<u32>, view: Option<&View>) {
 /// Makes the descriptor of [`neutral`] for a slot of `view` at `at`, if the
 /// view is a 2D texture's or an array's; else a null one of its kind.
 fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
+    // Vulkan slots are already updated via `clear_vk_slot_for` / `on_descriptor_view`;
+    // skip creating D3D12 neutral resources and calling `CreateShaderResourceView`.
+    if crate::vulkan_bridge::bypass_d3d12() {
+        return None;
+    }
     const TEXTURE2D: u32 = 4;
     const TEXTURE2D_ARRAY: u32 = 5;
     let dimension = match view {
@@ -3997,7 +4002,8 @@ impl HostHeap {
             return false;
         }
         let _made = self.made.lock(index);
-        self.made.get(index) == Some(key) && self.kept_in(index).is_some()
+        self.made.get(index) == Some(key)
+            && (crate::vulkan_bridge::bypass_d3d12() || self.kept_in(index).is_some())
     }
 
     /// [`Self::texture_slot_made_from`] for ordering only: the same test without the slot's
@@ -4014,6 +4020,9 @@ impl HostHeap {
         let key = u64::from(generation) << 32 | u64::from(i);
         if tag != VIEW_TAG || key == 0 || self.made.get(index) != Some(key) {
             return false;
+        }
+        if crate::vulkan_bridge::bypass_d3d12() {
+            return true;
         }
         // A slot noted as made from a view the host could not make keeps nothing and shows
         // nothing: a lock held by another thread is not waited for and counts as keeping.
@@ -5411,7 +5420,7 @@ impl HostHeap {
 
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
-        if vk_bypass_buf_views() && index >= self.count {
+        if crate::vulkan_bridge::bypass_d3d12() || (vk_bypass_buf_views() && index >= self.count) {
             return;
         }
         let Some(slot) = self.kept.get(index as usize) else {
@@ -5436,7 +5445,7 @@ impl HostHeap {
     /// As [`HostHeap::keep`], borrowing `resource` so a slot that already
     /// holds the same COM object returns without cloning (`AddRef`/`Release`).
     fn keep_ref(&self, index: u32, resource: Option<&ID3D12Resource>) {
-        if vk_bypass_buf_views() && index >= self.count {
+        if crate::vulkan_bridge::bypass_d3d12() || (vk_bypass_buf_views() && index >= self.count) {
             return;
         }
         let Some(slot) = self.kept.get(index as usize) else {
@@ -6095,7 +6104,8 @@ impl HostHeap {
     /// Whether host slot `index` shows a window of title memory that a longer
     /// one took the place of (`crate::shadow::grow`).
     pub(crate) fn shows_taken_over(&self, index: u32) -> bool {
-        crate::shadow::grow()
+        !crate::vulkan_bridge::bypass_d3d12()
+            && crate::shadow::grow()
             && crate::shadow::any_taken_over()
             && self.kept_in(index).is_some_and(|shown| crate::shadow::taken_over(&shown))
     }

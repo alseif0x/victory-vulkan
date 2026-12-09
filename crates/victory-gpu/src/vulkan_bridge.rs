@@ -2810,6 +2810,14 @@ mod imp {
         retire_depth_twins: Mutex<Vec<(u64, DepthUavTwins)>>,
         /// Retired zero-copy host import regions kept alive until their last-submitted GPU work completes.
         retire_regions: Mutex<Vec<(u64, Arc<HostImportRegion>)>>,
+        /// True once any secondary-RW-view zero-copy `MEM_MAPPED` stretch is live in `regions`
+        /// (where `guest_base != region.host_ptr`).
+        has_mapped_zerocopy: AtomicBool,
+        /// Maps `guest_base -> secondary_view_ptr` for live secondary-RW-view `MEM_MAPPED` regions
+        /// so `on_host_memory_freeing` unmaps `secondary_view_ptr` after GPU drain & region drop.
+        zerocopy_mapped_views: Mutex<HashMap<usize, usize>>,
+        /// Stretch base addresses where secondary-RW-view zero-copy import failed (negative cache).
+        failed_zerocopy_mapped: Mutex<HashSet<usize>>,
         last_submit_seq: AtomicU64,
         last_completed_seq: AtomicU64,
         hwnd_surface_ok: AtomicBool,
@@ -3590,6 +3598,9 @@ mod imp {
                             retire_texs: Mutex::new(Vec::new()),
                             retire_depth_twins: Mutex::new(Vec::new()),
                             retire_regions: Mutex::new(Vec::new()),
+                            has_mapped_zerocopy: AtomicBool::new(false),
+                            zerocopy_mapped_views: Mutex::new(HashMap::new()),
+                            failed_zerocopy_mapped: Mutex::new(HashSet::new()),
                             last_submit_seq: AtomicU64::new(0),
                             last_completed_seq: AtomicU64::new(0),
                             hwnd_surface_ok: AtomicBool::new(false),
@@ -3913,19 +3924,80 @@ mod imp {
 
     const SLAB_STAGE_CHUNK: usize = 8 << 20;
     const SLAB_STAGE_PREWARM: usize = 8;
-    const SLAB_STAGE_MAX_CHUNKS: usize = 16;
+    const SLAB_STAGE_MAX_CHUNKS_DEFAULT: usize = 32;
+
+    fn slab_stage_max_chunks() -> usize {
+        static MAX: OnceLock<usize> = OnceLock::new();
+        *MAX.get_or_init(|| {
+            std::env::var("VICTORY_VK_SLAB_STAGE_MAX_CHUNKS")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(SLAB_STAGE_MAX_CHUNKS_DEFAULT)
+                .clamp(16, 64)
+        })
+    }
+
+    /// Monotonic epoch tracker coupling `copy_pages_fn` staged writes to the GPU
+    /// timeline semaphore values reported in `track_in_flight_slab_staging`, so
+    /// sub-page AVX2 diffing against `slab.mapped` is 100% immune to in-flight
+    /// `V0 -> V1 -> V0` races.
+    struct SlabDiffEpochState {
+        cur_epoch: u64,
+        completed_epoch: u64,
+        /// Ordered `(epoch, submit_seq)` pairs for slab uploads submitted to the GPU.
+        pending_seqs: std::collections::VecDeque<(u64, u64)>,
+    }
+
+    static SLAB_DIFF_EPOCH: Mutex<SlabDiffEpochState> = Mutex::new(SlabDiffEpochState {
+        cur_epoch: 1,
+        completed_epoch: 0,
+        pending_seqs: std::collections::VecDeque::new(),
+    });
+
+    fn slab_diff_epoch_snapshot(done_seq: u64) -> (u64, u64) {
+        let mut s = SLAB_DIFF_EPOCH.lock().unwrap_or_else(|e| e.into_inner());
+        while let Some(&(ep, seq)) = s.pending_seqs.front() {
+            if seq <= done_seq {
+                s.completed_epoch = s.completed_epoch.max(ep);
+                s.pending_seqs.pop_front();
+            } else {
+                break;
+            }
+        }
+        (s.cur_epoch, s.completed_epoch)
+    }
+
+    fn note_slab_diff_submit(submit_seq: u64, done_seq: u64) {
+        let mut s = SLAB_DIFF_EPOCH.lock().unwrap_or_else(|e| e.into_inner());
+        let ep = s.cur_epoch;
+        s.cur_epoch = s.cur_epoch.saturating_add(1);
+        if submit_seq <= done_seq {
+            s.completed_epoch = s.completed_epoch.max(ep);
+        } else {
+            s.pending_seqs.push_back((ep, submit_seq));
+        }
+        while let Some(&(front_ep, front_seq)) = s.pending_seqs.front() {
+            if front_seq <= done_seq {
+                s.completed_epoch = s.completed_epoch.max(front_ep);
+                s.pending_seqs.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
 
     fn recycle_slab_staging_locked(q: &mut SlabUploadQueue, done_seq: u64) {
         if q.in_flight.is_empty() || done_seq == 0 {
             return;
         }
+        let max_chunks = slab_stage_max_chunks();
         let mut idx = 0usize;
         while idx < q.in_flight.len() {
             if q.in_flight[idx].0 <= done_seq {
                 let (_, chunk) = q.in_flight.swap_remove(idx);
                 if Arc::strong_count(&chunk) == 1
                     && chunk.capacity >= (4 << 20)
-                    && q.free.len() < SLAB_STAGE_MAX_CHUNKS
+                    && q.free.len() < max_chunks
                     && q.active.as_ref().is_none_or(|a| a.buffer != chunk.buffer)
                     && !q.in_flight.iter().any(|(_, c)| c.buffer == chunk.buffer)
                     && !q.free.iter().any(|f| f.buffer == chunk.buffer)
@@ -3953,13 +4025,15 @@ mod imp {
         used_chunks: Vec<Arc<MappedBdaBuffer>>,
         done_seq: u64,
     ) {
+        note_slab_diff_submit(submit_seq, done_seq);
+        let max_chunks = slab_stage_max_chunks();
         if let Ok(mut q) = st.slab_uploads.lock() {
             recycle_slab_staging_locked(&mut q, done_seq);
             for chunk in used_chunks {
                 if submit_seq <= done_seq {
                     if Arc::strong_count(&chunk) == 1
                         && chunk.capacity >= (4 << 20)
-                        && q.free.len() < SLAB_STAGE_MAX_CHUNKS
+                        && q.free.len() < max_chunks
                         && q.active.as_ref().is_none_or(|a| a.buffer != chunk.buffer)
                         && !q.in_flight.iter().any(|(_, c)| c.buffer == chunk.buffer)
                         && !q.free.iter().any(|f| f.buffer == chunk.buffer)
@@ -3984,6 +4058,7 @@ mod imp {
         if piece == 0 || VK_DEVICE_LOST.load(Ordering::Acquire) {
             return None;
         }
+        let max_chunks = slab_stage_max_chunks();
         let try_pop = |q: &mut SlabUploadQueue| -> Option<(Arc<MappedBdaBuffer>, usize)> {
             let need_align = q.cursor.next_multiple_of(16);
             if let Some(active) = q.active.as_ref()
@@ -4005,7 +4080,7 @@ mod imp {
                         return Some((out, 0));
                     }
                     if old.capacity >= (4 << 20)
-                        && q.free.len() < SLAB_STAGE_MAX_CHUNKS
+                        && q.free.len() < max_chunks
                         && !q.free.iter().any(|f| f.buffer == old.buffer)
                     {
                         q.free.push(old);
@@ -4039,7 +4114,7 @@ mod imp {
             if let Some(hit) = try_pop(&mut q) {
                 return Some(hit);
             }
-            let mut uniq: Vec<vk::Buffer> = Vec::with_capacity(8);
+            let mut uniq: Vec<vk::Buffer> = Vec::with_capacity(max_chunks);
             if let Some(a) = q.active.as_ref() {
                 uniq.push(a.buffer);
             }
@@ -4061,7 +4136,7 @@ mod imp {
         };
         let desired_cap = piece.max(SLAB_STAGE_CHUNK);
         let exact_cap = piece.next_multiple_of(64 << 10).max(piece);
-        let mut fresh_opt = if pooled_chunks < SLAB_STAGE_MAX_CHUNKS || piece > SLAB_STAGE_CHUNK {
+        let mut fresh_opt = if pooled_chunks < max_chunks || piece > SLAB_STAGE_CHUNK {
             create_mapped_bda_buffer_ex(st.backend.device.clone(), desired_cap, false)
         } else {
             None
@@ -4134,7 +4209,7 @@ mod imp {
         {
             let out = Arc::clone(active);
             q.cursor = need_align + piece;
-            if q.free.len() < SLAB_STAGE_MAX_CHUNKS {
+            if q.free.len() < max_chunks {
                 q.free.push(fresh);
             }
             return Some((out, need_align));
@@ -6229,6 +6304,56 @@ mod imp {
             }
             copy_us += cp_t0.elapsed().as_micros() as u64;
         }
+        fn wsync_diff_enabled() -> bool {
+            static ON: OnceLock<bool> = OnceLock::new();
+            *ON.get_or_init(|| {
+                std::env::var_os("VICTORY_VK_WSYNC_DIFF").is_none_or(|v| v != "0")
+            })
+        }
+
+        struct SlabInFlightDiff {
+            /// `(slab_buffer_raw, dst_off)` -> `(staged_epoch, optional 64 KiB CPU shadow)`
+            entries: HashMap<(u64, usize), (u64, Option<Box<[u8; crate::watch::PAGE]>>)>,
+            free_bufs: Vec<Box<[u8; crate::watch::PAGE]>>,
+            shadow_count: usize,
+        }
+
+        impl SlabInFlightDiff {
+            const MAX_SHADOWS: usize = 64;
+            const MAX_ENTRIES: usize = 4096;
+
+            fn new() -> Self {
+                Self {
+                    entries: HashMap::with_capacity(256),
+                    free_bufs: Vec::new(),
+                    shadow_count: 0,
+                }
+            }
+
+            fn evict_completed(&mut self, completed_epoch: u64) {
+                if self.entries.is_empty() {
+                    return;
+                }
+                let mut freed = Vec::new();
+                self.entries.retain(|_, (ep, buf)| {
+                    if *ep <= completed_epoch {
+                        if let Some(b) = buf.take() {
+                            freed.push(b);
+                        }
+                        false
+                    } else {
+                        true
+                    }
+                });
+                self.shadow_count = self.shadow_count.saturating_sub(freed.len());
+                for b in freed {
+                    if self.free_bufs.len() < Self::MAX_SHADOWS {
+                        self.free_bufs.push(b);
+                    }
+                }
+            }
+        }
+
         fn copy_pages_fn(
             st: &BridgeState,
             base: usize,
@@ -6241,8 +6366,199 @@ mod imp {
             gpu_clear_pages: &mut Vec<usize>,
             pending_out: &mut Vec<SlabHostCopy>,
         ) {
+            if pages.is_empty() {
+                return;
+            }
             let cp_t0 = Instant::now();
-            // Always stage via SlabUploadQueue (fixes host-slab CPU/GPU race on in-flight batches).
+            if wsync_diff_enabled() && !slab.mapped.is_null() {
+                use victory_vulkan::vk::Handle as _;
+                thread_local! {
+                    static NOW_BUF: std::cell::RefCell<Box<[u8; crate::watch::PAGE]>> =
+                        std::cell::RefCell::new(Box::new([0u8; crate::watch::PAGE]));
+                }
+                static IN_FLIGHT_DIFF: OnceLock<Mutex<SlabInFlightDiff>> = OnceLock::new();
+                let tracker = IN_FLIGHT_DIFF.get_or_init(|| Mutex::new(SlabInFlightDiff::new()));
+                let done_seq = st
+                    .completions
+                    .as_ref()
+                    .map_or(0, |h| h.semaphore_value())
+                    .max(st.last_completed_seq.load(Ordering::Acquire));
+                let (cur_epoch, completed_epoch) = slab_diff_epoch_snapshot(done_seq);
+                let min_va = pages.first().map_or(base, |&pg| (pg * crate::watch::PAGE).max(base));
+                let max_va = pages
+                    .last()
+                    .map_or(end, |&pg| ((pg + 1) * crate::watch::PAGE).min(end));
+                let gw_pages = snapshot_gpu_written_pages(st, min_va, max_va);
+                let slab_raw = slab.buffer.as_raw();
+                let safecopy_on = crate::safecopy::on();
+                if let Ok(mut diff_st) = tracker.lock() {
+                    diff_st.evict_completed(completed_epoch);
+                }
+                NOW_BUF.with_borrow_mut(|now_buf| {
+                    for &pg in pages {
+                        let pg_lo = (pg * crate::watch::PAGE).max(base);
+                        let pg_hi = ((pg + 1) * crate::watch::PAGE).min(end);
+                        if pg_hi <= pg_lo {
+                            continue;
+                        }
+                        let nbytes = pg_hi - pg_lo;
+                        let dst_off = slab_off + (pg_lo - base);
+                        if dst_off.saturating_add(nbytes) > slab.capacity {
+                            continue;
+                        }
+                        let now = &mut now_buf[..nbytes];
+                        // SAFETY: ZERO BridgeState locks are held while reading guest RAM
+                        // (deadlock-free even if `safecopy::copy` triggers a VEH soft-view fault).
+                        unsafe {
+                            if safecopy_on {
+                                if !crate::safecopy::copy(
+                                    now.as_mut_ptr(),
+                                    pg_lo as *const u8,
+                                    nbytes,
+                                ) {
+                                    copy_guest_or_zero(pg_lo, now.as_mut_ptr(), nbytes);
+                                }
+                            } else {
+                                copy_guest_or_zero(pg_lo, now.as_mut_ptr(), nbytes);
+                            }
+                        }
+                        let is_gpu_written = gw_pages.contains(&pg);
+                        let key = (slab_raw, dst_off);
+                        // Decide diffing strategy under the brief leaf lock:
+                        //  - Not GPU-written & not in-flight -> diff directly against `slab.mapped`.
+                        //  - Not GPU-written & in-flight with CPU shadow -> diff against CPU shadow.
+                        //  - GPU-written or first in-flight repeat -> stage full page (0 race).
+                        enum DiffPlan {
+                            DiffSlabMapped,
+                            RunsFromShadow(Vec<(usize, usize)>),
+                            StageFull,
+                        }
+                        let plan = if is_gpu_written {
+                            if let Ok(mut diff_st) = tracker.lock() {
+                                if let Some((_, Some(old_b))) = diff_st.entries.remove(&key) {
+                                    diff_st.shadow_count = diff_st.shadow_count.saturating_sub(1);
+                                    if diff_st.free_bufs.len() < SlabInFlightDiff::MAX_SHADOWS {
+                                        diff_st.free_bufs.push(old_b);
+                                    }
+                                }
+                            }
+                            DiffPlan::StageFull
+                        } else if let Ok(mut diff_st) = tracker.lock() {
+                            let d = &mut *diff_st;
+                            match d.entries.get_mut(&key) {
+                                None => DiffPlan::DiffSlabMapped,
+                                Some((ep, _)) if *ep <= completed_epoch => DiffPlan::DiffSlabMapped,
+                                Some((ep, Some(shadow_buf))) => {
+                                    let mut runs =
+                                        super::changed_runs(now, &shadow_buf[..nbytes]);
+                                    if !runs.is_empty() {
+                                        super::coalesce_changed_runs(&mut runs, 64);
+                                        for &(off, len) in &runs {
+                                            shadow_buf[off..off + len]
+                                                .copy_from_slice(&now[off..off + len]);
+                                        }
+                                        *ep = cur_epoch;
+                                    }
+                                    DiffPlan::RunsFromShadow(runs)
+                                }
+                                Some((ep, shadow_slot @ None)) => {
+                                    // First repeat while previous copy is still in-flight:
+                                    // capture a bounded 64 KiB CPU shadow so subsequent writes
+                                    // in the same frame diff cleanly with 0 `V0->V1->V0` hazard.
+                                    if d.shadow_count < SlabInFlightDiff::MAX_SHADOWS {
+                                        let mut b = d.free_bufs.pop().unwrap_or_else(|| {
+                                            Box::new([0u8; crate::watch::PAGE])
+                                        });
+                                        b[..nbytes].copy_from_slice(now);
+                                        *shadow_slot = Some(b);
+                                        d.shadow_count += 1;
+                                    }
+                                    *ep = cur_epoch;
+                                    DiffPlan::StageFull
+                                }
+                            }
+                        } else {
+                            DiffPlan::StageFull
+                        };
+                        match plan {
+                            DiffPlan::DiffSlabMapped => {
+                                // SAFETY: `dst_off + nbytes <= slab.capacity`, `slab.mapped` is
+                                // persistently mapped host-coherent RAM, and no GPU copy to this
+                                // page is in-flight (`ep <= completed_epoch`).
+                                let was = unsafe {
+                                    std::slice::from_raw_parts(slab.mapped.add(dst_off), nbytes)
+                                };
+                                let mut runs = super::changed_runs(now, was);
+                                if runs.is_empty() {
+                                    continue;
+                                }
+                                super::coalesce_changed_runs(&mut runs, 64);
+                                let mut staged_any = false;
+                                for (off, len) in runs {
+                                    if stage_slab_bytes_copy(
+                                        st,
+                                        slab,
+                                        dst_off + off,
+                                        &now[off..off + len],
+                                        pending_out,
+                                    ) {
+                                        staged_any = true;
+                                    }
+                                }
+                                if staged_any {
+                                    if let Ok(mut diff_st) = tracker.lock()
+                                        && diff_st.entries.len() < SlabInFlightDiff::MAX_ENTRIES
+                                    {
+                                        diff_st.entries.insert(key, (cur_epoch, None));
+                                    }
+                                    *updated_pages += 1;
+                                    gpu_clear_pages.push(pg);
+                                }
+                            }
+                            DiffPlan::RunsFromShadow(runs) => {
+                                if runs.is_empty() {
+                                    continue;
+                                }
+                                let mut staged_any = false;
+                                for (off, len) in runs {
+                                    if stage_slab_bytes_copy(
+                                        st,
+                                        slab,
+                                        dst_off + off,
+                                        &now[off..off + len],
+                                        pending_out,
+                                    ) {
+                                        staged_any = true;
+                                    }
+                                }
+                                if staged_any {
+                                    *updated_pages += 1;
+                                    gpu_clear_pages.push(pg);
+                                }
+                            }
+                            DiffPlan::StageFull => {
+                                if stage_slab_bytes_copy(st, slab, dst_off, now, pending_out) {
+                                    if let Ok(mut diff_st) = tracker.lock()
+                                        && diff_st.entries.len() < SlabInFlightDiff::MAX_ENTRIES
+                                    {
+                                        diff_st
+                                            .entries
+                                            .entry(key)
+                                            .and_modify(|(ep, _)| *ep = cur_epoch)
+                                            .or_insert((cur_epoch, None));
+                                    }
+                                    *updated_pages += 1;
+                                    gpu_clear_pages.push(pg);
+                                }
+                            }
+                        }
+                    }
+                });
+                *copy_us += cp_t0.elapsed().as_micros() as u64;
+                return;
+            }
+            // Fallback path (`VICTORY_VK_WSYNC_DIFF=0` or `DEVICE_LOCAL` VRAM slab):
+            // stage contiguous dirty page runs via SlabUploadQueue.
             let mut i = 0usize;
             while i < pages.len() {
                 let first_pg = pages[i];
@@ -7196,6 +7512,273 @@ mod imp {
         ensure_host_range_imported_hint(st, va, len, allow_watch, false)
     }
 
+    /// Fast zero-copy BDA lookup: checks `HostMemoryPool` (direct `host_ptr == guest_va`)
+    /// first, then falls back to `st.regions` ONLY when secondary-RW-view `MEM_MAPPED`
+    /// zero-copy regions are active (`guest_base != region.host_ptr`).
+    #[inline]
+    fn lookup_region_bda(st: &BridgeState, va: usize, len: usize) -> Option<vk::DeviceAddress> {
+        if let Some(bda) = st.backend.translate_gpu_address(va, len) {
+            return Some(bda);
+        }
+        if st.has_mapped_zerocopy.load(Ordering::Acquire)
+            && let Ok(map) = st.regions.read()
+            && let Some((&r_at, &(r_len, ref reg))) = map.range(..=va).next_back()
+        {
+            let off = va.checked_sub(r_at)?;
+            if off.checked_add(len)? <= r_len {
+                return Some(reg.device_address + off as u64);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn lookup_region_buffer(st: &BridgeState, va: usize, len: usize) -> Option<(vk::Buffer, u64)> {
+        if let Some(b) = st.backend.host_memory.translate_buffer(va, len) {
+            return Some(b);
+        }
+        if st.has_mapped_zerocopy.load(Ordering::Acquire)
+            && let Ok(map) = st.regions.read()
+            && let Some((&r_at, &(r_len, ref reg))) = map.range(..=va).next_back()
+        {
+            let off = va.checked_sub(r_at)?;
+            if off.checked_add(len)? <= r_len {
+                return Some((reg.buffer, off as u64));
+            }
+        }
+        None
+    }
+
+    fn zerocopy_mapped_enabled() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var_os("VICTORY_VK_ZEROCOPY_MAPPED").is_none_or(|v| v != "0")
+        })
+    }
+
+    /// Attempts to zero-copy import a large contiguous `MEM_MAPPED` title heap (such as
+    /// `0xd6c0000`, ~185 MiB) via a private secondary `MapViewOfFile(FILE_MAP_WRITE)` view
+    /// of the underlying section (`port.rs:206-250` pattern).
+    ///
+    /// Because the secondary view is never registered with `watch.rs` or `inplace::views`,
+    /// `watch.rs` page-protection guards on the title's primary view never touch our RW view,
+    /// while CPU writes and GPU reads share the exact same physical pages with 0 copies and
+    /// 0 `wsync` overhead. Falls back cleanly to `mapped_slab` on any refusal or race.
+    fn try_import_mapped_zerocopy(
+        st: &BridgeState,
+        va: usize,
+        req_end: usize,
+        probe_lo: usize,
+        probe_hi: usize,
+        align: usize,
+    ) -> Option<ImportStatus> {
+        use windows_sys::Win32::System::Memory::{
+            FILE_MAP_WRITE, MEM_COMMIT, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS,
+            MapViewOfFile, PAGE_EXECUTE_READWRITE, PAGE_GUARD, PAGE_NOACCESS, PAGE_READWRITE,
+            UnmapViewOfFile, VirtualQuery,
+        };
+        if !zerocopy_mapped_enabled() {
+            return None;
+        }
+        let probe_len = probe_hi.saturating_sub(probe_lo).max(1);
+        let gen_before = st.freeing_gen.load(Ordering::Acquire);
+        let stretch = crate::inplace::native_stretch(probe_lo, probe_len)?;
+        let s_lo = stretch.first;
+        let s_bytes = stretch.bytes;
+        let s_hi = s_lo.checked_add(s_bytes)?;
+        if s_bytes < (1 << 20)
+            || s_bytes > (256 << 20)
+            || s_lo > va
+            || s_hi < req_end
+            || !s_lo.is_multiple_of(align)
+            || !s_bytes.is_multiple_of(align)
+            || (stretch.offset & 0xffff) != 0
+        {
+            return None;
+        }
+        if st
+            .failed_zerocopy_mapped
+            .lock()
+            .is_ok_and(|f| f.contains(&s_lo))
+        {
+            return None;
+        }
+        if st
+            .mem_bytes_live
+            .load(Ordering::Relaxed)
+            .saturating_add(s_bytes as u64)
+            > st.max_host_bytes
+        {
+            return None;
+        }
+        // Reject if any existing region/shadow already overlaps `[s_lo, s_hi)`.
+        if let Ok(map) = st.regions.read()
+            && map
+                .range(..s_hi)
+                .next_back()
+                .is_some_and(|(&r_at, &(r_len, _))| r_at.saturating_add(r_len) > s_lo)
+        {
+            return None;
+        }
+        if let Ok(smap) = st.mapped_shadows.read()
+            && smap
+                .range(..s_hi)
+                .next_back()
+                .is_some_and(|(&r_at, e)| r_at.saturating_add(e.cap) > s_lo)
+        {
+            return None;
+        }
+        if st.wide_shadows_len.load(Ordering::Relaxed) > 0
+            && let Ok(wide) = st.wide_shadows.read()
+            && wide
+                .iter()
+                .any(|e| e.base < s_hi && e.base.saturating_add(e.cap) > s_lo)
+        {
+            return None;
+        }
+        // SAFETY: `stretch.section` is a live duplicated handle from `inplace::native_stretch`
+        // for a native-import-eligible section, and `[stretch.offset, +s_bytes)` is in bounds.
+        let view = unsafe {
+            MapViewOfFile(
+                stretch.section,
+                FILE_MAP_WRITE,
+                (stretch.offset >> 32) as u32,
+                stretch.offset as u32,
+                s_bytes,
+            )
+        }
+        .Value as usize;
+        if view == 0 {
+            if let Ok(mut f) = st.failed_zerocopy_mapped.lock() {
+                f.insert(s_lo);
+            }
+            return None;
+        }
+        let unmap = |addr: usize| {
+            // SAFETY: our private view, with no live Vulkan import referencing it.
+            unsafe {
+                UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                    Value: addr as *mut c_void,
+                });
+            }
+        };
+        if !view.is_multiple_of(align) {
+            unmap(view);
+            if let Ok(mut f) = st.failed_zerocopy_mapped.lock() {
+                f.insert(s_lo);
+            }
+            return None;
+        }
+        // Verify every page of our secondary view is committed & writable (`FOLL_WRITE` safe).
+        let mut cur = view;
+        let view_end = view.saturating_add(s_bytes);
+        while cur < view_end {
+            let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            let q = unsafe {
+                VirtualQuery(
+                    cur as *const c_void,
+                    &mut m,
+                    std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+                )
+            };
+            let base_p = m.Protect & !(0x200 | 0x400);
+            let rw_ok = matches!(base_p, PAGE_READWRITE | PAGE_EXECUTE_READWRITE);
+            if q == 0
+                || m.State != MEM_COMMIT
+                || (m.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0
+                || !rw_ok
+                || m.RegionSize == 0
+            {
+                unmap(view);
+                if let Ok(mut f) = st.failed_zerocopy_mapped.lock() {
+                    f.insert(s_lo);
+                }
+                return None;
+            }
+            let next = (m.BaseAddress as usize).saturating_add(m.RegionSize);
+            if next <= cur {
+                unmap(view);
+                if let Ok(mut f) = st.failed_zerocopy_mapped.lock() {
+                    f.insert(s_lo);
+                }
+                return None;
+            }
+            cur = next;
+        }
+        let t0 = Instant::now();
+        // SAFETY: `view..view+s_bytes` is a committed RW mapping aligned to `align`, and
+        // `on_host_memory_freeing` unmaps `view` strictly after GPU drain & `region` drop.
+        let region = match unsafe { st.backend.register_host_memory(view as *mut c_void, s_bytes) }
+        {
+            Ok(reg) => reg,
+            Err(e) => {
+                unmap(view);
+                if let Ok(mut f) = st.failed_zerocopy_mapped.lock() {
+                    f.insert(s_lo);
+                }
+                static ZC_ERR: AtomicU64 = AtomicU64::new(0);
+                if ZC_ERR.fetch_add(1, Ordering::Relaxed) < 8 {
+                    tracing::warn!(
+                        guest = format_args!("{s_lo:#x}"),
+                        bytes = s_bytes,
+                        view = format_args!("{view:#x}"),
+                        error = %format!("{e:#}"),
+                        "[victory-vulkan] secondary RW view zero-copy import failed; falling back to mapped_slab"
+                    );
+                }
+                return None;
+            }
+        };
+        let reg_bda = region.device_address;
+        // Publish under `st.regions.write()` after re-verifying no concurrent free or overlap.
+        let mut map = st.regions.write().unwrap_or_else(|e| e.into_inner());
+        let raced = st.freeing_gen.load(Ordering::Acquire) != gen_before
+            || map
+                .range(..s_hi)
+                .next_back()
+                .is_some_and(|(&r_at, &(r_len, _))| r_at.saturating_add(r_len) > s_lo)
+            || st.mapped_shadows.read().is_ok_and(|smap| {
+                smap.range(..s_hi)
+                    .next_back()
+                    .is_some_and(|(&r_at, e)| r_at.saturating_add(e.cap) > s_lo)
+            })
+            || (st.wide_shadows_len.load(Ordering::Relaxed) > 0
+                && st.wide_shadows.read().is_ok_and(|wide| {
+                    wide.iter()
+                        .any(|e| e.base < s_hi && e.base.saturating_add(e.cap) > s_lo)
+                }));
+        if raced {
+            drop(map);
+            let _ = st.backend.host_memory.forget(view);
+            drop(region);
+            unmap(view);
+            return None;
+        }
+        map.insert(s_lo, (s_bytes, region));
+        if let Ok(mut views) = st.zerocopy_mapped_views.lock() {
+            views.insert(s_lo, view);
+        }
+        st.has_mapped_zerocopy.store(true, Ordering::Release);
+        st.mem_import_us
+            .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+        st.mem_regions_ok.fetch_add(1, Ordering::Relaxed);
+        st.mem_bytes_live
+            .fetch_add(s_bytes as u64, Ordering::Relaxed);
+        st.mem_bytes_total
+            .fetch_add(s_bytes as u64, Ordering::Relaxed);
+        drop(map);
+        register_and_stamp_mem_dir_region(st, s_lo, s_bytes, reg_bda);
+        tracing::info!(
+            guest = format_args!("{s_lo:#x}..{s_hi:#x}"),
+            mb = s_bytes >> 20,
+            offset = format_args!("{:#x}", stretch.offset),
+            view = format_args!("{view:#x}"),
+            bda = format_args!("{reg_bda:#x}"),
+            "[victory-vulkan] zero-copy secondary RW view imported for MEM_MAPPED stretch (0 memcpy, 0 wsync)"
+        );
+        Some(ImportStatus::HostZeroCopy)
+    }
+
     fn ensure_host_range_imported_hint(
         st: &BridgeState,
         va: usize,
@@ -7206,7 +7789,7 @@ mod imp {
         if va < 0x10000 || len == 0 {
             return ImportStatus::Unmapped;
         }
-        if st.backend.translate_gpu_address(va, len).is_some() {
+        if lookup_region_bda(st, va, len).is_some() {
             return ImportStatus::HostZeroCopy;
         }
         // Check if `va..va+len` is already backed by `mapped_slabs`; if clean, return immediately
@@ -8429,6 +9012,13 @@ mod imp {
         }
 
         if needs_slab {
+            if first_type == MEM_MAPPED
+                && allow_watch
+                && let Some(status) =
+                    try_import_mapped_zerocopy(st, va, req_end, at, target_end, align)
+            {
+                return status;
+            }
             return cache_in_slab(at, target_end, whole_ext.is_some(), false, None, false, 0);
         }
         let _ = saw_ro_mapped;
@@ -8486,7 +9076,7 @@ mod imp {
             drop(map);
             return cache_in_slab(at, target_end, false, false, None, false, 0);
         }
-        if st.backend.translate_gpu_address(va, len).is_some() {
+        if lookup_region_bda(st, va, len).is_some() {
             return ImportStatus::HostZeroCopy;
         }
         // Clip against any adjacent imported region so there is never an overlap;
@@ -8796,14 +9386,14 @@ mod imp {
         allow_watch: bool,
         prefer_vram: bool,
     ) -> Option<(vk::DeviceAddress, u8)> {
-        if let Some(bda) = st.backend.translate_gpu_address(va, len) {
+        if let Some(bda) = lookup_region_bda(st, va, len) {
             return Some((bda, 0));
         }
         if let Some((bda, loc)) = lookup_mapped_shadow_bda_loc_pref(st, va, len, prefer_vram) {
             return Some((bda, loc));
         }
         let _ = ensure_host_range_imported_hint(st, va, len, allow_watch, prefer_vram);
-        if let Some(bda) = st.backend.translate_gpu_address(va, len) {
+        if let Some(bda) = lookup_region_bda(st, va, len) {
             return Some((bda, 0));
         }
         lookup_mapped_shadow_bda_loc_pref(st, va, len, prefer_vram)
@@ -9206,19 +9796,13 @@ mod imp {
         va: usize,
         len: usize,
     ) -> Option<(vk::Buffer, u64)> {
-        if let Some(b) = st
-            .backend
-            .host_memory
-            .translate_buffer(va, len)
+        if let Some(b) = lookup_region_buffer(st, va, len)
             .or_else(|| lookup_mapped_shadow_buf(st, va, len))
         {
             return Some(b);
         }
         ensure_host_range_imported(st, va, len);
-        st.backend
-            .host_memory
-            .translate_buffer(va, len)
-            .or_else(|| lookup_mapped_shadow_buf(st, va, len))
+        lookup_region_buffer(st, va, len).or_else(|| lookup_mapped_shadow_buf(st, va, len))
     }
 
     /// Safely stages a transient/MEM_MAPPED vertex or index buffer into our persistently
@@ -10266,7 +10850,7 @@ mod imp {
     }
 
     fn is_va_already_imported_clean(st: &BridgeState, va: usize, len: usize) -> bool {
-        if st.backend.translate_gpu_address(va, len).is_some() {
+        if lookup_region_bda(st, va, len).is_some() {
             return true;
         }
         let Some(end) = va.checked_add(len) else {
@@ -12183,7 +12767,13 @@ mod imp {
                 neg.retain(|&pg| pg < first_pg || pg >= last_pg);
             }
         }
-        let mut removed_regions = Vec::new();
+        if len > 0
+            && let Ok(mut fzc) = st.failed_zerocopy_mapped.lock()
+            && !fzc.is_empty()
+        {
+            fzc.retain(|&s_lo| s_lo < at || s_lo >= end);
+        }
+        let mut removed_regions: Vec<(usize, Arc<HostImportRegion>)> = Vec::new();
         {
             let mut map = st.regions.write().unwrap_or_else(|e| e.into_inner());
             let start_key = map
@@ -12200,18 +12790,18 @@ mod imp {
                 .collect();
             for key in to_remove {
                 if let Some((r_len, region)) = map.remove(&key) {
-                    let _ = st.backend.host_memory.forget(key);
+                    let _ = st.backend.host_memory.forget(region.host_ptr);
                     st.mem_bytes_live
                         .fetch_sub(r_len as u64, Ordering::Relaxed);
                     st.mem_freed.fetch_add(1, Ordering::Relaxed);
-                    removed_regions.push(region);
+                    removed_regions.push((key, region));
                 }
             }
         }
         if !removed_regions.is_empty() {
             let retire_seq = st.last_submit_seq.load(Ordering::Acquire);
-            for reg in &removed_regions {
-                clear_mem_dir_region(st, reg.host_ptr, reg.size, retire_seq);
+            for (guest_key, reg) in &removed_regions {
+                clear_mem_dir_region(st, *guest_key, reg.size, retire_seq);
             }
         }
         if len > 0 {
@@ -12273,7 +12863,8 @@ mod imp {
             for (seq, reg) in retire.drain(..) {
                 let r_end = reg.host_ptr.saturating_add(reg.size);
                 if reg.host_ptr < end && at < r_end {
-                    removed_regions.push(reg);
+                    let hp = reg.host_ptr;
+                    removed_regions.push((hp, reg));
                 } else {
                     keep.push((seq, reg));
                 }
@@ -12322,7 +12913,32 @@ mod imp {
                     );
                 }
             }
+            let mut views_to_unmap: Vec<usize> = Vec::new();
+            if drained
+                && st.has_mapped_zerocopy.load(Ordering::Acquire)
+                && let Ok(mut views) = st.zerocopy_mapped_views.lock()
+            {
+                for &(guest_key, _) in &removed_regions {
+                    if let Some(view) = views.remove(&guest_key) {
+                        views_to_unmap.push(view);
+                    }
+                }
+                if views.is_empty() {
+                    st.has_mapped_zerocopy.store(false, Ordering::Release);
+                }
+            }
             drop(removed_regions);
+            for view in views_to_unmap {
+                // SAFETY: GPU queue is idle and `HostImportRegion` (`VkBuffer`/`VkDeviceMemory`)
+                // has already been dropped above.
+                unsafe {
+                    windows_sys::Win32::System::Memory::UnmapViewOfFile(
+                        windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS {
+                            Value: view as *mut c_void,
+                        },
+                    );
+                }
+            }
         }
     }
 
@@ -14186,7 +14802,7 @@ mod imp {
         // host memory region, it is already VirtualQuery-validated committed readable memory
         // (and `on_host_memory_freeing` removes it before decommit), saving thousands of
         // kernel `VirtualQuery` syscalls per frame.
-        let avail = if st.backend.translate_gpu_address(va, copy_len).is_some() {
+        let avail = if lookup_region_bda(st, va, copy_len).is_some() {
             copy_len
         } else {
             use windows_sys::Win32::System::Memory::{
@@ -15777,12 +16393,32 @@ mod imp {
             }
         }
         if lists_out.is_empty() {
-            // Upload-only submissions (e.g. `execute_sync_internal(bake_list)` before a
-            // character skin bake) record zero draw/dispatch commands into `VkCmdList`.
-            // Flush ONLY when a synchronous list upload or coarse-mip promote is pending
-            // so unrelated empty lists never steal half-staged `ahead` background batches.
-            if st.sync_tex_uploads_pending.load(Ordering::Acquire)
-                || st.tex_promotes_pending.load(Ordering::Acquire)
+            // Coalesce empty-list texture uploads onto the next `execute_batch_chunk`
+            // (`drain_pending_tex_uploads`) instead of submitting 35–40 standalone empty
+            // `vkQueueSubmit2`s/frame; only flush standalone when `tex_staging` nears
+            // capacity (>50% of `TEX_STAGE_MAX_CHUNKS`), or when coalescing is disabled
+            // (`VICTORY_VK_COALESCE_UP_FLUSHES=0`). Explicit sync/bake and present paths
+            // still flush directly.
+            static COALESCE: OnceLock<bool> = OnceLock::new();
+            let coalesce = *COALESCE.get_or_init(|| {
+                std::env::var_os("VICTORY_VK_COALESCE_UP_FLUSHES").is_none_or(|v| v != "0")
+            });
+            let near_cap = if st.tex_uploads_pending.load(Ordering::Acquire) {
+                st.tex_staging.try_lock().is_ok_and(|pool| {
+                    !pool.pending_uploads.is_empty()
+                        && pool
+                            .allocated_chunks
+                            .load(Ordering::Acquire)
+                            .saturating_sub(pool.free.len())
+                            >= (TEX_STAGE_MAX_CHUNKS / 2)
+                })
+            } else {
+                false
+            };
+            if near_cap
+                || (!coalesce
+                    && (st.sync_tex_uploads_pending.load(Ordering::Acquire)
+                        || st.tex_promotes_pending.load(Ordering::Acquire)))
             {
                 let _ = flush_pending_uploads_async();
             }
@@ -23058,3 +23694,189 @@ pub(crate) use imp::{
     vk_desc_heap_write_tlas, vk_device, vk_find_copy, vk_mark_gpu_written,
     vk_pipeline_cache, vk_submit_init_cmd, vk_write_rt_table,
 };
+
+/// Returns the `(offset, len)` byte runs where `now` differs from `was` (scalar fallback).
+/// Ported from `larp-upstream/crates/larp-gpu/src/shadow.rs`.
+#[allow(dead_code)]
+fn changed_runs_scalar(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+    let n = now.len().min(was.len());
+    let mut runs = Vec::new();
+    let mut i = 0;
+    while i < n {
+        while i + 8 <= n && now[i..i + 8] == was[i..i + 8] {
+            i += 8;
+        }
+        while i < n && now[i] == was[i] {
+            i += 1;
+        }
+        if i >= n {
+            break;
+        }
+        let first = i;
+        while i < n && now[i] != was[i] {
+            i += 1;
+        }
+        runs.push((first, i - first));
+    }
+    runs
+}
+
+/// Returns the `(offset, len)` byte runs where `now` differs from `was` using AVX2 32-byte loads.
+/// Ported from `larp-upstream/crates/larp-gpu/src/shadow.rs:1343-1400`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(dead_code)]
+unsafe fn changed_runs_avx2(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+    use std::arch::x86_64::{__m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8};
+
+    let n = now.len().min(was.len());
+    let now_ptr = now.as_ptr();
+    let was_ptr = was.as_ptr();
+    let mut runs = Vec::new();
+    let mut i = 0;
+    while i < n {
+        while i + 32 <= n {
+            // SAFETY: `i + 32 <= n <= now.len(), was.len()`, unaligned load.
+            let eq = unsafe {
+                let a = _mm256_loadu_si256(now_ptr.add(i) as *const __m256i);
+                let b = _mm256_loadu_si256(was_ptr.add(i) as *const __m256i);
+                _mm256_movemask_epi8(_mm256_cmpeq_epi8(a, b)) as u32
+            };
+            if eq == u32::MAX {
+                i += 32;
+            } else {
+                i += (!eq).trailing_zeros() as usize;
+                break;
+            }
+        }
+        while i + 8 <= n && now[i..i + 8] == was[i..i + 8] {
+            i += 8;
+        }
+        while i < n && now[i] == was[i] {
+            i += 1;
+        }
+        if i >= n {
+            break;
+        }
+        let first = i;
+        while i + 32 <= n {
+            // SAFETY: `i + 32 <= n <= now.len(), was.len()`, unaligned load.
+            let eq = unsafe {
+                let a = _mm256_loadu_si256(now_ptr.add(i) as *const __m256i);
+                let b = _mm256_loadu_si256(was_ptr.add(i) as *const __m256i);
+                _mm256_movemask_epi8(_mm256_cmpeq_epi8(a, b)) as u32
+            };
+            if eq == 0 {
+                i += 32;
+            } else {
+                i += eq.trailing_zeros() as usize;
+                break;
+            }
+        }
+        while i < n && now[i] != was[i] {
+            i += 1;
+        }
+        runs.push((first, i - first));
+    }
+    runs
+}
+
+/// Dispatches `changed_runs_avx2` when AVX2 is available at runtime, else `changed_runs_scalar`.
+#[allow(dead_code)]
+fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if now.len().min(was.len()) >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: runtime AVX2 feature detection succeeded above.
+            return unsafe { changed_runs_avx2(now, was) };
+        }
+    }
+    changed_runs_scalar(now, was)
+}
+
+/// Merges sorted `(offset, len)` diff runs separated by `<= max_gap` unchanged bytes so
+/// scattered struct-field writes emit one contiguous staging copy per cache-line cluster.
+#[allow(dead_code)]
+fn coalesce_changed_runs(runs: &mut Vec<(usize, usize)>, max_gap: usize) {
+    if runs.len() <= 1 {
+        return;
+    }
+    let mut write = 0usize;
+    for read in 1..runs.len() {
+        let (prev_off, prev_len) = runs[write];
+        let (cur_off, cur_len) = runs[read];
+        let prev_end = prev_off.saturating_add(prev_len);
+        if cur_off <= prev_end.saturating_add(max_gap) {
+            let new_end = prev_end.max(cur_off.saturating_add(cur_len));
+            runs[write].1 = new_end - prev_off;
+        } else {
+            write += 1;
+            runs[write] = (cur_off, cur_len);
+        }
+    }
+    runs.truncate(write + 1);
+}
+
+#[cfg(test)]
+mod changed_runs_tests {
+    use super::{changed_runs, changed_runs_scalar, coalesce_changed_runs};
+
+    #[test]
+    fn changed_runs_matches_scalar_across_lengths_and_patterns() {
+        let lengths = [0usize, 1, 7, 8, 15, 31, 32, 33, 63, 64, 65, 127, 256, 4096, 65_536];
+        let mut seed = 0x517c_c1b7_2722_0a95u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for &len in &lengths {
+            let was: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+            // 1. Identical buffers -> 0 runs (false-dirty 64 KiB page stages 0 bytes).
+            assert!(changed_runs(&was, &was).is_empty(), "len={len}");
+            assert!(changed_runs_scalar(&was, &was).is_empty(), "len={len}");
+
+            // 2. All-different buffers -> single run covering entire buffer.
+            let inv: Vec<u8> = was.iter().map(|b| b ^ 0xff).collect();
+            let expected_all = if len == 0 { vec![] } else { vec![(0, len)] };
+            assert_eq!(changed_runs(&inv, &was), expected_all, "all-diff len={len}");
+            assert_eq!(changed_runs_scalar(&inv, &was), expected_all, "scalar all-diff len={len}");
+
+            // 3. Random sparse + multi-vector mutations across 32-byte boundaries.
+            let mut now = was.clone();
+            if len > 0 {
+                for _ in 0..(len / 17).clamp(1, 128) {
+                    let pos = (next() as usize) % len;
+                    let span = ((next() as usize) % 73).min(len - pos);
+                    for b in &mut now[pos..pos + span] {
+                        *b ^= 0x5a;
+                    }
+                }
+                // Explicitly mutate first and last byte to test boundary handling.
+                now[0] ^= 1;
+                now[len - 1] ^= 1;
+            }
+            let got = changed_runs(&now, &was);
+            let want = changed_runs_scalar(&now, &was);
+            assert_eq!(got, want, "avx2 vs scalar mismatch at len={len}");
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: checked above.
+                let avx = unsafe { super::changed_runs_avx2(&now, &was) };
+                assert_eq!(avx, want, "explicit avx2 mismatch at len={len}");
+            }
+        }
+    }
+
+    #[test]
+    fn coalesce_merges_small_gaps_and_preserves_large_gaps() {
+        let mut runs = vec![(0, 4), (16, 8), (80, 4), (200, 16), (264, 4)];
+        coalesce_changed_runs(&mut runs, 64);
+        assert_eq!(runs, vec![(0, 84), (200, 68)]);
+
+        let mut empty: Vec<(usize, usize)> = Vec::new();
+        coalesce_changed_runs(&mut empty, 64);
+        assert!(empty.is_empty());
+    }
+}

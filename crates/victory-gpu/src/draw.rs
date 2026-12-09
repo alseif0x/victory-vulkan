@@ -2682,6 +2682,11 @@ impl State {
             };
         }
         if kind == USER_VIEW_BIAS {
+            // Vulkan 64-bit BDA root views are byte-exact (no 16-byte D3D12 shadow
+            // rounding); avoid touching D3D12 `shadow::find` / `GetGPUVirtualAddress`.
+            if crate::vulkan_bridge::bypass_d3d12() {
+                return 0;
+            }
             // The view begins on 16 bytes of the copy the address finds
             // (`root_uav`, `root_srv_table`).
             // shortcut: found again here, not taken from the list's slot.

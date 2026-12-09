@@ -9265,7 +9265,21 @@ impl Host {
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
         let _submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         let prep_t0 = Instant::now();
-        let heaps_synced = crate::descriptor::begin_sync_heaps();
+        let ids: Vec<usize> = runs.iter().map(|r| r.vk_id()).collect();
+        let has_vk_cmds = ids.iter().any(|&id| crate::vulkan_bridge::has_recorded_cmds(id));
+        // Skip waking/stalling `victory-heap-sync` on empty upload-only lists (35–40×/frame);
+        // when real Vulkan draw/dispatch work is present, honor `heap_marks` so we reuse
+        // already-requested rounds instead of queueing redundant syncs.
+        let heaps_synced = if has_vk_cmds {
+            let mark = crate::heap_marks::needed();
+            if mark != 0 {
+                Some(crate::descriptor::begin_sync_heaps_after(mark))
+            } else {
+                Some(crate::descriptor::begin_sync_heaps())
+            }
+        } else {
+            None
+        };
         let mut batch = Batch::reused();
         let (mut copies_us, mut up_us) = (0u64, 0u64);
         for list in runs {
@@ -9276,12 +9290,18 @@ impl Host {
                         if !batch.due.is_empty() {
                             batch.refresh_textures();
                         }
+                        if crate::heap_marks::on() && crate::descriptor::in_shader_heap(dst, len) {
+                            crate::heap_marks::prep_wrote();
+                        }
                         copy_mapped(dst as *mut u8, src as *const u8, len, true);
                         crate::watch::wrote(dst, len);
                     }
                     Step::Run(work) | Step::Host(work, _) => {
                         if !batch.due.is_empty() {
                             batch.refresh_textures();
+                        }
+                        if matches!(step, Step::Run(_)) && crate::heap_marks::on() {
+                            crate::heap_marks::prep_wrote();
                         }
                         work();
                     }
@@ -9299,6 +9319,9 @@ impl Host {
                     Step::Placed(p) => {
                         if !batch.due.is_empty() {
                             batch.refresh_textures();
+                        }
+                        if crate::heap_marks::on() && crate::descriptor::in_shader_heap(p.dst, p.len) {
+                            crate::heap_marks::prep_wrote();
                         }
                         let _ = p.prepare(true, false);
                     }
@@ -9318,13 +9341,20 @@ impl Host {
         let tx_t0 = Instant::now();
         batch.refresh_textures();
         let tx_us = tx_t0.elapsed().as_micros() as u64;
-        let heaps_began = Instant::now();
-        drop(heaps_synced);
-        let hs_us = heaps_began.elapsed().as_micros() as u64;
-        let mw_t0 = Instant::now();
-        crate::descriptor::make_waiting();
-        let mw_us = mw_t0.elapsed().as_micros() as u64;
-        let ids: Vec<usize> = runs.iter().map(|r| r.vk_id()).collect();
+        let (hs_us, mw_us) = if let Some(heaps_synced) = heaps_synced {
+            let heaps_began = Instant::now();
+            drop(heaps_synced);
+            let hs = heaps_began.elapsed().as_micros() as u64;
+            if crate::heap_marks::on() {
+                crate::heap_marks::heaps_waited(hs * 1000);
+            }
+            let mw_t0 = Instant::now();
+            crate::descriptor::make_waiting();
+            let mw = mw_t0.elapsed().as_micros() as u64;
+            (hs, mw)
+        } else {
+            (0, 0)
+        };
         crate::vulkan_bridge::add_submit_prep_us(prep_t0.elapsed().as_micros() as u64);
         crate::vulkan_bridge::add_submit_prep_split(
             copies_us,
@@ -9376,6 +9406,9 @@ impl Host {
     pub(crate) fn execute_sync_internal(&self, list: &HostList) {
         if self.vk_bypass_submit() {
             self.submit_vulkan_bypass(&[list]);
+            // Explicit sync/bake lists may carry upload-only texture copies whose results
+            // must be flushed immediately even with `VICTORY_VK_COALESCE_UP_FLUSHES=1`.
+            let _ = crate::vulkan_bridge::flush_pending_uploads_async();
             return;
         }
         let _ = self.submit(&[list], &[], false, false);
