@@ -1126,7 +1126,8 @@ fn divergent_broadcast_quad_read_is_guarded() {
         mesh_stride: 0,
     };
     let bad = crate::structure::Map::default();
-    let mut l = Lower::new(&parts, &bad, None);
+    let empty = crate::structure::Set::default();
+    let mut l = Lower::new(&parts, &bad, None, &empty, &empty, &empty);
     let ballot = "dx.op.waveActiveBallot";
 
     // A one-source broadcast in a block not every lane runs takes the guard.

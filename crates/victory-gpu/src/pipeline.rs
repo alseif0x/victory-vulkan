@@ -664,12 +664,81 @@ pub(crate) fn builder_allowed() -> bool {
     make::builder_asked()
 }
 
+/// Parses `VICTORY_VK_SKIP_SW_BVH` (default `false` / `0`).
+///
+/// **Verified dependency audit (`vk_rt.rs` + `victory-shader/src/emit/{guide,native}.rs`)**:
+/// Unlike `larp-upstream` (which replaces console BVH walkers with pure `TraceRayInline`
+/// HLSL shaders in `shaders/replace/` with `SLOT_MEM=0` and intercepts `XboxBvhBuilder.dll`
+/// prebuild/build/rehydrate/copy via `bvh.rs`), `victory-broadside-vulkan`'s current
+/// `VICTORY_RT_HW=native-card` pipeline still HARD-DEPENDS on `XboxBvhBuilder.dll`'s console
+/// BVH GPU buffer output in four places:
+/// 1. `vk_rt.rs::record_leaves_pass` (`rt_leaves.rs`) reads the console BLAS header
+///    (`dword 3` element count, `dword 13` elements offset) and console triangle leaf nodes
+///    (`dwords 12-14` geometry/primitive/pair) at `b.dest_addr` (`fill.dest`) to populate the
+///    64 MiB `RT_LEAF_VIEW` table, and console TLAS instance nodes (`dword 28`) in `places_mode`.
+/// 2. `victory-shader/src/emit/guide.rs::hw_resolve` reads the console TLAS header (`row`
+///    offset 48..56) and console TLAS instance node (`bottom_pointer`, `bottom_base`,
+///    `dword 28`) via `SLOT_MEMORY` (`t254`) on every `RayQuery` candidate hit.
+/// 3. `victory-shader/src/emit/native.rs` falls back to `NAT_OWN` (and wave walks always
+///    walk) console BVH box/triangle nodes built by `XboxBvhBuilder.dll` if `hw_resolve` fails.
+/// 4. `victory-hle/src/modules/bvh_builder.rs` (`PostbuildDesc`) relies on `XboxBvhBuilder`
+///    writing compacted sizes that the title reads back 1-2 frames later.
+///
+/// Therefore this defaults to `false` (`0`) today so HW RT stays 100% intact. Once pure-`RayQuery`
+/// replacement shaders (`shaders/replace/`, `SLOT_MEM=0`) and `bvh.rs` prebuild/build hooks are
+/// ported, flip `VICTORY_VK_SKIP_SW_BVH=1` (or default `true`) to skip all 52 `of_builder`
+/// shaders (including `c42a31951201f9a0` and `b0fc38d36f25b863`) at zero GPU cost.
+pub(crate) fn parse_vk_skip_sw_bvh(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        let v = v.trim();
+        v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on")
+    })
+}
+
+/// Whether `VICTORY_VK_SKIP_SW_BVH=1` is enabled (opt-in; default `false`, see
+/// [`parse_vk_skip_sw_bvh`] for the exact `vk_rt` / `hw_resolve` dependencies).
+#[cfg(windows)]
+pub(crate) fn vk_skip_sw_bvh() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_vk_skip_sw_bvh(std::env::var("VICTORY_VK_SKIP_SW_BVH").ok().as_deref()))
+}
+
+/// Shader hashes of `XboxBvhBuilder.dll` (`of_builder`) compute pipelines seen at creation,
+/// for defense-in-depth dispatch filtering in `vulkan_bridge.rs`.
+#[cfg(windows)]
+static BUILDER_HASHES: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+
+#[cfg(windows)]
+#[cfg_attr(not(feature = "vulkan"), allow(dead_code))]
+pub(crate) fn is_builder_shader_key(pso_key: &str) -> bool {
+    let Ok(guard) = BUILDER_HASHES.lock() else {
+        return false;
+    };
+    let Some(set) = guard.as_ref() else {
+        return false;
+    };
+    let hash = pso_key.strip_prefix("cs:").unwrap_or(pso_key);
+    set.contains(hash)
+}
+
 /// At a dispatch of a builder pipeline: whether the builder runs (see
 /// [`Builder`]).
 #[cfg(windows)]
 pub(crate) fn builder_runs() -> bool {
     // (`VICTORY_BVH_BUILDER=1`, or `VICTORY_RT_NATIVE=1`, which asks for it.)
     if !make::builder_asked() {
+        return false;
+    }
+    if vk_skip_sw_bvh()
+        && crate::vulkan_bridge::bypass_d3d12()
+        && crate::vulkan_bridge::rt_is_working()
+    {
+        static LOGGED: std::sync::Once = std::sync::Once::new();
+        LOGGED.call_once(|| {
+            tracing::info!(
+                "VICTORY_VK_SKIP_SW_BVH=1: skipping XboxBvhBuilder.dll console SW BVH shaders while Vulkan HW RT is active"
+            );
+        });
         return false;
     }
     let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
@@ -1016,6 +1085,12 @@ fn hand_out(
     let builder = of_builder(&shaders);
     #[cfg(windows)]
     if builder {
+        if let Some(sh) = shaders.first()
+            && let Ok(mut set) = BUILDER_HASHES.lock()
+        {
+            set.get_or_insert_with(std::collections::HashSet::new)
+                .insert(sh.hash.clone());
+        }
         // Another stage: the group is looked at again at its next dispatch.
         let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
         b.pipelines.push(host.clone());
@@ -1024,7 +1099,7 @@ fn hand_out(
         // With the builder asked for, its programs go to the workers now:
         // the title creates them minutes before its first build, and that
         // first build needs every one of them in the same frame.
-        if make::builder_asked() {
+        if make::builder_asked() && !(vk_skip_sw_bvh() && crate::vulkan_bridge::bypass_d3d12()) {
             make::ahead(&host);
         }
     }
@@ -2202,5 +2277,17 @@ mod safety_tests {
         let mut p = PipelineGuard(raw);
         assert!(shaders(p.0).is_empty());
         assert_eq!(p.release_now(), 0);
+    }
+
+    #[test]
+    fn vk_skip_sw_bvh_defaults_off_and_parses_opt_in() {
+        assert!(!parse_vk_skip_sw_bvh(None));
+        assert!(!parse_vk_skip_sw_bvh(Some("")));
+        assert!(!parse_vk_skip_sw_bvh(Some("0")));
+        assert!(!parse_vk_skip_sw_bvh(Some("false")));
+        assert!(!parse_vk_skip_sw_bvh(Some("off")));
+        assert!(parse_vk_skip_sw_bvh(Some("1")));
+        assert!(parse_vk_skip_sw_bvh(Some(" true ")));
+        assert!(parse_vk_skip_sw_bvh(Some("ON")));
     }
 }

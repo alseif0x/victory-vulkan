@@ -838,6 +838,15 @@ pub struct Structured {
     /// (`s_cselect_b64 vcc, -1, 0`), by their dwords. They derive from
     /// no EXEC or VALU result, so `masks` leaves them out.
     uniform_masks: Map<Key, Bool>,
+    /// Per block whose closing `s_cbranch_execz` a stripped form left out (`ir::left`):
+    /// the lane condition under which the lane would have taken it.
+    pub left: Map<usize, Bool>,
+    /// Instructions inside a stripped branch's region whose EXEC may hold lanes that were
+    /// not in EXEC at the branch.
+    pub revived: Set<(usize, usize)>,
+    /// Blocks whose closing `s_cbranch_execz` a stripped form left out and whose region
+    /// hands on an EXEC holding lanes not in EXEC at the branch.
+    pub leaks: Set<usize>,
 }
 
 impl Structured {
@@ -985,6 +994,8 @@ struct Lanes<'a> {
     scc_every: Set<Value>,
     /// See [`Structured::wave_any`].
     wave_any: Vec<Option<bool>>,
+    /// Per block whose closing `s_cbranch_execz` a stripped form left out (`ir::left`).
+    left: Vec<Option<Bool>>,
 }
 
 /// A mask join taken as `value` in every lane that reaches `block`: each
@@ -1066,6 +1077,7 @@ impl<'a> Lanes<'a> {
             host: Set::default(),
             scc_every: Set::default(),
             wave_any: vec![None; blocks.len()],
+            left: vec![None; blocks.len()],
         })
     }
 
@@ -1078,6 +1090,7 @@ impl<'a> Lanes<'a> {
         self.scc_lane.clear();
         self.scc_every.clear();
         self.wave_any.fill(None);
+        self.left.fill(None);
         self.joins.clear();
         self.phi_joins.clear();
         self.phi_join_ids.clear();
@@ -1137,6 +1150,14 @@ impl<'a> Lanes<'a> {
             {
                 self.when[b] = Some(self.branch(last));
                 self.wave_any[b] = self.wave_kind(last);
+            }
+            // A branch a stripped form left out (`ir::gone_on`): the block only goes on,
+            // and the lane's condition for it is kept beside the path conditions.
+            if let Exit::Jump(_) = p.blocks[b].exit
+                && let Some(last) = p.blocks[b].insts.last()
+                && last.name() == "s_cbranch_execz"
+            {
+                self.left[b] = Some(self.branch(last));
             }
         }
         execs
@@ -1222,7 +1243,10 @@ impl<'a> Lanes<'a> {
     ) -> Result<Structured, ShaderError> {
         let phi_joins = std::mem::take(&mut self.phi_joins);
         let mut phi_masks = Map::with_capacity_and_hasher(phi_joins.len(), Default::default());
+        let sites = crate::ir::left(self.p);
+        let mut joined: Vec<(Value, usize, Vec<Bool>)> = Vec::new();
         for pj in phi_joins {
+            let mut brought = Vec::new();
             let incoming: Vec<Bool> = pj
                 .args
                 .into_iter()
@@ -1231,9 +1255,15 @@ impl<'a> Lanes<'a> {
                     let (q, taken) = self.incoming[pj.block][n];
                     let e = self.edge(cond[q], q, taken);
                     let m = self.mask(a).0;
+                    if !sites.is_empty() {
+                        brought.push(self.b.and(m, e));
+                    }
                     self.b.given(m, e)
                 })
                 .collect();
+            if !sites.is_empty() {
+                joined.push((pj.id, pj.block, brought));
+            }
             phi_masks.insert(pj.id, incoming);
         }
         let blocks = &self.p.blocks;
@@ -1287,6 +1317,93 @@ impl<'a> Lanes<'a> {
         }
         if self.b.unsure() {
             return Err(UNSURE);
+        }
+        let mut left = Map::default();
+        let mut revived = Set::default();
+        let mut leaks = Set::default();
+        for site in &sites {
+            let Some(gone) = self.left[site.block] else {
+                continue;
+            };
+            let stayed = self.b.not(gone);
+            let mut tame: Vec<usize> = (0..joined.len())
+                .filter(|&j| site.region[joined[j].1])
+                .collect();
+            let mut known;
+            loop {
+                known = Bool::TRUE;
+                for &j in &tame {
+                    let born = self.index[joined[j].1];
+                    let phi = self.b.atom(Atom::Phi(joined[j].0), born);
+                    let not = self.b.not(phi);
+                    let within = self.b.or(not, stayed);
+                    known = self.b.and(known, within);
+                }
+                let before = tame.len();
+                tame.retain(|&j| {
+                    joined[j].2.iter().all(|&m| {
+                        let m = self.b.and(m, known);
+                        self.b.implies(m, stayed)
+                    })
+                });
+                if tame.len() == before {
+                    break;
+                }
+            }
+            for x in (0..blocks.len()).filter(|&x| site.region[x]) {
+                for (i, e) in execs[x].iter().enumerate() {
+                    let &Some(e) = e else { continue };
+                    let e = self.b.and(e, cond[x]);
+                    let e = self.b.and(e, known);
+                    if !self.b.implies(e, stayed) {
+                        revived.insert((x, i));
+                    }
+                }
+            }
+            let wave64 = self.p.wave64;
+            let mut handed: Vec<(Key, Bool)> = Vec::new();
+            for (t, block) in blocks.iter().enumerate().filter(|(t, _)| !site.region[*t]) {
+                let arg = |reg: Reg, n: usize| {
+                    block.phis.iter().find(|f| f.reg == reg).map(|f| f.args[n])
+                };
+                for n in 0..self.incoming[t].len() {
+                    let (q, taken) = self.incoming[t][n];
+                    if !site.region[q] {
+                        continue;
+                    }
+                    let Some(lo) = arg(Reg::S(EXEC), n) else { continue };
+                    let hi = if wave64 {
+                        arg(Reg::S(EXEC + 1), n).unwrap_or(lo)
+                    } else {
+                        lo
+                    };
+                    let e = self.edge(cond[q], q, taken);
+                    handed.push(((lo, hi), e));
+                }
+                for inst in &block.insts {
+                    let Some(k) = self.key(|r| inst.read(r), EXEC) else {
+                        continue;
+                    };
+                    let made = self.defs.get(&k.0).or(self.phis.get(&k.0)).map(|d| d.0);
+                    if made.is_some_and(|x| site.region[x]) {
+                        handed.push((k, Bool::TRUE));
+                    }
+                }
+            }
+            for (k, e) in handed {
+                let Some(&m) = self.masks.get(&k).or(self.other.get(&k)) else {
+                    continue;
+                };
+                let m = self.b.and(m, e);
+                let m = self.b.and(m, known);
+                if !self.b.implies(m, stayed) {
+                    leaks.insert(site.block);
+                }
+            }
+            left.insert(site.block, self.b.given(gone, cond[site.block]));
+        }
+        if !sites.is_empty() && self.b.overflow {
+            return Err(TOO_LARGE);
         }
         self.b.settle();
         // Exports go by low dword. A low dword read with two high dwords
@@ -1354,6 +1471,9 @@ impl<'a> Lanes<'a> {
             exits,
             guards,
             reach: cond.to_vec(),
+            left,
+            revived,
+            leaks,
         })
     }
 

@@ -87,6 +87,7 @@ fn translate_tile(shared_light: bool) -> Result<HostShader, ShaderError> {
             0xf1, 0xf1, 0x61, 0xe4, 0x7e, 0xef, 0xa3, 0x64, 0x69, 0x18, 0x39, 0xfd, 0x72, 0x06,
             0xcc, 0xf6,
         ],
+        raw: &[],
     };
     let p = ir::build(&native.code, true, native.vgprs).unwrap();
     let st = structure::structure(&p).unwrap();

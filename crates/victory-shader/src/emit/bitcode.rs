@@ -663,6 +663,10 @@ impl Module {
         self.blocks[block].term = Some(t);
     }
 
+    pub fn term(&self, block: usize) -> Option<&Term> {
+        self.blocks[block].term.as_ref()
+    }
+
     /// Gives every loop header one back edge and every block at most one.
     ///
     /// vkd3d-proton's dxil-spirv conversion treats any additional edge as a

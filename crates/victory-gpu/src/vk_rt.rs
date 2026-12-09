@@ -2950,6 +2950,9 @@ pub(crate) fn collect_preimport_ranges_batch(batch: &VkRtBatchCmd, out: &mut Vec
 }
 
 pub(crate) fn collect_preimport_ranges_leaves(cmd: &VkRtLeavesCmd, out: &mut Vec<(u64, u64, bool)>) {
+    if crate::pipeline::vk_skip_sw_bvh() {
+        return;
+    }
     for f in &cmd.fills {
         out.push((f.dest, f.title_len, true));
     }
@@ -2971,6 +2974,15 @@ fn record_leaves_pass(
     tags: &mut VkRtBatchSubmitTags,
     recorded_gpu_work: &mut bool,
 ) -> bool {
+    if crate::pipeline::vk_skip_sw_bvh() {
+        static LOGGED: std::sync::Once = std::sync::Once::new();
+        LOGGED.call_once(|| {
+            tracing::warn!(
+                "[victory-vulkan][rt] VICTORY_VK_SKIP_SW_BVH=1: skipping rt_leaves scatter pass (console BLAS memory is not populated by XboxBvhBuilder; pure-RayQuery replacement shaders with SLOT_MEM=0 are required for RT hits)"
+            );
+        });
+        return false;
+    }
     let Some(tables_buf) = rt.leaves_seal_buf.as_ref() else {
         return false;
     };
