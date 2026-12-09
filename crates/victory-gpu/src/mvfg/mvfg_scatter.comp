@@ -1,0 +1,105 @@
+// mvfg_scatter.comp - Direct Vulkan 1.3 GLSL port of mvfg.hlsl passes 0/1/2/3
+// (Clear + Edge-aware dilation + AtomicMax scatter keys + Winner scatter).
+//
+// Carries frame B's flow vectors to interpolated time `alpha` (0 = A, 1 = B) with a 2x2
+// splat footprint so foreground moving objects win priority via imageAtomicMax, leaving
+// clean disocclusion holes (`scatter_keys == 0u`) for pyramid fill and resolve.
+//
+// Compiled with:
+//   glslangValidator -V --target-env vulkan1.3 mvfg_scatter.comp -o mvfg_scatter.spv
+//   spirv-val --target-env vulkan1.3 mvfg_scatter.spv
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform ScatterParams {
+    uvec2 flow_size;
+    float alpha;      // generated frame time t in (0, 1)
+    uint pass_mode;   // 0 = CLEAR, 1 = KEYS (atomicMax), 2 = SCATTER (write winners)
+    uint flags;       // bit 4: F_NOEDGE
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
+};
+
+#define F_NOEDGE 16u
+
+layout(set = 0, binding = 0) uniform texture2D flow_bwd;
+layout(set = 0, binding = 1) uniform texture2D luma_curr;
+layout(set = 0, binding = 2, r32ui) uniform uimage2D scatter_keys;
+layout(set = 0, binding = 3, rgba16f) writeonly uniform image2D warp_lvl0;
+
+// 3x3 edge-aware foreground dilation (mirrors mvfg.hlsl pass 1 `prep`):
+// on strong luma/motion discontinuities, prefer the high-confidence neighbor with the
+// strongest motion so foreground silhouettes scatter cleanly without background streaking.
+vec3 dilate_flow(ivec2 o, ivec2 max_p) {
+    vec4 center = texelFetch(flow_bwd, o, 0);
+    if ((flags & F_NOEDGE) != 0u) {
+        return center.xyz;
+    }
+
+    float best_score = center.z * (1.0 + 0.15 * length(center.xy));
+    vec3 best = center.xyz;
+    float center_grad = texelFetch(luma_curr, o, 0).g;
+
+    if (center_grad > 0.06) {
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                if (dx == 0 && dy == 0) continue;
+                ivec2 q = clamp(o + ivec2(dx, dy), ivec2(0), max_p);
+                vec4 v = texelFetch(flow_bwd, q, 0);
+                float score = v.z * (1.0 + 0.15 * length(v.xy));
+                if (score > best_score && v.z > 0.35) {
+                    best_score = score;
+                    best = v.xyz;
+                }
+            }
+        }
+    }
+    return best;
+}
+
+uint encode_scatter_key(vec2 mv, float conf) {
+    // Higher confidence wins; within similar confidence tiers, faster foreground motion
+    // wins over background (or static tie-break), always >= 1u so 0u uniquely marks holes.
+    uint conf_q = uint(clamp(conf * 255.0, 0.0, 255.0));
+    uint speed_q = uint(clamp(length(mv) * 4.0, 0.0, 255.0));
+    return ((conf_q << 8u) | speed_q) + 1u;
+}
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= flow_size.x || gid.y >= flow_size.y) {
+        return;
+    }
+
+    ivec2 o = ivec2(gid);
+    if (pass_mode == 0u) {
+        imageStore(scatter_keys, o, uvec4(0u));
+        imageStore(warp_lvl0, o, vec4(0.0));
+        return;
+    }
+
+    ivec2 max_p = ivec2(flow_size) - ivec2(1);
+    vec3 v = dilate_flow(o, max_p);
+    uint key = encode_scatter_key(v.xy, v.z);
+
+    // Carry B's texel at `o` back along motion to time `alpha`: pos = o + (1 - alpha) * mv.
+    vec2 pos = vec2(o) + (1.0 - alpha) * v.xy;
+    ivec2 base = ivec2(floor(pos));
+
+    for (int j = 0; j < 4; ++j) {
+        ivec2 q = base + ivec2(j & 1, j >> 1);
+        if (q.x < 0 || q.y < 0 || q.x >= int(flow_size.x) || q.y >= int(flow_size.y)) {
+            continue;
+        }
+        if (pass_mode == 1u) {
+            imageAtomicMax(scatter_keys, q, key);
+        } else {
+            if (imageLoad(scatter_keys, q).r == key) {
+                imageStore(warp_lvl0, q, vec4(v.xy, v.z, 1.0));
+            }
+        }
+    }
+}

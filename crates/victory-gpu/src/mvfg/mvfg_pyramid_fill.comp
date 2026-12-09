@@ -1,0 +1,69 @@
+// mvfg_pyramid_fill.comp - Direct Vulkan 1.3 GLSL port of mvfg.hlsl passes 4/5
+// (Pyramid Downsample + Pyramid Upsample Hole Fill).
+//
+// pass_mode == 0 (DOWN): Each coarse cell picks its slowest (background-most) valid child
+//                        so disocclusion holes behind moving foreground objects receive
+//                        clean background motion rather than foreground ghost streaks.
+// pass_mode == 1 (UP):   Any hole (`w <= 0.5`) at the finer level adopts its parent's motion.
+//
+// Compiled with:
+//   glslangValidator -V --target-env vulkan1.3 mvfg_pyramid_fill.comp -o mvfg_pyramid_fill.spv
+//   spirv-val --target-env vulkan1.3 mvfg_pyramid_fill.spv
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform PyrFillParams {
+    uvec2 fine_size;
+    uvec2 coarse_size;
+    uint pass_mode; // 0 = DOWN (fine -> coarse), 1 = UP (coarse -> fine)
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
+};
+
+layout(set = 0, binding = 0, rgba16f) uniform image2D fine_img;
+layout(set = 0, binding = 1, rgba16f) uniform image2D coarse_img;
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+
+    if (pass_mode == 0u) {
+        if (gid.x >= coarse_size.x || gid.y >= coarse_size.y) {
+            return;
+        }
+        ivec2 o = ivec2(gid);
+        vec4 best = vec4(0.0);
+        float best_speed = 1e30;
+        for (int j = 0; j < 4; ++j) {
+            ivec2 q = o * 2 + ivec2(j & 1, j >> 1);
+            if (q.x >= int(fine_size.x) || q.y >= int(fine_size.y)) {
+                continue;
+            }
+            vec4 v = imageLoad(fine_img, q);
+            if (v.w > 0.5) {
+                // Prefer slower (background) valid child, penalized slightly by low confidence.
+                float spd = length(v.xy) + (1.0 - clamp(v.z, 0.0, 1.0)) * 2.0;
+                if (spd < best_speed) {
+                    best_speed = spd;
+                    best = v;
+                }
+            }
+        }
+        imageStore(coarse_img, o, best);
+    } else {
+        if (gid.x >= fine_size.x || gid.y >= fine_size.y) {
+            return;
+        }
+        ivec2 o = ivec2(gid);
+        vec4 cur = imageLoad(fine_img, o);
+        if (cur.w > 0.5) {
+            return;
+        }
+        ivec2 p_coord = min(o / 2, ivec2(coarse_size) - ivec2(1));
+        vec4 parent = imageLoad(coarse_img, p_coord);
+        if (parent.w > 0.5) {
+            imageStore(fine_img, o, vec4(parent.xyz, 1.0));
+        }
+    }
+}

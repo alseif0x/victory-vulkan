@@ -2711,6 +2711,7 @@ mod imp {
         depth_blitter: Mutex<Option<DepthPlaneBlitter>>,
         ambient_filter: Mutex<Option<IndirectLightFilter>>,
         upscaler: Mutex<Option<crate::vk_upscale::VkUpscaler>>,
+        mvfg: Mutex<Option<crate::vk_mvfg::MvfgEngine>>,
         indirect_clamper: Option<IndirectClamper>,
         aux_strides: Option<MappedBdaBuffer>,
         aux_view_shifts: Option<MappedBdaBuffer>,
@@ -3513,6 +3514,7 @@ mod imp {
                             depth_blitter: Mutex::new(None),
                             ambient_filter: Mutex::new(None),
                             upscaler: Mutex::new(None),
+                            mvfg: Mutex::new(None),
                             indirect_clamper,
                             aux_strides,
                             aux_view_shifts,
@@ -22805,7 +22807,7 @@ mod imp {
         let Some(sc) = sc_guard.as_mut() else {
             return false;
         };
-        let Ok(acq) = sc.acquire_next() else {
+        let Ok(mut acq) = sc.acquire_next() else {
             let _ = sc.recreate(width.max(64), height.max(64));
             return false;
         };
@@ -22989,6 +22991,34 @@ mod imp {
                 st,
             );
             flush_barriers(&mut rec, &mut rs.mem_bars, &mut rs.img_bars, st);
+            if crate::vk_mvfg::active_mode() != crate::vk_mvfg::MvfgMode::Off
+                && let Some(ref b) = base_tex
+            {
+                let gen_count = crate::vk_mvfg::begin_frame_gen(
+                    &st.backend.device, &st.mvfg, &mut rec, comp, &acq, b, base_rect,
+                    over_tex.as_deref(), over_rect, sc_sub, prof_done, None,
+                );
+                if gen_count > 0 {
+                    let Ok(gen_seq) = rec.submit_with_semaphores(
+                        Some((acq.image_available, vk::PipelineStageFlags2::TRANSFER | vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)),
+                        Some((acq.render_finished, vk::PipelineStageFlags2::ALL_COMMANDS)),
+                    ) else {
+                        return false;
+                    };
+                    crate::vk_mvfg::finish_gen_present(&st.mvfg, sc, &acq, gen_seq);
+                    if !crate::vk_mvfg::present_extra_gen_frames(
+                        &st.mvfg, sc, comp, &mut rs.ring, b, base_rect,
+                        over_tex.as_deref(), over_rect, sc_sub, gen_count,
+                    ) {
+                        return true;
+                    }
+                    let Ok(next_acq) = sc.acquire_next() else { return true; };
+                    acq = next_acq;
+                    let Ok(mut next_rec) = rs.ring.begin() else { return true; };
+                    crate::vk_mvfg::prepare_real_frame(&st.mvfg, &mut next_rec, &acq, b, sc_sub);
+                    rec = next_rec;
+                }
+            }
             let sharp_base_view = crate::vk_upscale::maybe_sharpen_present_base(
                 &st.backend.device, &st.upscaler, &mut rec, base_tex.as_deref(),
             );
@@ -23564,6 +23594,7 @@ mod imp {
             rt_builds = %format!("b={},t={},h={}", rt_t.blas_builds, rt_t.tlas_builds, rt_t.helper_dispatches),
             rt_unread = rt_t.leaves_unread,
             rt_veto = rt_t.records_veto,
+            mvfg = %crate::vk_mvfg::telemetry_summary(),
             hwnd_surface,
             "[victory-vulkan] live telemetry"
         );

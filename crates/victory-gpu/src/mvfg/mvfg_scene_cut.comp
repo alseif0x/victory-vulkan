@@ -1,0 +1,83 @@
+// mvfg_scene_cut.comp - Single-workgroup GPU scene-cut detector over coarsest luma pyramid.
+//
+// Computes Mean Absolute Luma Difference (MAD) + structural gradient delta across
+// prev_coarse_luma vs curr_coarse_luma (e.g. 30x17 = 510 cells) with zero CPU sync stall.
+// Writes cut_flag (0 or 1) + floatBitsToUint(metric) into a 4x1 R32_UINT texture read
+// directly by mvfg_resolve.comp (and optionally copied asynchronously for telemetry).
+//
+// Compiled with:
+//   glslangValidator -V --target-env vulkan1.3 mvfg_scene_cut.comp -o mvfg_scene_cut.spv
+//   spirv-val --target-env vulkan1.3 mvfg_scene_cut.spv
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform SceneCutParams {
+    uvec2 coarse_size;
+    float cut_thresh; // default 0.18 (VICTORY_VK_MVFG_CUT_THRESH)
+    uint flags;       // bit 0: force_cut (first frame / explicit reset)
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
+    uint _pad3;
+};
+
+layout(set = 0, binding = 0) uniform texture2D prev_coarse_luma;
+layout(set = 0, binding = 1) uniform texture2D curr_coarse_luma;
+layout(set = 0, binding = 2, r32ui) writeonly uniform uimage2D cut_tex;
+
+shared float s_luma_diff[256];
+shared float s_grad_diff[256];
+shared float s_luma_a[256];
+shared float s_luma_b[256];
+
+void main() {
+    uint tid = gl_LocalInvocationIndex;
+    uint total = coarse_size.x * coarse_size.y;
+
+    float ld = 0.0;
+    float gd = 0.0;
+    float la = 0.0;
+    float lb = 0.0;
+
+    for (uint idx = tid; idx < total; idx += 256u) {
+        ivec2 p = ivec2(int(idx % coarse_size.x), int(idx / coarse_size.x));
+        vec2 a = texelFetch(prev_coarse_luma, p, 0).rg;
+        vec2 b = texelFetch(curr_coarse_luma, p, 0).rg;
+        ld += abs(a.r - b.r);
+        gd += abs(a.g - b.g);
+        la += a.r;
+        lb += b.r;
+    }
+
+    s_luma_diff[tid] = ld;
+    s_grad_diff[tid] = gd;
+    s_luma_a[tid] = la;
+    s_luma_b[tid] = lb;
+    barrier();
+
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            s_luma_diff[tid] += s_luma_diff[tid + stride];
+            s_grad_diff[tid] += s_grad_diff[tid + stride];
+            s_luma_a[tid] += s_luma_a[tid + stride];
+            s_luma_b[tid] += s_luma_b[tid + stride];
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        float denom = max(float(total), 1.0);
+        float mad = s_luma_diff[0] / denom;
+        float gmad = s_grad_diff[0] / denom;
+        float mean_shift = abs(s_luma_b[0] - s_luma_a[0]) / denom;
+        float metric = mad + 0.35 * gmad;
+        bool is_cut = ((flags & 1u) != 0u) || (metric > cut_thresh);
+
+        imageStore(cut_tex, ivec2(0, 0), uvec4(is_cut ? 1u : 0u, 0u, 0u, 0u));
+        imageStore(cut_tex, ivec2(1, 0), uvec4(floatBitsToUint(metric), 0u, 0u, 0u));
+        imageStore(cut_tex, ivec2(2, 0), uvec4(floatBitsToUint(mean_shift), 0u, 0u, 0u));
+        imageStore(cut_tex, ivec2(3, 0), uvec4(total, 0u, 0u, 0u));
+    }
+}
