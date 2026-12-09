@@ -106,6 +106,39 @@ impl DepthAttachment {
     }
 }
 
+/// Hardware timeline semaphore wait descriptor for cross-queue `vkQueueSubmit2`
+/// synchronization (e.g. Graphics waiting on DMA `Fam 1` and Async Compute `Fam 2`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TimelineWait {
+    pub semaphore: vk::Semaphore,
+    pub value: u64,
+    pub stage_mask: vk::PipelineStageFlags2,
+}
+
+impl TimelineWait {
+    /// Constructs a timeline wait point at `stage_mask`.
+    pub const fn new(
+        semaphore: vk::Semaphore,
+        value: u64,
+        stage_mask: vk::PipelineStageFlags2,
+    ) -> Self {
+        Self {
+            semaphore,
+            value,
+            stage_mask,
+        }
+    }
+
+    /// Constructs a timeline wait point blocking `ALL_COMMANDS` until `semaphore >= value`.
+    pub const fn all_commands(semaphore: vk::Semaphore, value: u64) -> Self {
+        Self {
+            semaphore,
+            value,
+            stage_mask: vk::PipelineStageFlags2::ALL_COMMANDS,
+        }
+    }
+}
+
 struct CommandSlot {
     cmd: vk::CommandBuffer,
     last_timeline_value: u64,
@@ -1315,11 +1348,8 @@ impl<'a> CommandRecorder<'a> {
         wait_sem: vk::Semaphore,
         wait_val: u64,
     ) -> Result<u64> {
-        self.submit_inner(
-            None,
-            Some((wait_sem, wait_val, vk::PipelineStageFlags2::ALL_COMMANDS)),
-            None,
-        )
+        let waits = [TimelineWait::all_commands(wait_sem, wait_val)];
+        self.submit_inner_multi(None, &waits, None, None)
     }
 
     /// Finishes recording and submits asynchronously with optional binary wait/signal
@@ -1329,14 +1359,41 @@ impl<'a> CommandRecorder<'a> {
         wait_sem: Option<(vk::Semaphore, vk::PipelineStageFlags2)>,
         signal_sem: Option<(vk::Semaphore, vk::PipelineStageFlags2)>,
     ) -> Result<u64> {
-        self.submit_inner(wait_sem, None, signal_sem)
+        self.submit_inner_multi(wait_sem, &[], signal_sem, None)
     }
 
-    fn submit_inner(
+    /// Finishes recording and submits asynchronously on Graphics (`Fam 0`) while waiting
+    /// in hardware (ZERO CPU stalls) on arbitrary cross-queue `timeline_waits` (such as
+    /// `AsyncTransferRing` `Fam 1` and `AsyncComputeRing` `Fam 2` timeline values) plus
+    /// optional binary WSI semaphores (`image_available` / `render_finished`).
+    pub fn submit_with_waits(
+        mut self,
+        timeline_waits: &[TimelineWait],
+        wait_sem: Option<(vk::Semaphore, vk::PipelineStageFlags2)>,
+        signal_sem: Option<(vk::Semaphore, vk::PipelineStageFlags2)>,
+    ) -> Result<u64> {
+        self.submit_inner_multi(wait_sem, timeline_waits, signal_sem, None)
+    }
+
+    /// Variant of [`Self::submit_with_waits`] that additionally attaches
+    /// `VkLatencySubmissionPresentIdNV` (`VK_NV_low_latency2`) when `latency_present_id`
+    /// is `Some(id)` (`id > 0`) and the device supports `VK_NV_low_latency2`.
+    pub fn submit_with_waits_and_present_id(
+        mut self,
+        timeline_waits: &[TimelineWait],
+        wait_sem: Option<(vk::Semaphore, vk::PipelineStageFlags2)>,
+        signal_sem: Option<(vk::Semaphore, vk::PipelineStageFlags2)>,
+        latency_present_id: Option<u64>,
+    ) -> Result<u64> {
+        self.submit_inner_multi(wait_sem, timeline_waits, signal_sem, latency_present_id)
+    }
+
+    fn submit_inner_multi(
         &mut self,
         wait_sem: Option<(vk::Semaphore, vk::PipelineStageFlags2)>,
-        wait_timeline: Option<(vk::Semaphore, u64, vk::PipelineStageFlags2)>,
+        timeline_waits: &[TimelineWait],
         signal_sem: Option<(vk::Semaphore, vk::PipelineStageFlags2)>,
+        latency_present_id: Option<u64>,
     ) -> Result<u64> {
         if self.in_render_pass {
             self.end_rendering();
@@ -1346,45 +1403,56 @@ impl<'a> CommandRecorder<'a> {
         unsafe {
             d.end_command_buffer(self.cmd)
                 .context("vkEndCommandBuffer failed")?;
-
-            let mut waits = [vk::SemaphoreSubmitInfo::default(); 2];
-            let mut wait_count = 0usize;
-            if let Some((sem, stage)) = wait_sem {
-                waits[wait_count] = vk::SemaphoreSubmitInfo::default()
-                    .semaphore(sem)
-                    .stage_mask(stage);
-                wait_count += 1;
-            }
-            if let Some((sem, val, stage)) = wait_timeline {
-                waits[wait_count] = vk::SemaphoreSubmitInfo::default()
-                    .semaphore(sem)
-                    .value(val)
-                    .stage_mask(stage);
-                wait_count += 1;
-            }
-
-            let mut signals = [vk::SemaphoreSubmitInfo::default(); 2];
-            signals[0] = vk::SemaphoreSubmitInfo::default()
-                .semaphore(self.ring.fence.semaphore)
-                .value(signal_val)
-                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS);
-            let sig_count = if let Some((sem, stage)) = signal_sem {
-                signals[1] = vk::SemaphoreSubmitInfo::default()
-                    .semaphore(sem)
-                    .stage_mask(stage);
-                2
-            } else {
-                1
-            };
-
-            let cmd_info = vk::CommandBufferSubmitInfo::default().command_buffer(self.cmd);
-            let submit = vk::SubmitInfo2::default()
-                .wait_semaphore_infos(&waits[..wait_count])
-                .command_buffer_infos(std::slice::from_ref(&cmd_info))
-                .signal_semaphore_infos(&signals[..sig_count]);
-            d.queue_submit2(self.ring.dev.graphics_queue, &[submit], vk::Fence::null())
-                .context("vkQueueSubmit2 failed")?;
         }
+
+        let mut waits = Vec::with_capacity(timeline_waits.len() + usize::from(wait_sem.is_some()));
+        if let Some((sem, stage)) = wait_sem {
+            waits.push(
+                vk::SemaphoreSubmitInfo::default()
+                    .semaphore(sem)
+                    .stage_mask(stage),
+            );
+        }
+        for tw in timeline_waits {
+            if tw.value > 0 && tw.semaphore != vk::Semaphore::null() {
+                waits.push(
+                    vk::SemaphoreSubmitInfo::default()
+                        .semaphore(tw.semaphore)
+                        .value(tw.value)
+                        .stage_mask(tw.stage_mask),
+                );
+            }
+        }
+
+        let mut signals = [vk::SemaphoreSubmitInfo::default(); 2];
+        signals[0] = vk::SemaphoreSubmitInfo::default()
+            .semaphore(self.ring.fence.semaphore)
+            .value(signal_val)
+            .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS);
+        let sig_count = if let Some((sem, stage)) = signal_sem {
+            signals[1] = vk::SemaphoreSubmitInfo::default()
+                .semaphore(sem)
+                .stage_mask(stage);
+            2
+        } else {
+            1
+        };
+
+        let cmd_info = vk::CommandBufferSubmitInfo::default().command_buffer(self.cmd);
+        let mut latency_pid = latency_present_id
+            .filter(|&id| id > 0 && self.ring.dev.caps.has_low_latency2)
+            .map(|id| vk::LatencySubmissionPresentIdNV::default().present_id(id));
+        let mut submit = vk::SubmitInfo2::default()
+            .wait_semaphore_infos(&waits)
+            .command_buffer_infos(std::slice::from_ref(&cmd_info))
+            .signal_semaphore_infos(&signals[..sig_count]);
+        if let Some(ref mut pid_info) = latency_pid {
+            submit = submit.push_next(pid_info);
+        }
+        self.ring
+            .dev
+            .submit_graphics_queue2(std::slice::from_ref(&submit), vk::Fence::null())?;
+
         self.ring.slots[self.slot_idx].last_timeline_value = signal_val;
         self.submitted = true;
         Ok(signal_val)
@@ -1392,14 +1460,14 @@ impl<'a> CommandRecorder<'a> {
 
     /// Finishes recording, submits, and waits synchronously on the host for completion.
     pub fn submit_and_wait(mut self) -> Result<u64> {
-        let val = self.submit_inner(None, None, None)?;
+        let val = self.submit_inner_multi(None, &[], None, None)?;
         self.ring.fence.wait_host(val, u64::MAX)?;
         Ok(val)
     }
 
     /// Finishes recording, submits, and waits up to `timeout_ns` nanoseconds for completion.
     pub fn submit_and_wait_timeout(mut self, timeout_ns: u64) -> Result<u64> {
-        let val = self.submit_inner(None, None, None)?;
+        let val = self.submit_inner_multi(None, &[], None, None)?;
         self.ring.fence.wait_host(val, timeout_ns)?;
         Ok(val)
     }
@@ -1412,11 +1480,8 @@ impl<'a> CommandRecorder<'a> {
         wait_sem: vk::Semaphore,
         wait_val: u64,
     ) -> Result<u64> {
-        let val = self.submit_inner(
-            None,
-            Some((wait_sem, wait_val, vk::PipelineStageFlags2::ALL_COMMANDS)),
-            None,
-        )?;
+        let waits = [TimelineWait::all_commands(wait_sem, wait_val)];
+        let val = self.submit_inner_multi(None, &waits, None, None)?;
         self.ring.fence.wait_host(val, timeout_ns)?;
         Ok(val)
     }
@@ -1440,6 +1505,684 @@ impl Drop for CommandRing {
         unsafe {
             let _ = self.dev.device.device_wait_idle();
             self.dev.device.destroy_command_pool(self.pool, None);
+        }
+    }
+}
+
+/// Dedicated Async DMA Transfer command ring targeting `Fam 1` (dedicated `TRANSFER`-only
+/// copy engine), cleanly falling back to the Graphics queue (`Fam 0`) on single-queue GPUs.
+///
+/// Synchronizes with Graphics (`Fam 0`) and Async Compute (`Fam 2`) purely in GPU hardware
+/// via `VK_KHR_timeline_semaphore` + `vkQueueSubmit2` with ZERO CPU stalls.
+pub struct AsyncTransferRing {
+    dev: Arc<VulkanDevice>,
+    queue_family: u32,
+    dedicated: bool,
+    pool: vk::CommandPool,
+    slots: Vec<CommandSlot>,
+    cursor: usize,
+    fence: TimelineFence,
+}
+
+impl AsyncTransferRing {
+    /// Creates a 4-slot async DMA transfer ring on the dedicated DMA queue family (`Fam 1`)
+    /// when available, or falls back cleanly to `graphics_queue_family`.
+    pub fn new(dev: Arc<VulkanDevice>) -> Result<Self> {
+        Self::with_slots(dev, 4)
+    }
+
+    /// Creates an N-slot async DMA transfer ring.
+    pub fn with_slots(dev: Arc<VulkanDevice>, slot_count: usize) -> Result<Self> {
+        let count = slot_count.max(1);
+        let dedicated = dev.transfer_queue.is_some() && dev.transfer_queue_family.is_some();
+        let queue_family = dev
+            .transfer_queue_family
+            .unwrap_or(dev.graphics_queue_family);
+        let pool_info = vk::CommandPoolCreateInfo::default()
+            .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
+            .queue_family_index(queue_family);
+        let pool = unsafe {
+            dev.device
+                .create_command_pool(&pool_info, None)
+                .context("vkCreateCommandPool(AsyncTransferRing) failed")?
+        };
+        let alloc_info = vk::CommandBufferAllocateInfo::default()
+            .command_pool(pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(count as u32);
+        let cmds = match unsafe { dev.device.allocate_command_buffers(&alloc_info) } {
+            Ok(c) => c,
+            Err(e) => {
+                unsafe { dev.device.destroy_command_pool(pool, None) };
+                return Err(e).context("vkAllocateCommandBuffers(AsyncTransferRing) failed");
+            }
+        };
+        let fence = match TimelineFence::new(dev.clone(), 0) {
+            Ok(f) => f,
+            Err(e) => {
+                unsafe { dev.device.destroy_command_pool(pool, None) };
+                return Err(e);
+            }
+        };
+        let slots = cmds
+            .into_iter()
+            .map(|cmd| CommandSlot {
+                cmd,
+                last_timeline_value: 0,
+            })
+            .collect();
+        Ok(Self {
+            dev,
+            queue_family,
+            dedicated,
+            pool,
+            slots,
+            cursor: 0,
+            fence,
+        })
+    }
+
+    /// Returns `true` when backed by a dedicated DMA queue (`Fam 1`), `false` on Graphics fallback.
+    pub fn is_dedicated(&self) -> bool {
+        self.dedicated
+    }
+
+    /// Queue family index owning this ring's command pool.
+    pub fn queue_family(&self) -> u32 {
+        self.queue_family
+    }
+
+    /// Number of command buffer slots in this ring.
+    pub fn slot_count(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Raw `VK_KHR_timeline_semaphore` handle signaled monotonically by every DMA submission.
+    pub fn timeline_semaphore(&self) -> vk::Semaphore {
+        self.fence.semaphore
+    }
+
+    /// Latest GPU-completed timeline value on this DMA ring without blocking.
+    pub fn completed_value(&self) -> Result<u64> {
+        self.fence.current_value()
+    }
+
+    /// Blocks the host until `timeline_value` finishes on the DMA engine.
+    pub fn wait_host(&self, timeline_value: u64, timeout_ns: u64) -> Result<()> {
+        if timeline_value == 0 {
+            return Ok(());
+        }
+        self.fence.wait_host(timeline_value, timeout_ns)
+    }
+
+    /// Waits on the host for all in-flight DMA submissions recorded on this ring.
+    pub fn wait_idle(&self) -> Result<()> {
+        let max_val = self
+            .slots
+            .iter()
+            .map(|s| s.last_timeline_value)
+            .max()
+            .unwrap_or(0);
+        self.wait_host(max_val, u64::MAX)
+    }
+
+    /// Builds a [`TimelineWait`] targeting `timeline_value` on this DMA ring for fusing into
+    /// `CommandRecorder::submit_with_waits` or `AsyncComputeRing::submit_compute_2`.
+    pub fn timeline_wait(
+        &self,
+        timeline_value: u64,
+        dst_stage: vk::PipelineStageFlags2,
+    ) -> TimelineWait {
+        TimelineWait::new(self.fence.semaphore, timeline_value, dst_stage)
+    }
+
+    /// Records transfer commands into the next ring slot and submits via `vkQueueSubmit2`
+    /// on the dedicated DMA queue (`Fam 1`, or Graphics fallback), optionally waiting on
+    /// `waits` in hardware and returning the signaled timeline semaphore value.
+    pub fn submit_transfer_2<F>(&mut self, waits: &[TimelineWait], record: F) -> Result<u64>
+    where
+        F: FnOnce(&ash::Device, vk::CommandBuffer),
+    {
+        let slot_idx = self.cursor % self.slots.len();
+        self.cursor = self.cursor.wrapping_add(1);
+        let prev_val = self.slots[slot_idx].last_timeline_value;
+        if prev_val > 0 {
+            let done = self.fence.current_value()?;
+            if done < prev_val {
+                self.fence.wait_host(prev_val, u64::MAX)?;
+            }
+        }
+        let cmd = self.slots[slot_idx].cmd;
+        let d = &self.dev.device;
+        unsafe {
+            d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
+                .context("vkResetCommandBuffer(AsyncTransferRing) failed")?;
+            let begin = vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            d.begin_command_buffer(cmd, &begin)
+                .context("vkBeginCommandBuffer(AsyncTransferRing) failed")?;
+            record(d, cmd);
+            d.end_command_buffer(cmd)
+                .context("vkEndCommandBuffer(AsyncTransferRing) failed")?;
+        }
+
+        let signal_val = self.fence.reserve_signal();
+        let vk_waits: Vec<vk::SemaphoreSubmitInfo<'_>> = waits
+            .iter()
+            .filter(|w| w.value > 0 && w.semaphore != vk::Semaphore::null())
+            .map(|w| {
+                // Clamp wait stage to transfer-valid stages on dedicated transfer-only queues.
+                let stage = if self.dedicated {
+                    let masked = w.stage_mask
+                        & (vk::PipelineStageFlags2::TOP_OF_PIPE
+                            | vk::PipelineStageFlags2::TRANSFER
+                            | vk::PipelineStageFlags2::COPY
+                            | vk::PipelineStageFlags2::ALL_TRANSFER
+                            | vk::PipelineStageFlags2::ALL_COMMANDS
+                            | vk::PipelineStageFlags2::BOTTOM_OF_PIPE);
+                    if masked.is_empty() {
+                        vk::PipelineStageFlags2::ALL_TRANSFER
+                    } else {
+                        masked
+                    }
+                } else {
+                    w.stage_mask
+                };
+                vk::SemaphoreSubmitInfo::default()
+                    .semaphore(w.semaphore)
+                    .value(w.value)
+                    .stage_mask(stage)
+            })
+            .collect();
+        let cmd_info = vk::CommandBufferSubmitInfo::default().command_buffer(cmd);
+        let sig_stage = if self.dedicated {
+            vk::PipelineStageFlags2::ALL_TRANSFER
+        } else {
+            vk::PipelineStageFlags2::ALL_COMMANDS
+        };
+        let sig_info = vk::SemaphoreSubmitInfo::default()
+            .semaphore(self.fence.semaphore)
+            .value(signal_val)
+            .stage_mask(sig_stage);
+        let submit = vk::SubmitInfo2::default()
+            .wait_semaphore_infos(&vk_waits)
+            .command_buffer_infos(std::slice::from_ref(&cmd_info))
+            .signal_semaphore_infos(std::slice::from_ref(&sig_info));
+
+        self.dev
+            .submit_transfer_queue2(std::slice::from_ref(&submit), vk::Fence::null())?;
+        self.slots[slot_idx].last_timeline_value = signal_val;
+        Ok(signal_val)
+    }
+
+    /// Inserts a hardware-only timeline wait on the Graphics queue (`Fam 0`) for
+    /// `timeline_value` via a zero-command-buffer `vkQueueSubmit2` (ZERO CPU stalls!).
+    ///
+    /// For zero extra queue submissions, callers can alternatively pass
+    /// [`Self::timeline_wait`] directly into [`CommandRecorder::submit_with_waits`].
+    pub fn wait_for_transfer_on_graphics(
+        &self,
+        timeline_value: u64,
+        dst_stage: vk::PipelineStageFlags2,
+    ) -> Result<()> {
+        if timeline_value == 0 {
+            return Ok(());
+        }
+        let wait_info = vk::SemaphoreSubmitInfo::default()
+            .semaphore(self.fence.semaphore)
+            .value(timeline_value)
+            .stage_mask(dst_stage);
+        let submit =
+            vk::SubmitInfo2::default().wait_semaphore_infos(std::slice::from_ref(&wait_info));
+        self.dev
+            .submit_graphics_queue2(std::slice::from_ref(&submit), vk::Fence::null())
+    }
+
+    /// Submits an async buffer-to-buffer copy on the DMA engine and returns its timeline value.
+    pub fn copy_buffer_async(
+        &mut self,
+        src: vk::Buffer,
+        src_offset: u64,
+        dst: vk::Buffer,
+        dst_offset: u64,
+        size: u64,
+        waits: &[TimelineWait],
+    ) -> Result<u64> {
+        let region = vk::BufferCopy {
+            src_offset,
+            dst_offset,
+            size,
+        };
+        self.copy_buffer_regions_async(src, dst, &[region], waits)
+    }
+
+    /// Submits an async multi-region buffer copy on the DMA engine and returns its timeline value.
+    pub fn copy_buffer_regions_async(
+        &mut self,
+        src: vk::Buffer,
+        dst: vk::Buffer,
+        regions: &[vk::BufferCopy],
+        waits: &[TimelineWait],
+    ) -> Result<u64> {
+        self.submit_transfer_2(waits, |d, cmd| {
+            if !regions.is_empty() {
+                unsafe {
+                    d.cmd_copy_buffer(cmd, src, dst, regions);
+                }
+            }
+        })
+    }
+
+    /// Submits an async buffer-to-image upload on the DMA engine (`Fam 1`) using
+    /// transfer-queue-legal Synchronization2 barriers and returns its timeline value.
+    #[allow(clippy::too_many_arguments)]
+    pub fn copy_buffer_to_image_async(
+        &mut self,
+        src: vk::Buffer,
+        dst: vk::Image,
+        subresource: vk::ImageSubresourceRange,
+        old_layout: vk::ImageLayout,
+        new_layout: vk::ImageLayout,
+        regions: &[vk::BufferImageCopy],
+        waits: &[TimelineWait],
+    ) -> Result<u64> {
+        self.submit_transfer_2(waits, |d, cmd| unsafe {
+            if old_layout != vk::ImageLayout::TRANSFER_DST_OPTIMAL {
+                let to_dst = vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
+                    .src_access_mask(vk::AccessFlags2::NONE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+                    .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                    .old_layout(old_layout)
+                    .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .image(dst)
+                    .subresource_range(subresource);
+                let dep = vk::DependencyInfo::default()
+                    .image_memory_barriers(std::slice::from_ref(&to_dst));
+                d.cmd_pipeline_barrier2(cmd, &dep);
+            }
+            if !regions.is_empty() {
+                d.cmd_copy_buffer_to_image(
+                    cmd,
+                    src,
+                    dst,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    regions,
+                );
+            }
+            if new_layout != vk::ImageLayout::TRANSFER_DST_OPTIMAL {
+                // On dedicated TRANSFER-only queues, dst_stage=NONE / dst_access=NONE is
+                // always spec-legal; the cross-queue timeline semaphore provides execution +
+                // memory ordering to the receiving Graphics/Compute queue.
+                let to_final = vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::COPY)
+                    .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::NONE)
+                    .dst_access_mask(vk::AccessFlags2::NONE)
+                    .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .new_layout(new_layout)
+                    .image(dst)
+                    .subresource_range(subresource);
+                let dep = vk::DependencyInfo::default()
+                    .image_memory_barriers(std::slice::from_ref(&to_final));
+                d.cmd_pipeline_barrier2(cmd, &dep);
+            }
+        })
+    }
+}
+
+impl Drop for AsyncTransferRing {
+    fn drop(&mut self) {
+        let _ = self.wait_idle();
+        unsafe {
+            self.dev.device.destroy_command_pool(self.pool, None);
+        }
+    }
+}
+
+/// Dedicated Async Compute command ring targeting `Fam 2` (`COMPUTE | TRANSFER`, no `GRAPHICS`),
+/// cleanly falling back to the Graphics queue (`Fam 0`) on single-queue GPUs.
+///
+/// Overlaps compute workloads (e.g. RT BVH builds, culling, post-FX, frame-gen) concurrently
+/// with Graphics rasterization (`Fam 0`) and DMA copies (`Fam 1`) using `vkQueueSubmit2` +
+/// `VK_KHR_timeline_semaphore`.
+pub struct AsyncComputeRing {
+    dev: Arc<VulkanDevice>,
+    queue_family: u32,
+    dedicated: bool,
+    pool: vk::CommandPool,
+    slots: Vec<CommandSlot>,
+    cursor: usize,
+    fence: TimelineFence,
+}
+
+impl AsyncComputeRing {
+    /// Creates a 4-slot async compute ring on the dedicated compute queue family (`Fam 2`)
+    /// when available, or falls back cleanly to `graphics_queue_family`.
+    pub fn new(dev: Arc<VulkanDevice>) -> Result<Self> {
+        Self::with_slots(dev, 4)
+    }
+
+    /// Creates an N-slot async compute ring.
+    pub fn with_slots(dev: Arc<VulkanDevice>, slot_count: usize) -> Result<Self> {
+        let count = slot_count.max(1);
+        let dedicated =
+            dev.async_compute_queue.is_some() && dev.async_compute_queue_family.is_some();
+        let queue_family = dev
+            .async_compute_queue_family
+            .unwrap_or(dev.graphics_queue_family);
+        let pool_info = vk::CommandPoolCreateInfo::default()
+            .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
+            .queue_family_index(queue_family);
+        let pool = unsafe {
+            dev.device
+                .create_command_pool(&pool_info, None)
+                .context("vkCreateCommandPool(AsyncComputeRing) failed")?
+        };
+        let alloc_info = vk::CommandBufferAllocateInfo::default()
+            .command_pool(pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(count as u32);
+        let cmds = match unsafe { dev.device.allocate_command_buffers(&alloc_info) } {
+            Ok(c) => c,
+            Err(e) => {
+                unsafe { dev.device.destroy_command_pool(pool, None) };
+                return Err(e).context("vkAllocateCommandBuffers(AsyncComputeRing) failed");
+            }
+        };
+        let fence = match TimelineFence::new(dev.clone(), 0) {
+            Ok(f) => f,
+            Err(e) => {
+                unsafe { dev.device.destroy_command_pool(pool, None) };
+                return Err(e);
+            }
+        };
+        let slots = cmds
+            .into_iter()
+            .map(|cmd| CommandSlot {
+                cmd,
+                last_timeline_value: 0,
+            })
+            .collect();
+        Ok(Self {
+            dev,
+            queue_family,
+            dedicated,
+            pool,
+            slots,
+            cursor: 0,
+            fence,
+        })
+    }
+
+    /// Returns `true` when backed by a dedicated Async Compute queue (`Fam 2`),
+    /// `false` on Graphics queue fallback.
+    pub fn is_dedicated(&self) -> bool {
+        self.dedicated
+    }
+
+    /// Queue family index owning this ring's command pool.
+    pub fn queue_family(&self) -> u32 {
+        self.queue_family
+    }
+
+    /// Number of command buffer slots in this ring.
+    pub fn slot_count(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Raw `VK_KHR_timeline_semaphore` handle signaled monotonically by every compute submission.
+    pub fn timeline_semaphore(&self) -> vk::Semaphore {
+        self.fence.semaphore
+    }
+
+    /// Latest GPU-completed timeline value on this async compute ring without blocking.
+    pub fn completed_value(&self) -> Result<u64> {
+        self.fence.current_value()
+    }
+
+    /// Blocks the host until `timeline_value` completes on the async compute queue.
+    pub fn wait_host(&self, timeline_value: u64, timeout_ns: u64) -> Result<()> {
+        if timeline_value == 0 {
+            return Ok(());
+        }
+        self.fence.wait_host(timeline_value, timeout_ns)
+    }
+
+    /// Waits on the host for all in-flight compute submissions recorded on this ring.
+    pub fn wait_idle(&self) -> Result<()> {
+        let max_val = self
+            .slots
+            .iter()
+            .map(|s| s.last_timeline_value)
+            .max()
+            .unwrap_or(0);
+        self.wait_host(max_val, u64::MAX)
+    }
+
+    /// Builds a [`TimelineWait`] targeting `timeline_value` on this async compute ring for
+    /// fusing into `CommandRecorder::submit_with_waits` or `AsyncTransferRing::submit_transfer_2`.
+    pub fn timeline_wait(
+        &self,
+        timeline_value: u64,
+        dst_stage: vk::PipelineStageFlags2,
+    ) -> TimelineWait {
+        TimelineWait::new(self.fence.semaphore, timeline_value, dst_stage)
+    }
+
+    /// Records compute commands into the next ring slot and submits via `vkQueueSubmit2`
+    /// on the dedicated Async Compute queue (`Fam 2`, or Graphics fallback), waiting in
+    /// hardware on optional Graphics/Transfer timeline semaphores (`waits`) and returning
+    /// the newly signaled timeline value.
+    pub fn submit_compute_2<F>(&mut self, waits: &[TimelineWait], record: F) -> Result<u64>
+    where
+        F: FnOnce(&ash::Device, vk::CommandBuffer),
+    {
+        let slot_idx = self.cursor % self.slots.len();
+        self.cursor = self.cursor.wrapping_add(1);
+        let prev_val = self.slots[slot_idx].last_timeline_value;
+        if prev_val > 0 {
+            let done = self.fence.current_value()?;
+            if done < prev_val {
+                self.fence.wait_host(prev_val, u64::MAX)?;
+            }
+        }
+        let cmd = self.slots[slot_idx].cmd;
+        let d = &self.dev.device;
+        unsafe {
+            d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
+                .context("vkResetCommandBuffer(AsyncComputeRing) failed")?;
+            let begin = vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            d.begin_command_buffer(cmd, &begin)
+                .context("vkBeginCommandBuffer(AsyncComputeRing) failed")?;
+            record(d, cmd);
+            d.end_command_buffer(cmd)
+                .context("vkEndCommandBuffer(AsyncComputeRing) failed")?;
+        }
+
+        let signal_val = self.fence.reserve_signal();
+        let vk_waits: Vec<vk::SemaphoreSubmitInfo<'_>> = waits
+            .iter()
+            .filter(|w| w.value > 0 && w.semaphore != vk::Semaphore::null())
+            .map(|w| {
+                vk::SemaphoreSubmitInfo::default()
+                    .semaphore(w.semaphore)
+                    .value(w.value)
+                    .stage_mask(w.stage_mask)
+            })
+            .collect();
+        let cmd_info = vk::CommandBufferSubmitInfo::default().command_buffer(cmd);
+        let sig_stage = if self.dedicated {
+            vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::ALL_TRANSFER
+        } else {
+            vk::PipelineStageFlags2::ALL_COMMANDS
+        };
+        let sig_info = vk::SemaphoreSubmitInfo::default()
+            .semaphore(self.fence.semaphore)
+            .value(signal_val)
+            .stage_mask(sig_stage);
+        let submit = vk::SubmitInfo2::default()
+            .wait_semaphore_infos(&vk_waits)
+            .command_buffer_infos(std::slice::from_ref(&cmd_info))
+            .signal_semaphore_infos(std::slice::from_ref(&sig_info));
+
+        self.dev
+            .submit_async_compute_queue2(std::slice::from_ref(&submit), vk::Fence::null())?;
+        self.slots[slot_idx].last_timeline_value = signal_val;
+        Ok(signal_val)
+    }
+
+    /// Convenience helper dispatching a single compute pipeline asynchronously on `Fam 2`
+    /// with optional cross-queue timeline waits.
+    pub fn dispatch_compute_async(
+        &mut self,
+        pipeline: vk::Pipeline,
+        layout: vk::PipelineLayout,
+        push_constants: &[u8],
+        groups: [u32; 3],
+        waits: &[TimelineWait],
+    ) -> Result<u64> {
+        self.submit_compute_2(waits, |d, cmd| unsafe {
+            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
+            if !push_constants.is_empty() {
+                d.cmd_push_constants(cmd, layout, vk::ShaderStageFlags::COMPUTE, 0, push_constants);
+            }
+            d.cmd_dispatch(cmd, groups[0], groups[1], groups[2]);
+        })
+    }
+}
+
+impl Drop for AsyncComputeRing {
+    fn drop(&mut self) {
+        let _ = self.wait_idle();
+        unsafe {
+            self.dev.device.destroy_command_pool(self.pool, None);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multiqueue_dma_async_compute_and_graphics_timeline_chain_on_live_gpu() {
+        let Ok(dev) = VulkanDevice::new() else {
+            return;
+        };
+        let mut dma = AsyncTransferRing::new(dev.clone()).expect("create AsyncTransferRing");
+        let mut async_compute =
+            AsyncComputeRing::new(dev.clone()).expect("create AsyncComputeRing");
+        let mut gfx = CommandRing::with_slots(dev.clone(), 2).expect("create CommandRing");
+
+        assert_eq!(dma.is_dedicated(), dev.transfer_queue.is_some());
+        assert_eq!(async_compute.is_dedicated(), dev.async_compute_queue.is_some());
+
+        // Allocate 3 host-visible coherent buffers (src -> mid -> dst) so we can verify
+        // a 3-engine hardware pipeline:
+        //   Fam 1 (DMA): src -> mid
+        //   Fam 2 (Async Compute): waits on DMA timeline, copies mid -> tmp
+        //   Fam 0 (Graphics): waits on DMA + Async Compute timelines via submit_with_waits, copies tmp -> dst
+        let size = 4096u64;
+        let create_buf = || -> (vk::Buffer, vk::DeviceMemory, *mut u8) {
+            let info = vk::BufferCreateInfo::default()
+                .size(size)
+                .usage(vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE);
+            let buf = unsafe { dev.device.create_buffer(&info, None).unwrap() };
+            let req = unsafe { dev.device.get_buffer_memory_requirements(buf) };
+            let mem_type = dev
+                .find_host_visible_coherent_memory_type(req.memory_type_bits)
+                .unwrap();
+            let alloc = vk::MemoryAllocateInfo::default()
+                .allocation_size(req.size)
+                .memory_type_index(mem_type);
+            let mem = unsafe { dev.device.allocate_memory(&alloc, None).unwrap() };
+            unsafe { dev.device.bind_buffer_memory(buf, mem, 0).unwrap() };
+            let ptr = unsafe {
+                dev.device
+                    .map_memory(mem, 0, size, vk::MemoryMapFlags::empty())
+                    .unwrap() as *mut u8
+            };
+            (buf, mem, ptr)
+        };
+
+        let (src_buf, src_mem, src_ptr) = create_buf();
+        let (mid_buf, mid_mem, _mid_ptr) = create_buf();
+        let (tmp_buf, tmp_mem, _tmp_ptr) = create_buf();
+        let (dst_buf, dst_mem, dst_ptr) = create_buf();
+
+        unsafe {
+            for i in 0..(size as usize) {
+                *src_ptr.add(i) = ((i * 37 + 13) & 0xFF) as u8;
+                *dst_ptr.add(i) = 0;
+            }
+        }
+
+        // Stage 1: DMA engine (Fam 1) copies src -> mid
+        let dma_val = dma
+            .copy_buffer_async(src_buf, 0, mid_buf, 0, size, &[])
+            .expect("DMA copy_buffer_async");
+        assert!(dma_val >= 1);
+
+        // Stage 2: Async Compute engine (Fam 2) waits on DMA timeline in hardware, copies mid -> tmp
+        let ac_val = async_compute
+            .submit_compute_2(
+                &[dma.timeline_wait(dma_val, vk::PipelineStageFlags2::COPY)],
+                |d, cmd| unsafe {
+                    let region = vk::BufferCopy {
+                        src_offset: 0,
+                        dst_offset: 0,
+                        size,
+                    };
+                    d.cmd_copy_buffer(cmd, mid_buf, tmp_buf, &[region]);
+                },
+            )
+            .expect("AsyncCompute submit_compute_2");
+        assert!(ac_val >= 1);
+
+        // Stage 3: Graphics engine (Fam 0) waits on BOTH DMA and Async Compute timelines via
+        // submit_with_waits (zero CPU stalls!), copies tmp -> dst, and signals Graphics timeline.
+        dma.wait_for_transfer_on_graphics(dma_val, vk::PipelineStageFlags2::TRANSFER)
+            .expect("wait_for_transfer_on_graphics");
+
+        let gfx_val = {
+            let mut rec = gfx.begin().expect("gfx.begin");
+            rec.copy_buffer(tmp_buf, 0, dst_buf, 0, size);
+            rec.host_readback_barrier(
+                vk::PipelineStageFlags2::TRANSFER,
+                vk::AccessFlags2::TRANSFER_WRITE,
+            );
+            rec.submit_with_waits(
+                &[
+                    dma.timeline_wait(dma_val, vk::PipelineStageFlags2::TRANSFER),
+                    async_compute.timeline_wait(ac_val, vk::PipelineStageFlags2::TRANSFER),
+                ],
+                None,
+                None,
+            )
+            .expect("gfx submit_with_waits")
+        };
+
+        gfx.wait(gfx_val).expect("gfx wait");
+
+        unsafe {
+            for i in 0..(size as usize) {
+                let expected = ((i * 37 + 13) & 0xFF) as u8;
+                let got = *dst_ptr.add(i);
+                assert_eq!(got, expected, "mismatch at byte {i}");
+            }
+            for (buf, mem) in [
+                (src_buf, src_mem),
+                (mid_buf, mid_mem),
+                (tmp_buf, tmp_mem),
+                (dst_buf, dst_mem),
+            ] {
+                dev.device.unmap_memory(mem);
+                dev.device.destroy_buffer(buf, None);
+                dev.device.free_memory(mem, None);
+            }
         }
     }
 }

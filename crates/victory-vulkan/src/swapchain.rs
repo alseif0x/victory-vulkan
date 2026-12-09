@@ -8,8 +8,45 @@ use anyhow::{Context, Result, bail};
 use ash::vk;
 
 use crate::cmd::MeshDrawParams;
-use crate::device::VulkanDevice;
+use crate::device::{VulkanDevice, env_flag_default_on};
 use crate::sync::TimelineFence;
+
+/// High-level frame-pipeline marker for `VK_NV_low_latency2` (`vkSetLatencyMarkerNV`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LatencyMarker {
+    SimulationStart,
+    SimulationEnd,
+    RenderSubmitStart,
+    RenderSubmitEnd,
+    PresentStart,
+    PresentEnd,
+    InputSample,
+    TriggerFlash,
+    OutOfBandRenderSubmitStart,
+    OutOfBandRenderSubmitEnd,
+    OutOfBandPresentStart,
+    OutOfBandPresentEnd,
+}
+
+impl LatencyMarker {
+    /// Converts to the raw Vulkan `VkLatencyMarkerNV` enum value.
+    pub const fn to_vk(self) -> vk::LatencyMarkerNV {
+        match self {
+            Self::SimulationStart => vk::LatencyMarkerNV::SIMULATION_START,
+            Self::SimulationEnd => vk::LatencyMarkerNV::SIMULATION_END,
+            Self::RenderSubmitStart => vk::LatencyMarkerNV::RENDERSUBMIT_START,
+            Self::RenderSubmitEnd => vk::LatencyMarkerNV::RENDERSUBMIT_END,
+            Self::PresentStart => vk::LatencyMarkerNV::PRESENT_START,
+            Self::PresentEnd => vk::LatencyMarkerNV::PRESENT_END,
+            Self::InputSample => vk::LatencyMarkerNV::INPUT_SAMPLE,
+            Self::TriggerFlash => vk::LatencyMarkerNV::TRIGGER_FLASH,
+            Self::OutOfBandRenderSubmitStart => vk::LatencyMarkerNV::OUT_OF_BAND_RENDERSUBMIT_START,
+            Self::OutOfBandRenderSubmitEnd => vk::LatencyMarkerNV::OUT_OF_BAND_RENDERSUBMIT_END,
+            Self::OutOfBandPresentStart => vk::LatencyMarkerNV::OUT_OF_BAND_PRESENT_START,
+            Self::OutOfBandPresentEnd => vk::LatencyMarkerNV::OUT_OF_BAND_PRESENT_END,
+        }
+    }
+}
 
 /// Non-destructive surface capability probe result for a native window handle.
 #[derive(Clone, Debug)]
@@ -32,7 +69,8 @@ pub struct AcquiredImage {
     pub render_finished: vk::Semaphore,
 }
 
-/// Native Vulkan swapchain presenting directly to an X11, Wayland, or Win32 surface.
+/// Native Vulkan swapchain presenting directly to an X11, Wayland, or Win32 surface,
+/// with optional `VK_NV_low_latency2` (Reflex-class sleep/markers) and `VK_KHR_present_wait`.
 pub struct VulkanSwapchain {
     dev: Arc<VulkanDevice>,
     khr_surface: ash::khr::surface::Instance,
@@ -50,6 +88,13 @@ pub struct VulkanSwapchain {
     render_finished: Vec<vk::Semaphore>,
     sem_cursor: usize,
     fence: TimelineFence,
+    low_latency_active: bool,
+    low_latency_mode: bool,
+    low_latency_boost: bool,
+    minimum_interval_us: u32,
+    latency_sleep_fence: Option<TimelineFence>,
+    next_present_id: u64,
+    last_present_id: u64,
 }
 
 impl VulkanSwapchain {
@@ -199,6 +244,7 @@ impl VulkanSwapchain {
         width: u32,
         height: u32,
         old_swapchain: vk::SwapchainKHR,
+        enable_low_latency: bool,
     ) -> Result<(
         vk::SwapchainKHR,
         vk::SurfaceFormatKHR,
@@ -257,7 +303,9 @@ impl VulkanSwapchain {
             image_count = surf_caps.max_image_count;
         }
 
-        let sc_info = vk::SwapchainCreateInfoKHR::default()
+        let mut latency_create =
+            vk::SwapchainLatencyCreateInfoNV::default().latency_mode_enable(true);
+        let mut sc_info = vk::SwapchainCreateInfoKHR::default()
             .surface(surface)
             .min_image_count(image_count)
             .image_format(surface_format.format)
@@ -275,6 +323,9 @@ impl VulkanSwapchain {
             .present_mode(present_mode)
             .clipped(true)
             .old_swapchain(old_swapchain);
+        if enable_low_latency {
+            sc_info = sc_info.push_next(&mut latency_create);
+        }
 
         let swapchain = unsafe {
             khr_swapchain
@@ -424,6 +475,9 @@ impl VulkanSwapchain {
             bail!("Graphics queue family does not support presentation to this surface");
         }
 
+        let low_latency_active =
+            dev.supports_low_latency2() && env_flag_default_on("VICTORY_VK_LOW_LATENCY");
+
         let (swapchain, surface_format, extent, images, views) = match Self::create_swapchain_objects(
             &dev,
             &khr_surface,
@@ -432,6 +486,7 @@ impl VulkanSwapchain {
             width,
             height,
             vk::SwapchainKHR::null(),
+            low_latency_active,
         ) {
             Ok(v) => v,
             Err(e) => {
@@ -491,7 +546,12 @@ impl VulkanSwapchain {
             }
         };
 
-        Ok(Self {
+        let latency_sleep_fence = if low_latency_active {
+            TimelineFence::new(dev.clone(), 0).ok()
+        } else {
+            None
+        };
+        let mut sc = Self {
             dev,
             khr_surface,
             khr_swapchain,
@@ -508,7 +568,24 @@ impl VulkanSwapchain {
             render_finished,
             sem_cursor: 0,
             fence,
-        })
+            low_latency_active: low_latency_active && latency_sleep_fence.is_some(),
+            low_latency_mode: true,
+            low_latency_boost: true,
+            minimum_interval_us: 0,
+            latency_sleep_fence,
+            next_present_id: 1,
+            last_present_id: 0,
+        };
+        if sc.low_latency_active {
+            if let Err(err) = sc.set_latency_sleep_mode(true, true, 0) {
+                tracing::warn!(
+                    ?err,
+                    "[victory-vulkan] VK_NV_low_latency2 sleep mode init failed; disabling low-latency"
+                );
+                sc.low_latency_active = false;
+            }
+        }
+        Ok(sc)
     }
 
     /// Recreates the swapchain for a new surface extent (e.g. window resize).
@@ -528,6 +605,7 @@ impl VulkanSwapchain {
             width,
             height,
             old,
+            self.low_latency_active,
         )?;
         let (image_available, render_finished) =
             match Self::create_semaphores(&self.dev, images.len()) {
@@ -562,7 +640,166 @@ impl VulkanSwapchain {
         self.image_available = image_available;
         self.render_finished = render_finished;
         self.sem_cursor = 0;
+        self.next_present_id = 1;
+        self.last_present_id = 0;
+        if self.low_latency_active {
+            if let Err(err) = self.set_latency_sleep_mode(
+                self.low_latency_mode,
+                self.low_latency_boost,
+                self.minimum_interval_us,
+            ) {
+                tracing::warn!(
+                    ?err,
+                    "[victory-vulkan] VK_NV_low_latency2 sleep mode re-apply failed on recreate"
+                );
+                self.low_latency_active = false;
+            }
+        }
         Ok(())
+    }
+
+    /// Returns `true` when `VK_NV_low_latency2` is active on this swapchain.
+    pub fn is_low_latency_enabled(&self) -> bool {
+        self.low_latency_active
+    }
+
+    /// Returns `true` when `VK_KHR_present_wait` is supported on this device/swapchain.
+    pub fn is_present_wait_enabled(&self) -> bool {
+        self.dev.supports_present_wait()
+    }
+
+    /// Returns the monotonic `present_id` assigned to the upcoming frame (starts at `1`).
+    pub fn current_present_id(&self) -> u64 {
+        self.next_present_id
+    }
+
+    /// Returns the most recently presented `present_id` (`0` before the first present or after `recreate`).
+    pub fn last_presented_id(&self) -> u64 {
+        self.last_present_id
+    }
+
+    #[inline]
+    fn advance_present_id(current: u64) -> u64 {
+        current.wrapping_add(1).max(1)
+    }
+
+    /// Configures `VK_NV_low_latency2` sleep mode (`vkSetLatencySleepModeNV`).
+    /// Zero-overhead no-op returning `Ok(())` when unsupported or disabled.
+    pub fn set_latency_sleep_mode(
+        &mut self,
+        low_latency_mode: bool,
+        low_latency_boost: bool,
+        minimum_interval_us: u32,
+    ) -> Result<()> {
+        self.low_latency_mode = low_latency_mode;
+        self.low_latency_boost = low_latency_boost;
+        self.minimum_interval_us = minimum_interval_us;
+        if !self.low_latency_active {
+            return Ok(());
+        }
+        let Some(ext) = self.dev.ext_low_latency2.as_ref() else {
+            return Ok(());
+        };
+        let info = vk::LatencySleepModeInfoNV::default()
+            .low_latency_mode(low_latency_mode)
+            .low_latency_boost(low_latency_boost)
+            .minimum_interval_us(minimum_interval_us);
+        unsafe {
+            ext.set_latency_sleep_mode(self.swapchain, Some(&info))
+                .context("vkSetLatencySleepModeNV failed")
+        }
+    }
+
+    /// Performs the driver-paced Reflex low-latency sleep (`vkLatencySleepNV` + timeline wait)
+    /// right before beginning the next frame's simulation/input sampling.
+    /// Zero-overhead no-op returning `Ok(())` when unsupported or disabled.
+    pub fn latency_sleep(&mut self) -> Result<()> {
+        if !self.low_latency_active {
+            return Ok(());
+        }
+        let (Some(ext), Some(fence)) = (
+            self.dev.ext_low_latency2.as_ref(),
+            self.latency_sleep_fence.as_ref(),
+        ) else {
+            return Ok(());
+        };
+        let sig_val = fence.reserve_signal();
+        let sleep_info = vk::LatencySleepInfoNV::default()
+            .signal_semaphore(fence.semaphore)
+            .value(sig_val);
+        unsafe {
+            ext.latency_sleep(self.swapchain, &sleep_info)
+                .context("vkLatencySleepNV failed")?;
+        }
+        fence.wait_host(sig_val, u64::MAX)
+    }
+
+    /// Records a `VK_NV_low_latency2` marker (`vkSetLatencyMarkerNV`) for the current frame's
+    /// `present_id`. Zero-overhead no-op when unsupported or disabled.
+    #[inline]
+    pub fn set_latency_marker(&self, marker: LatencyMarker) {
+        self.set_latency_marker_for_id(self.next_present_id, marker);
+    }
+
+    /// Records a `VK_NV_low_latency2` marker (`vkSetLatencyMarkerNV`) for an explicit `present_id`.
+    /// Zero-overhead no-op when unsupported or disabled.
+    #[inline]
+    pub fn set_latency_marker_for_id(&self, present_id: u64, marker: LatencyMarker) {
+        if !self.low_latency_active || present_id == 0 {
+            return;
+        }
+        if let Some(ext) = self.dev.ext_low_latency2.as_ref() {
+            let info = vk::SetLatencyMarkerInfoNV::default()
+                .present_id(present_id)
+                .marker(marker.to_vk());
+            unsafe {
+                ext.set_latency_marker(self.swapchain, &info);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn mark_simulation_start(&self) {
+        self.set_latency_marker(LatencyMarker::SimulationStart);
+    }
+
+    #[inline]
+    pub fn mark_simulation_end(&self) {
+        self.set_latency_marker(LatencyMarker::SimulationEnd);
+    }
+
+    #[inline]
+    pub fn mark_render_submit_start(&self) {
+        self.set_latency_marker(LatencyMarker::RenderSubmitStart);
+    }
+
+    #[inline]
+    pub fn mark_render_submit_end(&self) {
+        self.set_latency_marker(LatencyMarker::RenderSubmitEnd);
+    }
+
+    #[inline]
+    pub fn mark_present_start(&self) {
+        self.set_latency_marker(LatencyMarker::PresentStart);
+    }
+
+    #[inline]
+    pub fn mark_present_end(&self) {
+        self.set_latency_marker(LatencyMarker::PresentEnd);
+    }
+
+    /// Waits via `VK_KHR_present_wait` (`vkWaitForPresentKHR`) until the display engine has
+    /// begun scanning out `present_id`, or `timeout_ns` elapses.
+    ///
+    /// Returns `Ok(true)` if the present completed, `Ok(false)` on timeout or when
+    /// `VK_KHR_present_wait` is unsupported (zero-overhead no-op).
+    pub fn wait_for_present(&self, present_id: u64, timeout_ns: u64) -> Result<bool> {
+        unsafe { self.dev.wait_for_present(self.swapchain, present_id, timeout_ns) }
+    }
+
+    /// Waits via `VK_KHR_present_wait` for the most recently presented frame (`last_presented_id`).
+    pub fn wait_for_last_present(&self, timeout_ns: u64) -> Result<bool> {
+        self.wait_for_present(self.last_present_id, timeout_ns)
     }
 
     /// Acquires the next presentable swapchain image and returns it along with
@@ -606,20 +843,42 @@ impl VulkanSwapchain {
     }
 
     /// Presents a previously acquired swapchain image after `render_finished` is signalled.
+    /// Automatically attaches `VkPresentIdKHR` (when `VK_KHR_present_id` / `VK_KHR_present_wait`
+    /// is enabled) and emits `PRESENT_START` / `PRESENT_END` (`VK_NV_low_latency2`) markers.
     /// Returns `Ok(true)` if the swapchain reported suboptimal (caller should `recreate`).
     pub fn present(&mut self, image_index: u32, render_finished: vk::Semaphore) -> Result<bool> {
+        let pid = self.next_present_id;
         let wait_sems = [render_finished];
         let swapchains = [self.swapchain];
         let indices = [image_index];
-        let present_info = vk::PresentInfoKHR::default()
+        let present_ids = [pid];
+        let mut present_id_info = vk::PresentIdKHR::default().present_ids(&present_ids);
+        let mut present_info = vk::PresentInfoKHR::default()
             .wait_semaphores(&wait_sems)
             .swapchains(&swapchains)
             .image_indices(&indices);
-        unsafe {
-            self.khr_swapchain
-                .queue_present(self.dev.graphics_queue, &present_info)
-                .context("vkQueuePresentKHR failed")
+        if self.dev.caps.has_present_id {
+            present_info = present_info.push_next(&mut present_id_info);
         }
+
+        self.set_latency_marker_for_id(pid, LatencyMarker::PresentStart);
+        let res = {
+            let _guard = self
+                .dev
+                .graphics_queue_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            unsafe {
+                self.khr_swapchain
+                    .queue_present(self.dev.graphics_queue, &present_info)
+                    .context("vkQueuePresentKHR failed")
+            }
+        };
+        self.set_latency_marker_for_id(pid, LatencyMarker::PresentEnd);
+
+        self.last_present_id = pid;
+        self.next_present_id = Self::advance_present_id(pid);
+        res
     }
 
     /// Acquires the next swapchain image, renders a `VK_EXT_mesh_shader` pass via
@@ -731,12 +990,23 @@ impl VulkanSwapchain {
                     .value(signal_val)
                     .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS),
             ];
-            let submit = vk::SubmitInfo2::default()
+            let mut latency_pid = self
+                .low_latency_active
+                .then(|| vk::LatencySubmissionPresentIdNV::default().present_id(self.next_present_id));
+            let mut submit = vk::SubmitInfo2::default()
                 .wait_semaphore_infos(std::slice::from_ref(&wait_info))
                 .command_buffer_infos(std::slice::from_ref(&cmd_info))
                 .signal_semaphore_infos(&sig_infos);
-            d.queue_submit2(self.dev.graphics_queue, &[submit], vk::Fence::null())
-                .context("vkQueueSubmit2(swapchain present) failed")?;
+            if let Some(ref mut pid_info) = latency_pid {
+                submit = submit.push_next(pid_info);
+            }
+            self.mark_render_submit_start();
+            let submit_res = self
+                .dev
+                .submit_graphics_queue2(std::slice::from_ref(&submit), vk::Fence::null())
+                .context("vkQueueSubmit2(swapchain present) failed");
+            self.mark_render_submit_end();
+            submit_res?;
         }
         let _ = self.present(acquired.image_index, acquired.render_finished)?;
         self.fence.wait_host(signal_val, u64::MAX)?;
@@ -835,5 +1105,40 @@ mod tests {
             // Out-of-range image_index must return Err instead of panicking.
             assert!(VulkanSwapchain::pick_render_finished(&render_finished, image_count as u32).is_err());
         }
+    }
+
+    #[test]
+    fn latency_markers_map_to_expected_vk_constants() {
+        assert_eq!(
+            LatencyMarker::SimulationStart.to_vk(),
+            vk::LatencyMarkerNV::SIMULATION_START
+        );
+        assert_eq!(
+            LatencyMarker::SimulationEnd.to_vk(),
+            vk::LatencyMarkerNV::SIMULATION_END
+        );
+        assert_eq!(
+            LatencyMarker::RenderSubmitStart.to_vk(),
+            vk::LatencyMarkerNV::RENDERSUBMIT_START
+        );
+        assert_eq!(
+            LatencyMarker::RenderSubmitEnd.to_vk(),
+            vk::LatencyMarkerNV::RENDERSUBMIT_END
+        );
+        assert_eq!(
+            LatencyMarker::PresentStart.to_vk(),
+            vk::LatencyMarkerNV::PRESENT_START
+        );
+        assert_eq!(
+            LatencyMarker::PresentEnd.to_vk(),
+            vk::LatencyMarkerNV::PRESENT_END
+        );
+    }
+
+    #[test]
+    fn present_id_advances_monotonically_and_never_yields_zero() {
+        assert_eq!(VulkanSwapchain::advance_present_id(1), 2);
+        assert_eq!(VulkanSwapchain::advance_present_id(42), 43);
+        assert_eq!(VulkanSwapchain::advance_present_id(u64::MAX), 1);
     }
 }

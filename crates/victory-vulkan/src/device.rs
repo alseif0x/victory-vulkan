@@ -1,12 +1,155 @@
-//! Vulkan 1.3/1.4 instance and logical device setup for native zero-copy + BDA execution.
+//! Vulkan 1.3/1.4 instance and logical device setup for native zero-copy + BDA execution,
+//! multi-queue hardware parallelism (Graphics + Async DMA + Async Compute + Optical Flow),
+//! `VK_EXT_host_image_copy`, `VK_NV_low_latency2`, and `VK_KHR_present_wait`/`present_wait2`.
 
-use std::ffi::{CStr, CString};
-use std::sync::Arc;
+use std::ffi::{CStr, CString, c_void};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
 use ash::vk;
 
 use crate::vram::{DEFAULT_BLOCK_SIZE, VramAllocator};
+
+/// Extension name for `VK_KHR_present_id2` (Vulkan 1.4 / driver 620+).
+pub const KHR_PRESENT_ID2_NAME: &CStr = c"VK_KHR_present_id2";
+/// Extension name for `VK_KHR_present_wait2` (Vulkan 1.4 / driver 620+).
+pub const KHR_PRESENT_WAIT2_NAME: &CStr = c"VK_KHR_present_wait2";
+
+const STYPE_PHYSICAL_DEVICE_PRESENT_ID2_FEATURES_KHR: vk::StructureType =
+    vk::StructureType::from_raw(1_000_479_002);
+const STYPE_PHYSICAL_DEVICE_PRESENT_WAIT2_FEATURES_KHR: vk::StructureType =
+    vk::StructureType::from_raw(1_000_480_001);
+const STYPE_PRESENT_WAIT2_INFO_KHR: vk::StructureType =
+    vk::StructureType::from_raw(1_000_480_002);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PhysicalDevicePresentId2FeaturesKHR {
+    s_type: vk::StructureType,
+    p_next: *mut c_void,
+    present_id2: vk::Bool32,
+}
+
+impl Default for PhysicalDevicePresentId2FeaturesKHR {
+    fn default() -> Self {
+        Self {
+            s_type: STYPE_PHYSICAL_DEVICE_PRESENT_ID2_FEATURES_KHR,
+            p_next: std::ptr::null_mut(),
+            present_id2: vk::FALSE,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PhysicalDevicePresentWait2FeaturesKHR {
+    s_type: vk::StructureType,
+    p_next: *mut c_void,
+    present_wait2: vk::Bool32,
+}
+
+impl Default for PhysicalDevicePresentWait2FeaturesKHR {
+    fn default() -> Self {
+        Self {
+            s_type: STYPE_PHYSICAL_DEVICE_PRESENT_WAIT2_FEATURES_KHR,
+            p_next: std::ptr::null_mut(),
+            present_wait2: vk::FALSE,
+        }
+    }
+}
+
+/// Raw `VkPresentWait2InfoKHR` layout from `VK_KHR_present_wait2`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct PresentWait2InfoKHR {
+    pub s_type: vk::StructureType,
+    pub p_next: *const c_void,
+    pub present_id: u64,
+    pub timeout: u64,
+}
+
+type PfnVkWaitForPresent2Khr = unsafe extern "system" fn(
+    device: vk::Device,
+    swapchain: vk::SwapchainKHR,
+    p_present_wait2_info: *const PresentWait2InfoKHR,
+) -> vk::Result;
+
+/// Safe raw-function-pointer wrapper for `VK_KHR_present_wait2` (`vkWaitForPresent2KHR`).
+#[derive(Clone, Copy)]
+pub struct PresentWait2Device {
+    handle: vk::Device,
+    wait_for_present2_khr: PfnVkWaitForPresent2Khr,
+}
+
+unsafe impl Send for PresentWait2Device {}
+unsafe impl Sync for PresentWait2Device {}
+
+impl PresentWait2Device {
+    /// Loads `vkWaitForPresent2KHR` from the device; returns `None` if unresolved.
+    pub fn load(instance: &ash::Instance, device: &ash::Device) -> Option<Self> {
+        let handle = device.handle();
+        let fp = unsafe {
+            instance.get_device_proc_addr(handle, c"vkWaitForPresent2KHR".as_ptr())
+        }?;
+        // SAFETY: Vulkan guarantees `vkWaitForPresent2KHR` has `PfnVkWaitForPresent2Khr` ABI.
+        let wait_for_present2_khr: PfnVkWaitForPresent2Khr = unsafe { std::mem::transmute(fp) };
+        Some(Self {
+            handle,
+            wait_for_present2_khr,
+        })
+    }
+
+    /// Calls `vkWaitForPresent2KHR` on `swapchain` for `present_id` with `timeout_ns`.
+    ///
+    /// # Safety
+    /// `swapchain` must be a valid `VkSwapchainKHR` created from this device with
+    /// `VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR` / `VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR`.
+    pub unsafe fn wait_for_present2(
+        &self,
+        swapchain: vk::SwapchainKHR,
+        present_id: u64,
+        timeout_ns: u64,
+    ) -> ash::prelude::VkResult<()> {
+        let info = PresentWait2InfoKHR {
+            s_type: STYPE_PRESENT_WAIT2_INFO_KHR,
+            p_next: std::ptr::null(),
+            present_id,
+            timeout: timeout_ns,
+        };
+        unsafe { (self.wait_for_present2_khr)(self.handle, swapchain, &info).result() }
+    }
+}
+
+/// Parses an environment toggle that defaults to enabled (`true`) unless explicitly
+/// set to `"0"`, `"false"`, `"no"`, or `"off"` (case-insensitive).
+pub(crate) fn env_flag_default_on(name: &str) -> bool {
+    match std::env::var(name) {
+        Ok(val) => {
+            let trimmed = val.trim();
+            !(trimmed == "0"
+                || trimmed.eq_ignore_ascii_case("false")
+                || trimmed.eq_ignore_ascii_case("no")
+                || trimmed.eq_ignore_ascii_case("off"))
+        }
+        Err(_) => true,
+    }
+}
+
+/// Hardware capabilities exposed by `VK_NV_optical_flow` (`VkPhysicalDeviceOpticalFlowPropertiesNV`).
+#[derive(Debug, Clone, Default)]
+pub struct OpticalFlowCapabilities {
+    pub supported_output_grid_sizes: vk::OpticalFlowGridSizeFlagsNV,
+    pub supported_hint_grid_sizes: vk::OpticalFlowGridSizeFlagsNV,
+    pub hint_supported: bool,
+    pub cost_supported: bool,
+    pub bidirectional_flow_supported: bool,
+    pub global_flow_supported: bool,
+    pub min_width: u32,
+    pub min_height: u32,
+    pub max_width: u32,
+    pub max_height: u32,
+    pub max_num_regions_of_interest: u32,
+}
 
 /// Verified hardware capabilities exposed by the selected Vulkan GPU.
 #[derive(Debug, Clone)]
@@ -49,6 +192,19 @@ pub struct DeviceCapabilities {
     pub has_float_controls2: bool,
     pub has_image_sliced_view_of_3d: bool,
     pub has_sparse_buffer: bool,
+    pub has_host_image_copy: bool,
+    pub host_copy_identical_memory_type_requirements: bool,
+    pub host_copy_src_layouts: Vec<vk::ImageLayout>,
+    pub host_copy_dst_layouts: Vec<vk::ImageLayout>,
+    pub has_low_latency2: bool,
+    pub has_present_id: bool,
+    pub has_present_wait: bool,
+    pub has_present_wait2: bool,
+    pub has_optical_flow: bool,
+    pub optical_flow: OpticalFlowCapabilities,
+    pub has_dedicated_transfer_queue: bool,
+    pub has_dedicated_async_compute_queue: bool,
+    pub has_dedicated_optical_flow_queue: bool,
     pub subgroup_min_size: u32,
     pub subgroup_max_size: u32,
 }
@@ -63,13 +219,102 @@ pub struct VulkanDevice {
     pub ext_descriptor_buffer: Option<ash::ext::descriptor_buffer::Device>,
     pub ext_mesh_shader: Option<ash::ext::mesh_shader::Device>,
     pub ext_acceleration_structure: Option<ash::khr::acceleration_structure::Device>,
+    pub ext_host_image_copy: Option<ash::ext::host_image_copy::Device>,
+    pub ext_low_latency2: Option<ash::nv::low_latency2::Device>,
+    pub ext_present_wait: Option<ash::khr::present_wait::Device>,
+    pub ext_present_wait2: Option<PresentWait2Device>,
+    pub ext_optical_flow_instance: Option<ash::nv::optical_flow::Instance>,
+    pub ext_optical_flow: Option<ash::nv::optical_flow::Device>,
     pub compute_queue_family: u32,
     pub compute_queue: vk::Queue,
     pub graphics_queue_family: u32,
     pub graphics_queue: vk::Queue,
+    pub transfer_queue_family: Option<u32>,
+    pub transfer_queue: Option<Mutex<vk::Queue>>,
+    pub async_compute_queue_family: Option<u32>,
+    pub async_compute_queue: Option<Mutex<vk::Queue>>,
+    pub optical_flow_queue_family: Option<u32>,
+    pub optical_flow_queue: Option<Mutex<vk::Queue>>,
+    pub(crate) graphics_queue_lock: Mutex<()>,
     pub memory_properties: vk::PhysicalDeviceMemoryProperties,
     pub vram: VramAllocator,
     pub caps: DeviceCapabilities,
+}
+
+/// Selected queue families for 3-engine + OFA hardware parallelism.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SelectedQueueFamilies {
+    pub graphics: u32,
+    pub transfer: Option<u32>,
+    pub async_compute: Option<u32>,
+    pub optical_flow: Option<u32>,
+}
+
+/// Discovers distinct queue families for Graphics (`Fam 0`), Dedicated DMA Transfer (`Fam 1`),
+/// Dedicated Async Compute (`Fam 2`), and Hardware Optical Flow (`Fam 5`) from raw queue family flags.
+pub(crate) fn select_queue_families(
+    qfams: &[vk::QueueFamilyProperties],
+    want_async_dma: bool,
+    want_async_compute: bool,
+    want_optical_flow: bool,
+) -> Option<SelectedQueueFamilies> {
+    let graphics = qfams
+        .iter()
+        .position(|q| {
+            q.queue_count > 0
+                && q.queue_flags
+                    .contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)
+        })? as u32;
+
+    let excluded_for_dma = vk::QueueFlags::GRAPHICS
+        | vk::QueueFlags::COMPUTE
+        | vk::QueueFlags::VIDEO_DECODE_KHR
+        | vk::QueueFlags::VIDEO_ENCODE_KHR
+        | vk::QueueFlags::OPTICAL_FLOW_NV;
+
+    let transfer = if want_async_dma {
+        qfams.iter().enumerate().find_map(|(idx, q)| {
+            let i = idx as u32;
+            (i != graphics
+                && q.queue_count > 0
+                && q.queue_flags.contains(vk::QueueFlags::TRANSFER)
+                && !q.queue_flags.intersects(excluded_for_dma))
+            .then_some(i)
+        })
+    } else {
+        None
+    };
+
+    let async_compute = if want_async_compute {
+        qfams.iter().enumerate().find_map(|(idx, q)| {
+            let i = idx as u32;
+            (i != graphics
+                && q.queue_count > 0
+                && q.queue_flags.contains(vk::QueueFlags::COMPUTE)
+                && !q.queue_flags.contains(vk::QueueFlags::GRAPHICS))
+            .then_some(i)
+        })
+    } else {
+        None
+    };
+
+    let optical_flow = if want_optical_flow {
+        qfams.iter().enumerate().find_map(|(idx, q)| {
+            let i = idx as u32;
+            (q.queue_count > 0
+                && q.queue_flags.contains(vk::QueueFlags::OPTICAL_FLOW_NV))
+            .then_some(i)
+        })
+    } else {
+        None
+    };
+
+    Some(SelectedQueueFamilies {
+        graphics,
+        transfer,
+        async_compute,
+        optical_flow,
+    })
 }
 
 impl VulkanDevice {
@@ -96,6 +341,10 @@ impl VulkanDevice {
             })
         };
         let has_surface = has_inst_ext(ash::khr::surface::NAME);
+        let has_get_surface_caps2 =
+            has_surface && has_inst_ext(ash::khr::get_surface_capabilities2::NAME);
+        let has_surface_maint1_khr = has_get_surface_caps2
+            && has_inst_ext(c"VK_KHR_surface_maintenance1");
         let has_xlib_surface = has_surface && has_inst_ext(ash::khr::xlib_surface::NAME);
         let has_wayland_surface = has_surface && has_inst_ext(ash::khr::wayland_surface::NAME);
         let has_win32_surface = has_surface && has_inst_ext(ash::khr::win32_surface::NAME);
@@ -103,6 +352,12 @@ impl VulkanDevice {
         let mut enabled_inst_exts: Vec<*const i8> = Vec::new();
         if has_surface {
             enabled_inst_exts.push(ash::khr::surface::NAME.as_ptr());
+        }
+        if has_get_surface_caps2 {
+            enabled_inst_exts.push(ash::khr::get_surface_capabilities2::NAME.as_ptr());
+        }
+        if has_surface_maint1_khr {
+            enabled_inst_exts.push(c"VK_KHR_surface_maintenance1".as_ptr());
         }
         if has_xlib_surface {
             enabled_inst_exts.push(ash::khr::xlib_surface::NAME.as_ptr());
@@ -172,17 +427,32 @@ impl VulkanDevice {
         let has_quad_control = has_ext(ash::khr::shader_quad_control::NAME);
         let has_float_controls2 = has_ext(ash::khr::shader_float_controls2::NAME);
         let has_image_sliced_view_of_3d = has_ext(ash::ext::image_sliced_view_of_3d::NAME);
+        let has_host_image_copy_ext = has_ext(ash::ext::host_image_copy::NAME);
+        let has_low_latency2_ext = has_swapchain && has_ext(ash::nv::low_latency2::NAME);
+        let has_present_id_ext = has_swapchain && has_ext(ash::khr::present_id::NAME);
+        let has_present_wait_ext =
+            has_present_id_ext && has_ext(ash::khr::present_wait::NAME);
+        let has_present_id2_ext = has_swapchain
+            && has_get_surface_caps2
+            && has_surface_maint1_khr
+            && has_ext(KHR_PRESENT_ID2_NAME);
+        let has_present_wait2_ext =
+            has_present_id2_ext && has_ext(KHR_PRESENT_WAIT2_NAME);
+        let has_optical_flow_ext = has_ext(ash::nv::optical_flow::NAME);
 
         if !has_external_memory_host {
             bail!("GPU '{device_name}' lacks required VK_EXT_external_memory_host");
         }
 
-        // Query host-pointer alignment, subgroup bounds, descriptor buffer, and acceleration structure properties.
+        // Query host-pointer alignment, subgroup bounds, descriptor buffer, acceleration structure,
+        // host image copy, and optical flow properties.
         let mut host_mem_props = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
         let mut subgroup_props = vk::PhysicalDeviceSubgroupProperties::default();
         let mut subgroup_size_ctrl_props = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
         let mut desc_buf_props = vk::PhysicalDeviceDescriptorBufferPropertiesEXT::default();
         let mut accel_props = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
+        let mut hic_props = vk::PhysicalDeviceHostImageCopyPropertiesEXT::default();
+        let mut ofa_props = vk::PhysicalDeviceOpticalFlowPropertiesNV::default();
         let mut props2 = vk::PhysicalDeviceProperties2::default()
             .push_next(&mut host_mem_props)
             .push_next(&mut subgroup_props);
@@ -197,7 +467,47 @@ impl VulkanDevice {
         if has_accel_struct {
             props2 = props2.push_next(&mut accel_props);
         }
+        if has_host_image_copy_ext {
+            props2 = props2.push_next(&mut hic_props);
+        }
+        if has_optical_flow_ext {
+            props2 = props2.push_next(&mut ofa_props);
+        }
         unsafe { instance.get_physical_device_properties2(physical_device, &mut props2) };
+
+        // Second pass for `VK_EXT_host_image_copy` supported src/dst layout lists.
+        let mut host_copy_src_layouts = Vec::new();
+        let mut host_copy_dst_layouts = Vec::new();
+        if has_host_image_copy_ext
+            && (hic_props.copy_src_layout_count > 0 || hic_props.copy_dst_layout_count > 0)
+        {
+            host_copy_src_layouts =
+                vec![vk::ImageLayout::UNDEFINED; hic_props.copy_src_layout_count as usize];
+            host_copy_dst_layouts =
+                vec![vk::ImageLayout::UNDEFINED; hic_props.copy_dst_layout_count as usize];
+            let (src_len, dst_len) = {
+                let mut hic_layouts_props = vk::PhysicalDeviceHostImageCopyPropertiesEXT::default();
+                if !host_copy_src_layouts.is_empty() {
+                    hic_layouts_props =
+                        hic_layouts_props.copy_src_layouts(&mut host_copy_src_layouts);
+                }
+                if !host_copy_dst_layouts.is_empty() {
+                    hic_layouts_props =
+                        hic_layouts_props.copy_dst_layouts(&mut host_copy_dst_layouts);
+                }
+                let mut hic_props2 =
+                    vk::PhysicalDeviceProperties2::default().push_next(&mut hic_layouts_props);
+                unsafe {
+                    instance.get_physical_device_properties2(physical_device, &mut hic_props2)
+                };
+                (
+                    hic_layouts_props.copy_src_layout_count as usize,
+                    hic_layouts_props.copy_dst_layout_count as usize,
+                )
+            };
+            host_copy_src_layouts.truncate(src_len);
+            host_copy_dst_layouts.truncate(dst_len);
+        }
 
         let (subgroup_min_size, subgroup_max_size) = if subgroup_size_ctrl_props.min_subgroup_size
             > 0
@@ -214,7 +524,7 @@ impl VulkanDevice {
             (32, 32)
         };
 
-        // Query Vulkan 1.0 + 1.1 + 1.2 + 1.3 + Mesh Shader + Ray Tracing + 1.4/ext features.
+        // Query Vulkan 1.0 + 1.1 + 1.2 + 1.3 + Mesh Shader + Ray Tracing + 1.4/ext + HIC/PresentWait/OFA features.
         let mut feat11 = vk::PhysicalDeviceVulkan11Features::default();
         let mut feat12 = vk::PhysicalDeviceVulkan12Features::default();
         let mut feat13 = vk::PhysicalDeviceVulkan13Features::default();
@@ -229,6 +539,12 @@ impl VulkanDevice {
         let mut feat_quad_ctrl = vk::PhysicalDeviceShaderQuadControlFeaturesKHR::default();
         let mut feat_float_ctrl2 = vk::PhysicalDeviceShaderFloatControls2FeaturesKHR::default();
         let mut feat_sliced_3d = vk::PhysicalDeviceImageSlicedViewOf3DFeaturesEXT::default();
+        let mut feat_hic = vk::PhysicalDeviceHostImageCopyFeaturesEXT::default();
+        let mut feat_present_id = vk::PhysicalDevicePresentIdFeaturesKHR::default();
+        let mut feat_present_wait = vk::PhysicalDevicePresentWaitFeaturesKHR::default();
+        let mut feat_present_id2 = PhysicalDevicePresentId2FeaturesKHR::default();
+        let mut feat_present_wait2 = PhysicalDevicePresentWait2FeaturesKHR::default();
+        let mut feat_ofa = vk::PhysicalDeviceOpticalFlowFeaturesNV::default();
         let supported_base = {
             let mut feat2 = vk::PhysicalDeviceFeatures2::default()
                 .push_next(&mut feat11)
@@ -263,6 +579,26 @@ impl VulkanDevice {
             }
             if has_image_sliced_view_of_3d {
                 feat2 = feat2.push_next(&mut feat_sliced_3d);
+            }
+            if has_host_image_copy_ext {
+                feat2 = feat2.push_next(&mut feat_hic);
+            }
+            if has_present_id_ext {
+                feat2 = feat2.push_next(&mut feat_present_id);
+            }
+            if has_present_wait_ext {
+                feat2 = feat2.push_next(&mut feat_present_wait);
+            }
+            if has_optical_flow_ext {
+                feat2 = feat2.push_next(&mut feat_ofa);
+            }
+            if has_present_id2_ext {
+                feat_present_id2.p_next = feat2.p_next;
+                feat2.p_next = (&mut feat_present_id2 as *mut PhysicalDevicePresentId2FeaturesKHR).cast();
+            }
+            if has_present_wait2_ext {
+                feat_present_wait2.p_next = feat2.p_next;
+                feat2.p_next = (&mut feat_present_wait2 as *mut PhysicalDevicePresentWait2FeaturesKHR).cast();
             }
             unsafe { instance.get_physical_device_features2(physical_device, &mut feat2) };
             feat2.features
@@ -302,6 +638,21 @@ impl VulkanDevice {
             && has_image_sliced_view_of_3d
             && feat_sliced_3d.image_sliced_view_of3_d == vk::TRUE;
 
+        let enable_host_image_copy =
+            has_host_image_copy_ext && feat_hic.host_image_copy == vk::TRUE;
+        let enable_present_id = has_present_id_ext && feat_present_id.present_id == vk::TRUE;
+        let enable_present_wait =
+            enable_present_id && has_present_wait_ext && feat_present_wait.present_wait == vk::TRUE;
+        let enable_present_id2 = has_present_id2_ext && feat_present_id2.present_id2 == vk::TRUE;
+        let enable_present_wait2 = enable_present_id2
+            && has_present_wait2_ext
+            && feat_present_wait2.present_wait2 == vk::TRUE;
+        let enable_low_latency2 = has_low_latency2_ext;
+
+        let want_async_dma = env_flag_default_on("VICTORY_VK_ASYNC_DMA");
+        let want_async_compute = env_flag_default_on("VICTORY_VK_ASYNC_COMPUTE");
+        let want_ofa_fg = env_flag_default_on("VICTORY_VK_OFA_FG");
+
         if feat12.buffer_device_address == vk::FALSE {
             bail!("GPU '{device_name}' lacks required bufferDeviceAddress");
         }
@@ -312,18 +663,47 @@ impl VulkanDevice {
             bail!("GPU '{device_name}' lacks required dynamicRendering");
         }
 
-        // Queue families: graphics+compute queue.
+        // Queue families: Graphics (Fam 0) + optional Dedicated DMA (Fam 1),
+        // Dedicated Async Compute (Fam 2), and Hardware Optical Flow (Fam 5).
         let qfams = unsafe { instance.get_physical_device_queue_family_properties(physical_device) };
-        let graphics_queue_family = qfams
-            .iter()
-            .position(|q| q.queue_flags.contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE))
-            .context("No graphics+compute queue family found")? as u32;
+        let ofa_feature_ok = has_optical_flow_ext && feat_ofa.optical_flow == vk::TRUE;
+        let selected_qfams = select_queue_families(
+            &qfams,
+            want_async_dma,
+            want_async_compute,
+            want_ofa_fg && ofa_feature_ok,
+        )
+        .context("No graphics+compute queue family found")?;
+
+        let graphics_queue_family = selected_qfams.graphics;
         let compute_queue_family = graphics_queue_family;
+        let transfer_queue_family = selected_qfams.transfer;
+        let async_compute_queue_family = selected_qfams.async_compute;
+        let optical_flow_queue_family = selected_qfams.optical_flow;
+        let enable_optical_flow = ofa_feature_ok && optical_flow_queue_family.is_some();
 
         let priorities = [1.0f32];
-        let queue_infos = [vk::DeviceQueueCreateInfo::default()
-            .queue_family_index(graphics_queue_family)
-            .queue_priorities(&priorities)];
+        let mut distinct_families: Vec<u32> = vec![graphics_queue_family];
+        for fam in [
+            transfer_queue_family,
+            async_compute_queue_family,
+            optical_flow_queue_family,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !distinct_families.contains(&fam) {
+                distinct_families.push(fam);
+            }
+        }
+        let queue_infos: Vec<vk::DeviceQueueCreateInfo<'_>> = distinct_families
+            .iter()
+            .map(|&fam| {
+                vk::DeviceQueueCreateInfo::default()
+                    .queue_family_index(fam)
+                    .queue_priorities(&priorities)
+            })
+            .collect();
 
         let mut enabled_exts: Vec<*const i8> = vec![ash::ext::external_memory_host::NAME.as_ptr()];
         if has_push_descriptor {
@@ -368,6 +748,27 @@ impl VulkanDevice {
         }
         if enable_image_sliced_view_of_3d {
             enabled_exts.push(ash::ext::image_sliced_view_of_3d::NAME.as_ptr());
+        }
+        if enable_host_image_copy {
+            enabled_exts.push(ash::ext::host_image_copy::NAME.as_ptr());
+        }
+        if enable_low_latency2 {
+            enabled_exts.push(ash::nv::low_latency2::NAME.as_ptr());
+        }
+        if enable_present_id {
+            enabled_exts.push(ash::khr::present_id::NAME.as_ptr());
+        }
+        if enable_present_wait {
+            enabled_exts.push(ash::khr::present_wait::NAME.as_ptr());
+        }
+        if enable_present_id2 {
+            enabled_exts.push(KHR_PRESENT_ID2_NAME.as_ptr());
+        }
+        if enable_present_wait2 {
+            enabled_exts.push(KHR_PRESENT_WAIT2_NAME.as_ptr());
+        }
+        if enable_optical_flow {
+            enabled_exts.push(ash::nv::optical_flow::NAME.as_ptr());
         }
 
         let mut enable11 = vk::PhysicalDeviceVulkan11Features::default()
@@ -458,6 +859,21 @@ impl VulkanDevice {
             .shader_float_controls2(true);
         let mut enable_sliced_3d = vk::PhysicalDeviceImageSlicedViewOf3DFeaturesEXT::default()
             .image_sliced_view_of3_d(true);
+        let mut enable_hic = vk::PhysicalDeviceHostImageCopyFeaturesEXT::default()
+            .host_image_copy(true);
+        let mut enable_pid = vk::PhysicalDevicePresentIdFeaturesKHR::default().present_id(true);
+        let mut enable_pwait =
+            vk::PhysicalDevicePresentWaitFeaturesKHR::default().present_wait(true);
+        let mut enable_pid2 = PhysicalDevicePresentId2FeaturesKHR {
+            present_id2: vk::TRUE,
+            ..Default::default()
+        };
+        let mut enable_pwait2 = PhysicalDevicePresentWait2FeaturesKHR {
+            present_wait2: vk::TRUE,
+            ..Default::default()
+        };
+        let mut enable_ofa =
+            vk::PhysicalDeviceOpticalFlowFeaturesNV::default().optical_flow(true);
         let base_features = vk::PhysicalDeviceFeatures::default()
             .robust_buffer_access(supported_base.robust_buffer_access == vk::TRUE)
             .multi_draw_indirect(supported_base.multi_draw_indirect == vk::TRUE)
@@ -548,6 +964,26 @@ impl VulkanDevice {
         if enable_image_sliced_view_of_3d {
             dev_info = dev_info.push_next(&mut enable_sliced_3d);
         }
+        if enable_host_image_copy {
+            dev_info = dev_info.push_next(&mut enable_hic);
+        }
+        if enable_present_id {
+            dev_info = dev_info.push_next(&mut enable_pid);
+        }
+        if enable_present_wait {
+            dev_info = dev_info.push_next(&mut enable_pwait);
+        }
+        if enable_optical_flow {
+            dev_info = dev_info.push_next(&mut enable_ofa);
+        }
+        if enable_present_id2 {
+            enable_pid2.p_next = dev_info.p_next.cast_mut();
+            dev_info.p_next = (&enable_pid2 as *const PhysicalDevicePresentId2FeaturesKHR).cast();
+        }
+        if enable_present_wait2 {
+            enable_pwait2.p_next = dev_info.p_next.cast_mut();
+            dev_info.p_next = (&enable_pwait2 as *const PhysicalDevicePresentWait2FeaturesKHR).cast();
+        }
 
         let device = unsafe {
             instance
@@ -561,8 +997,30 @@ impl VulkanDevice {
             .then(|| ash::ext::mesh_shader::Device::new(&instance, &device));
         let ext_acceleration_structure = enable_accel_struct
             .then(|| ash::khr::acceleration_structure::Device::new(&instance, &device));
+        let ext_host_image_copy = enable_host_image_copy
+            .then(|| ash::ext::host_image_copy::Device::new(&instance, &device));
+        let ext_low_latency2 = enable_low_latency2
+            .then(|| ash::nv::low_latency2::Device::new(&instance, &device));
+        let ext_present_wait = enable_present_wait
+            .then(|| ash::khr::present_wait::Device::new(&instance, &device));
+        let ext_present_wait2 = if enable_present_wait2 {
+            PresentWait2Device::load(&instance, &device)
+        } else {
+            None
+        };
+        let ext_optical_flow_instance = enable_optical_flow
+            .then(|| ash::nv::optical_flow::Instance::new(&entry, &instance));
+        let ext_optical_flow = enable_optical_flow
+            .then(|| ash::nv::optical_flow::Device::new(&instance, &device));
+
         let graphics_queue = unsafe { device.get_device_queue(graphics_queue_family, 0) };
         let compute_queue = graphics_queue;
+        let transfer_queue = transfer_queue_family
+            .map(|fam| Mutex::new(unsafe { device.get_device_queue(fam, 0) }));
+        let async_compute_queue = async_compute_queue_family
+            .map(|fam| Mutex::new(unsafe { device.get_device_queue(fam, 0) }));
+        let optical_flow_queue = optical_flow_queue_family
+            .map(|fam| Mutex::new(unsafe { device.get_device_queue(fam, 0) }));
         let memory_properties =
             unsafe { instance.get_physical_device_memory_properties(physical_device) };
 
@@ -584,6 +1042,25 @@ impl VulkanDevice {
         .max()
         .unwrap_or(0);
 
+        let optical_flow_caps = if enable_optical_flow {
+            OpticalFlowCapabilities {
+                supported_output_grid_sizes: ofa_props.supported_output_grid_sizes,
+                supported_hint_grid_sizes: ofa_props.supported_hint_grid_sizes,
+                hint_supported: ofa_props.hint_supported == vk::TRUE,
+                cost_supported: ofa_props.cost_supported == vk::TRUE,
+                bidirectional_flow_supported: ofa_props.bidirectional_flow_supported == vk::TRUE,
+                global_flow_supported: ofa_props.global_flow_supported == vk::TRUE,
+                min_width: ofa_props.min_width,
+                min_height: ofa_props.min_height,
+                max_width: ofa_props.max_width,
+                max_height: ofa_props.max_height,
+                max_num_regions_of_interest: ofa_props.max_num_regions_of_interest,
+            }
+        } else {
+            OpticalFlowCapabilities::default()
+        };
+
+        let has_present_wait2 = ext_present_wait2.is_some();
         let caps = DeviceCapabilities {
             device_name,
             api_version: props.api_version,
@@ -627,6 +1104,20 @@ impl VulkanDevice {
             has_float_controls2: enable_float_controls2,
             has_image_sliced_view_of_3d: enable_image_sliced_view_of_3d,
             has_sparse_buffer: enable_sparse_buffer,
+            has_host_image_copy: enable_host_image_copy,
+            host_copy_identical_memory_type_requirements: enable_host_image_copy
+                && hic_props.identical_memory_type_requirements == vk::TRUE,
+            host_copy_src_layouts,
+            host_copy_dst_layouts,
+            has_low_latency2: enable_low_latency2,
+            has_present_id: enable_present_id,
+            has_present_wait: enable_present_wait,
+            has_present_wait2,
+            has_optical_flow: enable_optical_flow,
+            optical_flow: optical_flow_caps,
+            has_dedicated_transfer_queue: transfer_queue.is_some(),
+            has_dedicated_async_compute_queue: async_compute_queue.is_some(),
+            has_dedicated_optical_flow_queue: optical_flow_queue.is_some(),
             subgroup_min_size,
             subgroup_max_size,
         };
@@ -642,10 +1133,23 @@ impl VulkanDevice {
             ext_descriptor_buffer,
             ext_mesh_shader,
             ext_acceleration_structure,
+            ext_host_image_copy,
+            ext_low_latency2,
+            ext_present_wait,
+            ext_present_wait2,
+            ext_optical_flow_instance,
+            ext_optical_flow,
             compute_queue_family,
             compute_queue,
             graphics_queue_family,
             graphics_queue,
+            transfer_queue_family,
+            transfer_queue,
+            async_compute_queue_family,
+            async_compute_queue,
+            optical_flow_queue_family,
+            optical_flow_queue,
+            graphics_queue_lock: Mutex::new(()),
             memory_properties,
             vram,
             caps,
@@ -654,13 +1158,18 @@ impl VulkanDevice {
         crate::shader::set_default_compile_caps(dev.shader_compile_caps());
         tracing::info!(
             device = %dev.caps.device_name,
+            graphics_fam = dev.graphics_queue_family,
+            transfer_fam = ?dev.transfer_queue_family,
+            async_compute_fam = ?dev.async_compute_queue_family,
+            optical_flow_fam = ?dev.optical_flow_queue_family,
+            host_image_copy = dev.caps.has_host_image_copy,
+            low_latency2 = dev.caps.has_low_latency2,
+            present_wait = dev.caps.has_present_wait,
+            present_wait2 = dev.caps.has_present_wait2,
+            optical_flow = dev.caps.has_optical_flow,
             subgroup_min = dev.caps.subgroup_min_size,
             subgroup_max = dev.caps.subgroup_max_size,
-            maximal_reconvergence = dev.caps.has_maximal_reconvergence,
-            quad_control = dev.caps.has_quad_control,
-            float_controls2 = dev.caps.has_float_controls2,
-            image_sliced_view_of_3d = dev.caps.has_image_sliced_view_of_3d,
-            "[victory-vulkan] device shader/view features"
+            "[victory-vulkan] device queues and next-gen capabilities"
         );
 
         Ok(dev)
@@ -680,6 +1189,228 @@ impl VulkanDevice {
 
     pub fn supports_image_sliced_view_of_3d(&self) -> bool {
         self.caps.has_image_sliced_view_of_3d
+    }
+
+    pub fn supports_host_image_copy(&self) -> bool {
+        self.caps.has_host_image_copy && self.ext_host_image_copy.is_some()
+    }
+
+    pub fn supports_low_latency2(&self) -> bool {
+        self.caps.has_low_latency2 && self.ext_low_latency2.is_some()
+    }
+
+    pub fn supports_present_wait(&self) -> bool {
+        self.caps.has_present_wait && self.ext_present_wait.is_some()
+    }
+
+    pub fn supports_present_wait2(&self) -> bool {
+        self.caps.has_present_wait2 && self.ext_present_wait2.is_some()
+    }
+
+    pub fn supports_optical_flow(&self) -> bool {
+        self.caps.has_optical_flow
+            && self.ext_optical_flow.is_some()
+            && self.optical_flow_queue.is_some()
+            && self.optical_flow_queue_family.is_some()
+    }
+
+    /// Returns `true` if `format` supports optimal-tiling `VK_EXT_host_image_copy` transfers.
+    pub fn format_supports_host_image_copy(&self, format: vk::Format) -> bool {
+        if !self.supports_host_image_copy() {
+            return false;
+        }
+        let mut fmt3 = vk::FormatProperties3::default();
+        let mut fmt2 = vk::FormatProperties2::default().push_next(&mut fmt3);
+        unsafe {
+            self.instance.get_physical_device_format_properties2(
+                self.physical_device,
+                format,
+                &mut fmt2,
+            );
+        }
+        fmt3.optimal_tiling_features
+            .contains(vk::FormatFeatureFlags2::HOST_IMAGE_TRANSFER_EXT)
+    }
+
+    /// Returns `true` if `layout` is listed in the GPU's `VK_EXT_host_image_copy` `copy_dst_layouts`.
+    pub fn layout_supports_host_copy_dst(&self, layout: vk::ImageLayout) -> bool {
+        self.caps.host_copy_dst_layouts.contains(&layout)
+    }
+
+    /// Returns `true` if `layout` is listed in the GPU's `VK_EXT_host_image_copy` `copy_src_layouts`.
+    pub fn layout_supports_host_copy_src(&self, layout: vk::ImageLayout) -> bool {
+        self.caps.host_copy_src_layouts.contains(&layout)
+    }
+
+    /// Safe wrapper for `vkGetPhysicalDeviceOpticalFlowImageFormatsNV`.
+    pub fn query_optical_flow_image_formats(
+        &self,
+        usage: vk::OpticalFlowUsageFlagsNV,
+    ) -> Result<Vec<vk::Format>> {
+        let Some(ext_inst) = self.ext_optical_flow_instance.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let info = vk::OpticalFlowImageFormatInfoNV::default().usage(usage);
+        let mut count = 0u32;
+        unsafe {
+            (ext_inst.fp().get_physical_device_optical_flow_image_formats_nv)(
+                self.physical_device,
+                &info,
+                &mut count,
+                std::ptr::null_mut(),
+            )
+            .result()
+            .context("vkGetPhysicalDeviceOpticalFlowImageFormatsNV(count) failed")?;
+        }
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let mut props = vec![vk::OpticalFlowImageFormatPropertiesNV::default(); count as usize];
+        unsafe {
+            (ext_inst.fp().get_physical_device_optical_flow_image_formats_nv)(
+                self.physical_device,
+                &info,
+                &mut count,
+                props.as_mut_ptr(),
+            )
+            .result()
+            .context("vkGetPhysicalDeviceOpticalFlowImageFormatsNV(list) failed")?;
+        }
+        props.truncate(count as usize);
+        Ok(props.into_iter().map(|p| p.format).collect())
+    }
+
+    /// Safe wrapper for `vkQueueNotifyOutOfBandNV` (`VK_NV_low_latency2`), no-op when unsupported.
+    pub fn queue_notify_out_of_band(
+        &self,
+        queue: vk::Queue,
+        queue_type: vk::OutOfBandQueueTypeNV,
+    ) {
+        if let Some(ext) = self.ext_low_latency2.as_ref() {
+            let info = vk::OutOfBandQueueTypeInfoNV::default().queue_type(queue_type);
+            unsafe {
+                ext.queue_notify_out_of_band(queue, &info);
+            }
+        }
+    }
+
+    /// Safe wrapper for `vkWaitForPresentKHR` (no-op returning `Ok(false)` when unsupported).
+    ///
+    /// # Safety
+    /// `swapchain` must be a valid `VkSwapchainKHR` owned by this device.
+    pub unsafe fn wait_for_present(
+        &self,
+        swapchain: vk::SwapchainKHR,
+        present_id: u64,
+        timeout_ns: u64,
+    ) -> Result<bool> {
+        if present_id == 0 {
+            return Ok(false);
+        }
+        let Some(ext) = self.ext_present_wait.as_ref() else {
+            return Ok(false);
+        };
+        match unsafe { ext.wait_for_present(swapchain, present_id, timeout_ns) } {
+            Ok(()) => Ok(true),
+            Err(vk::Result::TIMEOUT) => Ok(false),
+            Err(e) => Err(e).context("vkWaitForPresentKHR failed"),
+        }
+    }
+
+    /// Safe wrapper for `vkWaitForPresent2KHR` (no-op returning `Ok(false)` when unsupported).
+    ///
+    /// # Safety
+    /// `swapchain` must be a valid `VkSwapchainKHR` created with `VK_KHR_present_wait2` flags.
+    pub unsafe fn wait_for_present2(
+        &self,
+        swapchain: vk::SwapchainKHR,
+        present_id: u64,
+        timeout_ns: u64,
+    ) -> Result<bool> {
+        if present_id == 0 {
+            return Ok(false);
+        }
+        let Some(ext) = self.ext_present_wait2.as_ref() else {
+            return Ok(false);
+        };
+        match unsafe { ext.wait_for_present2(swapchain, present_id, timeout_ns) } {
+            Ok(()) => Ok(true),
+            Err(vk::Result::TIMEOUT) => Ok(false),
+            Err(e) => Err(e).context("vkWaitForPresent2KHR failed"),
+        }
+    }
+
+    /// Submits `submits` to `self.graphics_queue` while holding `self.graphics_queue_lock`,
+    /// guaranteeing thread safety when fallback transfer/compute rings share the graphics queue.
+    pub(crate) fn submit_graphics_queue2(
+        &self,
+        submits: &[vk::SubmitInfo2<'_>],
+        fence: vk::Fence,
+    ) -> Result<()> {
+        let _guard = self
+            .graphics_queue_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            self.device
+                .queue_submit2(self.graphics_queue, submits, fence)
+                .context("vkQueueSubmit2(graphics) failed")
+        }
+    }
+
+    /// Submits `submits` to the dedicated DMA transfer queue (`Fam 1`) when present,
+    /// cleanly falling back to `graphics_queue` (`Fam 0`) otherwise.
+    pub(crate) fn submit_transfer_queue2(
+        &self,
+        submits: &[vk::SubmitInfo2<'_>],
+        fence: vk::Fence,
+    ) -> Result<()> {
+        if let Some(q_mutex) = self.transfer_queue.as_ref() {
+            let queue = q_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            unsafe {
+                self.device
+                    .queue_submit2(*queue, submits, fence)
+                    .context("vkQueueSubmit2(transfer) failed")
+            }
+        } else {
+            self.submit_graphics_queue2(submits, fence)
+        }
+    }
+
+    /// Submits `submits` to the dedicated Async Compute queue (`Fam 2`) when present,
+    /// cleanly falling back to `graphics_queue` (`Fam 0`) otherwise.
+    pub(crate) fn submit_async_compute_queue2(
+        &self,
+        submits: &[vk::SubmitInfo2<'_>],
+        fence: vk::Fence,
+    ) -> Result<()> {
+        if let Some(q_mutex) = self.async_compute_queue.as_ref() {
+            let queue = q_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            unsafe {
+                self.device
+                    .queue_submit2(*queue, submits, fence)
+                    .context("vkQueueSubmit2(async_compute) failed")
+            }
+        } else {
+            self.submit_graphics_queue2(submits, fence)
+        }
+    }
+
+    /// Submits `submits` to the dedicated Hardware Optical Flow queue (`Fam 5`).
+    pub(crate) fn submit_optical_flow_queue2(
+        &self,
+        submits: &[vk::SubmitInfo2<'_>],
+        fence: vk::Fence,
+    ) -> Result<()> {
+        let Some(q_mutex) = self.optical_flow_queue.as_ref() else {
+            bail!("Device has no dedicated VK_NV_optical_flow queue");
+        };
+        let queue = q_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            self.device
+                .queue_submit2(*queue, submits, fence)
+                .context("vkQueueSubmit2(optical_flow) failed")
+        }
     }
 
     pub fn subgroup_size_bounds(&self) -> (u32, u32) {
@@ -770,6 +1501,135 @@ impl Drop for VulkanDevice {
             self.vram.destroy_all(&self.device);
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_qfam(flags: vk::QueueFlags, count: u32) -> vk::QueueFamilyProperties {
+        vk::QueueFamilyProperties::default()
+            .queue_flags(flags)
+            .queue_count(count)
+    }
+
+    #[test]
+    fn select_queue_families_matches_rtx_3070_ti_layout() {
+        // Exact RTX 3070 Ti GA104 queue layout (driver 620.73.04).
+        let qfams = [
+            make_qfam(
+                vk::QueueFlags::GRAPHICS
+                    | vk::QueueFlags::COMPUTE
+                    | vk::QueueFlags::TRANSFER
+                    | vk::QueueFlags::SPARSE_BINDING,
+                16,
+            ),
+            make_qfam(
+                vk::QueueFlags::TRANSFER | vk::QueueFlags::SPARSE_BINDING,
+                2,
+            ),
+            make_qfam(
+                vk::QueueFlags::COMPUTE
+                    | vk::QueueFlags::TRANSFER
+                    | vk::QueueFlags::SPARSE_BINDING,
+                8,
+            ),
+            make_qfam(
+                vk::QueueFlags::TRANSFER
+                    | vk::QueueFlags::SPARSE_BINDING
+                    | vk::QueueFlags::VIDEO_DECODE_KHR,
+                1,
+            ),
+            make_qfam(
+                vk::QueueFlags::TRANSFER
+                    | vk::QueueFlags::SPARSE_BINDING
+                    | vk::QueueFlags::VIDEO_ENCODE_KHR,
+                1,
+            ),
+            make_qfam(
+                vk::QueueFlags::TRANSFER
+                    | vk::QueueFlags::SPARSE_BINDING
+                    | vk::QueueFlags::OPTICAL_FLOW_NV,
+                1,
+            ),
+        ];
+
+        let sel = select_queue_families(&qfams, true, true, true).expect("must find queues");
+        assert_eq!(sel.graphics, 0);
+        assert_eq!(sel.transfer, Some(1));
+        assert_eq!(sel.async_compute, Some(2));
+        assert_eq!(sel.optical_flow, Some(5));
+
+        // Respect toggles independently.
+        let sel_no_dma = select_queue_families(&qfams, false, true, true).unwrap();
+        assert_eq!(sel_no_dma.transfer, None);
+        assert_eq!(sel_no_dma.async_compute, Some(2));
+        assert_eq!(sel_no_dma.optical_flow, Some(5));
+
+        let sel_none = select_queue_families(&qfams, false, false, false).unwrap();
+        assert_eq!(sel_none.graphics, 0);
+        assert_eq!(sel_none.transfer, None);
+        assert_eq!(sel_none.async_compute, None);
+        assert_eq!(sel_none.optical_flow, None);
+    }
+
+    #[test]
+    fn select_queue_families_avoids_video_and_ofa_for_dma_and_handles_single_queue_fallback() {
+        let qfams_no_dma = [
+            make_qfam(
+                vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE | vk::QueueFlags::TRANSFER,
+                1,
+            ),
+            make_qfam(
+                vk::QueueFlags::TRANSFER | vk::QueueFlags::VIDEO_DECODE_KHR,
+                1,
+            ),
+            make_qfam(
+                vk::QueueFlags::TRANSFER | vk::QueueFlags::OPTICAL_FLOW_NV,
+                1,
+            ),
+        ];
+        let sel = select_queue_families(&qfams_no_dma, true, true, true).unwrap();
+        assert_eq!(sel.graphics, 0);
+        assert_eq!(
+            sel.transfer, None,
+            "VIDEO_DECODE and OPTICAL_FLOW families must not be chosen as DMA engine"
+        );
+        assert_eq!(sel.async_compute, None);
+        assert_eq!(sel.optical_flow, Some(2));
+    }
+
+    #[test]
+    fn vulkan_device_discovers_multiqueue_and_extensions_on_live_gpu() {
+        let Ok(dev) = VulkanDevice::new() else {
+            return;
+        };
+        assert_eq!(dev.graphics_queue_family, dev.compute_queue_family);
+        assert_eq!(dev.caps.has_dedicated_transfer_queue, dev.transfer_queue.is_some());
+        assert_eq!(
+            dev.caps.has_dedicated_async_compute_queue,
+            dev.async_compute_queue.is_some()
+        );
+        assert_eq!(
+            dev.caps.has_dedicated_optical_flow_queue,
+            dev.optical_flow_queue.is_some()
+        );
+        if dev.caps.has_host_image_copy {
+            assert!(dev.ext_host_image_copy.is_some());
+            assert!(!dev.caps.host_copy_dst_layouts.is_empty());
+        }
+        if dev.caps.has_optical_flow {
+            assert!(dev.supports_optical_flow());
+            let in_fmts = dev
+                .query_optical_flow_image_formats(vk::OpticalFlowUsageFlagsNV::INPUT)
+                .expect("query OFA input formats");
+            let out_fmts = dev
+                .query_optical_flow_image_formats(vk::OpticalFlowUsageFlagsNV::OUTPUT)
+                .expect("query OFA output formats");
+            assert!(!in_fmts.is_empty());
+            assert!(!out_fmts.is_empty());
         }
     }
 }

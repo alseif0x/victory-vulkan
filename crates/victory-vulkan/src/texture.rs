@@ -55,6 +55,18 @@ impl TextureDesc {
             mutable_format: false,
         }
     }
+
+    /// Opts into `VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT` when `dev` supports
+    /// `VK_EXT_host_image_copy` for this descriptor's format and 1x MSAA.
+    pub fn with_host_transfer(mut self, dev: &VulkanDevice) -> Self {
+        if self.samples == vk::SampleCountFlags::TYPE_1
+            && crate::host_copy::is_host_image_copy_enabled(dev)
+            && dev.format_supports_host_image_copy(self.format)
+        {
+            self.usage |= vk::ImageUsageFlags::HOST_TRANSFER_EXT;
+        }
+        self
+    }
 }
 
 pub struct VulkanTexture {
@@ -444,6 +456,58 @@ impl VulkanTexture {
                 .create_image_view(&info, None)
                 .context("vkCreateImageView(sliced_3d) failed")
         }
+    }
+
+    /// Uploads a 2D subresource directly from host RAM into this `VulkanTexture` using
+    /// `VK_EXT_host_image_copy` without touching any GPU queue.
+    ///
+    /// Returns `Ok(true)` if uploaded directly on CPU, or `Ok(false)` when ineligible so
+    /// callers can fall back cleanly to GPU DMA/graphics transfer.
+    pub fn upload_from_host_memory_direct(
+        &self,
+        mip_level: u32,
+        array_layer: u32,
+        old_layout: vk::ImageLayout,
+        final_layout: vk::ImageLayout,
+        memory_row_length: u32,
+        data: &[u8],
+    ) -> Result<bool> {
+        if !matches!(
+            self.kind,
+            TextureKind::Tex2D | TextureKind::Tex2DArray | TextureKind::Cube | TextureKind::CubeArray
+        ) {
+            return Ok(false);
+        }
+        if mip_level >= self.mip_levels || array_layer >= self.array_layers {
+            return Ok(false);
+        }
+        let mip_w = (self.width >> mip_level).max(1);
+        let mip_h = (self.height >> mip_level).max(1);
+        let region = crate::host_copy::HostImageCopyRegion {
+            mip_level,
+            array_layer,
+            offset_x: 0,
+            offset_y: 0,
+            width: mip_w,
+            height: mip_h,
+            memory_row_length,
+            memory_image_height: 0,
+            aspect_mask: if is_depth_format(self.format) {
+                vk::ImageAspectFlags::DEPTH
+            } else {
+                vk::ImageAspectFlags::COLOR
+            },
+        };
+        crate::host_copy::copy_memory_to_image_host(
+            &self.dev,
+            self.image,
+            self.format,
+            self.usage,
+            old_layout,
+            final_layout,
+            region,
+            data,
+        )
     }
 
     /// Uploads texels directly from a `VK_EXT_external_memory_host`-imported
