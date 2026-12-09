@@ -3716,7 +3716,7 @@ mod imp {
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         let buffer = unsafe { dev.device.create_buffer(&buf_info, None) }.ok()?;
         let req = unsafe { dev.device.get_buffer_memory_requirements(buffer) };
-        let mem_type = dev.find_host_visible_coherent_memory_type(req.memory_type_bits)?;
+        let mem_type = dev.find_host_visible_cached_coherent_memory_type(req.memory_type_bits)?;
         let alloc_info = vk::MemoryAllocateInfo::default()
             .allocation_size(req.size)
             .memory_type_index(mem_type);
@@ -3786,7 +3786,7 @@ mod imp {
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         let buffer = unsafe { dev.device.create_buffer(&buf_info, None) }.ok()?;
         let req = unsafe { dev.device.get_buffer_memory_requirements(buffer) };
-        let mem_type = dev.find_host_visible_coherent_memory_type(req.memory_type_bits)?;
+        let mem_type = dev.find_host_visible_cached_coherent_memory_type(req.memory_type_bits)?;
         let mut flags_info =
             vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
         let alloc_info = vk::MemoryAllocateInfo::default()
@@ -7552,7 +7552,7 @@ mod imp {
     fn zerocopy_mapped_enabled() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| {
-            std::env::var_os("VICTORY_VK_ZEROCOPY_MAPPED").is_none_or(|v| v != "0")
+            std::env::var_os("VICTORY_VK_ZEROCOPY_MAPPED").is_some_and(|v| v == "1")
         })
     }
 
@@ -10157,7 +10157,7 @@ mod imp {
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         let buffer = unsafe { dev.device.create_buffer(&buf_info, None) }.ok()?;
         let req = unsafe { dev.device.get_buffer_memory_requirements(buffer) };
-        let mem_type = dev.find_host_visible_coherent_memory_type(req.memory_type_bits)?;
+        let mem_type = dev.find_host_visible_cached_coherent_memory_type(req.memory_type_bits)?;
         let alloc_info = vk::MemoryAllocateInfo::default()
             .allocation_size(req.size)
             .memory_type_index(mem_type);
