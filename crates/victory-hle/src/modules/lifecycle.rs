@@ -8,12 +8,15 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 #![allow(clippy::too_many_arguments)]
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{
+    GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SetLastError, WPARAM,
+};
 use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadId, TerminateProcess};
 use windows_sys::Win32::UI::WindowsAndMessaging::{self as wm, HMENU};
@@ -94,10 +97,16 @@ pub extern "system" fn UnregisterAppConstrainedChangeNotification(registration: 
     constrained().retain(|&(id, ..)| id != registration);
 }
 
-/// The window procedure a title window had before ours. `victory_gpu`'s
-/// `title_window` looks for this property by its name too, to know the
-/// title's window from the others of the process.
+/// Best-effort marker property that `victory_gpu`'s `title_window` checks to
+/// distinguish a title window from foreign windows of the process. The actual
+/// original `WNDPROC` lives in process-local [`TITLE_PROCS`] so message
+/// forwarding never depends on `SetPropW`/`GetPropW` (which fail when the
+/// global atom table is exhausted, #2155).
 const TITLE_PROC: PCWSTR = w!("victory.wndproc");
+/// The window procedure each subclassed title window had before ours, keyed by
+/// `hwnd as usize`.
+static TITLE_PROCS: LazyLock<Mutex<HashMap<usize, isize>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 /// An owned black backdrop window placed behind an aspect-fitted fullscreen window.
 const BACKDROP_PROP: PCWSTR = w!("victory.backdrop");
 
@@ -780,12 +789,41 @@ fn hook(hwnd: HWND, orig_w: i32, orig_h: i32) {
     if hwnd.is_null() {
         return;
     }
+    let ours = window_proc as *const () as isize;
     // SAFETY: a window this thread just created. The title's procedure is
-    // stored before ours can run.
+    // recorded in process-local `TITLE_PROCS` before installing `window_proc`,
+    // so every forwarded message reaches it even if `SetPropW` fails (#2155).
     unsafe {
-        let title = wm::GetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC);
-        wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
-        wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
+        let previous = wm::GetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC);
+        if previous == 0 || previous == ours {
+            return;
+        }
+        TITLE_PROCS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(hwnd as usize, previous);
+        SetLastError(0);
+        let replaced = wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, ours);
+        if replaced == 0 && GetLastError() != 0 {
+            TITLE_PROCS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&(hwnd as usize));
+            tracing::warn!(
+                hwnd = hwnd as usize,
+                error = %std::io::Error::last_os_error(),
+                "title window: failed to install window procedure; leaving original intact"
+            );
+            return;
+        }
+        if replaced != 0 && replaced != previous && replaced != ours {
+            TITLE_PROCS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(hwnd as usize, replaced);
+        }
+        // Best-effort marker for `victory_gpu::host::title_window`.
+        let _ = wm::SetPropW(hwnd, TITLE_PROC, 1usize as *mut c_void);
         // The window as it is made, before the title shows it and before `fullscreen` changes it.
         window_log(|| {
             let mut rect: RECT = std::mem::zeroed();
@@ -1048,9 +1086,18 @@ extern "system" fn window_proc(
         // SAFETY: the system's default handling of a message of this window.
         return unsafe { wm::DefWindowProcW(hwnd, message, wparam, lparam) };
     }
-    // SAFETY: the procedure `hook` stored, called the way the system would.
+    let title = {
+        let mut procs = TITLE_PROCS.lock().unwrap_or_else(|e| e.into_inner());
+        if message == wm::WM_NCDESTROY {
+            procs.remove(&(hwnd as usize))
+        } else {
+            procs.get(&(hwnd as usize)).copied()
+        }
+    };
+    // SAFETY: `title` is the procedure or Win32 ANSI/Unicode call-proc token
+    // saved by `hook`. Fall back to `DefWindowProcW` if absent rather than
+    // calling `CallWindowProcW(NULL, ...)`.
     unsafe {
-        let title = wm::GetPropW(hwnd, TITLE_PROC);
         if message == wm::WM_NCDESTROY {
             let backdrop = wm::RemovePropW(hwnd, BACKDROP_PROP);
             if !backdrop.is_null() {
@@ -1058,8 +1105,13 @@ extern "system" fn window_proc(
             }
             wm::RemovePropW(hwnd, TITLE_PROC);
         }
-        let title = std::mem::transmute::<*mut c_void, wm::WNDPROC>(title);
-        wm::CallWindowProcW(title, hwnd, message, wparam, lparam)
+        match title.filter(|&p| p != 0) {
+            Some(proc) => {
+                let proc = std::mem::transmute::<isize, wm::WNDPROC>(proc);
+                wm::CallWindowProcW(proc, hwnd, message, wparam, lparam)
+            }
+            None => wm::DefWindowProcW(hwnd, message, wparam, lparam),
+        }
     }
 }
 
@@ -1469,8 +1521,19 @@ mod tests {
             wm::SetWindowTextW(hwnd, w!("after"));
             let n = wm::GetWindowTextW(hwnd, text.as_mut_ptr(), 16);
             assert_eq!(String::from_utf16_lossy(&text[..n as usize]), "after");
-            assert!(!wm::GetPropW(hwnd, TITLE_PROC).is_null());
+            assert!(
+                TITLE_PROCS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains_key(&(hwnd as usize))
+            );
             wm::DestroyWindow(hwnd);
+            assert!(
+                !TITLE_PROCS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains_key(&(hwnd as usize))
+            );
         }
     }
 
@@ -1518,8 +1581,10 @@ mod tests {
         // title's procedure and the original is put back before the window
         // is destroyed.
         unsafe {
-            let title = wm::GetPropW(hwnd, TITLE_PROC);
-            wm::SetPropW(hwnd, TITLE_PROC, recording as *const () as *mut c_void);
+            let title = TITLE_PROCS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(hwnd as usize, recording as *const () as isize);
             let command = |c: u32, key: u8| {
                 wm::SendMessageW(hwnd, wm::WM_SYSCOMMAND, c as usize, LPARAM::from(key))
             };
@@ -1527,7 +1592,12 @@ mod tests {
             command(wm::SC_KEYMENU, b' '); // Alt+Space
             command(wm::SC_KEYMENU | 1, 0); // the low bits are the system's
             command(wm::SC_MINIMIZE, 0);
-            wm::SetPropW(hwnd, TITLE_PROC, title);
+            if let Some(title) = title {
+                TITLE_PROCS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(hwnd as usize, title);
+            }
             wm::DestroyWindow(hwnd);
         }
         let seen = COMMANDS.with(|c| c.borrow().clone());

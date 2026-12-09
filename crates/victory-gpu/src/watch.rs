@@ -2870,7 +2870,17 @@ pub(crate) fn written_beside(at: usize) {
 /// guarded nor known to be unmapped (memory that is to stay guarded, and was
 /// opened by a change of mapping or by a write of ours).
 pub(crate) fn unguarded(first: usize, last: usize) -> Vec<usize> {
+    if first >= last {
+        return Vec::new();
+    }
     let g = guards();
+    if first + 1 == last {
+        return if !g.protected.contains(first) && !g.absent.contains(first) {
+            vec![first]
+        } else {
+            Vec::new()
+        };
+    }
     (first..last)
         .filter(|&block| !g.protected.contains(block) && !g.absent.contains(block))
         .collect()
@@ -3051,6 +3061,16 @@ pub fn title_memory_allocated(at: usize, len: usize) {
     let mut g = guards();
     let first = at / BLOCK;
     let last = at.saturating_add(len).div_ceil(BLOCK);
+    if first + 1 == last {
+        if g.held.remove(first) {
+            PUBLISHED.clear(first);
+        }
+        if g.protected.contains(first) {
+            g.clean.remove(first);
+            PUBLISHED.clear(first);
+        }
+        return;
+    }
     let blocks: Vec<usize> = g.held.range(first..last).collect();
     for block in blocks {
         g.held.remove(block);
@@ -4545,9 +4565,23 @@ fn open(g: &mut Guards, start: usize, end: usize) -> usize {
     if first >= last {
         return 0;
     }
+    // Zero-allocation single-block fast path (VEH write faults in `on_write`,
+    // `opened_for_writing`, and single-block `writing`/remaps) when unaliased
+    // (#1587). Preserves `unguard`'s Plan G2 `protect_partial_block` fallback.
+    if first + 1 == last && !g.aliased.contains(first) {
+        if !g.protected.contains(first) {
+            return 0;
+        }
+        unguard(g, &[first]);
+        return 1;
+    }
     let mut blocks: Vec<usize> = g.protected.range(first..last).collect();
     let here = blocks.len();
-    let aliased: Vec<usize> = g.aliased.range(first..last).collect();
+    let aliased: Vec<usize> = if g.aliased.0.is_empty() {
+        Vec::new()
+    } else {
+        g.aliased.range(first..last).collect()
+    };
     if !aliased.is_empty() {
         let one = open_one_view();
         for block in aliased {
@@ -5198,12 +5232,21 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
             _ => g.changing.push((first, last)),
         }
     }
-    let blocks: Vec<usize> = g.protected.range(at / BLOCK..at.saturating_add(len).div_ceil(BLOCK)).collect();
-    for block in blocks {
-        g.protected.remove(block);
-        g.clean.remove(block);
-        PUBLISHED.clear(block);
-        PROTECTED.clear(block);
+    let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    if first + 1 == last {
+        if g.protected.remove(first) {
+            g.clean.remove(first);
+            PUBLISHED.clear(first);
+            PROTECTED.clear(first);
+        }
+    } else if first < last {
+        let blocks: Vec<usize> = g.protected.range(first..last).collect();
+        for block in blocks {
+            g.protected.remove(block);
+            g.clean.remove(block);
+            PUBLISHED.clear(block);
+            PROTECTED.clear(block);
+        }
     }
 }
 
@@ -5307,11 +5350,35 @@ fn title_memory_changed(at: usize, len: usize) -> std::sync::MutexGuard<'static,
     // And nothing stays in place over it.
     crate::inplace::title_memory_freeing(at, len);
     let mut g = guards();
-    let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
+    let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    if first >= last {
+        return g;
+    }
+    let range = first..last;
     // Nothing of the range is known any more: told as written at the next
     // asking anyway. (A bit left would keep a hole mapped there from being
     // known by its bits.)
     BESIDE.clear_all(range.start, range.end);
+    // Single-block fast path (common for single-page scatter remaps): zero
+    // `Vec` allocations and O(log N) `opened` cleanup under `GUARDS` (#1587).
+    if first + 1 == last {
+        if g.absent.remove(first) && g.held.remove(first) {
+            PUBLISHED.clear(first);
+        }
+        if !g.foreign.is_empty() {
+            g.foreign.remove(&first);
+        }
+        if g.aliased.contains(first) {
+            g.unalias(first);
+        }
+        if (hot().is_some() || cfg!(test))
+            && let Some((_, h)) = g.opened.get(&first)
+            && !h.is_zero()
+        {
+            g.opened.remove(&first);
+        }
+        return g;
+    }
     let absent: Vec<usize> = g.absent.range(range.clone()).collect();
     for block in absent {
         g.absent.remove(block);
@@ -5319,13 +5386,17 @@ fn title_memory_changed(at: usize, len: usize) -> std::sync::MutexGuard<'static,
             PUBLISHED.clear(block);
         }
     }
-    let foreign: Vec<usize> = g.foreign.range(range.clone()).copied().collect();
-    for block in foreign {
-        g.foreign.remove(&block);
+    if !g.foreign.is_empty() {
+        let foreign: Vec<usize> = g.foreign.range(range.clone()).copied().collect();
+        for block in foreign {
+            g.foreign.remove(&block);
+        }
     }
-    let aliased: Vec<usize> = g.aliased.range(range.clone()).collect();
-    for block in aliased {
-        g.unalias(block);
+    if !g.aliased.0.is_empty() {
+        let aliased: Vec<usize> = g.aliased.range(range.clone()).collect();
+        for block in aliased {
+            g.unalias(block);
+        }
     }
     // What the title wrote again and again there was another page ([`hot`]).
     if hot().is_some() || cfg!(test) {

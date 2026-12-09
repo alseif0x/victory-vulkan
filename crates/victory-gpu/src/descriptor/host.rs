@@ -4125,8 +4125,12 @@ impl HostHeap {
             let Some(view) = view_at(key as u32, (key >> 32) as u32) else {
                 continue;
             };
+            if !self.sampler && sampler_in_views(&view, "a remade placed slot") {
+                clear_vk_slot_for(slot, self.raw_twin_slot(slot), Some(&view));
+                continue;
+            }
             if let Some(kept) = make(&view, self.at(slot)) {
-                crate::vulkan_bridge::on_descriptor_view(slot, self.raw_twin_slot(slot), &view);
+                crate::vulkan_bridge::on_descriptor_view(slot, self.raw_twin_slot(slot), self.sampler, &view);
                 self.put(slot);
                 self.keep(slot, kept);
                 remade += 1;
@@ -4410,8 +4414,11 @@ impl HostHeap {
                 return false;
             };
             let stale = self.note_buffer(index, Some(&view), true);
-            if let Some(kept) = make(&view, self.at(index)) {
-                crate::vulkan_bridge::on_descriptor_view(index, self.raw_twin_slot(index), &view);
+            if !self.sampler && sampler_in_views(&view, "a published texture slot") {
+                clear_vk_slot_for(index, self.raw_twin_slot(index), Some(&view));
+                (false, stale)
+            } else if let Some(kept) = make(&view, self.at(index)) {
+                crate::vulkan_bridge::on_descriptor_view(index, self.raw_twin_slot(index), self.sampler, &view);
                 self.put(index);
                 self.quick_is(index, 0);
                 self.clear_twin(index);
@@ -4481,8 +4488,12 @@ impl HostHeap {
                     continue;
                 }
             }
+            if !self.sampler && sampler_in_views(&view, "a flipped texture slot") {
+                clear_vk_slot_for(f.index, self.raw_twin_slot(f.index), Some(&view));
+                continue;
+            }
             if let Some(kept) = make(&view, self.at(f.index)) {
-                crate::vulkan_bridge::on_descriptor_view(f.index, self.raw_twin_slot(f.index), &view);
+                crate::vulkan_bridge::on_descriptor_view(f.index, self.raw_twin_slot(f.index), self.sampler, &view);
                 #[cfg(feature = "diagnostics")]
                 note_before(f.index, shown, if f.late.is_some() { "shown after its upload" } else { "flip" });
                 self.put(f.index);
@@ -5207,7 +5218,22 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
     /// host cannot.
     pub(crate) fn make_at(&self, index: u32, view: &View) {
-        crate::vulkan_bridge::on_descriptor_view(index, self.raw_twin_slot(index), view);
+        // A sampler's record in a view heap is never made (`sampler_in_views`):
+        // clear the Vulkan view slot and fall through to the null-view path.
+        if !self.sampler && sampler_in_views(view, "a slot made for a list") {
+            clear_vk_slot_for(index, self.raw_twin_slot(index), Some(view));
+            if vk_bypass_buf_views() && index >= self.count {
+                self.write_stride(index, 0);
+                return;
+            }
+            let stand_in = neutral_for(view, self.at(index));
+            self.put(index);
+            self.twin_made(index, false);
+            self.write_stride(index, 0);
+            self.keep(index, stand_in);
+            return;
+        }
+        crate::vulkan_bridge::on_descriptor_view(index, self.raw_twin_slot(index), self.sampler, view);
         if vk_bypass_buf_views() && index >= self.count {
             let made = make_twinned(view, self.at(index), self.twin(index)).is_some();
             self.write_stride(index, if made { view_stride_word(view) } else { 0 });
@@ -5253,13 +5279,13 @@ impl HostHeap {
                     self.write_stride(index, made.stride_word);
                     return Some(made.listed);
                 }
-                crate::vulkan_bridge::on_descriptor_view(index, raw_slot, &made.view);
+                crate::vulkan_bridge::on_descriptor_view(index, raw_slot, false, &made.view);
                 self.write_stride(index, made.stride_word);
                 return Some(made.listed);
             }
             let twins = self.twins.get(index as usize).is_some();
             let emit = |made: &ListView, views: &ListViews| -> Listed {
-                crate::vulkan_bridge::on_descriptor_view(index, self.raw_twin_slot(index), &made.view);
+                crate::vulkan_bridge::on_descriptor_view(index, self.raw_twin_slot(index), false, &made.view);
                 self.copy_from(index, views.slot(made.at));
                 if made.twin && twins {
                     self.copy_from(self.raw + index, views.slot(made.at + 1));
@@ -5276,8 +5302,11 @@ impl HostHeap {
             }
             let view = super::view_at(words[1], words[2])?;
             let at = 2 * views.made.len() as u32;
-            // (A constant buffer's bytes are copied for each draw.)
-            if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) {
+            // (A constant buffer's bytes are copied for each draw; a sampler's
+            // record in a view heap falls through to `make_at` -> null view.)
+            if at >= ListViews::SLOTS
+                || matches!(view, View::Constant(..) | View::Sampler(_) | View::ConsoleSampler(_))
+            {
                 return None;
             }
             let twin = twinned(&view);
@@ -6000,13 +6029,14 @@ impl HostHeap {
             }
             self.quick_is(index, 0);
             self.made.set(index, if later { 0 } else { key });
-            let kept = if later {
+            let sampler_in_view = !self.sampler && sampler_in_views(&view, "a title slot mirrored");
+            let kept = if later || sampler_in_view {
                 if !self.sampler {
                     clear_vk_slot_for(index, self.raw_twin_slot(index), Some(&view));
                 }
                 None
             } else {
-                crate::vulkan_bridge::on_descriptor_view(index, self.raw_twin_slot(index), &view);
+                crate::vulkan_bridge::on_descriptor_view(index, self.raw_twin_slot(index), self.sampler, &view);
                 make_twinned(&view, self.at(index), self.twin(index))
             };
             let stand_in = if kept.is_none() && !self.sampler {
@@ -7118,6 +7148,24 @@ fn constant_twinned(
         }
     }
     crate::port_cbv::twinned();
+    true
+}
+
+/// A sampler's record in a heap of views: the title's view heap lies in
+/// its frame allocator memory, so a slot can hold a sampler record left
+/// from earlier use. D3D12 allows `CreateSampler` only in a sampler heap
+/// and Vulkan writes samplers into `samp_heap` (Set 1); a sampler is never
+/// read through a view-heap slot, so give a null view there instead.
+/// Ported from upstream #3196 (`c5afd02`).
+fn sampler_in_views(view: &View, place: &'static str) -> bool {
+    if !matches!(view, View::Sampler(_) | View::ConsoleSampler(_)) {
+        return false;
+    }
+    static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seen = SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if seen <= 16 || seen.is_power_of_two() {
+        tracing::warn!(seen, place, "a sampler's record in a heap of views: a null view there instead");
+    }
     true
 }
 
@@ -11648,6 +11696,16 @@ mod view_limit_tests {
         // be freed by `texture_slot_gone` either.
         assert!(heap.shows_none(0));
         assert!(!heap.texture_slot_gone(0));
+    }
+
+    #[test]
+    fn sampler_records_in_view_heap_are_caught() {
+        assert!(sampler_in_views(&View::Sampler([0; 13]), "test"));
+        assert!(sampler_in_views(&View::ConsoleSampler([0; 27]), "test"));
+        assert!(!sampler_in_views(&View::Constant(0x1000, 256), "test"));
+        assert!(!sampler_in_views(&View::Shader(0, None), "test"));
+        assert!(!sampler_in_views(&View::Unordered(0, 0, None), "test"));
+        assert!(!sampler_in_views(&View::Placed(false, [0; 14], [0; 16]), "test"));
     }
 }
 

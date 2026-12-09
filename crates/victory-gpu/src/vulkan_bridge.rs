@@ -14054,20 +14054,29 @@ mod imp {
     /// Mirrors live shader-visible descriptor writes (`View::Constant`, `View::Sampler`,
     /// `View::ConsoleSampler`, `View::Shader`, `View::Unordered`) straight into
     /// `DescriptorBufferHeap` Set 0 / Set 1 (including raw twin slots for buffer/CBV views).
-    pub(crate) fn on_descriptor_view(slot: u32, raw_slot: Option<u32>, view: &View) {
-        let _ = on_descriptor_view_inner(slot, raw_slot, view, false);
+    ///
+    /// `is_sampler_heap` must match the target host descriptor heap kind so a stale
+    /// sampler record left inside a CBV/SRV/UAV view heap becomes a clean null view
+    /// instead of corrupting `samp_heap` (upstream #3196).
+    pub(crate) fn on_descriptor_view(
+        slot: u32,
+        raw_slot: Option<u32>,
+        is_sampler_heap: bool,
+        view: &View,
+    ) {
+        let _ = on_descriptor_view_inner(slot, raw_slot, is_sampler_heap, view, false);
     }
 
-    /// Like [`on_descriptor_view`], and returns a [`VkCachedSlot`] ONLY when the view
-    /// is a resolved buffer SRV (`loc <= 2`) whose raw descriptor bytes can be safely
-    /// replayed within the same command-list recording without skipping `refresh_mapped_shadow`
-    /// or `mark_mapped_gpu_written_known`.
+    /// Like [`on_descriptor_view`] (for CBV/SRV/UAV view heaps), and returns a
+    /// [`VkCachedSlot`] ONLY when the view is a resolved buffer SRV (`loc <= 2`)
+    /// whose raw descriptor bytes can be safely replayed within the same command-list
+    /// recording without skipping `refresh_mapped_shadow` or `mark_mapped_gpu_written_known`.
     pub(crate) fn on_descriptor_view_cacheable(
         slot: u32,
         raw_slot: Option<u32>,
         view: &View,
     ) -> Option<VkCachedSlot> {
-        on_descriptor_view_inner(slot, raw_slot, view, true)
+        on_descriptor_view_inner(slot, raw_slot, false, view, true)
     }
 
     pub(crate) fn write_cached_descriptor_slot(
@@ -14127,6 +14136,7 @@ mod imp {
     fn on_descriptor_view_inner(
         slot: u32,
         raw_slot: Option<u32>,
+        is_sampler_heap: bool,
         view: &View,
         want_cache: bool,
     ) -> Option<VkCachedSlot> {
@@ -14135,6 +14145,19 @@ mod imp {
         let placed = crate::descriptor::host::placed_texture(view)
             .or_else(|| crate::descriptor::host::placed_texture_uav(view));
         let view = placed.as_ref().unwrap_or(view);
+        if matches!(view, View::Sampler(_) | View::ConsoleSampler(_)) {
+            if !is_sampler_heap {
+                if let Some(heap) = st.desc_heap.as_ref()
+                    && slot < heap.slot_count
+                {
+                    unlink_tex_slot(st, slot);
+                    clear_slot_pair(heap, slot, raw_slot);
+                }
+                return None;
+            }
+        } else if is_sampler_heap {
+            return None;
+        }
         match view {
             View::Constant(address, size) => {
                 on_constant_view(slot, raw_slot, *address, *size);
@@ -21966,7 +21989,12 @@ mod imp {
         true
     }
     pub(crate) fn on_window_ready(_hwnd: *mut c_void, _width: u32, _height: u32) {}
-    pub(crate) fn on_descriptor_view(_slot: u32, _raw_slot: Option<u32>, _view: &View) {}
+    pub(crate) fn on_descriptor_view(
+        _slot: u32,
+        _raw_slot: Option<u32>,
+        _is_sampler_heap: bool,
+        _view: &View,
+    ) {}
 
     #[allow(dead_code)]
     #[derive(Clone, Copy)]

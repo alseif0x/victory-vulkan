@@ -142,6 +142,8 @@ impl ImageInfo {
             )));
         }
 
+        let size_of_image = opt.size_of_image();
+
         let sections: Vec<SectionInfo> = file
             .section_table()
             .iter()
@@ -154,6 +156,7 @@ impl ImageInfo {
                 characteristics: s.characteristics.get(LE).0,
             })
             .collect();
+        validate_section_ranges(&sections, size_of_image)?;
 
         // Validate section raw-data boundaries before accepting
         // the PE image.
@@ -258,6 +261,31 @@ impl ImageInfo {
             _ => "other",
         }
     }
+}
+
+fn validate_section_ranges(sections: &[SectionInfo], size_of_image: u32) -> Result<(), PeError> {
+    for section in sections {
+        // Match rva_to_file_offset: raw padding beyond a nonzero VirtualSize is
+        // not mapped, while a zero VirtualSize falls back to SizeOfRawData.
+        let mapped_size = if section.virtual_size == 0 {
+            section.file_size
+        } else {
+            section.virtual_size
+        };
+        let end = section.rva.checked_add(mapped_size).ok_or_else(|| {
+            PeError::Malformed(format!(
+                "section {} RVA range at {:#x} with size {mapped_size:#x} overflows",
+                section.name, section.rva
+            ))
+        })?;
+        if end > size_of_image {
+            return Err(PeError::Malformed(format!(
+                "section {} RVA range {:#x}..{end:#x} exceeds SizeOfImage {size_of_image:#x}",
+                section.name, section.rva
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn has_flag(value: u16, flag: u16) -> bool {
@@ -690,6 +718,57 @@ mod tests {
                 (Some("beta"), 1, Some(0x1200)),
                 (Some("gamma"), 2, Some(0x1204)),
             ]
+        );
+    }
+
+    #[test]
+    fn section_virtual_extent_past_image_is_rejected() {
+        let mut data = synthetic_image(&[0u8; 0x100]);
+        const OPT: usize = 0x58;
+        const SEC: usize = OPT + 240;
+        data[OPT + 112..OPT + 120].fill(0);
+        // SizeOfImage is 0x2000, VirtualAddress is 0x1000, so VirtualSize 0x1001 exceeds SizeOfImage.
+        data[SEC + 8..SEC + 12].copy_from_slice(&0x1001u32.to_le_bytes());
+
+        let err = ImageInfo::parse(&data)
+            .expect_err("section virtual extent beyond SizeOfImage must be rejected");
+        assert!(
+            matches!(err, PeError::Malformed(_)),
+            "expected Malformed, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn zero_virtual_size_uses_raw_extent_for_image_bounds() {
+        let mut data = synthetic_image(&[0u8; 0x100]);
+        const OPT: usize = 0x58;
+        const SEC: usize = OPT + 240;
+        data[OPT + 112..OPT + 120].fill(0);
+        data[SEC + 8..SEC + 12].copy_from_slice(&0u32.to_le_bytes());
+        data[SEC + 12..SEC + 16].copy_from_slice(&0x1fffu32.to_le_bytes());
+
+        let err = ImageInfo::parse(&data)
+            .expect_err("raw extent beyond SizeOfImage must be rejected when VirtualSize is zero");
+        assert!(
+            matches!(err, PeError::Malformed(_)),
+            "expected Malformed, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn section_rva_extent_overflow_is_rejected() {
+        let mut data = synthetic_image(&[0u8; 0x100]);
+        const OPT: usize = 0x58;
+        const SEC: usize = OPT + 240;
+        data[OPT + 112..OPT + 120].fill(0);
+        data[SEC + 8..SEC + 12].copy_from_slice(&0x20u32.to_le_bytes());
+        data[SEC + 12..SEC + 16].copy_from_slice(&(u32::MAX - 0x0fu32).to_le_bytes());
+
+        let err =
+            ImageInfo::parse(&data).expect_err("section RVA addition overflow must be rejected");
+        assert!(
+            matches!(err, PeError::Malformed(_)),
+            "expected Malformed, got {err:?}"
         );
     }
 }

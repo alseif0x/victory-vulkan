@@ -61,12 +61,13 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
         }
         // SAFETY: writable now, and no title code runs yet.
         let code = unsafe { std::slice::from_raw_parts_mut(start as *mut u8, len) };
-        patched += patch(code, start, thunks);
+        let patched_here = patch(code, start, thunks);
         // SAFETY: restoring the protection we changed; flushing our own code.
         unsafe {
             VirtualProtect(start as _, len, old, &mut old);
             FlushInstructionCache(GetCurrentProcess(), start as _, len);
         }
+        patched += patched_here?;
     }
     // SAFETY: see `index_at`; `.data` is writable.
     unsafe { index_at.write(0) };
@@ -75,8 +76,10 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
 }
 
 /// Rewrites each `mov r64, gs:[0x58]` in `code` (at address `at`) as
-/// `call thunks[r]; nop4`. `thunks` must be within 2 GiB of `code`.
-fn patch(code: &mut [u8], at: usize, thunks: usize) -> usize {
+/// `call thunks[r]; nop4`. `thunks` must be within 2 GiB of `code`; if a
+/// thunk is out of `rel32` reach, bails before writing that site's bytes
+/// (sites patched earlier in `code` stay patched).
+fn patch(code: &mut [u8], at: usize, thunks: usize) -> Result<usize> {
     let mut count = 0;
     let mut i = 0;
     while i + LOAD_LEN <= code.len() {
@@ -94,8 +97,11 @@ fn patch(code: &mut [u8], at: usize, thunks: usize) -> usize {
             && reg != 4
         {
             let rel = (thunks + reg * THUNK_SIZE) as i64 - (at + i + 5) as i64;
+            let Ok(rel) = i32::try_from(rel) else {
+                bail!("TLS thunk out of rel32 reach");
+            };
             code[i] = 0xE8;
-            code[i + 1..i + 5].copy_from_slice(&(rel as i32).to_le_bytes());
+            code[i + 1..i + 5].copy_from_slice(&rel.to_le_bytes());
             code[i + 5..i + 9].copy_from_slice(&[0x0F, 0x1F, 0x40, 0x00]);
             count += 1;
             i += LOAD_LEN;
@@ -103,7 +109,7 @@ fn patch(code: &mut [u8], at: usize, thunks: usize) -> usize {
             i += 1;
         }
     }
-    count
+    Ok(count)
 }
 
 /// Fills `block` with one thunk per register: `mov r, gs:[0x58];
@@ -206,7 +212,7 @@ mod tests {
             // SAFETY: the page is ours and writable.
             let bytes = unsafe { std::slice::from_raw_parts_mut(page, code.len()) };
             bytes.copy_from_slice(&code);
-            assert_eq!(patch(bytes, page as usize, thunks), 1);
+            assert_eq!(patch(bytes, page as usize, thunks).unwrap(), 1);
             let mut old = 0;
             // SAFETY: our page, made executable to run the patched code.
             unsafe { VirtualProtect(page as _, 4096, PAGE_EXECUTE_READ, &mut old) };
@@ -216,5 +222,33 @@ mod tests {
             // SAFETY: our page again.
             unsafe { VirtualProtect(page as _, 4096, PAGE_READWRITE, &mut old) };
         }
+    }
+
+    #[test]
+    fn patch_rewrites_load_within_reach() {
+        const LOAD: [u8; LOAD_LEN] = [0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0, 0, 0];
+        let at = 0x0000_7FF6_8000_0000;
+        let thunks = 0x0000_7FF6_9000_0000;
+        let mut code = vec![0xCC; 16];
+        code[..LOAD_LEN].copy_from_slice(&LOAD);
+        let count = patch(&mut code, at, thunks).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(code[0], 0xE8);
+        let rel = (thunks + 0 * THUNK_SIZE) as i64 - (at + 5) as i64;
+        assert_eq!(code[1..5], i32::try_from(rel).unwrap().to_le_bytes());
+        assert_eq!(code[5..9], [0x0F, 0x1F, 0x40, 0x00]);
+    }
+
+    #[test]
+    fn patch_bails_without_writing_when_thunk_out_of_reach() {
+        const LOAD: [u8; LOAD_LEN] = [0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0, 0, 0];
+        let at = 0x0000_7FF6_8000_0000;
+        let thunks = 0x0000_01A0_0000_0000; // |rel| > 2^31
+        let mut code = vec![0xCC; 16];
+        code[..LOAD_LEN].copy_from_slice(&LOAD);
+        let before = code.clone();
+        let err = patch(&mut code, at, thunks).unwrap_err();
+        assert!(err.to_string().contains("rel32"), "{err}");
+        assert_eq!(code, before, "code must be untouched on bail");
     }
 }

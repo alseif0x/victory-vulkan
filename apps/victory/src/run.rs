@@ -13,6 +13,9 @@ mod heap_budget;
 #[path = "stream_budget.rs"]
 mod stream_budget;
 
+#[path = "lod_scale.rs"]
+mod lod_scale;
+
 #[path = "stability_hooks.rs"]
 mod stability_hooks;
 
@@ -827,6 +830,8 @@ pub fn run(
     unsafe { victory_hle::mousehook::install(image.base()) };
     // SAFETY: the title image is mapped and bound, and no title thread runs yet.
     unsafe { stream_budget::install(&hash, image.base()) };
+    // SAFETY: the title image is mapped and bound, and no title thread runs yet.
+    unsafe { lod_scale::install(&hash, image.base()) };
     // SAFETY: the title image is mapped and bound, and no title thread runs yet.
     unsafe { stability_hooks::install(&hash, image.base()) };
     #[cfg(feature = "diagnostics")]

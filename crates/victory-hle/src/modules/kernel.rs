@@ -961,9 +961,94 @@ fn title_affinity() -> TitleAffinity {
     })
 }
 
-/// The host's logical processors of group 0, fastest first: by efficiency
-/// class (higher is faster), then by number. `None` if they could not be
-/// read.
+/// Processors the console gives a title, numbered from 0.
+const CONSOLE_PROCESSORS: usize = 14;
+
+/// Group 0's level-3 caches as `(cache_bytes, processor_mask)` pairs.
+#[cfg(windows)]
+fn l3_caches() -> Vec<(u64, u64)> {
+    use windows_sys::Win32::System::SystemInformation::{
+        CACHE_RELATIONSHIP, GetLogicalProcessorInformationEx, RelationCache,
+        SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
+    };
+    let mut bytes = 0u32;
+    // SAFETY: a size query, then the call into a buffer of that size.
+    unsafe { GetLogicalProcessorInformationEx(RelationCache, std::ptr::null_mut(), &mut bytes) };
+    let mut buffer = vec![0u64; (bytes as usize).div_ceil(8).max(1)];
+    // SAFETY: as above; the buffer holds `bytes` bytes, aligned for the records.
+    let ok = unsafe {
+        GetLogicalProcessorInformationEx(RelationCache, buffer.as_mut_ptr().cast(), &mut bytes)
+    };
+    let (start, bytes) = (buffer.as_ptr().cast::<u8>(), bytes as usize);
+    let body = std::mem::offset_of!(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Anonymous);
+    let mut caches = Vec::new();
+    let mut at = 0usize;
+    while ok != 0 && at + body <= bytes {
+        // SAFETY: a record's relationship and size, inside the buffer.
+        let (relationship, size) = unsafe {
+            (
+                start.add(at).cast::<i32>().read_unaligned(),
+                start.add(at + 4).cast::<u32>().read_unaligned() as usize,
+            )
+        };
+        if size == 0 || at + size > bytes {
+            break;
+        }
+        if relationship == RelationCache && size >= body + size_of::<CACHE_RELATIONSHIP>() {
+            // SAFETY: a cache's record, whole inside the buffer; its first mask.
+            let (cache, mask) = unsafe {
+                let cache = start
+                    .add(at + body)
+                    .cast::<CACHE_RELATIONSHIP>()
+                    .read_unaligned();
+                (cache, cache.Anonymous.GroupMask)
+            };
+            if cache.Level == 3 && mask.Group == 0 {
+                caches.push((u64::from(cache.CacheSize), mask.Mask as u64));
+            }
+        }
+        at += size;
+    }
+    caches
+}
+
+/// The processors under the largest L3 cache(s), restricted to the fastest core class.
+///
+/// On symmetric multi-CCD CPUs, equally sized L3 domains would otherwise be
+/// unioned and let title threads span CCDs. Pick the lowest-numbered domain
+/// only when it can provide all console processors; otherwise preserve the union.
+fn largest_cache_mask(caches: &[(u64, u64)], fast: u64) -> u64 {
+    let largest = caches
+        .iter()
+        .filter(|(_, mask)| *mask & fast != 0)
+        .map(|(size, _)| *size)
+        .max();
+    let Some(largest) = largest else {
+        return 0;
+    };
+    let mut masks: Vec<u64> = caches
+        .iter()
+        .filter(|(size, mask)| *size == largest && *mask & fast != 0)
+        .map(|(_, mask)| *mask & fast)
+        .collect();
+    masks.sort_unstable();
+    masks.dedup();
+    masks.sort_unstable_by_key(|mask| mask.trailing_zeros());
+    if masks.len() > 1
+        && let Some(mask) = masks
+            .iter()
+            .copied()
+            .find(|mask| mask.count_ones() >= CONSOLE_PROCESSORS as u32)
+    {
+        return mask;
+    }
+    masks.into_iter().fold(0, |all, mask| all | mask)
+}
+
+/// The host's logical processors of group 0, fastest and preferred L3 cache
+/// domain first: processors inside the preferred L3 domain of the fastest
+/// efficiency class, then by efficiency class (higher is faster), then by
+/// number. `None` if they could not be read.
 #[cfg(windows)]
 fn fast_first() -> Option<&'static [u8]> {
     static ORDER: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
@@ -1019,17 +1104,39 @@ fn fast_first() -> Option<&'static [u8]> {
                 }
                 at += info.Size as usize;
             }
-            Some(order_fast_first(&cores))
+            let caches = l3_caches();
+            Some(order_fast_first_with_l3(&cores, &caches))
         })
         .as_deref()
 }
 
 /// Logical processor numbers ordered fastest first (stable by number), from
-/// `(number, efficiency class)` pairs.
-fn order_fast_first(cores: &[(u8, u8)]) -> Vec<u8> {
+/// `(number, efficiency class)` pairs, preferring the selected L3 cache domain
+/// (`largest_cache_mask`) so multi-CCD CPUs stay within one L3 domain.
+fn order_fast_first_with_l3(cores: &[(u8, u8)], caches: &[(u64, u64)]) -> Vec<u8> {
+    let fastest = cores.iter().map(|c| c.1).max().unwrap_or(0);
+    let fast = cores
+        .iter()
+        .filter(|c| c.1 == fastest && c.0 < 64)
+        .fold(0u64, |m, c| m | (1u64 << c.0));
+    let preferred = largest_cache_mask(caches, fast);
     let mut cores = cores.to_vec();
-    cores.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    cores.sort_by(|a, b| {
+        let a_pref = a.0 < 64 && (preferred & (1u64 << a.0)) != 0;
+        let b_pref = b.0 < 64 && (preferred & (1u64 << b.0)) != 0;
+        b_pref
+            .cmp(&a_pref)
+            .then(b.1.cmp(&a.1))
+            .then(a.0.cmp(&b.0))
+    });
     cores.into_iter().map(|c| c.0).collect()
+}
+
+/// Logical processor numbers ordered fastest first (stable by number), from
+/// `(number, efficiency class)` pairs.
+#[cfg(test)]
+fn order_fast_first(cores: &[(u8, u8)]) -> Vec<u8> {
+    order_fast_first_with_l3(cores, &[])
 }
 
 /// The title's processor mask with its processor `i` taken as the `i`-th of
@@ -1458,6 +1565,88 @@ mod tests {
         }
         // Past the host's processors a bit stays where it is.
         assert_eq!(remap_mask(1 << 40, &order), 1 << 40);
+    }
+
+    #[test]
+    fn symmetric_l3_domains_choose_one_console_sized_domain() {
+        let first = 0xffff;
+        let second = 0xffff_0000;
+        assert_eq!(
+            largest_cache_mask(&[(32, second), (32, first)], first | second),
+            first
+        );
+    }
+
+    #[test]
+    fn symmetric_l3_domains_smaller_than_console_keep_the_union() {
+        let first = 0x0fff;
+        let second = 0x0fff_0000;
+        assert_eq!(
+            largest_cache_mask(&[(32, first), (32, second)], first | second),
+            first | second
+        );
+    }
+
+    #[test]
+    fn symmetric_l3_tie_uses_the_exact_console_processor_threshold() {
+        let fourteen = (1u64 << CONSOLE_PROCESSORS) - 1;
+        let second_fourteen = fourteen << 16;
+        assert_eq!(
+            largest_cache_mask(
+                &[(32, second_fourteen), (32, fourteen)],
+                fourteen | second_fourteen
+            ),
+            fourteen
+        );
+
+        let thirteen = (1u64 << (CONSOLE_PROCESSORS - 1)) - 1;
+        let second_thirteen = thirteen << 16;
+        assert_eq!(
+            largest_cache_mask(
+                &[(32, second_thirteen), (32, thirteen)],
+                thirteen | second_thirteen
+            ),
+            thirteen | second_thirteen
+        );
+    }
+
+    #[test]
+    fn unequal_l3_sizes_keep_the_largest_domain() {
+        let first = 0xffff;
+        let second = 0xffff_0000;
+        assert_eq!(
+            largest_cache_mask(&[(32, first), (96, second)], first | second),
+            second
+        );
+        let cores: Vec<(u8, u8)> = (0..32).map(|p| (p, 0)).collect();
+        let order = order_fast_first_with_l3(&cores, &[(32, first), (96, second)]);
+        assert_eq!(&order[..16], &(16..32u8).collect::<Vec<_>>()[..]);
+        assert_eq!(&order[16..], &(0..16u8).collect::<Vec<_>>()[..]);
+    }
+
+    #[test]
+    fn a_single_largest_l3_domain_keeps_existing_selection() {
+        let larger_cache = 0x0fff;
+        let smaller_cache = 0xffff_0000;
+        assert_eq!(
+            largest_cache_mask(
+                &[(96, larger_cache), (32, smaller_cache)],
+                larger_cache | smaller_cache
+            ),
+            larger_cache
+        );
+    }
+
+    #[test]
+    fn selected_l3_mask_is_limited_to_the_fastest_class() {
+        let first = 0xffff;
+        let fastest = 0x00ff;
+        assert_eq!(largest_cache_mask(&[(96, first)], fastest), fastest);
+    }
+
+    #[test]
+    fn no_l3_cache_data_returns_an_empty_mask() {
+        assert_eq!(largest_cache_mask(&[], u64::MAX), 0);
     }
 
     /// A title image the host loader never saw is found by an address in it.

@@ -19,18 +19,47 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
-use std::sync::Mutex;
+use std::sync::atomic::{Ordering, fence};
+use std::sync::{Mutex, OnceLock};
 
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleModule, hle_export};
 
 mod convolve;
+mod fft;
 
-/// Whether mono convolutions are computed (`VICTORY_DSP_CONVOLVE=0`: not).
+const BLOCK_SIZE: usize = 1024;
+
+/// Whether CPU convolution reverb is enabled (`VICTORY_DSP_CONVOLVE=0|off|false|no`:
+/// disabled, passing dry input through with the command's gain ramp instead of
+/// muting streams that route exclusively through the DSP like TVs and phones).
+fn convolve_enabled_value(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
+}
+
 fn convolve_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_DSP_CONVOLVE").is_none_or(|v| v != "0"))
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let enabled = convolve_enabled_value(std::env::var("VICTORY_DSP_CONVOLVE").ok().as_deref());
+        if !enabled {
+            tracing::info!("audio DSP: CPU convolution reverb disabled; passing dry input through");
+        }
+        enabled
+    })
+}
+
+/// Dry bypass for a convolution stream, preserving the DSP command's gain ramp.
+fn dry_passthrough(input: &[f32], output: &mut [f32], gains: [f32; 2]) {
+    let gain_step = (gains[1] - gains[0]) / (BLOCK_SIZE as f32);
+    for i in 0..BLOCK_SIZE {
+        output[i] = input[i] * (gains[0] + gain_step * i as f32);
+    }
 }
 
 /// What the computed convolutions are scaled by: `VICTORY_DSP_GAIN`, else 2.
@@ -86,6 +115,8 @@ pub struct Stream {
     status: Box<Status>,
     /// Set for a stream whose convolution is computed.
     convolver: Option<convolve::Convolver>,
+    /// Set for a mono 1024-frame convolution stream when CPU reverb is bypassed.
+    dry_bypass: bool,
 }
 
 /// One block of work.
@@ -173,11 +204,16 @@ pub extern "system" fn XDspActivate(
     }
     let (kind, options, frames, channels) = (desc.kind, desc.options, desc.frames, desc.channels);
     let (ir, ir_floats) = (desc.ir, desc.ir_floats);
-    let convolver = if convolve_on() && kind == CONVOLUTION && channels == 1 && frames == 0x400 && !ir.is_null() {
-        // SAFETY: the title's description says the impulse response holds this many floats.
-        convolve::Convolver::new(unsafe { std::slice::from_raw_parts(ir, ir_floats as usize) })
+    let mono_conv = kind == CONVOLUTION && channels == 1 && frames == BLOCK_SIZE as u32 && !ir.is_null();
+    let (convolver, dry_bypass) = if mono_conv {
+        if convolve_on() {
+            // SAFETY: the title's description says the impulse response holds this many floats.
+            (convolve::Convolver::new(unsafe { std::slice::from_raw_parts(ir, ir_floats as usize) }), false)
+        } else {
+            (None, true)
+        }
     } else {
-        None
+        (None, false)
     };
     tracing::debug!(
         kind,
@@ -186,6 +222,7 @@ pub extern "system" fn XDspActivate(
         channels,
         ir_floats,
         computed = convolver.is_some(),
+        dry_bypass,
         "audio DSP stream activated"
     );
     {
@@ -208,6 +245,7 @@ pub extern "system" fn XDspActivate(
             result: S_OK,
         }),
         convolver,
+        dry_bypass,
     });
     // SAFETY: checked non-null.
     unsafe {
@@ -229,22 +267,8 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
     S_OK
 }
 
-/// `XDspCommand`'s scales: frame `i` of the block is multiplied by
-/// `begin + i * (end - begin) / frames` (both 1.0: unchanged).
-fn ramp(output: &mut [f32], frames: u32, channels: u32, [begin, end]: [f32; 2]) {
-    if (begin, end) == (1.0, 1.0) || frames == 0 {
-        return;
-    }
-    let step = (end - begin) / frames as f32;
-    let channels = channels.max(1) as usize;
-    for (i, frame) in output.chunks_mut(channels).enumerate() {
-        let scale = begin + i as f32 * step;
-        frame.iter_mut().for_each(|s| *s *= scale);
-    }
-}
-
 /// Completes the command at once: its output block is the convolution where
-/// it is computed, silence otherwise.
+/// it is computed, dry passthrough when reverb is bypassed, or silence otherwise.
 pub extern "system" fn XDspSubmitCommand(
     stream: *mut Stream,
     command: *const Command,
@@ -261,8 +285,13 @@ pub extern "system" fn XDspSubmitCommand(
         let (input, output) = unsafe {
             (std::slice::from_raw_parts(command.input, samples), std::slice::from_raw_parts_mut(command.output, samples))
         };
-        convolver.process(input, output, gain());
-        ramp(output, stream.frames, stream.channels, command.gains);
+        convolver.process(input, output, gain(), command.gains);
+    } else if !command.output.is_null() && !command.input.is_null() && stream.dry_bypass {
+        // SAFETY: the title's input and output buffers each hold one block of the stream.
+        let (input, output) = unsafe {
+            (std::slice::from_raw_parts(command.input, BLOCK_SIZE), std::slice::from_raw_parts_mut(command.output, BLOCK_SIZE))
+        };
+        dry_passthrough(input, output, command.gains);
     } else if !command.output.is_null() {
         // SAFETY: the title's output buffer holds one block of the stream.
         unsafe { std::ptr::write_bytes(command.output, 0, samples) };
@@ -273,6 +302,7 @@ pub extern "system" fn XDspSubmitCommand(
     unsafe {
         std::ptr::write_volatile(&mut status.submitted, next);
         std::ptr::write_volatile(&mut status.result, S_OK);
+        fence(Ordering::Release);
         std::ptr::write_volatile(&mut status.completed, next);
     }
     if !ticket.is_null() {
@@ -405,6 +435,26 @@ mod tests {
         }
         assert_eq!(XDspDeactivate(stream), S_OK);
         assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    #[test]
+    fn reverb_switch_defaults_on_and_accepts_off_values() {
+        assert!(convolve_enabled_value(None));
+        assert!(convolve_enabled_value(Some("1")));
+        assert!(convolve_enabled_value(Some("true")));
+        assert!(!convolve_enabled_value(Some("0")));
+        assert!(!convolve_enabled_value(Some("off")));
+        assert!(!convolve_enabled_value(Some(" false ")));
+        assert!(!convolve_enabled_value(Some("NO")));
+    }
+
+    #[test]
+    fn dry_bypass_preserves_input_and_gain_ramp() {
+        let input = vec![1.0f32; BLOCK_SIZE];
+        let mut output = vec![0.0f32; BLOCK_SIZE];
+        dry_passthrough(&input, &mut output, [0.25, 0.75]);
+        assert!((output[0] - 0.25).abs() < 1e-6);
+        assert!((output[BLOCK_SIZE - 1] - (0.25 + 0.5 * 1023.0 / 1024.0)).abs() < 1e-6);
     }
 }
 
