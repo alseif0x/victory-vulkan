@@ -1294,6 +1294,25 @@ impl DxilConverter {
         };
         add_opt("SCALAR_BLOCK_LAYOUT", &scalar_opt.base);
 
+        // Hoist SUBGROUP_PROPERTIES out of `spv_extras` (opt-in via VICTORY_VK_SUBGROUP_PROPS=1
+        // so existing vk-pipeline-cache.bin stays warm by default).
+        let subgroup_props_on = std::env::var("VICTORY_VK_SUBGROUP_PROPS")
+            .map(|v| v == "1")
+            .unwrap_or(false);
+        if subgroup_props_on {
+            let caps = super::default_compile_caps();
+            if caps.subgroup_min_size > 0 && caps.subgroup_max_size >= caps.subgroup_min_size {
+                let sg_props = DxilSpvOptionSubgroupProperties {
+                    base: DxilSpvOptionBase {
+                        ty: DXIL_SPV_OPTION_SUBGROUP_PROPERTIES,
+                    },
+                    minimum_size: caps.subgroup_min_size,
+                    maximum_size: caps.subgroup_max_size,
+                };
+                add_opt("SUBGROUP_PROPERTIES", &sg_props.base);
+            }
+        }
+
         // Optional vkd3d-proton NVIDIA extra dxil-spirv options (opt-in via VICTORY_VK_SPV_EXTRAS=1).
         // Default OFF so existing vk-pipeline-cache.bin stays warm and translated console shaders
         // without HLSL `precise` metadata are not exposed to aggressive fast-math / reconvergence
@@ -1329,17 +1348,6 @@ impl DxilConverter {
                 propagate_precise: DXIL_SPV_TRUE,
             };
             add_opt("PRECISE_CONTROL", &precise_ctrl.base);
-
-            if caps.subgroup_min_size > 0 && caps.subgroup_max_size >= caps.subgroup_min_size {
-                let sg_props = DxilSpvOptionSubgroupProperties {
-                    base: DxilSpvOptionBase {
-                        ty: DXIL_SPV_OPTION_SUBGROUP_PROPERTIES,
-                    },
-                    minimum_size: caps.subgroup_min_size,
-                    maximum_size: caps.subgroup_max_size,
-                };
-                add_opt("SUBGROUP_PROPERTIES", &sg_props.base);
-            }
 
             let reconvergence = std::env::var("VICTORY_VK_RECONVERGENCE")
                 .map(|v| v != "0")
