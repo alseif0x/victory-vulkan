@@ -186,6 +186,7 @@ pub extern "system" fn XMemVirtualAlloc(
             0
         },
     };
+    let orig_kind = kind;
     let asked = protect;
     let mut protect = match protect & HOST_PROTECTION {
         0 => PAGE_NOACCESS,
@@ -310,6 +311,17 @@ pub extern "system" fn XMemVirtualAlloc(
     // Write-combined: memory the title's CPU writes and does not read.
     if !at.is_null() && asked & 0x400 != 0 {
         victory_gpu::title_memory_write_combined(at as usize, size);
+    }
+    // Phase I2: Record original console reservation tags (AliasPool, WC heap,
+    // GPU-coherent heap, graphics heap) for 5-class DEVICE_LOCAL VRAM residency.
+    if !at.is_null() && (base.is_null() || orig_kind & MEM_RESERVE != 0) {
+        victory_gpu::vk_vram_residency::on_xmem_virtual_alloc(
+            at as usize,
+            size,
+            orig_kind,
+            flags,
+            asked,
+        );
     }
     if !at.is_null() {
         // Fresh reservation (null-base or fixed-address): clear any stale

@@ -22,6 +22,9 @@ mod lod_scale;
 #[path = "stability_hooks.rs"]
 mod stability_hooks;
 
+#[path = "vram_hooks.rs"]
+mod vram_hooks;
+
 /// The image folder `images` with `suffix` added to its name, made if it is
 /// missing: an image patched further goes beside the others.
 fn image_folder_with(images: &Path, suffix: &str) -> Result<std::path::PathBuf> {
