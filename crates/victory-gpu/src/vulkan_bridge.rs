@@ -1624,6 +1624,21 @@ mod imp {
         /// True on `texture::ahead` background upload worker threads so their staged mips
         /// do not trigger `sync_tex_uploads_pending` flushes on unrelated empty command lists.
         static AHEAD_WORKER_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// True while the current thread holds `st.cmd_ring.lock()` so nested helpers never
+        /// self-deadlock by re-entering `vk_submit_init_cmd`.
+        static IN_CMD_RING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    struct CmdRingThreadGuard(bool);
+    impl CmdRingThreadGuard {
+        fn enter() -> Self {
+            Self(IN_CMD_RING.with(|c| c.replace(true)))
+        }
+    }
+    impl Drop for CmdRingThreadGuard {
+        fn drop(&mut self) {
+            IN_CMD_RING.with(|c| c.set(self.0));
+        }
     }
 
     pub(crate) fn mark_thread_ahead_worker() {
@@ -2723,8 +2738,8 @@ mod imp {
         cmd_lists: Mutex<CmdListPool>,
         /// Live zero-copy `VK_EXT_external_memory_host` regions keyed by aligned guest base (O(log N) range lookup).
         regions: RwLock<BTreeMap<usize, (usize, Arc<HostImportRegion>)>>,
-        /// Bounded generation-scoped negative cache of 64 KiB pages whose `register_host_memory` failed.
-        failed_host_imports: RwLock<(u64, HashSet<usize>)>,
+        /// Bounded negative cache of 64 KiB pages whose `register_host_memory` failed (evicted per-range on `VirtualFree`).
+        failed_host_imports: RwLock<HashSet<usize>>,
         /// Bounded generation-scoped negative cache of `SLOT_FAULTS` 64 KiB pages proved unmapped/failed.
         fault_neg_cache: Mutex<(u64, HashSet<u32>)>,
         /// Append-only pool of `HOST_VISIBLE | HOST_COHERENT | BDA` chunks (system RAM, 0 VRAM,
@@ -2732,6 +2747,7 @@ mod imp {
         mapped_slabs: RwLock<Vec<Arc<MappedBdaBuffer>>>,
         mapped_slab_alloc: Mutex<MappedSlabAlloc>,
         sparse_pool: Option<Arc<SparseMemoryPool>>,
+        sparse_wc_mb: usize,
         has_sparse_wc: AtomicBool,
         sparse_init_in_flight: AtomicUsize,
         slab_uploads: Mutex<SlabUploadQueue>,
@@ -2869,6 +2885,7 @@ mod imp {
         vk_wsync_unwatched: AtomicU64,
         vk_wsync_pages: AtomicU64,
         vk_wsync_copy_us: AtomicU64,
+        vk_wsync_stage_wait_us: AtomicU64,
         vk_readback_waits: AtomicU64,
         last_report_frame: AtomicU64,
         last_report_ms: AtomicU64,
@@ -3417,7 +3434,7 @@ mod imp {
                             .into_boxed_slice();
                         let mut slab_uploads_init = SlabUploadQueue::default();
                         if m == Mode::Vulkan {
-                            for _ in 0..SLAB_STAGE_MAX_CHUNKS {
+                            for _ in 0..SLAB_STAGE_PREWARM {
                                 if let Some(chunk) = create_mapped_bda_buffer_ex(
                                     backend.device.clone(),
                                     SLAB_STAGE_CHUNK,
@@ -3496,7 +3513,7 @@ mod imp {
                             retire_psos: Mutex::new(Vec::new()),
                             cmd_lists: Mutex::new(CmdListPool::default()),
                             regions: RwLock::new(BTreeMap::new()),
-                            failed_host_imports: RwLock::new((0, HashSet::new())),
+                            failed_host_imports: RwLock::new(HashSet::new()),
                             fault_neg_cache: Mutex::new((0, HashSet::new())),
                             mapped_slabs: RwLock::new(mapped_slabs_init),
                             mapped_slab_alloc: Mutex::new(MappedSlabAlloc {
@@ -3510,6 +3527,7 @@ mod imp {
                                 chunk_bytes: slab_chunk_mb << 20,
                             }),
                             sparse_pool,
+                            sparse_wc_mb,
                             has_sparse_wc: AtomicBool::new(false),
                             sparse_init_in_flight: AtomicUsize::new(0),
                             slab_uploads: Mutex::new(slab_uploads_init),
@@ -3629,6 +3647,7 @@ mod imp {
                             vk_wsync_unwatched: AtomicU64::new(0),
                             vk_wsync_pages: AtomicU64::new(0),
                             vk_wsync_copy_us: AtomicU64::new(0),
+                            vk_wsync_stage_wait_us: AtomicU64::new(0),
                             vk_readback_waits: AtomicU64::new(0),
                             last_report_frame: AtomicU64::new(0),
                             last_report_ms: AtomicU64::new(0),
@@ -3863,8 +3882,9 @@ mod imp {
         })
     }
 
-    const SLAB_STAGE_CHUNK: usize = 16 << 20;
-    const SLAB_STAGE_MAX_CHUNKS: usize = 6;
+    const SLAB_STAGE_CHUNK: usize = 8 << 20;
+    const SLAB_STAGE_PREWARM: usize = 8;
+    const SLAB_STAGE_MAX_CHUNKS: usize = 16;
 
     fn recycle_slab_staging_locked(q: &mut SlabUploadQueue, done_seq: u64) {
         if q.in_flight.is_empty() || done_seq == 0 {
@@ -4027,7 +4047,10 @@ mod imp {
                     if wait_seq == 0 || VK_DEVICE_LOST.load(Ordering::Acquire) {
                         break;
                     }
+                    let sw_t0 = Instant::now();
                     hub.wait_semaphore(wait_seq);
+                    st.vk_wsync_stage_wait_us
+                        .fetch_add(sw_t0.elapsed().as_micros() as u64, Ordering::Relaxed);
                     if let Ok(mut q) = st.slab_uploads.lock() {
                         let done = hub.semaphore_value().max(wait_seq);
                         recycle_slab_staging_locked(&mut q, done);
@@ -5073,6 +5096,7 @@ mod imp {
     ) -> anyhow::Result<()> {
         let st = get().ok_or_else(|| anyhow::anyhow!("Vulkan bridge not initialized"))?;
         let mut guard = st.cmd_ring.lock().unwrap_or_else(|e| e.into_inner());
+        let _ring_guard_flag = CmdRingThreadGuard::enter();
         let rs = guard
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("Vulkan command ring unavailable"))?;
@@ -7279,6 +7303,19 @@ mod imp {
             return ImportStatus::Unmapped;
         }
         let first_type = info.Type;
+        let info_writable = (info.Protect & WRITABLE) != 0;
+        if first_type == MEM_PRIVATE && !info_writable {
+            // NVIDIA `VK_EXT_external_memory_host` pins host pages with `FOLL_WRITE` and
+            // always rejects `PAGE_READONLY` `MEM_PRIVATE` pages (e.g. `0x100000000`) with
+            // `ERROR_OUT_OF_HOST_MEMORY`. Negative-cache ONLY this exact read-only sub-region
+            // so adjacent `PAGE_READWRITE` pages (`0x100010000+`) import cleanly as zero-copy.
+            note_failed_host_import_range(
+                st,
+                info.BaseAddress as usize,
+                info.RegionSize.min(1 << 20),
+            );
+            return ImportStatus::Failed;
+        }
         let align = (st.backend.device.caps.min_imported_host_pointer_alignment as usize).max(4096);
         let req_end = va.saturating_add(len);
         // For `MEM_MAPPED` title graphics heaps (e.g. a 185 MiB title buffer), map the ENTIRE
@@ -7338,6 +7375,7 @@ mod imp {
                     || m.Type != MEM_PRIVATE
                     || (m.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0
                     || (m.Protect & READABLE) == 0
+                    || ((m.Protect & WRITABLE) != 0) != info_writable
                     || m.RegionSize == 0
                 {
                     break;
@@ -7365,6 +7403,7 @@ mod imp {
                     || m.Type != MEM_PRIVATE
                     || (m.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0
                     || (m.Protect & READABLE) == 0
+                    || ((m.Protect & WRITABLE) != 0) != info_writable
                     || m.RegionSize == 0
                 {
                     break;
@@ -7430,7 +7469,14 @@ mod imp {
                         )
                     };
                 }
-                if pq == 0 || !is_valid_mbi(&prev_info) || prev_info.RegionSize == 0 {
+                if pq == 0
+                    || !is_valid_mbi(&prev_info)
+                    || prev_info.RegionSize == 0
+                    || (first_type == MEM_PRIVATE
+                        && (prev_info.Type != MEM_PRIVATE
+                            || prev_info.AllocationBase != info.AllocationBase
+                            || ((prev_info.Protect & WRITABLE) != 0) != info_writable))
+                {
                     break;
                 }
                 let pbase = prev_info.BaseAddress as usize;
@@ -7470,7 +7516,14 @@ mod imp {
                         )
                     };
                 }
-                if nq == 0 || !is_valid_mbi(&next_info) || next_info.RegionSize == 0 {
+                if nq == 0
+                    || !is_valid_mbi(&next_info)
+                    || next_info.RegionSize == 0
+                    || (first_type == MEM_PRIVATE
+                        && (next_info.Type != MEM_PRIVATE
+                            || next_info.AllocationBase != info.AllocationBase
+                            || ((next_info.Protect & WRITABLE) != 0) != info_writable))
+                {
                     break;
                 }
                 if next_info.Type == MEM_MAPPED && (next_info.Protect & WRITABLE) == 0 {
@@ -7982,38 +8035,38 @@ mod imp {
             && first_type == MEM_PRIVATE
             && allow_watch
             && let Some((w_lo, w_hi)) = whole_ext
-            && st.sparse_pool.is_some()
+            && let Some(pool) = st.sparse_pool.as_ref()
+            && !IN_CMD_RING.with(|c| c.get())
         {
             // For oversized multi-subheap `WRITE_COMBINED` (`0x400`) reservations (> 1 GiB, such as
             // GTA 6's `0x990000000..0x9dfd00000`, 1,277 MiB), promote ONLY the upper pure-GPU
-            // top-down rendering window (`wc_hi - 528 MiB .. wc_hi` = `0x9bed00000..0x9dfd00000`,
-            // completely containing both the initial `0x9c01f0000..0x9dfd00000` heap and the
-            // `0x9bfae0000..0x9c06e0000` 12 MiB buffer with zero straddling splits) plus the bottom
-            // committed sub-heap (`0x990000000..0x998000000`, 128 MiB). Leaving the lower-middle
-            // sub-range (`0x998000000..0x9bed00000`, containing `0x9a4000000` CPU-readback exposure
-            // & mixed CPU/GPU skinning buffers per `shadow.rs:4482` `xd-wcnoback`) on zero-copy
-            // `HostImportRegion` preserves 100% CPU coherence, zero black/white cutscenes, and zero
-            // `Xid 109`, while fitting 100% of active sparse tiles in `DEVICE_LOCAL` VRAM (`h = 0`).
+            // top-down rendering window (`wc_hi - top_gpu_wc_bytes .. wc_hi`) sized strictly within
+            // `VICTORY_VK_SPARSE_WC_MB` (capped at 528 MiB) so 100% of tiles are pre-bound into
+            // `DEVICE_LOCAL` VRAM (`v = N, h = 0, unbound = 0`) and synchronously zero-filled +
+            // initialized BEFORE publishing into `mapped_shadows` or `aux_memory_dir`. That
+            // eliminates both `TILE_UNBOUND` dropped writes and `Xid 13` MMU fault races while
+            // leaving `0x998000000..sp_lo` (`0x9a4000000` CPU-readback exposure per `shadow.rs:4482`)
+            // on zero-copy `HostImportRegion`.
             let c_lo = w_lo.next_multiple_of(crate::watch::PAGE);
             let c_hi = w_hi & !(crate::watch::PAGE - 1);
             let alloc_base_ptr = info.AllocationBase;
             let raw_wc = crate::shadow::write_combined_bounds_at(va as u64);
-            const TOP_GPU_WC_BYTES: usize = 528 << 20;
+            let top_gpu_wc_bytes = (st.sparse_wc_mb.min(528) & !1) << 20;
             let wc_bounds = raw_wc
                 .and_then(|(from, to)| {
                     let wc_lo = (from as usize).next_multiple_of(crate::watch::PAGE);
                     let wc_hi = (to as usize) & !(crate::watch::PAGE - 1);
                     let wc_span = wc_hi.saturating_sub(wc_lo);
                     if wc_span > (1024 << 20) {
-                        if c_hi == wc_hi {
-                            Some((wc_hi - TOP_GPU_WC_BYTES, wc_hi))
-                        } else if c_lo == wc_lo && c_hi.saturating_sub(c_lo) >= (32 << 20) {
-                            Some((c_lo, c_hi))
+                        if c_hi == wc_hi && top_gpu_wc_bytes >= (32 << 20) {
+                            Some((wc_hi - top_gpu_wc_bytes, wc_hi))
                         } else {
                             None
                         }
-                    } else {
+                    } else if wc_span <= top_gpu_wc_bytes {
                         Some((wc_lo, wc_hi))
+                    } else {
+                        None
                     }
                 })
                 .filter(|&(lo, hi)| {
@@ -8041,7 +8094,17 @@ mod imp {
             if let Some((sp_lo, sp_hi)) = wc_bounds
                 && c_hi > c_lo
             {
+                static SPARSE_WC_INIT_LOCK: Mutex<()> = Mutex::new(());
+                let _sparse_init_lock = SPARSE_WC_INIT_LOCK
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 let sp_span = sp_hi - sp_lo;
+                if let Ok(smap) = st.mapped_shadows.read()
+                    && let Some((&s_at, se)) = smap.range(..=va).next_back()
+                    && req_end <= s_at.saturating_add(se.cap)
+                {
+                    return ImportStatus::MappedWatched;
+                }
                 let mut overlaps_existing = false;
                 if let Ok(map) = st.regions.read() {
                     if let Some((&r_at, &(r_len, _))) = map.range(..sp_hi).next_back()
@@ -8087,73 +8150,185 @@ mod imp {
                     let sp_bda = sp_arc.bda;
                     let sp_buf = sp_arc.buffer;
                     let sp_cap = sp_arc.capacity;
-                    let slab_arc = Arc::new(MappedBdaBuffer {
-                        dev: st.backend.device.clone(),
-                        buffer: sp_buf,
-                        memory: vk::DeviceMemory::null(),
-                        mapped: std::ptr::null_mut(),
-                        bda: sp_bda,
-                        capacity: sp_cap,
-                        is_device_local: true,
-                        sparse: Some(sp_arc),
-                    });
-                    let mut inserted_slab_idx: Option<usize> = None;
-                    if let Ok(mut smap) = st.mapped_shadows.write() {
-                        let race_overlap = smap
-                            .range(..sp_hi)
-                            .next_back()
-                            .is_some_and(|(&s_at, se)| s_at.saturating_add(se.cap) > sp_lo);
-                        if !race_overlap {
-                            let slab_idx = {
-                                let mut slabs =
-                                    st.mapped_slabs.write().unwrap_or_else(|e| e.into_inner());
-                                let idx = slabs.len();
-                                slabs.push(Arc::clone(&slab_arc));
-                                idx
-                            };
-                            smap.insert(
-                                sp_lo,
-                                MappedShadow {
-                                    cap: sp_span,
-                                    slab_idx,
-                                    slab_off: 0,
-                                    dirty_ranges: Vec::new(),
-                                    asking: init_asking,
-                                    is_private_ww: true,
-                                    alloc_base: info.AllocationBase as usize,
-                                },
-                            );
-                            inserted_slab_idx = Some(slab_idx);
-                        }
+                    // Synchronously pre-bind 100% of tiles into `DEVICE_LOCAL` VRAM, zero-fill,
+                    // and copy all initial non-zero guest pages BEFORE publishing into
+                    // `mapped_shadows` or stamping `aux_memory_dir`.
+                    let init_t0 = Instant::now();
+                    let _ = sp_arc.ensure_range(pool, 0, sp_span, true);
+                    let mut init_ok = sp_arc.is_range_bound(0, sp_span);
+                    if init_ok {
+                        let fill_bytes = (sp_span & !3) as u64;
+                        let dev = st.backend.device.device.clone();
+                        init_ok = vk_submit_init_cmd(|rec| {
+                            if fill_bytes >= 4 {
+                                unsafe { dev.cmd_fill_buffer(rec.raw(), sp_buf, 0, fill_bytes, 0) };
+                                rec.memory_barrier(
+                                    vk::PipelineStageFlags2::TRANSFER,
+                                    vk::AccessFlags2::TRANSFER_WRITE,
+                                    vk::PipelineStageFlags2::ALL_COMMANDS,
+                                    vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+                                );
+                            }
+                        })
+                        .is_ok();
                     }
-                    if let Some(slab_idx) = inserted_slab_idx {
-                        st.has_private_shadows.store(true, Ordering::Release);
-                        st.has_sparse_wc.store(true, Ordering::Release);
-                        if let Ok(mut v) = st.new_or_dirty_shadows.lock() {
-                            v.push(sp_lo);
-                            st.new_or_dirty_pending.store(true, Ordering::Release);
+                    let mut nonzero_pages = 0usize;
+                    if init_ok
+                        && let Some(stage) = create_mapped_bda_buffer_ex(
+                            st.backend.device.clone(),
+                            8 << 20,
+                            false,
+                        )
+                    {
+                        let safecopy_on = crate::safecopy::on();
+                        let mut page_buf = vec![0u8; crate::watch::PAGE];
+                        let mut stage_used = 0usize;
+                        let mut regions: Vec<vk::BufferCopy> = Vec::with_capacity(128);
+                        let flush_stage =
+                            |regions: &mut Vec<vk::BufferCopy>, stage_used: &mut usize| -> bool {
+                                if regions.is_empty() {
+                                    return true;
+                                }
+                                let dev = st.backend.device.device.clone();
+                                let src_buf = stage.buffer;
+                                let ok = vk_submit_init_cmd(|rec| {
+                                    unsafe {
+                                        dev.cmd_copy_buffer(rec.raw(), src_buf, sp_buf, regions);
+                                    }
+                                    rec.memory_barrier(
+                                        vk::PipelineStageFlags2::TRANSFER,
+                                        vk::AccessFlags2::TRANSFER_WRITE,
+                                        vk::PipelineStageFlags2::ALL_COMMANDS,
+                                        vk::AccessFlags2::MEMORY_READ
+                                            | vk::AccessFlags2::MEMORY_WRITE,
+                                    );
+                                })
+                                .is_ok();
+                                regions.clear();
+                                *stage_used = 0;
+                                ok
+                            };
+                        let mut cur = 0usize;
+                        while cur < sp_span && init_ok {
+                            let nbytes = (sp_span - cur).min(crate::watch::PAGE);
+                            let gva = sp_lo.saturating_add(cur);
+                            let dst = &mut page_buf[..nbytes];
+                            unsafe {
+                                if safecopy_on {
+                                    if !crate::safecopy::copy(
+                                        dst.as_mut_ptr(),
+                                        gva as *const u8,
+                                        nbytes,
+                                    ) {
+                                        copy_guest_or_zero(gva, dst.as_mut_ptr(), nbytes);
+                                    }
+                                } else {
+                                    copy_guest_or_zero(gva, dst.as_mut_ptr(), nbytes);
+                                }
+                            }
+                            if !is_all_zero_bytes(dst) {
+                                nonzero_pages += 1;
+                                if stage_used + nbytes > stage.capacity {
+                                    init_ok = flush_stage(&mut regions, &mut stage_used);
+                                    if !init_ok {
+                                        break;
+                                    }
+                                }
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(
+                                        dst.as_ptr(),
+                                        stage.mapped.add(stage_used),
+                                        nbytes,
+                                    );
+                                }
+                                regions.push(vk::BufferCopy {
+                                    src_offset: stage_used as u64,
+                                    dst_offset: cur as u64,
+                                    size: nbytes as u64,
+                                });
+                                stage_used += nbytes;
+                            }
+                            cur += nbytes;
                         }
-                        stamp_mem_dir_slab_range(st, sp_lo, sp_span, slab_idx, 0, sp_bda, sp_cap);
-                        ensure_sparse_slab_range(
-                            st,
-                            &slab_arc,
-                            slab_idx,
-                            sp_lo,
-                            va.saturating_sub(sp_lo),
-                            len,
-                            true,
-                        );
-                        tracing::info!(
+                        if init_ok {
+                            init_ok = flush_stage(&mut regions, &mut stage_used);
+                        }
+                    } else if init_ok {
+                        init_ok = false;
+                    }
+                    if init_ok {
+                        let slab_arc = Arc::new(MappedBdaBuffer {
+                            dev: st.backend.device.clone(),
+                            buffer: sp_buf,
+                            memory: vk::DeviceMemory::null(),
+                            mapped: std::ptr::null_mut(),
+                            bda: sp_bda,
+                            capacity: sp_cap,
+                            is_device_local: true,
+                            sparse: Some(sp_arc),
+                        });
+                        let mut inserted_slab_idx: Option<usize> = None;
+                        if let Ok(mut smap) = st.mapped_shadows.write() {
+                            let race_overlap = smap
+                                .range(..sp_hi)
+                                .next_back()
+                                .is_some_and(|(&s_at, se)| s_at.saturating_add(se.cap) > sp_lo);
+                            if !race_overlap {
+                                let slab_idx = {
+                                    let mut slabs =
+                                        st.mapped_slabs.write().unwrap_or_else(|e| e.into_inner());
+                                    let idx = slabs.len();
+                                    slabs.push(Arc::clone(&slab_arc));
+                                    idx
+                                };
+                                smap.insert(
+                                    sp_lo,
+                                    MappedShadow {
+                                        cap: sp_span,
+                                        slab_idx,
+                                        slab_off: 0,
+                                        dirty_ranges: Vec::new(),
+                                        asking: init_asking,
+                                        is_private_ww: true,
+                                        alloc_base: info.AllocationBase as usize,
+                                    },
+                                );
+                                inserted_slab_idx = Some(slab_idx);
+                            }
+                        }
+                        if let Some(slab_idx) = inserted_slab_idx {
+                            st.has_private_shadows.store(true, Ordering::Release);
+                            st.has_sparse_wc.store(true, Ordering::Release);
+                            if let Ok(mut v) = st.new_or_dirty_shadows.lock() {
+                                v.push(sp_lo);
+                                st.new_or_dirty_pending.store(true, Ordering::Release);
+                            }
+                            // 100% of tiles are already bound, zero-filled, and initialized on GPU,
+                            // so stamping the full range into `aux_memory_dir` is completely race-free.
+                            stamp_mem_dir_slab_range(
+                                st, sp_lo, sp_span, slab_idx, 0, sp_bda, sp_cap,
+                            );
+                            tracing::info!(
+                                lo = format_args!("{sp_lo:#x}"),
+                                hi = format_args!("{sp_hi:#x}"),
+                                mb = sp_span >> 20,
+                                alloc_base = format_args!("{:#x}", alloc_base_ptr as usize),
+                                committed_mb = (c_hi - c_lo) >> 20,
+                                bda = format_args!("{sp_bda:#x}"),
+                                init_asking,
+                                nonzero_pages,
+                                init_ms = init_t0.elapsed().as_millis() as u64,
+                                "[victory-vulkan] created pre-bound SPARSE WC VRAM region (100% bound, 0 splits)"
+                            );
+                            return ImportStatus::MappedWatched;
+                        }
+                    } else {
+                        tracing::warn!(
                             lo = format_args!("{sp_lo:#x}"),
                             hi = format_args!("{sp_hi:#x}"),
                             mb = sp_span >> 20,
-                            alloc_base = format_args!("{:#x}", alloc_base_ptr as usize),
-                            committed_mb = (c_hi - c_lo) >> 20,
-                            bda = format_args!("{sp_bda:#x}"),
-                            init_asking,
-                            "[victory-vulkan] created SPARSE WC VRAM region (full WC reservation, 0 splits)"
+                            "[victory-vulkan] pre-bound SPARSE WC VRAM init failed; falling back to host import"
                         );
-                        return ImportStatus::MappedWatched;
                     }
                 }
             }
@@ -8575,7 +8750,11 @@ mod imp {
                         "[victory-vulkan] on-demand register_host_memory failed (negative-cached)"
                     );
                 }
-                note_failed_host_import(st, va);
+                if final_bytes <= (4 << 20) {
+                    note_failed_host_import_range(st, lo, final_bytes);
+                } else {
+                    note_failed_host_import(st, va);
+                }
                 ImportStatus::Failed
             }
         }
@@ -10028,23 +10207,31 @@ mod imp {
     static VK_PREIMP_SPLIT: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
     fn is_failed_host_import(st: &BridgeState, va: usize) -> bool {
-        let cur_gen = st.freeing_gen.load(Ordering::Acquire);
         let pg = va >> 16;
         st.failed_host_imports
             .read()
-            .is_ok_and(|g| g.0 == cur_gen && g.1.contains(&pg))
+            .is_ok_and(|g| g.contains(&pg))
     }
 
     fn note_failed_host_import(st: &BridgeState, va: usize) {
-        let cur_gen = st.freeing_gen.load(Ordering::Acquire);
         let pg = va >> 16;
+        if let Ok(mut g) = st.failed_host_imports.write()
+            && g.len() < 65_536
+        {
+            g.insert(pg);
+        }
+    }
+
+    fn note_failed_host_import_range(st: &BridgeState, lo: usize, bytes: usize) {
+        let first = lo >> 16;
+        let last = lo.saturating_add(bytes).div_ceil(65_536);
+        let span = last.saturating_sub(first).min(4096);
         if let Ok(mut g) = st.failed_host_imports.write() {
-            if g.0 != cur_gen {
-                g.0 = cur_gen;
-                g.1.clear();
-            }
-            if g.1.len() < 16_384 {
-                g.1.insert(pg);
+            for pg in first..first.saturating_add(span) {
+                if g.len() >= 65_536 {
+                    break;
+                }
+                g.insert(pg);
             }
         }
     }
@@ -11557,6 +11744,23 @@ mod imp {
         };
         st.freeing_gen.fetch_add(1, Ordering::AcqRel);
         let end = at.saturating_add(len);
+        if len > 0
+            && st
+                .failed_host_imports
+                .read()
+                .is_ok_and(|g| !g.is_empty())
+            && let Ok(mut neg) = st.failed_host_imports.write()
+        {
+            let first_pg = at >> 16;
+            let last_pg = end.div_ceil(65_536);
+            if last_pg.saturating_sub(first_pg) <= 4096 {
+                for pg in first_pg..last_pg {
+                    neg.remove(&pg);
+                }
+            } else {
+                neg.retain(|&pg| pg < first_pg || pg >= last_pg);
+            }
+        }
         let mut removed_regions = Vec::new();
         {
             let mut map = st.regions.write().unwrap_or_else(|e| e.into_inner());
@@ -13694,8 +13898,17 @@ mod imp {
         unlink_tex_slot(st, slot);
         let raw_slot = effective_raw_slot(st, slot, raw_slot);
         let len = (size as usize).clamp(16, 65_536);
-        let bda = stage_cbv_bda_ex(st, address as usize, len, true)
-            .or_else(|| translate_bda_or_import_ex(st, address as usize, len, true));
+        // When `address` lies inside a `DEVICE_LOCAL` sparse WC buffer, bind its live VRAM BDA
+        // directly (just like `resolve_root_cached` and D3D12 `VICTORY_PORT_CBV_CARD=1`) instead of
+        // copying stale CPU RAM into `cbv_ring`, preserving GPU-written CBVs (sky/clouds/lighting).
+        let bda = (st
+            .has_sparse_wc
+            .load(Ordering::Acquire)
+            .then(|| lookup_mapped_shadow_bda_loc_pref(st, address as usize, len, true))
+            .flatten()
+            .and_then(|(b, loc)| (loc == 2).then_some(b)))
+        .or_else(|| stage_cbv_bda_ex(st, address as usize, len, true))
+        .or_else(|| translate_bda_or_import_ex(st, address as usize, len, true));
         let Some(bda) = bda else {
             if slot < heap.slot_count {
                 let _ = heap.write_null(slot);
@@ -15068,6 +15281,7 @@ mod imp {
                 }
                 return;
             };
+            let _ring_guard_flag = CmdRingThreadGuard::enter();
             if let Some(rs) = ring_guard.as_mut() {
                 if let Ok(done) = rs.ring.completed_value() {
                     if let Ok(mut retire) = st.retire_texs.try_lock()
@@ -15605,7 +15819,7 @@ mod imp {
                 {
                     unsafe { dev.cmd_copy_buffer(rec.raw(), sb, db, &copy_regions) };
                     copy_regions.clear();
-                    if overlaps {
+                    if overlaps || db == dst_buf {
                         rec.memory_barrier(
                             vk::PipelineStageFlags2::TRANSFER,
                             vk::AccessFlags2::TRANSFER_WRITE,
@@ -17686,6 +17900,32 @@ mod imp {
                                         vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                                         copy_buf,
                                         &[region],
+                                    );
+                                }
+                                if st.has_sparse_wc.load(Ordering::Acquire)
+                                    && dst_pitch == row_bytes
+                                    && let Some((sp_buf, sp_off)) =
+                                        lookup_mapped_shadow_buf(st, dst_va, total)
+                                {
+                                    rec.memory_barrier(
+                                        vk::PipelineStageFlags2::TRANSFER,
+                                        vk::AccessFlags2::TRANSFER_WRITE,
+                                        vk::PipelineStageFlags2::TRANSFER,
+                                        vk::AccessFlags2::TRANSFER_READ,
+                                    );
+                                    rec.copy_buffer(
+                                        copy_buf,
+                                        copy_off as u64,
+                                        sp_buf,
+                                        sp_off,
+                                        total as u64,
+                                    );
+                                    rec.memory_barrier(
+                                        vk::PipelineStageFlags2::TRANSFER,
+                                        vk::AccessFlags2::TRANSFER_WRITE,
+                                        vk::PipelineStageFlags2::ALL_COMMANDS,
+                                        vk::AccessFlags2::MEMORY_READ
+                                            | vk::AccessFlags2::MEMORY_WRITE,
                                     );
                                 }
                                 push_mem_barrier(
@@ -21391,6 +21631,7 @@ mod imp {
         let ws_unw = st.vk_wsync_unwatched.swap(0, Ordering::Relaxed);
         let ws_pg = st.vk_wsync_pages.swap(0, Ordering::Relaxed);
         let ws_cp_ms = st.vk_wsync_copy_us.swap(0, Ordering::Relaxed) as f64 / 1000.0;
+        let ws_sw_ms = st.vk_wsync_stage_wait_us.swap(0, Ordering::Relaxed) as f64 / 1000.0;
         let rb_waits = st.vk_readback_waits.swap(0, Ordering::Relaxed);
         let (rb_async, vk_fences) = st.completions.as_ref().map_or((0, 0), |h| {
             (
@@ -21418,6 +21659,7 @@ mod imp {
         let preimp_f = preimp_ms / f_win;
         let ws_f = ws_ms / f_win;
         let ws_cp_f = ws_cp_ms / f_win;
+        let ws_sw_f = ws_sw_ms / f_win;
         let ws_b = crate::watch::take_vk_batch_stats();
         let pr_b: [u64; 5] = std::array::from_fn(|i| VK_PREP_SPLIT[i].swap(0, Ordering::Relaxed));
         let pi_b: [u64; 6] = std::array::from_fn(|i| VK_PREIMP_SPLIT[i].swap(0, Ordering::Relaxed));
@@ -21492,7 +21734,7 @@ mod imp {
             vk_fences,
             cpu_split = %format!("prep={prep_f:.1},preimp={preimp_f:.1},wsync={ws_f:.1}"),
             preimp_brk = %format!("ws={:.1},ext={:.1},flt={:.1},rt={:.1},tex={:.1},err={:.1}", pi_b[0] as f64 / 1000.0 / f_win, pi_b[1] as f64 / 1000.0 / f_win, pi_b[2] as f64 / 1000.0 / f_win, pi_b[3] as f64 / 1000.0 / f_win, pi_b[4] as f64 / 1000.0 / f_win, pi_b[5] as f64 / 1000.0 / f_win),
-            wsync_st = %format!("reg={ws_reg},nw={ws_nw},unw={ws_unw},pg={ws_pg},cp={ws_cp_f:.1}"),
+            wsync_st = %format!("reg={ws_reg},nw={ws_nw},unw={ws_unw},pg={ws_pg},cp={ws_cp_f:.1},sw={ws_sw_f:.1}"),
             ws_brk = %format!("g={:.1},k={:.1},p={:.1},nwg={},nwk={},rst={},run={},uns={}", ws_b[0] as f64 / 1000.0 / f_win, ws_b[1] as f64 / 1000.0 / f_win, ws_b[2] as f64 / 1000.0 / f_win, ws_b[3], ws_b[4], ws_b[5], ws_b[6], ws_b[7]),
             prep_brk = %format!("cp={:.1},up={:.1},tx={:.1},hs={:.1},mw={:.1}", pr_b[0] as f64 / 1000.0 / f_win, pr_b[1] as f64 / 1000.0 / f_win, pr_b[2] as f64 / 1000.0 / f_win, pr_b[3] as f64 / 1000.0 / f_win, pr_b[4] as f64 / 1000.0 / f_win),
             up_flushes,

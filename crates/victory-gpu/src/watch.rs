@@ -2676,13 +2676,18 @@ fn open_unlocked(block: usize) -> bool {
     let mut done = unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) } != 0;
     // `old == PAGE_READWRITE`: another fault had already made it writable,
     // and this one found it so; a guard taken since must be kept.
-    let took = !(done && old == PAGE_READWRITE);
+    let mut took = !(done && old == PAGE_READWRITE);
     if done && !matches!(old, PAGE_READONLY | PAGE_READWRITE) {
         // Not what we left there (as in `unguard`): other memory's, which
         // keeps its protection.
         // SAFETY: as above.
         unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, old, &mut old) };
         done = false;
+    } else if !done
+        && let Some(saw_ro) = protect_partial_block(block, PAGE_READWRITE)
+    {
+        done = true;
+        took = saw_ro;
     }
     if done {
         OPEN_DONE.set(block);
@@ -3044,9 +3049,16 @@ pub fn title_memory_allocated(at: usize, len: usize) {
         return;
     }
     let mut g = guards();
-    let blocks: Vec<usize> = g.held.range(at / BLOCK..at.saturating_add(len).div_ceil(BLOCK)).collect();
+    let first = at / BLOCK;
+    let last = at.saturating_add(len).div_ceil(BLOCK);
+    let blocks: Vec<usize> = g.held.range(first..last).collect();
     for block in blocks {
         g.held.remove(block);
+        PUBLISHED.clear(block);
+    }
+    let prot_blocks: Vec<usize> = g.protected.range(first..last).collect();
+    for block in prot_blocks {
+        g.clean.remove(block);
         PUBLISHED.clear(block);
     }
 }
@@ -4335,9 +4347,90 @@ fn protect_alias(g: &mut Guards, block: usize) -> bool {
         // Not for us to guard: as it was.
         // SAFETY: as above.
         unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, old, &mut old) };
+    } else if protect_partial_block(block, PAGE_READONLY).is_some() {
+        g.protected.insert(block);
+        #[cfg(feature = "diagnostics")]
+        crate::faultbook::note(crate::faultbook::What::Alias, block, 0, 0);
+        return true;
     }
     PROTECTED.clear(block);
     false
+}
+
+/// Fallback for a 64 KiB `block` spanning a partial sub-64 KiB `MEM_MAPPED` view
+/// (e.g. `0x20000..0x26000` committed view followed by an uncommitted hole or a
+/// separate view): walks `VirtualQuery` across `[block * BLOCK, (block + 1) * BLOCK)`
+/// using stack-only storage (100% VEH-signal-safe) and applies `new_prot`
+/// (`PAGE_READONLY` or `PAGE_READWRITE`) to every committed `MEM_MAPPED`
+/// `PAGE_READWRITE | PAGE_READONLY` sub-region.
+///
+/// Returns `Some(saw_readonly)` iff at least one sub-region was updated and EVERY
+/// committed sub-region in the 64 KiB block succeeded (otherwise rolls back all
+/// sub-regions updated so far and returns `None`).
+fn protect_partial_block(block: usize, new_prot: u32) -> Option<bool> {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_MAPPED, MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE,
+        VirtualProtect, VirtualQuery,
+    };
+    let start = block.checked_mul(BLOCK)?;
+    let end = start.checked_add(BLOCK)?;
+    let mut changed = [(0usize, 0usize, 0u32); 16];
+    let mut n_changed = 0usize;
+    let mut saw_ro = false;
+    let mut cur = start;
+    while cur < end {
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let q = unsafe { VirtualQuery(cur as *const _, &mut info, size_of_val(&info)) };
+        if q == 0 || info.RegionSize == 0 {
+            for &(a, n, prev) in &changed[..n_changed] {
+                let mut tmp = 0;
+                unsafe { VirtualProtect(a as *const _, n, prev, &mut tmp) };
+            }
+            return None;
+        }
+        let seg_end = (info.BaseAddress as usize)
+            .saturating_add(info.RegionSize)
+            .min(end);
+        if seg_end <= cur {
+            for &(a, n, prev) in &changed[..n_changed] {
+                let mut tmp = 0;
+                unsafe { VirtualProtect(a as *const _, n, prev, &mut tmp) };
+            }
+            return None;
+        }
+        if info.State != MEM_COMMIT
+            || info.Type != MEM_MAPPED
+            || !matches!(info.Protect, PAGE_READWRITE | PAGE_READONLY)
+            || n_changed >= changed.len()
+        {
+            for &(a, n, prev) in &changed[..n_changed] {
+                let mut tmp = 0;
+                unsafe { VirtualProtect(a as *const _, n, prev, &mut tmp) };
+            }
+            return None;
+        }
+        let seg_len = seg_end - cur;
+        let mut old = 0u32;
+        let ok = unsafe { VirtualProtect(cur as *const _, seg_len, new_prot, &mut old) } != 0;
+        if !ok || !matches!(old, PAGE_READWRITE | PAGE_READONLY) {
+            if ok {
+                let mut tmp = 0;
+                unsafe { VirtualProtect(cur as *const _, seg_len, old, &mut tmp) };
+            }
+            for &(a, n, prev) in &changed[..n_changed] {
+                let mut tmp = 0;
+                unsafe { VirtualProtect(a as *const _, n, prev, &mut tmp) };
+            }
+            return None;
+        }
+        if old == PAGE_READONLY {
+            saw_ro = true;
+        }
+        changed[n_changed] = (cur, seg_len, old);
+        n_changed += 1;
+        cur = seg_end;
+    }
+    (n_changed > 0).then_some(saw_ro)
 }
 
 /// [`protect`] for one range, without the other views of its pages,
@@ -4404,7 +4497,9 @@ fn protect_here_as(
             continue;
         }
         // (Not one question a block of a region that is not there.)
-        if block >= uncommitted_until && set(block, block + 1) {
+        if block >= uncommitted_until
+            && (set(block, block + 1) || protect_partial_block(block, PAGE_READONLY).is_some())
+        {
             note(g, block, block + 1);
             continue;
         }
@@ -4494,12 +4589,14 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
         let mut old = 0;
         // SAFETY: a block we made read-only.
         unsafe {
-            if VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) != 0
-                && !matches!(old, PAGE_READONLY | PAGE_READWRITE)
-            {
-                // Not what we left there: the address is other memory's
-                // (code's, say), which keeps its protection.
-                VirtualProtect((block * BLOCK) as *const _, BLOCK, old, &mut old);
+            if VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) != 0 {
+                if !matches!(old, PAGE_READONLY | PAGE_READWRITE) {
+                    // Not what we left there: the address is other memory's
+                    // (code's, say), which keeps its protection.
+                    VirtualProtect((block * BLOCK) as *const _, BLOCK, old, &mut old);
+                }
+            } else {
+                let _ = protect_partial_block(block, PAGE_READWRITE);
             }
         }
         PROTECTED.clear(block);
