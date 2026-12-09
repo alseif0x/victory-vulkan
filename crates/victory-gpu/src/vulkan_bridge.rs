@@ -751,11 +751,21 @@ mod imp {
         }
     }
 
+    enum TexUploadSource {
+        CpuStaging {
+            chunk: Arc<TexStagingChunk>,
+            buffer_offset: u64,
+        },
+        GpuDetile {
+            src_region: Arc<HostImportRegion>,
+            sub: crate::vk_gpu_detile::PreparedDetileSubresource,
+        },
+    }
+
     struct PendingTexUpload {
         res_id: usize,
         tex: Arc<VulkanTexture>,
-        chunk: Arc<TexStagingChunk>,
-        buffer_offset: u64,
+        source: TexUploadSource,
         full_mip: u32,
         row_texels: u32,
         img_height: u32,
@@ -2775,6 +2785,8 @@ mod imp {
         slab_uploads_pending: AtomicBool,
         /// Leaf-locked chunked staging pool for asynchronous texture uploads (0 VRAM).
         tex_staging: Mutex<TexStagingPool>,
+        /// Phase I3: 100% zero-copy Vulkan 1.3 GPU texture detiler (`VICTORY_VK_GPU_DETILE`).
+        gpu_detiler: Option<Arc<crate::vk_gpu_detile::VkGpuDetiler>>,
         tex_uploads_pending: AtomicBool,
         sync_tex_uploads_pending: AtomicBool,
         tex_promotes_pending: AtomicBool,
@@ -3496,6 +3508,12 @@ mod imp {
                                 }
                             }
                         }
+                        let gpu_detiler = if m == Mode::Vulkan && crate::vk_gpu_detile::is_enabled() {
+                            crate::vk_gpu_detile::VkGpuDetiler::new(backend.device.clone())
+                                .map(Arc::new)
+                        } else {
+                            None
+                        };
                         Some(BridgeState {
                             backend,
                             desc_heap,
@@ -3592,6 +3610,7 @@ mod imp {
                             slab_uploads: Mutex::new(slab_uploads_init),
                             slab_uploads_pending: AtomicBool::new(false),
                             tex_staging: Mutex::new(TexStagingPool::new()),
+                            gpu_detiler,
                             tex_uploads_pending: AtomicBool::new(false),
                             sync_tex_uploads_pending: AtomicBool::new(false),
                             tex_promotes_pending: AtomicBool::new(false),
@@ -3751,6 +3770,7 @@ mod imp {
                         completed_seq: vram_res_completed_seq,
                         last_submit_seq: vram_res_last_submit_seq,
                         stamp_mem_dir: vram_res_stamp_mem_dir,
+                        on_leave_bufobj: vram_res_on_leave_bufobj,
                     },
                 );
             });
@@ -3872,6 +3892,64 @@ mod imp {
             off as u64,
             buf.capacity as u64,
         );
+    }
+
+    fn vram_res_on_leave_bufobj(start: usize, len: usize) {
+        let Some(st) = BRIDGE.get().and_then(|o| o.as_ref()) else {
+            return;
+        };
+        if len == 0 {
+            return;
+        }
+        let end = start.saturating_add(len);
+        // Clear full 64 KiB pages in `aux_memory_dir` so `SLOT_MEMORY` shaders do not
+        // keep pointing at the retired `BufObj` VRAM slice.
+        let first_pg = start.next_multiple_of(65_536);
+        let last_pg = end & !65_535;
+        if first_pg < last_pg {
+            let retire_seq = st.last_submit_seq.load(Ordering::Acquire);
+            clear_mem_dir_region(st, first_pg, last_pg - first_pg, retire_seq);
+        }
+        // Mark `[start, end)` dirty on any overlapping legacy `mapped_shadow` so the next
+        // `wsync` refreshes those bytes cleanly before the fallback slab is read by shaders.
+        let mut dirty_bases = Vec::new();
+        if let Ok(mut smap) = st.mapped_shadows.write() {
+            let start_key = smap
+                .range(..start)
+                .next_back()
+                .filter(|(r_at, e)| r_at.saturating_add(e.cap) > start)
+                .map(|(&r_at, _)| r_at)
+                .unwrap_or(start);
+            for (&r_at, entry) in smap.range_mut(start_key..end) {
+                let c_lo = start.max(r_at);
+                let c_hi = end.min(r_at.saturating_add(entry.cap));
+                if c_lo < c_hi {
+                    let was_empty = entry.dirty_ranges.is_empty();
+                    add_dirty_range(&mut entry.dirty_ranges, c_lo, c_hi);
+                    if was_empty {
+                        dirty_bases.push(r_at);
+                    }
+                }
+            }
+        }
+        if !dirty_bases.is_empty()
+            && let Ok(mut v) = st.new_or_dirty_shadows.lock()
+        {
+            v.extend(dirty_bases);
+            st.new_or_dirty_pending.store(true, Ordering::Release);
+        }
+    }
+
+    /// Global bounded CPU shadow-mirror cache for `DEVICE_LOCAL` VRAM `mapped_shadows`
+    /// (`slab.mapped.is_null()`). Pure leaf lock — NEVER held across guest reads or BridgeState locks.
+    fn vram_slab_mirror_cache() -> &'static Mutex<crate::vk_vram_residency::VramSlabMirrorCache> {
+        static CACHE: OnceLock<Mutex<crate::vk_vram_residency::VramSlabMirrorCache>> =
+            OnceLock::new();
+        CACHE.get_or_init(|| {
+            Mutex::new(crate::vk_vram_residency::VramSlabMirrorCache::new(
+                crate::vk_vram_residency::vram_mirror_max_pages(),
+            ))
+        })
     }
 
     fn create_staging_buffer(
@@ -6054,41 +6132,67 @@ mod imp {
         updated_pages: &mut u64,
         pending_out: &mut Vec<SlabHostCopy>,
     ) {
+        use victory_vulkan::vk::Handle as _;
         if range_hi <= range_lo || range_lo < base {
             return;
         }
-        let end = range_hi;
+        // Phase I3: Exclude ranges actively owned by `vk_vram_residency` (AliasPool,
+        // HeapFeed, WcHeap, BufObj, CopyBack) so legacy `wsync` never double-copies them.
+        let resident = if crate::vk_vram_residency::any_resident() {
+            crate::vk_vram_residency::manager()
+                .map_or_else(Vec::new, |m| m.snapshot_resident_ranges(range_lo, range_hi))
+        } else {
+            Vec::new()
+        };
+        let uncovered = if resident.is_empty() {
+            vec![(range_lo, range_hi)]
+        } else {
+            crate::vk_vram_residency::subtract_intervals(range_lo, range_hi, &resident)
+        };
+        if uncovered.is_empty() {
+            return;
+        }
+        let slab_raw = slab.buffer.as_raw();
+        let invalidate_mirror = slab.mapped.is_null()
+            && crate::vk_vram_residency::vram_mirror_max_pages() > 0;
         // Always stage via SlabUploadQueue (with ZERO locks held across guest reads) so live
         // GPU draws never observe mid-flight CPU overwrites and soft-view faults cannot deadlock.
-        let mut p = range_lo;
-        while p < end {
-            if gpu_written_has(gw_pages, p >> 16) {
-                p = end.min(((p >> 16) + 1) << 16);
-                continue;
-            }
-            let span_lo = p;
-            while p < end && !gpu_written_has(gw_pages, p >> 16) {
-                p = end.min(((p >> 16) + 1) << 16);
-            }
-            let span_hi = p;
-            let nbytes = span_hi - span_lo;
-            let span_dst_off = slab_off + (span_lo - base);
-            if nbytes > 0
-                && span_dst_off.saturating_add(nbytes) <= slab.capacity
-                && stage_slab_guest_copy(
-                    st,
-                    slab,
-                    span_dst_off,
-                    span_lo,
-                    nbytes,
-                    false,
-                    pending_out,
-                )
-            {
-                *updated_pages += span_hi
-                    .div_ceil(crate::watch::PAGE)
-                    .saturating_sub(span_lo / crate::watch::PAGE)
-                    as u64;
+        for (u_lo, u_hi) in uncovered {
+            let mut p = u_lo;
+            while p < u_hi {
+                if gpu_written_has(gw_pages, p >> 16) {
+                    p = u_hi.min(((p >> 16) + 1) << 16);
+                    continue;
+                }
+                let span_lo = p;
+                while p < u_hi && !gpu_written_has(gw_pages, p >> 16) {
+                    p = u_hi.min(((p >> 16) + 1) << 16);
+                }
+                let span_hi = p;
+                let nbytes = span_hi - span_lo;
+                let span_dst_off = slab_off + (span_lo - base);
+                if nbytes > 0
+                    && span_dst_off.saturating_add(nbytes) <= slab.capacity
+                    && stage_slab_guest_copy(
+                        st,
+                        slab,
+                        span_dst_off,
+                        span_lo,
+                        nbytes,
+                        false,
+                        pending_out,
+                    )
+                {
+                    if invalidate_mirror
+                        && let Ok(mut cache) = vram_slab_mirror_cache().lock()
+                    {
+                        cache.invalidate_range(slab_raw, span_dst_off, span_dst_off + nbytes);
+                    }
+                    *updated_pages += span_hi
+                        .div_ceil(crate::watch::PAGE)
+                        .saturating_sub(span_lo / crate::watch::PAGE)
+                        as u64;
+                }
             }
         }
     }
@@ -6369,6 +6473,26 @@ mod imp {
             }
         }
 
+        // Phase I3: Drop any legacy `mapped_shadow` completely covered by `vk_vram_residency`
+        // (`AliasPool` / `HeapFeed` / `WcHeap` / `BufObj` / `CopyBack`) BEFORE querying `watch.rs`
+        // or `GetWriteWatch`, eliminating both watch-guard overhead (`g`) and copy waste (`cp`).
+        if crate::vk_vram_residency::any_resident()
+            && let Some(mgr) = crate::vk_vram_residency::manager()
+        {
+            clean_list.retain(|&(base, cap, _, _, _)| {
+                !mgr.is_fully_resident(base, base.saturating_add(cap))
+            });
+            private_list.retain(|&(base, cap, _, _, _, _)| {
+                !mgr.is_fully_resident(base, base.saturating_add(cap))
+            });
+            dirty_ranges_list.retain(|&(base, cap, _, _, _)| {
+                !mgr.is_fully_resident(base, base.saturating_add(cap))
+            });
+            dirty_priv_ranges_list.retain(|&(base, cap, _, _, _, _)| {
+                !mgr.is_fully_resident(base, base.saturating_add(cap))
+            });
+        }
+
         let slabs_snap: Vec<Arc<MappedBdaBuffer>> = match st.mapped_slabs.read() {
             Ok(s) if !s.is_empty() => s.clone(),
             _ => return,
@@ -6552,12 +6676,69 @@ mod imp {
             gpu_clear_pages: &mut Vec<usize>,
             pending_out: &mut Vec<SlabHostCopy>,
         ) {
+            use victory_vulkan::vk::Handle as _;
             if pages.is_empty() {
                 return;
             }
             let cp_t0 = Instant::now();
+            let min_va = pages.first().map_or(base, |&pg| (pg * crate::watch::PAGE).max(base));
+            let max_va = pages
+                .last()
+                .map_or(end, |&pg| ((pg + 1) * crate::watch::PAGE).min(end));
+            // Phase I3: Exclude ranges actively owned by `vk_vram_residency` (all 5 classes)
+            // so `wsync` never double-copies pages already managed by `HeapFeed`/`WcHeap`/etc.
+            let resident = if crate::vk_vram_residency::any_resident() {
+                crate::vk_vram_residency::manager()
+                    .map_or_else(Vec::new, |m| m.snapshot_resident_ranges(min_va, max_va))
+            } else {
+                Vec::new()
+            };
+            // Helper: clip a page-relative `[off, off + len)` write against resident ranges.
+            let stage_clipped = |pg_lo: usize,
+                                 dst_off: usize,
+                                 now: &[u8],
+                                 off: usize,
+                                 len: usize,
+                                 pending_out: &mut Vec<SlabHostCopy>|
+             -> bool {
+                if resident.is_empty() {
+                    return stage_slab_bytes_copy(
+                        st,
+                        slab,
+                        dst_off + off,
+                        &now[off..off + len],
+                        pending_out,
+                    );
+                }
+                let run_lo = pg_lo + off;
+                let run_hi = run_lo + len;
+                let mut any = false;
+                for (u_lo, u_hi) in
+                    crate::vk_vram_residency::subtract_intervals(run_lo, run_hi, &resident)
+                {
+                    let sub_off = u_lo - pg_lo;
+                    let sub_len = u_hi - u_lo;
+                    if stage_slab_bytes_copy(
+                        st,
+                        slab,
+                        dst_off + sub_off,
+                        &now[sub_off..sub_off + sub_len],
+                        pending_out,
+                    ) {
+                        any = true;
+                    }
+                }
+                any
+            };
+            let page_fully_resident = |pg_lo: usize, pg_hi: usize| -> bool {
+                if resident.is_empty() {
+                    return false;
+                }
+                let idx = resident.partition_point(|&(a, _)| a <= pg_lo);
+                idx > 0 && resident[idx - 1].1 >= pg_hi
+            };
+
             if wsync_diff_enabled() && !slab.mapped.is_null() {
-                use victory_vulkan::vk::Handle as _;
                 thread_local! {
                     static NOW_BUF: std::cell::RefCell<Box<[u8; crate::watch::PAGE]>> =
                         std::cell::RefCell::new(Box::new([0u8; crate::watch::PAGE]));
@@ -6570,10 +6751,6 @@ mod imp {
                     .map_or(0, |h| h.semaphore_value())
                     .max(st.last_completed_seq.load(Ordering::Acquire));
                 let (cur_epoch, completed_epoch) = slab_diff_epoch_snapshot(done_seq);
-                let min_va = pages.first().map_or(base, |&pg| (pg * crate::watch::PAGE).max(base));
-                let max_va = pages
-                    .last()
-                    .map_or(end, |&pg| ((pg + 1) * crate::watch::PAGE).min(end));
                 let gw_pages = snapshot_gpu_written_pages(st, min_va, max_va);
                 let slab_raw = slab.buffer.as_raw();
                 let safecopy_on = crate::safecopy::on();
@@ -6584,7 +6761,7 @@ mod imp {
                     for &pg in pages {
                         let pg_lo = (pg * crate::watch::PAGE).max(base);
                         let pg_hi = ((pg + 1) * crate::watch::PAGE).min(end);
-                        if pg_hi <= pg_lo {
+                        if pg_hi <= pg_lo || page_fully_resident(pg_lo, pg_hi) {
                             continue;
                         }
                         let nbytes = pg_hi - pg_lo;
@@ -6681,13 +6858,7 @@ mod imp {
                                 super::coalesce_changed_runs(&mut runs, 64);
                                 let mut staged_any = false;
                                 for (off, len) in runs {
-                                    if stage_slab_bytes_copy(
-                                        st,
-                                        slab,
-                                        dst_off + off,
-                                        &now[off..off + len],
-                                        pending_out,
-                                    ) {
+                                    if stage_clipped(pg_lo, dst_off, now, off, len, pending_out) {
                                         staged_any = true;
                                     }
                                 }
@@ -6707,13 +6878,7 @@ mod imp {
                                 }
                                 let mut staged_any = false;
                                 for (off, len) in runs {
-                                    if stage_slab_bytes_copy(
-                                        st,
-                                        slab,
-                                        dst_off + off,
-                                        &now[off..off + len],
-                                        pending_out,
-                                    ) {
+                                    if stage_clipped(pg_lo, dst_off, now, off, len, pending_out) {
                                         staged_any = true;
                                     }
                                 }
@@ -6723,7 +6888,7 @@ mod imp {
                                 }
                             }
                             DiffPlan::StageFull => {
-                                if stage_slab_bytes_copy(st, slab, dst_off, now, pending_out) {
+                                if stage_clipped(pg_lo, dst_off, now, 0, nbytes, pending_out) {
                                     if let Ok(mut diff_st) = tracker.lock()
                                         && diff_st.entries.len() < SlabInFlightDiff::MAX_ENTRIES
                                     {
@@ -6743,8 +6908,104 @@ mod imp {
                 *copy_us += cp_t0.elapsed().as_micros() as u64;
                 return;
             }
-            // Fallback path (`VICTORY_VK_WSYNC_DIFF=0` or `DEVICE_LOCAL` VRAM slab):
-            // stage contiguous dirty page runs via SlabUploadQueue.
+
+            // Phase I3: `DEVICE_LOCAL` VRAM slab path (`slab.mapped.is_null()`):
+            // Use the bounded LRU CPU shadow-mirror cache (`VramSlabMirrorCache`) so AVX2
+            // `changed_runs` STILL diffs sub-pages and stages 0 bytes on false-dirty pages!
+            if wsync_diff_enabled()
+                && slab.mapped.is_null()
+                && crate::vk_vram_residency::vram_mirror_max_pages() > 0
+            {
+                use crate::vk_vram_residency::MirrorDiffResult;
+                thread_local! {
+                    static VRAM_NOW_BUF: std::cell::RefCell<Box<[u8; crate::watch::PAGE]>> =
+                        std::cell::RefCell::new(Box::new([0u8; crate::watch::PAGE]));
+                }
+                let gw_pages = snapshot_gpu_written_pages(st, min_va, max_va);
+                let slab_raw = slab.buffer.as_raw();
+                let safecopy_on = crate::safecopy::on();
+                let mirror = vram_slab_mirror_cache();
+                VRAM_NOW_BUF.with_borrow_mut(|now_buf| {
+                    for &pg in pages {
+                        let pg_lo = (pg * crate::watch::PAGE).max(base);
+                        let pg_hi = ((pg + 1) * crate::watch::PAGE).min(end);
+                        if pg_hi <= pg_lo || page_fully_resident(pg_lo, pg_hi) {
+                            continue;
+                        }
+                        let nbytes = pg_hi - pg_lo;
+                        let dst_off = slab_off + (pg_lo - base);
+                        if dst_off.saturating_add(nbytes) > slab.capacity {
+                            continue;
+                        }
+                        let now = &mut now_buf[..nbytes];
+                        // SAFETY: ZERO BridgeState locks are held while reading guest RAM.
+                        unsafe {
+                            if safecopy_on {
+                                if !crate::safecopy::copy(
+                                    now.as_mut_ptr(),
+                                    pg_lo as *const u8,
+                                    nbytes,
+                                ) {
+                                    copy_guest_or_zero(pg_lo, now.as_mut_ptr(), nbytes);
+                                }
+                            } else {
+                                copy_guest_or_zero(pg_lo, now.as_mut_ptr(), nbytes);
+                            }
+                        }
+                        if gw_pages.contains(&pg) {
+                            // GPU wrote to this page since last CPU copy -> stage full page and
+                            // re-seed mirror so subsequent CPU-only writes diff cleanly.
+                            if stage_clipped(pg_lo, dst_off, now, 0, nbytes, pending_out) {
+                                if let Ok(mut cache) = mirror.lock() {
+                                    cache.seed_page(slab_raw, dst_off, now);
+                                }
+                                *updated_pages += 1;
+                                gpu_clear_pages.push(pg);
+                            }
+                            continue;
+                        }
+                        let res = match mirror.lock() {
+                            Ok(mut cache) => cache.diff_or_seed(slab_raw, dst_off, now, |a, b| {
+                                let mut runs = super::changed_runs(a, b);
+                                if !runs.is_empty() {
+                                    super::coalesce_changed_runs(&mut runs, 64);
+                                }
+                                runs
+                            }),
+                            Err(_) => MirrorDiffResult::StageFull,
+                        };
+                        match res {
+                            MirrorDiffResult::Unchanged => {
+                                // False-dirty page: 0 bytes staged!
+                                continue;
+                            }
+                            MirrorDiffResult::ChangedRuns(runs) => {
+                                let mut staged_any = false;
+                                for (off, len) in runs {
+                                    if stage_clipped(pg_lo, dst_off, now, off, len, pending_out) {
+                                        staged_any = true;
+                                    }
+                                }
+                                if staged_any {
+                                    *updated_pages += 1;
+                                    gpu_clear_pages.push(pg);
+                                }
+                            }
+                            MirrorDiffResult::StageFull => {
+                                if stage_clipped(pg_lo, dst_off, now, 0, nbytes, pending_out) {
+                                    *updated_pages += 1;
+                                    gpu_clear_pages.push(pg);
+                                }
+                            }
+                        }
+                    }
+                });
+                *copy_us += cp_t0.elapsed().as_micros() as u64;
+                return;
+            }
+
+            // Fallback path (`VICTORY_VK_WSYNC_DIFF=0` or `VICTORY_VK_VRAM_MIRROR_MB=0`):
+            // stage contiguous dirty non-resident page runs via SlabUploadQueue.
             let mut i = 0usize;
             while i < pages.len() {
                 let first_pg = pages[i];
@@ -6756,18 +7017,28 @@ mod imp {
                 let run_lo = (first_pg * crate::watch::PAGE).max(base);
                 let run_hi = ((last_pg + 1) * crate::watch::PAGE).min(end);
                 if run_hi > run_lo {
-                    let dst_off = slab_off + (run_lo - base);
-                    let nbytes = run_hi - run_lo;
-                    let _ = stage_slab_guest_copy(
-                        st,
-                        slab,
-                        dst_off,
-                        run_lo,
-                        nbytes,
-                        true,
-                        pending_out,
-                    );
-                    *updated_pages += (last_pg - first_pg + 1) as u64;
+                    let spans = if resident.is_empty() {
+                        vec![(run_lo, run_hi)]
+                    } else {
+                        crate::vk_vram_residency::subtract_intervals(run_lo, run_hi, &resident)
+                    };
+                    for (s_lo, s_hi) in spans {
+                        let dst_off = slab_off + (s_lo - base);
+                        let nbytes = s_hi - s_lo;
+                        let _ = stage_slab_guest_copy(
+                            st,
+                            slab,
+                            dst_off,
+                            s_lo,
+                            nbytes,
+                            true,
+                            pending_out,
+                        );
+                        *updated_pages += s_hi
+                            .div_ceil(crate::watch::PAGE)
+                            .saturating_sub(s_lo / crate::watch::PAGE)
+                            as u64;
+                    }
                 }
                 i += 1;
             }
@@ -6787,10 +7058,68 @@ mod imp {
             gpu_clear_pages: &mut Vec<usize>,
             pending_out: &mut Vec<SlabHostCopy>,
         ) {
+            use victory_vulkan::vk::Handle as _;
+            if pages.is_empty() {
+                return;
+            }
             let cp_t0 = Instant::now();
+            let min_va = pages.first().map_or(base, |&(pg, _)| (pg * crate::watch::PAGE).max(base));
+            let max_va = pages
+                .last()
+                .map_or(end, |&(pg, _)| ((pg + 1) * crate::watch::PAGE).min(end));
+            // Phase I3: Exclude ranges owned by `vk_vram_residency` (`WcHeap`/`BufObj`/`CopyBack`
+            // live inside the 1 GiB sparse WC heap tracked by `private_list`!).
+            let resident = if crate::vk_vram_residency::any_resident() {
+                crate::vk_vram_residency::manager()
+                    .map_or_else(Vec::new, |m| m.snapshot_resident_ranges(min_va, max_va))
+            } else {
+                Vec::new()
+            };
+            let slab_raw = slab.buffer.as_raw();
+            let invalidate_mirror = slab.mapped.is_null()
+                && crate::vk_vram_residency::vram_mirror_max_pages() > 0;
             // Always stage via SlabUploadQueue (fixes host-slab CPU/GPU race on in-flight batches).
             let use_queue = true;
             let safecopy_on = crate::safecopy::on();
+            let mut copied_pages = 0u64;
+            let flush_run = |r_lo: usize,
+                             r_hi: usize,
+                             copied_pages: &mut u64,
+                             gpu_clear_pages: &mut Vec<usize>,
+                             pending_out: &mut Vec<SlabHostCopy>| {
+                let spans = if resident.is_empty() {
+                    vec![(r_lo, r_hi)]
+                } else {
+                    crate::vk_vram_residency::subtract_intervals(r_lo, r_hi, &resident)
+                };
+                for (s_lo, s_hi) in spans {
+                    sync_copy_private_run(
+                        st,
+                        slab,
+                        slab_idx,
+                        slab_off,
+                        base,
+                        s_lo,
+                        s_hi,
+                        use_queue,
+                        safecopy_on,
+                        pending_out,
+                    );
+                    if invalidate_mirror
+                        && let Ok(mut cache) = vram_slab_mirror_cache().lock()
+                    {
+                        let d_lo = slab_off + (s_lo - base);
+                        let d_hi = slab_off + (s_hi - base);
+                        cache.invalidate_range(slab_raw, d_lo, d_hi);
+                    }
+                    let p_lo = s_lo / crate::watch::PAGE;
+                    let p_hi = s_hi.div_ceil(crate::watch::PAGE);
+                    *copied_pages += (p_hi - p_lo) as u64;
+                    for p in p_lo..p_hi {
+                        gpu_clear_pages.push(p);
+                    }
+                }
+            };
             let mut cur_run: Option<(usize, usize)> = None;
             for &(pg, parts) in pages {
                 let mut m = parts;
@@ -6811,16 +7140,11 @@ mod imp {
                                 cur_run = Some((r_lo, seg_hi));
                             }
                             Some((r_lo, r_hi)) => {
-                                sync_copy_private_run(
-                                    st,
-                                    slab,
-                                    slab_idx,
-                                    slab_off,
-                                    base,
+                                flush_run(
                                     r_lo,
                                     r_hi,
-                                    use_queue,
-                                    safecopy_on,
+                                    &mut copied_pages,
+                                    gpu_clear_pages,
                                     pending_out,
                                 );
                                 cur_run = Some((seg_lo, seg_hi));
@@ -6831,22 +7155,10 @@ mod imp {
                 }
             }
             if let Some((r_lo, r_hi)) = cur_run {
-                sync_copy_private_run(
-                    st,
-                    slab,
-                    slab_idx,
-                    slab_off,
-                    base,
-                    r_lo,
-                    r_hi,
-                    use_queue,
-                    safecopy_on,
-                    pending_out,
-                );
+                flush_run(r_lo, r_hi, &mut copied_pages, gpu_clear_pages, pending_out);
             }
             *copy_us += cp_t0.elapsed().as_micros() as u64;
-            *updated_pages += pages.len() as u64;
-            gpu_clear_pages.extend(pages.iter().map(|&(pg, _)| pg));
+            *updated_pages += copied_pages;
         }
 
         if incremental {
@@ -6891,7 +7203,16 @@ mod imp {
                 }
                 // Copy outside `st.mapped_shadows.read()` with ZERO BridgeState locks held.
                 let mut filtered_tmp: Vec<usize> = Vec::new();
+                let res_mgr = crate::vk_vram_residency::any_resident()
+                    .then(crate::vk_vram_residency::manager)
+                    .flatten();
                 for &(base, end, slab_idx, slab_off, i, j, e_asking) in dirty_pages_work.iter() {
+                    if res_mgr.is_some_and(|m| m.is_fully_resident(base, end)) {
+                        if inc_new_max > e_asking {
+                            asking_updates.push((base, slab_idx, slab_off, inc_new_max));
+                        }
+                        continue;
+                    }
                     if let Some(slab) = slabs_snap.get(slab_idx) {
                         reg_checks += 1;
                         let slice = &dirty_pages_buf[i..j];
@@ -10597,6 +10918,30 @@ mod imp {
         if pending.is_empty() {
             return false;
         }
+        // Phase I3: Dispatch zero-copy GPU detile compute shaders (HostImportRegion BDA ->
+        // DEVICE_LOCAL linear scratch) BEFORE `vkCmdCopyBufferToImage`, coalesced under one
+        // `COMPUTE_SHADER -> TRANSFER` barrier.
+        let mut used_detile_chunks: Vec<Arc<crate::vk_gpu_detile::DetileScratchChunk>> = Vec::new();
+        if let Some(detiler) = st.gpu_detiler.as_ref() {
+            let mut detile_subs: Vec<&crate::vk_gpu_detile::PreparedDetileSubresource> = Vec::new();
+            let mut detile_res_ids: Vec<usize> = Vec::new();
+            for u in pending.iter() {
+                if let TexUploadSource::GpuDetile { sub, .. } = &u.source {
+                    detile_subs.push(sub);
+                    if !detile_res_ids.contains(&u.res_id) {
+                        detile_res_ids.push(u.res_id);
+                    }
+                }
+            }
+            if !detile_subs.is_empty() {
+                detiler.record_dispatches(
+                    rec.raw(),
+                    &detile_subs,
+                    &mut used_detile_chunks,
+                    detile_res_ids.len() as u64,
+                );
+            }
+        }
         for u in pending.iter() {
             queue_tex_transition(
                 rec,
@@ -10611,8 +10956,15 @@ mod imp {
         }
         flush_barriers(rec, mem_bars, img_bars, st);
         for u in pending.iter() {
+            let (src_buf, buf_off) = match &u.source {
+                TexUploadSource::CpuStaging {
+                    chunk,
+                    buffer_offset,
+                } => (chunk.buffer, *buffer_offset),
+                TexUploadSource::GpuDetile { sub, .. } => (sub.scratch.buffer, sub.scratch_offset),
+            };
             let region = vk::BufferImageCopy::default()
-                .buffer_offset(u.buffer_offset)
+                .buffer_offset(buf_off)
                 .buffer_row_length(u.row_texels)
                 .buffer_image_height(u.img_height)
                 .image_subresource(
@@ -10628,12 +10980,13 @@ mod imp {
                     depth: u.copy_d,
                 });
             rec.copy_buffer_to_image(
-                u.chunk.buffer,
+                src_buf,
                 u.tex.image,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                 &[region],
             );
         }
+        let mut pinned_detile_regions: Vec<Arc<HostImportRegion>> = Vec::new();
         for u in pending.drain(..) {
             queue_tex_transition(
                 rec,
@@ -10645,13 +10998,41 @@ mod imp {
                 vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                 st,
             );
-            if !used_chunks.iter().any(|c| c.buffer == u.chunk.buffer) {
-                used_chunks.push(u.chunk);
+            match u.source {
+                TexUploadSource::CpuStaging { chunk, .. } => {
+                    if !used_chunks.iter().any(|c| c.buffer == chunk.buffer) {
+                        used_chunks.push(chunk);
+                    }
+                }
+                TexUploadSource::GpuDetile { src_region, .. } => {
+                    if !pinned_detile_regions
+                        .iter()
+                        .any(|r| r.device_address == src_region.device_address)
+                    {
+                        pinned_detile_regions.push(src_region);
+                    }
+                }
             }
             uploaded_texs.push(u.tex);
             st.tex_uploads_ok.fetch_add(1, Ordering::Relaxed);
         }
         flush_barriers(rec, mem_bars, img_bars, st);
+        // Keep `DetileScratchChunk`s and source `HostImportRegion`s pinned until this
+        // submission's timeline semaphore completes (`cmd_ring` is held so `last_submit_seq + 1`
+        // is strictly the sequence of this submission).
+        let seq_est = st.last_submit_seq.load(Ordering::Acquire).saturating_add(1);
+        if !used_detile_chunks.is_empty()
+            && let Some(detiler) = st.gpu_detiler.as_ref()
+        {
+            detiler.track_submitted(seq_est, used_detile_chunks);
+        }
+        if !pinned_detile_regions.is_empty()
+            && let Ok(mut retire) = st.retire_regions.lock()
+        {
+            for reg in pinned_detile_regions {
+                retire.push((seq_est, reg));
+            }
+        }
         true
     }
 
@@ -10987,8 +11368,10 @@ mod imp {
             pool.pending_uploads.push(PendingTexUpload {
                 res_id,
                 tex: cur_th.tex.clone(),
-                chunk,
-                buffer_offset: aligned as u64,
+                source: TexUploadSource::CpuStaging {
+                    chunk,
+                    buffer_offset: aligned as u64,
+                },
                 full_mip: mip_level,
                 row_texels,
                 img_height,
@@ -11009,6 +11392,269 @@ mod imp {
             if cur_th.is_srv_clamped_tex() {
                 let prev = cur_th.min_uploaded_mip.fetch_min(mip_level, Ordering::AcqRel);
                 if mip_level < prev && (prev != u32::MAX || mip_level > 0) {
+                    refresh_tex_srv_slots(st, res_id, &cur_th);
+                }
+            }
+            st.vk_upload_us
+                .fetch_add(up_t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+            return true;
+        }
+        false
+    }
+
+    /// Fast leaf-locked check: returns `true` when `VICTORY_VK_GPU_DETILE` is active,
+    /// `layout` is an eligible large (>= 64x64) 2D texture, and `[src_va, src_va + layout.size)`
+    /// already resides in a zero-copy `HostImportRegion` BDA (safe to call while holding
+    /// `watch::title_memory_reading_of` — only takes `st.regions.read()`).
+    pub(crate) fn can_gpu_detile_host_import(
+        src_va: usize,
+        layout: &victory_formats::texture::Layout,
+    ) -> bool {
+        if mode() != Mode::Vulkan
+            || VK_DEVICE_LOST.load(Ordering::Acquire)
+            || !crate::vk_gpu_detile::is_enabled()
+            || src_va < 0x10000
+            || (src_va & 3) != 0
+            || !crate::vk_gpu_detile::is_eligible_layout(layout)
+        {
+            return false;
+        }
+        let Some(st) = get() else {
+            return false;
+        };
+        if !st.bypass_d3d12 || st.gpu_detiler.is_none() {
+            return false;
+        }
+        lookup_region_bda(st, src_va, layout.size as usize).is_some()
+    }
+
+    /// Enqueues 100% zero-copy GPU compute detiling (`HostImportRegion` BDA ->
+    /// `vk_gpu_detile.spv` -> `DEVICE_LOCAL` scratch -> `vkCmdCopyBufferToImage`) for all
+    /// held subresources of `layout`. Returns `false` if any precondition fails (caller
+    /// automatically falls back to CPU LUT detile with zero visual loss).
+    pub(crate) fn on_texture_gpu_detile(
+        res_id: usize,
+        src_va: usize,
+        layout: &victory_formats::texture::Layout,
+        first_mip: u32,
+        total_mips: u32,
+        held_mask: u32,
+    ) -> bool {
+        if mode() != Mode::Vulkan
+            || VK_DEVICE_LOST.load(Ordering::Acquire)
+            || !crate::vk_gpu_detile::is_enabled()
+            || src_va < 0x10000
+            || (src_va & 3) != 0
+            || !crate::vk_gpu_detile::is_eligible_layout(layout)
+        {
+            return false;
+        }
+        let Some(st) = get() else {
+            return false;
+        };
+        let Some(detiler) = st.gpu_detiler.as_ref() else {
+            return false;
+        };
+        let src_len = layout.size as usize;
+        let Some(src_end) = src_va.checked_add(src_len) else {
+            return false;
+        };
+        // Pin the covering zero-copy `HostImportRegion` so its BDA stays valid until GPU completion.
+        let Some((src_bda, src_region)) = st.regions.read().ok().and_then(|map| {
+            let (&base, &(len, ref reg)) = map.range(..=src_va).next_back()?;
+            if src_end <= base.saturating_add(len) {
+                let delta = (src_va - base) as u64;
+                Some((reg.device_address + delta, Arc::clone(reg)))
+            } else {
+                None
+            }
+        }) else {
+            return false;
+        };
+        if (src_bda & 3) != 0 {
+            return false;
+        }
+        let up_t0 = Instant::now();
+        let mip_count = total_mips.min(layout.mips.len() as u32);
+        if first_mip >= mip_count {
+            return true;
+        }
+        let mut min_held_mip = u32::MAX;
+        for m in first_mip..mip_count {
+            if m >= 32 || (held_mask & (1u32 << m)) != 0 {
+                min_held_mip = m;
+                break;
+            }
+        }
+        if min_held_mip == u32::MAX {
+            return true;
+        }
+        let Some(mut cur_th) = materialize_texture_at(st, res_id, false, min_held_mip, true) else {
+            return false;
+        };
+        let tex_fmt = cur_th.tex.format;
+        if is_depth_format(tex_fmt) {
+            return false;
+        }
+        // Verify Vulkan format element size & block size match `layout.desc`.
+        let (fmt_block, fmt_bpe) = format_block_dim(tex_fmt);
+        if fmt_block != layout.desc.block || fmt_bpe != layout.desc.element_bytes {
+            return false;
+        }
+        let pat_bda = if layout.desc.swizzle == victory_formats::texture::Swizzle::LINEAR {
+            0
+        } else {
+            let Some(pat) = layout.gpu_detile_pattern() else {
+                return false;
+            };
+            let Some(bda) = detiler.intern_pattern(&pat) else {
+                return false;
+            };
+            bda
+        };
+        let done_seq = st
+            .completions
+            .as_ref()
+            .map_or(0, |h| h.semaphore_value())
+            .max(st.last_completed_seq.load(Ordering::Acquire));
+
+        let mut prepared: Vec<(u32, u32, crate::vk_gpu_detile::PreparedDetileSubresource)> =
+            Vec::new();
+        for slice in 0..layout.slices.min(cur_th.tex.array_layers) {
+            for mip in first_mip..mip_count {
+                if mip < 32 && (held_mask & (1u32 << mip)) == 0 {
+                    continue;
+                }
+                if mip < cur_th.base_mip {
+                    continue;
+                }
+                let local_mip = mip - cur_th.base_mip;
+                if local_mip >= cur_th.tex.mip_levels {
+                    continue;
+                }
+                let m = &layout.mips[mip as usize];
+                let mip_w = (cur_th.tex.width >> local_mip).max(1);
+                let mip_h = (cur_th.tex.height >> local_mip).max(1);
+                let copy_w = (m.width * fmt_block).min(mip_w);
+                let copy_h = (m.height * fmt_block).min(mip_h);
+                if copy_w == 0 || copy_h == 0 {
+                    continue;
+                }
+                let Some(dst_row_pitch) =
+                    crate::vk_gpu_detile::linear_row_pitch(m.width, fmt_bpe)
+                else {
+                    return false;
+                };
+                let Some(row_texels) = row_texel_stride(tex_fmt, dst_row_pitch) else {
+                    return false;
+                };
+                if row_texels < copy_w {
+                    return false;
+                }
+                let dst_bytes = (dst_row_pitch as usize).saturating_mul(m.height as usize);
+                let Some((scratch, scratch_offset, dst_bda)) =
+                    detiler.alloc_scratch(dst_bytes, done_seq)
+                else {
+                    return false;
+                };
+                let Some((pc, groups)) = crate::vk_gpu_detile::build_subresource_dispatch(
+                    layout,
+                    mip,
+                    slice,
+                    src_bda,
+                    src_len as u32,
+                    dst_bda,
+                    pat_bda,
+                    dst_row_pitch,
+                ) else {
+                    return false;
+                };
+                prepared.push((
+                    mip,
+                    slice,
+                    crate::vk_gpu_detile::PreparedDetileSubresource {
+                        pc,
+                        groups,
+                        scratch,
+                        scratch_offset,
+                        row_texels,
+                        mip_level: local_mip,
+                        array_layer: slice,
+                        copy_w,
+                        copy_h,
+                        dst_bytes,
+                    },
+                ));
+            }
+        }
+        if prepared.is_empty() {
+            return true;
+        }
+        // Enqueue under `st.tex_staging.lock()` with the same eviction-retry pattern as
+        // `on_texture_uploaded_with`.
+        for _ in 0..4 {
+            if cur_th.evicted.load(Ordering::Acquire) {
+                let refreshed = st
+                    .textures
+                    .read()
+                    .ok()
+                    .and_then(|t| t.get(&res_id).map(TexHandle::from_mirrored));
+                let Some(next_th) = refreshed else {
+                    return true;
+                };
+                cur_th = next_th;
+            }
+            let Ok(mut pool) = st.tex_staging.lock() else {
+                return false;
+            };
+            if cur_th.evicted.load(Ordering::Acquire) {
+                drop(pool);
+                continue;
+            }
+            let mut lowest_mip = u32::MAX;
+            for (full_mip, array_layer, mut sub) in prepared {
+                if full_mip < cur_th.base_mip {
+                    continue;
+                }
+                let local_mip = full_mip - cur_th.base_mip;
+                if local_mip >= cur_th.tex.mip_levels || array_layer >= cur_th.tex.array_layers {
+                    continue;
+                }
+                sub.mip_level = local_mip;
+                lowest_mip = lowest_mip.min(full_mip);
+                let row_texels = sub.row_texels;
+                let copy_w = sub.copy_w;
+                let copy_h = sub.copy_h;
+                pool.pending_uploads.push(PendingTexUpload {
+                    res_id,
+                    tex: cur_th.tex.clone(),
+                    source: TexUploadSource::GpuDetile {
+                        src_region: Arc::clone(&src_region),
+                        sub,
+                    },
+                    full_mip,
+                    row_texels,
+                    img_height: 0,
+                    mip_level: local_mip,
+                    array_layer,
+                    copy_w,
+                    copy_h,
+                    copy_d: 1,
+                });
+            }
+            st.tex_uploads_pending.store(true, Ordering::Release);
+            if !AHEAD_WORKER_THREAD.with(|c| c.get()) {
+                st.sync_tex_uploads_pending.store(true, Ordering::Release);
+            }
+            drop(pool);
+            cur_th
+                .last_used_frame
+                .store(st.vk_presents_ok.load(Ordering::Relaxed), Ordering::Relaxed);
+            if lowest_mip != u32::MAX && cur_th.is_srv_clamped_tex() {
+                let prev = cur_th
+                    .min_uploaded_mip
+                    .fetch_min(lowest_mip, Ordering::AcqRel);
+                if lowest_mip < prev && (prev != u32::MAX || lowest_mip > 0) {
                     refresh_tex_srv_slots(st, res_id, &cur_th);
                 }
             }
@@ -13026,6 +13672,7 @@ mod imp {
             // Record ONLY the clipped `[c_lo, c_hi)` remapped sub-ranges on overlapping
             // `mapped_slabs` entries (O(log N) BTreeMap range lookup, zero whole-slice copies).
             let mut dirty_bases = Vec::new();
+            let mut mirror_invalidations: Vec<(usize, usize, usize)> = Vec::new();
             {
                 let mut smap = st.mapped_shadows.write().unwrap_or_else(|e| e.into_inner());
                 let start_key = smap
@@ -13046,6 +13693,32 @@ mod imp {
                         if was_empty {
                             dirty_bases.push(r_at);
                         }
+                        mirror_invalidations.push((
+                            entry.slab_idx,
+                            entry.slab_off + (c_lo - r_at),
+                            entry.slab_off + (c_hi - r_at),
+                        ));
+                    }
+                }
+            }
+            if !mirror_invalidations.is_empty()
+                && crate::vk_vram_residency::vram_mirror_max_pages() > 0
+                && let Ok(slabs) = st.mapped_slabs.read()
+            {
+                use victory_vulkan::vk::Handle as _;
+                let raw_spans: Vec<(u64, usize, usize)> = mirror_invalidations
+                    .into_iter()
+                    .filter_map(|(sidx, d_lo, d_hi)| {
+                        let s = slabs.get(sidx)?;
+                        s.mapped.is_null().then_some((s.buffer.as_raw(), d_lo, d_hi))
+                    })
+                    .collect();
+                drop(slabs);
+                if !raw_spans.is_empty()
+                    && let Ok(mut cache) = vram_slab_mirror_cache().lock()
+                {
+                    for (s_raw, d_lo, d_hi) in raw_spans {
+                        cache.invalidate_range(s_raw, d_lo, d_hi);
                     }
                 }
             }
@@ -23764,6 +24437,22 @@ mod imp {
     ) -> bool {
         true
     }
+    pub(crate) fn can_gpu_detile_host_import(
+        _src_va: usize,
+        _layout: &victory_formats::texture::Layout,
+    ) -> bool {
+        false
+    }
+    pub(crate) fn on_texture_gpu_detile(
+        _res_id: usize,
+        _src_va: usize,
+        _layout: &victory_formats::texture::Layout,
+        _first_mip: u32,
+        _total_mips: u32,
+        _held_mask: u32,
+    ) -> bool {
+        false
+    }
     pub(crate) fn on_window_ready(_hwnd: *mut c_void, _width: u32, _height: u32) {}
     pub(crate) fn on_descriptor_view(
         _slot: u32,
@@ -24005,7 +24694,8 @@ pub(crate) use imp::{
     on_host_memory_freeing, on_host_memory_placed, on_list_reset, on_lists_submitted,
     on_mesh_pipeline, on_pipeline_released, on_shader_translated, on_stride_written,
     on_strides_heap_created,
-    on_texture_created, on_texture_released, on_texture_uploaded, on_texture_uploaded_with,
+    on_texture_created, on_texture_gpu_detile, on_texture_released, on_texture_uploaded,
+    on_texture_uploaded_with, can_gpu_detile_host_import,
     on_structure_extent, on_view_address_written,
     on_window_ready, pending_write_meets, present_native_frame, record_clear_color,
     record_clear_depth, record_clear_texture_zeros, record_clear_uav_float, record_clear_uav_uint,

@@ -203,9 +203,18 @@ pub extern "system" fn XMemVirtualAlloc(
             // Part of a placeholder the title split: it stays one.
             // Still record console GPU page-protection bits (e.g.
             // PAGE_GRAPHICS_EXECUTE_READ vs PAGE_GRAPHICS_READWRITE on split
-            // sub-regions of a shared placed buffer).
+            // sub-regions of a shared placed buffer) AND console reservation
+            // tags (e.g. the 5 split `flags == 0x27` sub-regions of the 174 MiB
+            // 32-bit graphics heap for Class 2 `HeapFeed`).
             if !base.is_null() {
                 note_gpu_protection(base as usize, size, asked);
+                victory_gpu::vk_vram_residency::on_xmem_virtual_alloc(
+                    base as usize,
+                    size,
+                    orig_kind,
+                    flags,
+                    asked,
+                );
             }
             return base;
         }
@@ -312,9 +321,11 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && asked & 0x400 != 0 {
         victory_gpu::title_memory_write_combined(at as usize, size);
     }
-    // Phase I2: Record original console reservation tags (AliasPool, WC heap,
-    // GPU-coherent heap, graphics heap) for 5-class DEVICE_LOCAL VRAM residency.
-    if !at.is_null() && (base.is_null() || orig_kind & MEM_RESERVE != 0) {
+    // Phase I2/I3: Record original console reservation tags (AliasPool, WC heap,
+    // GPU-coherent heap, graphics heap) for 5-class DEVICE_LOCAL VRAM residency
+    // on every successful allocation (including fixed-address sub-commits of
+    // split placeholders such as graphics heap region 3).
+    if !at.is_null() {
         victory_gpu::vk_vram_residency::on_xmem_virtual_alloc(
             at as usize,
             size,

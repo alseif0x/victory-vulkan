@@ -111,6 +111,9 @@ pub(crate) struct Staging {
     /// every subresource; a copy recorded from the buffer while it is still
     /// set zero-fills the buffer first ([`Staging::zero_if_unwritten`]).
     unzeroed: std::sync::atomic::AtomicBool,
+    /// Phase I3: `true` when `Staging::detile` deferred detiling to Vulkan's zero-copy
+    /// compute shader (`HostImportRegion` BDA -> `vk_gpu_detile.spv` -> `VkImage`).
+    vk_gpu_detiled: std::sync::atomic::AtomicBool,
 }
 
 /// Since the last pass line, with [`crate::pool::no_zero`]: staging pieces
@@ -2376,6 +2379,36 @@ impl Staging {
         } else {
             u32::MAX
         };
+        // Phase I3: 100% Zero-Copy GPU Detile fast path (`HostImportRegion` BDA ->
+        // compute SPIR-V -> `DEVICE_LOCAL` linear buffer -> `vkCmdCopyBufferToImage`).
+        let deferred_gpu = self.vk_gpu_detiled.load(Relaxed);
+        if deferred_gpu
+            || crate::vulkan_bridge::can_gpu_detile_host_import(self.memory as usize, &self.layout)
+        {
+            if crate::vulkan_bridge::on_texture_gpu_detile(
+                resource,
+                self.memory as usize,
+                &self.layout,
+                self.first,
+                self.mips,
+                held,
+            ) {
+                return true;
+            }
+            crate::vk_gpu_detile::note_fallback();
+            if deferred_gpu {
+                // `HostImportRegion` vanished or GPU scratch refused after `detile()` skipped
+                // CPU LUT detiling: populate `self.data` safely via CPU fallback now!
+                self.vk_gpu_detiled.store(false, Relaxed);
+                let size = self.read.min(self.layout.size as usize);
+                if size > 0 {
+                    with_read(size, |read| {
+                        crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
+                        self.detile_cpu(read, held);
+                    });
+                }
+            }
+        }
         let mut all_ok = true;
         for (i, (fp, &rows)) in self.footprints.iter().zip(self.rows.iter()).enumerate() {
             let (mip_level, array_layer) = self.part(i);
@@ -2966,6 +2999,29 @@ impl Staging {
             crate::gpudetile::STATS[3].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
             return;
         }
+        // Phase I3: Zero-copy Vulkan GPU detile fast path — skip CPU LUT detiling and
+        // staging `memcpy` entirely when the full texture is committed in-place inside a
+        // zero-copy `HostImportRegion` BDA (`upload_to_vulkan` dispatches `vk_gpu_detile.spv`).
+        if std::ptr::eq(tiled.as_ptr(), self.memory)
+            && tiled.len() >= self.layout.size as usize
+            && crate::vulkan_bridge::can_gpu_detile_host_import(self.memory as usize, &self.layout)
+        {
+            self.vk_gpu_detiled.store(true, Relaxed);
+            if self.unzeroed.load(Relaxed) {
+                self.unzeroed.store(false, Relaxed);
+            }
+            return;
+        }
+        self.vk_gpu_detiled.store(false, Relaxed);
+        self.detile_cpu(tiled, held);
+    }
+
+    /// CPU LUT detile path into `self.data` (also used as automatic fallback if zero-copy
+    /// GPU detile declines at upload time).
+    fn detile_cpu(&self, tiled: &[u8], held: u32) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let started = std::time::Instant::now();
+        let size = (self.layout.size as usize).min(tiled.len());
         DETILED[1].fetch_add(size as u64, Relaxed);
         DETILED[2].fetch_add(1, Relaxed);
         let _timed = DetileTimed(started);
@@ -3746,6 +3802,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         waiting: std::sync::atomic::AtomicU64::new(0),
         exact: std::sync::atomic::AtomicBool::new(BAKING.get()),
         unzeroed: std::sync::atomic::AtomicBool::new(unzeroed),
+        vk_gpu_detiled: std::sync::atomic::AtomicBool::new(false),
         gpu,
     });
     map.insert(resource as usize, s.clone());
