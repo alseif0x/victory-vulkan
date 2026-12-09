@@ -1,0 +1,138 @@
+#version 460
+// Phase I3: 100% Zero-Copy Vulkan 1.3 GPU Texture Detile Compute Shader.
+//
+// Compile & validate:
+//   glslangValidator -V --target-env vulkan1.3 vk_gpu_detile.comp -o vk_gpu_detile.spv
+//   spirv-val --target-env vulkan1.3 vk_gpu_detile.spv
+//
+// Reads Xbox Scarlett tiled texels/BC-blocks directly from a zero-copy
+// `HostImportRegion` GPU BDA (`src_bda`) and writes linear rows directly into
+// a `DEVICE_LOCAL` scratch buffer (`dst_bda`) for `vkCmdCopyBufferToImage`.
+//
+// Unified bit-exact GFX10.3 (RDNA2) addressing supporting:
+//   - Xbox Scarlett XOR modes: `SW_64KB_R_X`, `SW_64KB_S_X`, `SW_64KB_D_X`,
+//     `SW_64KB_Z_X`, `SW_64KB_S_T`, `SW_64KB_D_T`, `SW_4KB_S_X`, `SW_4KB_D_X`
+//   - Standard / Display non-XOR modes: `SW_64KB_S`, `SW_64KB_D`, `SW_4KB_S`,
+//     `SW_4KB_D`, `SW_256B_S`, `SW_256B_D`
+//   - Linear (`LINEAR`)
+//   - Element sizes: 1, 2, 4, 8, 16 bytes (R8, R16/RG8, RGBA8, BC1/BC4/RGBA16F,
+//     BC2/BC3/BC5/BC6H/BC7/RGBA32F), standard mips, mip tails, and 2D arrays.
+
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer SrcWords {
+    uint data[];
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer DstWords {
+    uint data[];
+};
+
+// 16 address-bit parity masks:
+//   entry[i].x = px[i] | (py[i] << 16)
+//   entry[i].y = pz[i]
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer PatternTable {
+    uvec2 entry[16];
+};
+
+// 96-byte push constant block (<= 128-byte Vulkan 1.3 guaranteed minimum; 0 descriptor sets).
+layout(push_constant, std430) uniform PushConstants {
+    uint64_t src_bda;
+    uint64_t dst_bda;
+    uint64_t pat_bda;
+    uint64_t slice_mip_offset;
+    uint src_limit;
+    uint width;
+    uint height;
+    uint dst_row_pitch;
+    uint elem_bytes;
+    uint elem_log2;
+    uint pitch_blocks;
+    uint bw_log2;
+    uint bh_log2;
+    uint block_log2;
+    uint tail_x;
+    uint tail_y;
+    uint slice_z;
+    uint words_per_row;
+    uint flags;
+    uint _pad0;
+} pc;
+
+shared uvec2 s_pat[16];
+
+uint64_t tiled_byte_offset(uint x, uint y) {
+    if ((pc.flags & 1u) != 0u) {
+        return pc.slice_mip_offset
+            + (uint64_t(y) * uint64_t(pc.pitch_blocks) + uint64_t(x)) * uint64_t(pc.elem_bytes);
+    }
+    uint tx = x + pc.tail_x;
+    uint ty = y + pc.tail_y;
+    uint bx = tx >> pc.bw_log2;
+    uint by = ty >> pc.bh_log2;
+    uint64_t block_idx = uint64_t(by) * uint64_t(pc.pitch_blocks) + uint64_t(bx);
+    uint intra = 0u;
+    for (uint i = pc.elem_log2; i < pc.block_log2; ++i) {
+        uvec2 p = s_pat[i];
+        uint px = p.x & 0xFFFFu;
+        uint py = p.x >> 16u;
+        uint pz = p.y;
+        uint parity = (tx & px) ^ (ty & py) ^ (pc.slice_z & pz);
+        intra |= (uint(bitCount(parity)) & 1u) << i;
+    }
+    return pc.slice_mip_offset + (block_idx << pc.block_log2) + uint64_t(intra);
+}
+
+void main() {
+    uint lid = gl_LocalInvocationIndex;
+    if (lid < 16u && (pc.flags & 1u) == 0u) {
+        PatternTable pat = PatternTable(pc.pat_bda);
+        s_pat[lid] = pat.entry[lid];
+    }
+    barrier();
+
+    uint gx = gl_GlobalInvocationID.x;
+    uint gy = gl_GlobalInvocationID.y;
+    if (gx >= pc.words_per_row || gy >= pc.height) {
+        return;
+    }
+
+    SrcWords src = SrcWords(pc.src_bda);
+    DstWords dst = DstWords(pc.dst_bda);
+    uint64_t limit64 = uint64_t(pc.src_limit);
+    uint val = 0u;
+
+    if (pc.elem_bytes >= 4u) {
+        uint words_per_elem = pc.elem_bytes >> 2u;
+        uint elem_x = gx / words_per_elem;
+        uint word_in_elem = gx - elem_x * words_per_elem;
+        if (elem_x < pc.width) {
+            uint64_t a = tiled_byte_offset(elem_x, gy) + uint64_t(word_in_elem << 2u);
+            if (a + 4ul <= limit64) {
+                val = src.data[uint(a >> 2ul)];
+            }
+        }
+    } else {
+        uint elems_per_word = 4u >> pc.elem_log2;
+        uint mask = (pc.elem_bytes == 1u) ? 0xFFu : 0xFFFFu;
+        uint bits_per_elem = pc.elem_bytes * 8u;
+        for (uint k = 0u; k < elems_per_word; ++k) {
+            uint elem_x = gx * elems_per_word + k;
+            if (elem_x < pc.width) {
+                uint64_t a = tiled_byte_offset(elem_x, gy);
+                if (a + uint64_t(pc.elem_bytes) <= limit64) {
+                    uint w = src.data[uint(a >> 2ul)];
+                    uint byte_shift = uint(a & 3ul) * 8u;
+                    val |= ((w >> byte_shift) & mask) << (k * bits_per_elem);
+                }
+            }
+        }
+    }
+
+    uint dst_word_idx = gy * (pc.dst_row_pitch >> 2u) + gx;
+    dst.data[dst_word_idx] = val;
+}

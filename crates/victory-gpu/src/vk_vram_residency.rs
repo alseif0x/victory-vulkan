@@ -11,7 +11,7 @@
 //! (`VICTORY_VRAM_BUDGET_MB`, default `5600` MiB) is reached.
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
@@ -318,6 +318,76 @@ static RESERVATIONS: RwLock<ReservationTable> = RwLock::new(ReservationTable {
 
 static HAS_ALIAS_POOL: AtomicBool = AtomicBool::new(false);
 static HAS_GRAPHICS_HEAP: AtomicBool = AtomicBool::new(false);
+/// Canonical 174 MiB title graphics-heap buffer span `[start, end)` registered via
+/// `CreatePlacedResourceX` (`on_buffer_registered`) or `port::place_for`.
+static GRAPHICS_HEAP_BUF_START: AtomicUsize = AtomicUsize::new(0);
+static GRAPHICS_HEAP_BUF_END: AtomicUsize = AtomicUsize::new(0);
+/// Number of currently live entries in `VramResidencyManager::map` (lock-free fast check
+/// so `wsync` takes zero locks when no `DEVICE_LOCAL` resident buffers exist).
+static RESIDENT_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// Returns true if at least one buffer/heap is currently resident in `DEVICE_LOCAL` VRAM.
+#[inline]
+pub fn any_resident() -> bool {
+    RESIDENT_COUNT.load(Ordering::Acquire) > 0
+}
+
+/// Registers a 32-bit graphics-heap reservation stretch (e.g. from `port.rs::open_region`
+/// or `inplace::native_stretch`) into the Class 2 `HeapFeed` table.
+pub fn register_graphics_heap(base: usize, len: usize) {
+    if base == 0 || len == 0 {
+        return;
+    }
+    let mut tab = RESERVATIONS.write().unwrap_or_else(|e| e.into_inner());
+    if tab.graphics_heaps.add(base, len) {
+        HAS_GRAPHICS_HEAP.store(true, Ordering::Release);
+        tracing::info!(
+            base = format_args!("{base:#x}"),
+            mb = len >> 20,
+            "[victory-vram] registered graphics heap stretch (Class 2)"
+        );
+    }
+}
+
+/// Registers the canonical large (174 MiB) title graphics-heap buffer (`[base, base + len)`)
+/// discovered via `port::place_for` or `on_buffer_registered` and eagerly promotes it into
+/// Class 2 `HeapFeed` VRAM when hooks and the Vulkan bridge are active.
+pub fn register_graphics_heap_buffer(base: usize, len: usize) {
+    if base == 0 || len < (64 << 20) {
+        return;
+    }
+    let Some(end) = base.checked_add(len) else {
+        return;
+    };
+    register_graphics_heap(base, len);
+    // Record widest canonical 32-bit graphics heap buffer span.
+    let prev_len = GRAPHICS_HEAP_BUF_END
+        .load(Ordering::Acquire)
+        .saturating_sub(GRAPHICS_HEAP_BUF_START.load(Ordering::Acquire));
+    if len > prev_len {
+        GRAPHICS_HEAP_BUF_START.store(base, Ordering::Release);
+        GRAPHICS_HEAP_BUF_END.store(end, Ordering::Release);
+    }
+    #[cfg(all(windows, feature = "vulkan"))]
+    if heapfeed_is_hooked()
+        && let Some(mgr) = vk_impl::manager()
+        && mgr.config().heapfeed_enabled
+    {
+        let _ = mgr.ensure_heapfeed_allocated(base, end);
+    }
+}
+
+/// Returns the canonical registered 174 MiB graphics-heap buffer span if it contains `[at, at + len)`.
+#[inline]
+pub fn graphics_heap_buffer_span(at: usize, len: usize) -> Option<(usize, usize)> {
+    let end = GRAPHICS_HEAP_BUF_END.load(Ordering::Acquire);
+    if end == 0 {
+        return None;
+    }
+    let start = GRAPHICS_HEAP_BUF_START.load(Ordering::Acquire);
+    let req_end = at.checked_add(len.max(1))?;
+    (start <= at && req_end <= end).then_some((start, end))
+}
 
 /// Records an `XMemVirtualAlloc` reservation with its original console `kind`, `flags`,
 /// and `protect` bits before the HLE strips console-only flags.
@@ -370,6 +440,15 @@ pub fn on_xmem_virtual_alloc(base: usize, len: usize, kind: u32, flags: u64, pro
 pub fn on_xmem_free(base: usize, len: usize) {
     if base == 0 || len == 0 {
         return;
+    }
+    let end = base.saturating_add(len);
+    let buf_end = GRAPHICS_HEAP_BUF_END.load(Ordering::Acquire);
+    if buf_end != 0 {
+        let buf_start = GRAPHICS_HEAP_BUF_START.load(Ordering::Acquire);
+        if base < buf_end && end > buf_start {
+            GRAPHICS_HEAP_BUF_END.store(0, Ordering::Release);
+            GRAPHICS_HEAP_BUF_START.store(0, Ordering::Release);
+        }
     }
     let mut tab = RESERVATIONS.write().unwrap_or_else(|e| e.into_inner());
     tab.alias_pools.remove_overlapping(base, len);
@@ -835,6 +914,54 @@ impl<H: Clone> ResidencyMap<H> {
         removed
     }
 
+    /// Returns sorted, non-overlapping resident `[start, end)` intervals intersecting `[lo, hi)`,
+    /// clipped to `[lo, hi)`. Used by `wsync` to skip pages owned by `vk_vram_residency`.
+    pub fn ranges_overlapping(&self, lo: usize, hi: usize) -> Vec<(usize, usize)> {
+        if lo >= hi || self.entries.is_empty() {
+            return Vec::new();
+        }
+        let start_key = self
+            .entries
+            .range(..lo)
+            .next_back()
+            .filter(|(_, e)| e.end > lo)
+            .map(|(&k, _)| k)
+            .unwrap_or(lo);
+        let mut out: Vec<(usize, usize)> = Vec::new();
+        for (&k, e) in self.entries.range(start_key..hi) {
+            if k >= hi {
+                break;
+            }
+            if e.end <= lo {
+                continue;
+            }
+            let a = k.max(lo);
+            let b = e.end.min(hi);
+            if a < b {
+                match out.last_mut() {
+                    Some(last) if a <= last.1 => last.1 = last.1.max(b),
+                    _ => out.push((a, b)),
+                }
+            }
+        }
+        out
+    }
+
+    /// Returns true if a single resident entry (or contiguous resident entries) completely
+    /// covers `[lo, hi)`.
+    pub fn is_fully_covered(&self, lo: usize, hi: usize) -> bool {
+        if lo >= hi || self.entries.is_empty() {
+            return false;
+        }
+        if let Some((&base, e)) = self.entries.range(..=lo).next_back() {
+            if base <= lo && hi <= e.end {
+                return true;
+            }
+        }
+        let ranges = self.ranges_overlapping(lo, hi);
+        ranges.len() == 1 && ranges[0] == (lo, hi)
+    }
+
     #[inline]
     pub fn class_counts(&self) -> [usize; ResidencyClass::COUNT] {
         self.class_counts
@@ -904,6 +1031,228 @@ pub fn subtract_intervals(
         out.push((cur, to));
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// Phase I3: Bounded CPU Shadow-Mirror Cache for `DEVICE_LOCAL` `mapped_shadows`
+// ---------------------------------------------------------------------------
+
+/// Default bounded CPU mirror cache size in MiB for `DEVICE_LOCAL` VRAM slabs
+/// (`slab.mapped.is_null()`). Controlled by `VICTORY_VK_VRAM_MIRROR_MB` (`0` disables).
+pub const DEFAULT_VRAM_MIRROR_MB: usize = 128;
+
+/// Reads `VICTORY_VK_VRAM_MIRROR_MB` (default `128` MiB = 2048 × 64 KiB pages, max `512` MiB).
+pub fn vram_mirror_max_pages() -> usize {
+    static PAGES: OnceLock<usize> = OnceLock::new();
+    *PAGES.get_or_init(|| {
+        let mb = std::env::var("VICTORY_VK_VRAM_MIRROR_MB")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(DEFAULT_VRAM_MIRROR_MB)
+            .min(512);
+        (mb << 20) / 65_536
+    })
+}
+
+/// Result of diffing a 64 KiB guest page against `VramSlabMirrorCache`.
+#[derive(Debug, PartialEq, Eq)]
+pub enum MirrorDiffResult {
+    /// Page contents are byte-for-byte identical to the last staged copy (false-dirty: stage 0 B!).
+    Unchanged,
+    /// Only these `(offset, len)` byte runs changed; mirror updated in-place.
+    ChangedRuns(Vec<(usize, usize)>),
+    /// Cache miss, disabled, or size mismatch; caller must stage the full page (mirror now seeded).
+    StageFull,
+}
+
+struct MirrorSlot {
+    data: Box<[u8; 65_536]>,
+    valid_len: usize,
+    last_tick: u64,
+}
+
+/// Bounded O(log N) LRU 64 KiB page mirror cache enabling AVX2 sub-page diffing on
+/// `DEVICE_LOCAL` VRAM slabs (`slab.mapped.is_null()`), eliminating unconditional 64 KiB
+/// staging copies on false-dirty pages without any `V0 -> V1 -> V0` GPU-in-flight race.
+pub struct VramSlabMirrorCache {
+    max_pages: usize,
+    tick: u64,
+    slots: HashMap<(u64, usize), MirrorSlot>,
+    /// `last_tick -> (slab_raw, dst_off)` for exact O(log N) LRU eviction.
+    lru: BTreeMap<u64, (u64, usize)>,
+    free_bufs: Vec<Box<[u8; 65_536]>>,
+    pub hits: u64,
+    pub misses: u64,
+    pub false_dirty: u64,
+    pub evictions: u64,
+    pub bytes_saved: u64,
+}
+
+impl VramSlabMirrorCache {
+    pub fn new(max_pages: usize) -> Self {
+        Self {
+            max_pages,
+            tick: 0,
+            slots: HashMap::with_capacity(max_pages.min(1024)),
+            lru: BTreeMap::new(),
+            free_bufs: Vec::new(),
+            hits: 0,
+            misses: 0,
+            false_dirty: 0,
+            evictions: 0,
+            bytes_saved: 0,
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    #[inline]
+    pub fn max_pages(&self) -> usize {
+        self.max_pages
+    }
+
+    fn alloc_buf(&mut self) -> Box<[u8; 65_536]> {
+        self.free_bufs
+            .pop()
+            .unwrap_or_else(|| Box::new([0u8; 65_536]))
+    }
+
+    fn evict_one(&mut self) {
+        let Some((&oldest_tick, &evict_key)) = self.lru.iter().next() else {
+            return;
+        };
+        self.lru.remove(&oldest_tick);
+        if let Some(old) = self.slots.remove(&evict_key) {
+            self.evictions += 1;
+            if self.free_bufs.len() < 64 {
+                self.free_bufs.push(old.data);
+            }
+        }
+    }
+
+    /// Diffs `now` against the cached mirror for `(slab_raw, dst_off)` using `diff_fn`
+    /// (typically AVX2 `changed_runs` + `coalesce_changed_runs`), updating the mirror in-place.
+    pub fn diff_or_seed<F>(
+        &mut self,
+        slab_raw: u64,
+        dst_off: usize,
+        now: &[u8],
+        diff_fn: F,
+    ) -> MirrorDiffResult
+    where
+        F: FnOnce(&[u8], &[u8]) -> Vec<(usize, usize)>,
+    {
+        if self.max_pages == 0 || now.is_empty() || now.len() > 65_536 {
+            return MirrorDiffResult::StageFull;
+        }
+        let key = (slab_raw, dst_off);
+        if let Some(slot) = self.slots.get_mut(&key) {
+            self.lru.remove(&slot.last_tick);
+            self.tick = self.tick.wrapping_add(1);
+            slot.last_tick = self.tick;
+            self.lru.insert(self.tick, key);
+            if slot.valid_len == now.len() {
+                self.hits += 1;
+                let runs = diff_fn(now, &slot.data[..now.len()]);
+                if runs.is_empty() {
+                    self.false_dirty += 1;
+                    self.bytes_saved += now.len() as u64;
+                    return MirrorDiffResult::Unchanged;
+                }
+                let mut staged = 0usize;
+                for &(off, len) in &runs {
+                    slot.data[off..off + len].copy_from_slice(&now[off..off + len]);
+                    staged += len;
+                }
+                self.bytes_saved += now.len().saturating_sub(staged) as u64;
+                return MirrorDiffResult::ChangedRuns(runs);
+            }
+            // Length changed (rare tail boundary): refresh whole page in-place.
+            self.misses += 1;
+            slot.data[..now.len()].copy_from_slice(now);
+            slot.valid_len = now.len();
+            return MirrorDiffResult::StageFull;
+        }
+        self.misses += 1;
+        if self.slots.len() >= self.max_pages {
+            self.evict_one();
+        }
+        let mut buf = self.alloc_buf();
+        buf[..now.len()].copy_from_slice(now);
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        self.slots.insert(
+            key,
+            MirrorSlot {
+                data: buf,
+                valid_len: now.len(),
+                last_tick: tick,
+            },
+        );
+        self.lru.insert(tick, key);
+        MirrorDiffResult::StageFull
+    }
+
+    /// Overwrites an existing mirror entry (or seeds it) after an unconditional full-page stage
+    /// (e.g. on a GPU-written page where the prior mirror was invalidated by GPU writes).
+    pub fn seed_page(&mut self, slab_raw: u64, dst_off: usize, now: &[u8]) {
+        if self.max_pages == 0 || now.is_empty() || now.len() > 65_536 {
+            return;
+        }
+        let key = (slab_raw, dst_off);
+        if let Some(slot) = self.slots.get_mut(&key) {
+            self.lru.remove(&slot.last_tick);
+            self.tick = self.tick.wrapping_add(1);
+            slot.last_tick = self.tick;
+            slot.data[..now.len()].copy_from_slice(now);
+            slot.valid_len = now.len();
+            self.lru.insert(self.tick, key);
+            return;
+        }
+        if self.slots.len() >= self.max_pages {
+            self.evict_one();
+        }
+        let mut buf = self.alloc_buf();
+        buf[..now.len()].copy_from_slice(now);
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        self.slots.insert(
+            key,
+            MirrorSlot {
+                data: buf,
+                valid_len: now.len(),
+                last_tick: tick,
+            },
+        );
+        self.lru.insert(tick, key);
+    }
+
+    /// Invalidates all cached pages intersecting `[off_lo, off_hi)` on `slab_raw`.
+    pub fn invalidate_range(&mut self, slab_raw: u64, off_lo: usize, off_hi: usize) {
+        if self.slots.is_empty() || off_lo >= off_hi {
+            return;
+        }
+        let mut removed = Vec::new();
+        self.slots.retain(|&(s_raw, dst_off), slot| {
+            if s_raw == slab_raw && dst_off < off_hi && dst_off.saturating_add(slot.valid_len) > off_lo {
+                removed.push(slot.last_tick);
+                false
+            } else {
+                true
+            }
+        });
+        for t in removed {
+            self.lru.remove(&t);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1658,6 +2007,9 @@ mod vk_impl {
         pub completed_seq: fn() -> u64,
         pub last_submit_seq: fn() -> u64,
         pub stamp_mem_dir: fn(usize, usize, &Arc<VkDeviceLocalBuffer>, usize),
+        /// Called when a `BufObj` leaves `DEVICE_LOCAL` residency so any legacy
+        /// `mapped_shadow` marks `[start, start + len)` dirty and refreshes `aux_memory_dir`.
+        pub on_leave_bufobj: fn(usize, usize),
     }
 
     /// A recorded GPU->CPU copyback awaiting GPU timeline completion before landing in title RAM.
@@ -1868,6 +2220,37 @@ mod vk_impl {
             })
         }
 
+        /// Returns sorted, non-overlapping resident `[start, end)` intervals intersecting
+        /// `[lo, hi)`, clipped to `[lo, hi)`. Used by `wsync` to skip pages owned by
+        /// `AliasPool` / `HeapFeed` / `WcHeap` / `BufObj` / `CopyBack`.
+        pub fn snapshot_resident_ranges(&self, lo: usize, hi: usize) -> Vec<(usize, usize)> {
+            if lo >= hi || !any_resident() {
+                return Vec::new();
+            }
+            self.map
+                .read()
+                .map_or_else(|_| Vec::new(), |m| m.ranges_overlapping(lo, hi))
+        }
+
+        /// Returns true if `[lo, hi)` is completely covered by active `DEVICE_LOCAL`
+        /// resident entries (all 5 classes) so legacy `wsync` can skip the entire range.
+        pub fn is_fully_resident(&self, lo: usize, hi: usize) -> bool {
+            if lo >= hi || !any_resident() {
+                return false;
+            }
+            // Lock-free fast path for the 174 MiB `HeapFeed` buffer.
+            let hf_end = HEAPFEED_END.load(Ordering::Acquire);
+            if hf_end != 0 {
+                let hf_start = HEAPFEED_START.load(Ordering::Acquire);
+                if hf_start <= lo && hi <= hf_end {
+                    return true;
+                }
+            }
+            self.map
+                .read()
+                .map_or(false, |m| m.is_fully_covered(lo, hi))
+        }
+
         /// Ensures `[va, va + len)` is promoted into `DEVICE_LOCAL` VRAM if it belongs to
         /// Class 1 (`AliasPool`) or Class 2 (`HeapFeed`), returning the hit if resident.
         pub fn lookup_or_promote(&self, va: usize, len: usize, is_uav: bool) -> Option<ResidentHit> {
@@ -1890,12 +2273,29 @@ mod vk_impl {
                 return Some(hit);
             }
 
-            // Class 2: HeapFeed (174 MiB graphics heap) — promote whole reservation once!
-            if self.cfg.heapfeed_enabled
-                && heapfeed_is_hooked()
-                && let Some((gh_start, gh_end)) = graphics_heap_span(va, len)
-            {
-                if self.ensure_heapfeed_allocated(gh_start, gh_end) {
+            // Class 2: HeapFeed (174 MiB graphics heap) — prefer the canonical 174 MiB title
+            // graphics-heap buffer (`port::place_for` / `CreatePlacedResourceX` / `widest_extent`),
+            // matching `larp-upstream/crates/larp-gpu/src/shadow.rs::heap_buffer`, so sibling
+            // non-heap buffers in the surrounding 185 MiB reservation are never misclassified.
+            if self.cfg.heapfeed_enabled && heapfeed_is_hooked() && HEAPFEED_END.load(Ordering::Acquire) == 0 {
+                let target_span = graphics_heap_buffer_span(va, len).or_else(|| {
+                    let (gh_start, gh_end) = graphics_heap_span(va, len)?;
+                    if let Some((b_start, b_len)) = crate::shadow::widest_extent(va as u64) {
+                        let b_s = b_start as usize;
+                        let b_e = b_s.saturating_add(b_len as usize);
+                        if b_len >= (64 << 20) && b_s >= gh_start && b_e <= gh_end && va >= b_s && va.saturating_add(len) <= b_e {
+                            return Some((b_s, b_e));
+                        }
+                        // Smaller buffer outside the 174 MiB heap buffer: do not promote as HeapFeed.
+                        if b_len < (64 << 20) {
+                            return None;
+                        }
+                    }
+                    (gh_end.saturating_sub(gh_start) >= (64 << 20)).then_some((gh_start, gh_end))
+                });
+                if let Some((hf_start, hf_end)) = target_span
+                    && self.ensure_heapfeed_allocated(hf_start, hf_end)
+                {
                     return self.lookup(va, len);
                 }
             }
@@ -1928,7 +2328,7 @@ mod vk_impl {
         /// Promotes the entire 174 MiB graphics heap into one dedicated `DEVICE_LOCAL` buffer,
         /// uploading its initial contents once (excluding `cards_own` frame heaps 4 & 5, which
         /// are zero-filled).
-        fn ensure_heapfeed_allocated(&self, start: usize, end: usize) -> bool {
+        pub fn ensure_heapfeed_allocated(&self, start: usize, end: usize) -> bool {
             if HEAPFEED_END.load(Ordering::Acquire) != 0 {
                 return true;
             }
@@ -1956,7 +2356,7 @@ mod vk_impl {
             let buf_off = alloc.offset;
             let inserted = {
                 let mut map = self.map.write().unwrap_or_else(|e| e.into_inner());
-                map.insert(ResidencyEntry {
+                let ok = map.insert(ResidencyEntry {
                     start,
                     end,
                     class: ResidencyClass::HeapFeed,
@@ -1965,7 +2365,11 @@ mod vk_impl {
                     open_locks: 0,
                     borrowed: false,
                     copyback: None,
-                })
+                });
+                if ok {
+                    RESIDENT_COUNT.store(map.len(), Ordering::Release);
+                }
+                ok
             };
             if !inserted {
                 let retire_seq = (self.cb.last_submit_seq)();
@@ -2034,7 +2438,7 @@ mod vk_impl {
 
             let inserted = {
                 let mut map = self.map.write().unwrap_or_else(|e| e.into_inner());
-                map.insert(ResidencyEntry {
+                let ok = map.insert(ResidencyEntry {
                     start,
                     end,
                     class,
@@ -2043,7 +2447,11 @@ mod vk_impl {
                     open_locks: 0,
                     borrowed,
                     copyback: cb_state.clone(),
-                })
+                });
+                if ok {
+                    RESIDENT_COUNT.store(map.len(), Ordering::Release);
+                }
+                ok
             };
             if !inserted {
                 let retire_seq = (self.cb.last_submit_seq)();
@@ -2126,17 +2534,23 @@ mod vk_impl {
                     .lookup(start, 1)
                     .is_some_and(|e| e.class == ResidencyClass::BufObj && e.start == start)
                 {
-                    map.remove_exact(start)
+                    let e = map.remove_exact(start);
+                    RESIDENT_COUNT.store(map.len(), Ordering::Release);
+                    e
                 } else {
                     None
                 }
             };
             if let Some(entry) = removed {
                 METRICS.bo_leaves.fetch_add(1, Ordering::Relaxed);
+                let len = entry.len();
                 let retire_seq = (self.cb.last_submit_seq)();
                 if let Ok(mut sub) = self.suballoc.lock() {
                     sub.retire(entry.alloc, retire_seq);
                 }
+                // Mark any legacy `mapped_shadow` dirty and clear/refresh `aux_memory_dir`
+                // so the fallback host slab sees up-to-date bytes immediately!
+                (self.cb.on_leave_bufobj)(start, len);
             }
         }
 
@@ -2150,7 +2564,9 @@ mod vk_impl {
                         && (!borrowed_only || e.borrowed)
                 });
                 if should_remove {
-                    map.remove_exact(start)
+                    let e = map.remove_exact(start);
+                    RESIDENT_COUNT.store(map.len(), Ordering::Release);
+                    e
                 } else {
                     None
                 }
@@ -2170,7 +2586,9 @@ mod vk_impl {
         pub fn release_overlapping(&self, at: usize, len: usize) {
             let removed = {
                 let mut map = self.map.write().unwrap_or_else(|e| e.into_inner());
-                map.remove_overlapping(at, len)
+                let r = map.remove_overlapping(at, len);
+                RESIDENT_COUNT.store(map.len(), Ordering::Release);
+                r
             };
             if removed.is_empty() {
                 return;
@@ -2589,6 +3007,17 @@ pub fn on_buffer_registered(start: usize, len: usize) {
                 BufferDecision::HostFallback => {}
             }
         }
+        return;
+    }
+
+    // Class 2: Large (>= 64 MiB) buffer placed inside the 32-bit graphics heap ->
+    // record canonical 174 MiB HeapFeed buffer span and eagerly promote into VRAM before
+    // any legacy `mapped_shadow` can claim it!
+    let in_low_4g = (start as u64)
+        .checked_add(len as u64)
+        .is_some_and(|e| e <= (1u64 << 32));
+    if len >= (64 << 20) && (in_graphics_heap(start, len) || in_low_4g) {
+        register_graphics_heap_buffer(start, len);
         return;
     }
 
@@ -3022,5 +3451,137 @@ mod tests {
             ..base
         };
         assert_eq!(classify_buffer_creation(&tex), BufferDecision::HostFallback);
+    }
+
+    #[test]
+    fn heapfeed_split_placeholders_and_174m_buffer_register_cleanly() {
+        // Simulate GTA 6's 5 split `MEM_REPLACE_PLACEHOLDER` `flags == 0x27` calls
+        // across 185 MiB (`0x0c9c_0000..0x182c_0000`) + 174 MiB buffer at `0x0d4c_0000`.
+        let base = 0x0c9c_0000usize;
+        let parts = [
+            (base, 0x0040_0000),
+            (base + 0x0040_0000, 0x0070_0000),
+            (base + 0x00b0_0000, 182_452_224), // 174 MiB graphics heap buffer at 0x0d4c_0000
+        ];
+        for (p_base, p_len) in parts {
+            on_xmem_virtual_alloc(p_base, p_len, 0x2040_6000, XMEM_GRAPHICS_HEAP_FLAGS, 0x2404);
+        }
+        let buf_start = base + 0x00b0_0000;
+        let buf_len = 182_452_224usize;
+        assert!(in_graphics_heap(buf_start, buf_len));
+        let span = graphics_heap_span(buf_start + 4096, 4096).expect("merged graphics heap span");
+        assert!(span.0 <= base && span.1 >= buf_start + buf_len);
+
+        register_graphics_heap_buffer(buf_start, buf_len);
+        assert_eq!(
+            graphics_heap_buffer_span(buf_start + 0x10_0000, 0x1000),
+            Some((buf_start, buf_start + buf_len))
+        );
+        // Outside the 174 MiB buffer (in the leading 11 MiB): not in canonical buffer span.
+        assert_eq!(graphics_heap_buffer_span(base + 0x1000, 0x1000), None);
+
+        // Clean up global static state so parallel tests remain isolated.
+        on_xmem_free(base, 0x00b0_0000 + buf_len);
+        assert!(!in_graphics_heap(buf_start, 4096));
+        assert_eq!(graphics_heap_buffer_span(buf_start, 4096), None);
+    }
+
+    #[test]
+    fn residency_map_wsync_exclusion_and_interval_subtraction() {
+        let mut map = ResidencyMap::<u32>::new();
+        let mk = |start: usize, len: usize, class: ResidencyClass| ResidencyEntry {
+            start,
+            end: start + len,
+            class,
+            alloc: Suballoc {
+                handle: 1,
+                chunk_id: Some(0),
+                offset: 0,
+                size: len,
+                bda: 0x2000_0000,
+            },
+            generation: 1,
+            open_locks: 0,
+            borrowed: false,
+            copyback: None,
+        };
+        assert!(map.insert(mk(0x9_0001_0000, 0x2_0000, ResidencyClass::WcHeap)));
+        assert!(map.insert(mk(0x9_0004_0000, 0x1_0000, ResidencyClass::BufObj)));
+        assert!(map.insert(mk(0x0_0d4c_0000, 0x0ae0_0000, ResidencyClass::HeapFeed)));
+
+        assert!(map.is_fully_covered(0x0_0d4c_0000, 0x0_0d4c_0000 + 0x0ae0_0000));
+        assert!(map.is_fully_covered(0x0_0d50_0000, 0x0_0d60_0000));
+        assert!(!map.is_fully_covered(0x9_0000_0000, 0x9_0006_0000));
+
+        let ov = map.ranges_overlapping(0x9_0000_0000, 0x9_0006_0000);
+        assert_eq!(ov, vec![(0x9_0001_0000, 0x9_0003_0000), (0x9_0004_0000, 0x9_0005_0000)]);
+        // Subtracting resident ranges leaves ONLY non-resident host-fallback spans!
+        let uncovered = subtract_intervals(0x9_0000_0000, 0x9_0006_0000, &ov);
+        assert_eq!(
+            uncovered,
+            vec![
+                (0x9_0000_0000, 0x9_0001_0000),
+                (0x9_0003_0000, 0x9_0004_0000),
+                (0x9_0005_0000, 0x9_0006_0000),
+            ]
+        );
+    }
+
+    #[test]
+    fn vram_slab_mirror_cache_diffs_false_dirty_and_evicts_lru() {
+        let mut cache = VramSlabMirrorCache::new(2);
+        let simple_diff = |a: &[u8], b: &[u8]| -> Vec<(usize, usize)> {
+            let mut runs = Vec::new();
+            let mut i = 0;
+            while i < a.len() {
+                if a[i] != b[i] {
+                    let s = i;
+                    while i < a.len() && a[i] != b[i] {
+                        i += 1;
+                    }
+                    runs.push((s, i - s));
+                } else {
+                    i += 1;
+                }
+            }
+            runs
+        };
+
+        let mut p0 = vec![0x11u8; 65_536];
+        let p1 = vec![0x22u8; 65_536];
+        let p2 = vec![0x33u8; 65_536];
+
+        // 1. First touch of page 0 -> Miss -> StageFull + seed mirror
+        assert_eq!(cache.diff_or_seed(1, 0, &p0, simple_diff), MirrorDiffResult::StageFull);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.misses, 1);
+
+        // 2. False-dirty repeat of page 0 -> Hit -> Unchanged (0 bytes staged!)
+        assert_eq!(cache.diff_or_seed(1, 0, &p0, simple_diff), MirrorDiffResult::Unchanged);
+        assert_eq!(cache.false_dirty, 1);
+        assert_eq!(cache.bytes_saved, 65_536);
+
+        // 3. Sub-page 16-byte modification -> Hit -> ChangedRuns([(1024, 16)])
+        p0[1024..1040].fill(0xAA);
+        assert_eq!(
+            cache.diff_or_seed(1, 0, &p0, simple_diff),
+            MirrorDiffResult::ChangedRuns(vec![(1024, 16)])
+        );
+        // Immediate repeat sees updated mirror -> Unchanged!
+        assert_eq!(cache.diff_or_seed(1, 0, &p0, simple_diff), MirrorDiffResult::Unchanged);
+
+        // 4. Insert page 1, touch page 0 (making page 1 the LRU), then insert page 2 -> evicts page 1!
+        assert_eq!(cache.diff_or_seed(1, 65_536, &p1, simple_diff), MirrorDiffResult::StageFull);
+        assert_eq!(cache.diff_or_seed(1, 0, &p0, simple_diff), MirrorDiffResult::Unchanged);
+        assert_eq!(cache.diff_or_seed(1, 131_072, &p2, simple_diff), MirrorDiffResult::StageFull);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.evictions, 1);
+        // Page 0 is still hot (Unchanged), page 1 was evicted (StageFull)
+        assert_eq!(cache.diff_or_seed(1, 0, &p0, simple_diff), MirrorDiffResult::Unchanged);
+        assert_eq!(cache.diff_or_seed(1, 65_536, &p1, simple_diff), MirrorDiffResult::StageFull);
+
+        // 5. Range invalidation clears page 0
+        cache.invalidate_range(1, 0, 65_536);
+        assert_eq!(cache.diff_or_seed(1, 0, &p0, simple_diff), MirrorDiffResult::StageFull);
     }
 }

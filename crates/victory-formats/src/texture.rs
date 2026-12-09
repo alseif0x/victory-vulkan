@@ -1110,6 +1110,43 @@ impl Layout {
         }
     }
 
+    /// Unified 16-bit XOR-parity addressing pattern (`[px, py, pz]` per intra-block
+    /// address bit `0..block_log2`) for GPU compute detiling (`vk_gpu_detile`).
+    ///
+    /// Covers EVERY addressable tiled mode identically:
+    /// - XOR modes (`SW_64KB_R_X`, `SW_64KB_S_X`, `SW_64KB_D_X`, `SW_64KB_Z_X`,
+    ///   `SW_64KB_S_T`, `SW_64KB_D_T`, `SW_4KB_S_X`, `SW_4KB_D_X`): returns the
+    ///   configured console's `XOR_PATTERNS` row directly.
+    /// - Non-XOR modes (`SW_64KB_S`, `SW_64KB_D`, `SW_4KB_S`, `SW_4KB_D`,
+    ///   `SW_256B_S`, `SW_256B_D`): converts `SWIZZLE_TABLES` bit positions into
+    ///   equivalent single-bit parity masks.
+    /// - Returns `None` for `LINEAR` or unaddressable layouts.
+    pub fn gpu_detile_pattern(&self) -> Option<[[u16; 3]; 16]> {
+        if let Some(xor) = self.xor {
+            return Some(*xor);
+        }
+        if self.table.is_none() {
+            return None;
+        }
+        let kind = if self.thick {
+            2
+        } else {
+            usize::from(self.desc.swizzle.display())
+        };
+        let element_log2 = self.desc.element_bytes.trailing_zeros();
+        let block_log2 = self.alignment.trailing_zeros();
+        let axes = pattern(kind, element_log2, block_log2);
+        let mut out = [[0u16; 3]; 16];
+        for (axis, bits) in axes.iter().enumerate() {
+            for (coord_bit, &addr_bit) in bits.iter().enumerate() {
+                if (addr_bit as usize) < 16 && coord_bit < 16 {
+                    out[addr_bit as usize][axis] |= 1u16 << coord_bit;
+                }
+            }
+        }
+        Some(out)
+    }
+
     /// The element whose bytes hold byte `offset` of the layout: (mip, x, y,
     /// z), the inverse of [`Layout::offset`] (z is the array slice or the
     /// depth slice). `None` outside the layout, in padding, or where the

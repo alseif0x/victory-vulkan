@@ -71,6 +71,7 @@ pub mod heap_hooks;
 mod host;
 #[cfg(windows)]
 mod vulkan_bridge;
+pub mod vk_gpu_detile;
 pub mod vk_vram_residency;
 #[cfg(all(windows, feature = "vulkan"))]
 mod vk_rt;

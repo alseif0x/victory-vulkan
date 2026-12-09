@@ -153,6 +153,11 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     match place_in(&host.device, start, len) {
         Ok(placed) => {
             crate::inplace::counted(window, len);
+            // Phase I3: Connect the title's 32-bit 174 MiB graphics heap buffer
+            // directly to Vulkan Class 2 `HeapFeed` residency when placed in-place.
+            if !window && len >= (64 << 20) {
+                crate::vk_vram_residency::register_graphics_heap_buffer(start as usize, len as usize);
+            }
             let n = STATS[2].fetch_add(1, Ordering::Relaxed) + 1;
             if n <= 32 || n.is_power_of_two() {
                 tracing::info!(
@@ -248,6 +253,9 @@ fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usiz
                 view = format_args!("{view:#x}"),
                 "renderer port 1: a stretch of the title's graphics memory opened as a host heap through a view of ours"
             );
+            if bytes >= (64 << 20) {
+                crate::vk_vram_residency::register_graphics_heap(first as usize, bytes as usize);
+            }
             // shortcut: the view stays mapped for good (the heap holds its
             // pages while anything names it).
             Ok(Region { start: first, end: first + bytes, heap })
