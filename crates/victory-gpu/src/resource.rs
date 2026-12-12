@@ -3799,6 +3799,62 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     (n, bytes)
 }
 
+/// For the Vulkan bridge, about to drop its texture of title texture `at` that no slot
+/// shows (`crate::vulkan_bridge::trim_unshown_textures`): lets go of the texture's host
+/// copy as the sweep does ([`let_go_idle`], which stands still under the bridge, where a
+/// host copy takes no card memory), with its staging state, so that the next use makes the
+/// copy anew and uploads the title's memory again. Without this the host went on taking
+/// the texture as uploaded, and one shown again came back empty.
+///
+/// True if the bridge's texture may go: the copy went, or the title released the texture.
+/// False, and nothing done, if the title does not fill the texture or the host wrote it
+/// (its contents are not in title memory), if there is no host copy (nothing would upload
+/// it again), if a list holds the copy, if it was asked for within `idle_ms`, or if
+/// another thread is at it now.
+#[cfg(windows)]
+pub(crate) fn vk_let_go(at: usize, idle_ms: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    const IDLE_FRAMES: u64 = 4;
+    let gone = {
+        // Held to the end: a texture leaves the table before it is freed, under this lock
+        // (`Drop for Resource`).
+        let all = textures();
+        if !all.contains(&at) {
+            return true;
+        }
+        // SAFETY: `at` is in `TEXTURES` under the held lock.
+        let r = unsafe { &*(at as *const Resource) };
+        if !fills(&r.desc) || crate::texture::host_wrote(at) {
+            return false;
+        }
+        let Ok(mut made) = r.host.made.try_lock() else {
+            return false;
+        };
+        let used = r.host.used.load(Relaxed);
+        let idle = made.as_ref().is_some_and(|(host, _)| {
+            (used == 0 || crate::host::long_ago(used, idle_ms, IDLE_FRAMES)) && std::sync::Arc::strong_count(host) == 1
+        });
+        if !idle {
+            return false;
+        }
+        // As the sweep lets a copy go: under the lock, so that the next use does not find
+        // the staging state of the texture let go (it says "uploaded").
+        let staged = crate::texture::unstage(at as This);
+        r.host.wanted.store(u32::MAX, Relaxed);
+        r.host.used.store(0, Relaxed);
+        r.host.gone.store(true, Relaxed);
+        made.take().map(|made| (made, staged))
+    };
+    if let Some(((host, _), staged)) = gone {
+        KINDS[2].fetch_add(1, Relaxed);
+        crate::host::retire(host);
+        if let Some(staged) = staged {
+            crate::host::retire(staged);
+        }
+    }
+    true
+}
+
 /// Since the start: looks of [`let_go_idle`], their microseconds, and the
 /// longest one's.
 #[cfg(windows)]
@@ -4273,6 +4329,51 @@ fn vk_bypass_d3d12_tex() -> bool {
         && !*KEEP.get_or_init(|| crate::switch::on("VICTORY_VK_D3D12_TEX"))
 }
 
+/// The megabytes of the heap hollow host textures are placed in: `VICTORY_VK_HOLLOW_HEAP_MB`,
+/// 0 for none (each a reserved texture, as before).
+#[cfg(windows)]
+fn hollow_heap_bytes() -> u64 {
+    static MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MB.get_or_init(|| std::env::var("VICTORY_VK_HOLLOW_HEAP_MB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(32)) << 20
+}
+
+/// The one heap every hollow host texture small enough is placed in, each at its start.
+///
+/// A hollow texture is there for its handle alone: under the Vulkan bridge the card's copy
+/// of a texture is a Vulkan image, and the host texture is what tells one texture from
+/// another (the slots that show it, the ones kept, the ones let go) and what answers for its
+/// description. Nothing draws to it or reads it, so all of them may lie over one another.
+/// Each was a reserved texture before: 1.5 ms to make (the card's driver sets up an address
+/// range and its page tables for a sparse image), four fifths of a texture pass that had
+/// 20,000 slots waiting and got through 35 a frame. A placed one is an image bound to
+/// memory that is there already.
+#[cfg(windows)]
+fn hollow_heap(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) -> Option<&'static windows::Win32::Graphics::Direct3D12::ID3D12Heap> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    static HEAP: std::sync::OnceLock<Option<ID3D12Heap>> = std::sync::OnceLock::new();
+    HEAP.get_or_init(|| {
+        let bytes = hollow_heap_bytes();
+        if bytes == 0 {
+            return None;
+        }
+        // (4 MiB: where a multisampled texture may start.)
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: bytes,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Alignment: 4 << 20,
+            Flags: D3D12_HEAP_FLAG_NONE,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain creation.
+        if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
+            tracing::warn!(error = %e, mb = bytes >> 20, "[victory-vulkan] no heap for hollow textures; each is a reserved one");
+            return None;
+        }
+        heap
+    })
+    .as_ref()
+}
+
 /// [`host_texture`]; `reserved`: without memory of its own, to be given
 /// tiles level by level (`crate::tiles`).
 #[cfg(windows)]
@@ -4343,6 +4444,33 @@ fn host_texture_as(
             crate::host::legal_for(rd.flags, crate::host::texture_state(state)) as i32,
         );
         let mut hollow: Option<ID3D12Resource> = None;
+        // Placed at the start of the heap all of them share ([`hollow_heap`]); one that
+        // does not fit there, or that the card will not place, is a reserved texture.
+        if let Some(heap) = hollow_heap(&host.device) {
+            let mut pd = d;
+            pd.layout = 0;
+            // SAFETY: `pd` matches D3D12_RESOURCE_DESC layout; clear_value matches
+            // D3D12_CLEAR_VALUE; the heap lives for the run.
+            let placed = unsafe {
+                host.device.CreatePlacedResource(
+                    heap,
+                    0,
+                    (&raw const pd).cast(),
+                    init_state,
+                    clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
+                    &mut hollow,
+                )
+            };
+            if placed.is_ok()
+                && let Some(t) = hollow.take()
+            {
+                crate::host::name(&t, || {
+                    format!("texture {}x{} f{} flags {:#x} (vk hollow, placed)", pd.width, pd.height, pd.format, pd.flags)
+                });
+                return Some((t, None, true));
+            }
+            hollow = None;
+        }
         // SAFETY: `rd` matches D3D12_RESOURCE_DESC layout; clear_value matches D3D12_CLEAR_VALUE.
         let mut made = unsafe {
             host.device.CreateReservedResource(
@@ -5203,8 +5331,9 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         && let Some(source) = crate::texture::host_written_block_like(address, desc)
     {
         crate::texture::seed_later(out as This, source);
+    } else {
+        crate::texture::placed_in_host_written(address, desc);
     }
-    crate::texture::placed_in_host_written(address, desc);
     placed_inside_target(address, out);
     resource(out)
         .host

@@ -9363,7 +9363,7 @@ fn grid(kb: Option<u64>) -> u64 {
 /// shortcut: a block longer than this that begins nearer than its length to
 /// the line is still cut off; the longest stream offset seen is 2.4 MB. The
 /// whole next cell would hold them all and makes every such window 8 MiB.
-fn reach() -> u64 {
+pub(crate) fn reach() -> u64 {
     static REACH: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *REACH.get_or_init(|| {
         let kb = std::env::var("VICTORY_WINDOW_REACH_KB").ok().and_then(|v| v.trim().parse::<u64>().ok());

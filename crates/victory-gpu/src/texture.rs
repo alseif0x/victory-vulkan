@@ -1136,7 +1136,7 @@ pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
     if let Some((at, (bytes, width, height, layers_levels, format, _))) = hit {
         static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
-            tracing::warn!(
+            tracing::debug!(
                 view_address = format_args!("{address:#x}"),
                 view_offset = address - at,
                 view_width = desc[4],
@@ -1685,7 +1685,7 @@ impl PreludeUpload {
             if n <= 8 || n.is_power_of_two() {
                 // SAFETY: a live texture.
                 let desc = unsafe { self.copy.texture.GetDesc() };
-                tracing::warn!(
+                tracing::debug!(
                     n,
                     resource = format_args!("{:#x}", self.resource),
                     width = desc.Width,

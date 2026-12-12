@@ -518,7 +518,7 @@ fn release_where(force: &dyn Fn(usize) -> bool) {
                             };
                             // They have run: their host lists are used again.
                             if ran {
-                                crate::list::recycle(lists, &order);
+                                crate::list::recycle_deferred(lists, order);
                             }
                         }
                         if all {

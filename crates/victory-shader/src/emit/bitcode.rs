@@ -381,6 +381,31 @@ impl Module {
         })
     }
 
+    /// If `v` is a `dx.op.annotateHandle` call, returns its `(props0, props1)` constants.
+    #[cfg(test)]
+    pub(super) fn annotate_props(&self, v: V) -> Option<(u32, u32)> {
+        let V::Inst(i) = v else { return None };
+        let Op::Call(f, args) = &self.insts[i as usize].op else {
+            return None;
+        };
+        if self.funcs[*f as usize].name != "dx.op.annotateHandle" {
+            return None;
+        }
+        let V::Const(props) = *args.get(2)? else {
+            return None;
+        };
+        let Const::Aggregate(fields) = &self.consts[props as usize].1 else {
+            return None;
+        };
+        match (
+            &self.consts[fields[0] as usize].1,
+            &self.consts[fields[1] as usize].1,
+        ) {
+            (Const::Int(kind), Const::Int(components)) => Some((*kind as u32, *components as u32)),
+            _ => None,
+        }
+    }
+
     /// If `v` is a `dx.op.binary.i32` UMin (opcode 40) clamp with a constant
     /// upper bound, returns that bound.
     #[cfg(test)]

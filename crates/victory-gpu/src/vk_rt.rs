@@ -94,6 +94,15 @@ pub(crate) struct VkBottomJob {
     pub vk_flags: vk::BuildAccelerationStructureFlagsKHR,
     pub allow_compaction: bool,
     pub scratch_size: u64,
+    /// The scratch a build takes where the job is an update: at replay an update whose
+    /// source turns out to hold no built structure is made a build
+    /// ([`CompactionState::built_as`]).
+    pub build_scratch_size: u64,
+    /// This job's number ([`next_job`]), and for an update the number of the job the
+    /// mirror had as the last on the structure when it chose to update: the build (or
+    /// update, or copy) whose result the update reads.
+    pub job: u64,
+    pub expects: Option<u64>,
     pub reads: Vec<(u64, u64)>,
     pub decode_parts: Vec<VkDecodePart>,
     pub decode_cell: Option<u32>,
@@ -729,6 +738,20 @@ impl BlasPoolState {
     }
 }
 
+/// Whether bottom levels that are not updated are compacted (`VICTORY_VK_RT_COMPACTION=0`:
+/// none is).
+fn compaction_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VK_RT_COMPACTION").is_none_or(|v| v != "0"))
+}
+
+/// The next number for a job that writes a bottom level (a build, an update, a clone): what
+/// an update is recorded as relying on, and what the replay keeps as the last run there.
+fn next_job() -> u64 {
+    static JOB: AtomicU64 = AtomicU64::new(0);
+    JOB.fetch_add(1, Relaxed) + 1
+}
+
 struct LeavesPoolState {
     sub: Suballocator,
     retired: Vec<(u64, u64, Alloc)>,
@@ -1046,6 +1069,11 @@ enum CompactionSlot {
         guest_addr: u64,
         src_alloc: Alloc,
         src_as: Arc<PooledAccelerationStructure>,
+        /// The build its size is asked of ([`CompactionState::built_now`]).
+        serial: u64,
+        /// That build's job ([`next_job`]): what the mirror's entry must still name for the
+        /// compacted copy to take its place.
+        job: u64,
         submit_seq: u64,
     },
 }
@@ -1054,8 +1082,31 @@ struct PendingCompact {
     guest_addr: u64,
     src_alloc: Alloc,
     src_as: Arc<PooledAccelerationStructure>,
+    /// The build of the source the destination was sized for.
+    serial: u64,
+    /// That build's job: the mirror's entry is given the copy only while it names it.
+    job: u64,
     dst_alloc: Alloc,
     dst_as: Arc<PooledAccelerationStructure>,
+}
+
+/// The last build recorded into a piece of pool memory.
+#[derive(Clone, Copy)]
+struct LastBuild {
+    /// Its number among all builds recorded, in the order the card runs them.
+    serial: u64,
+    /// Where the structure's memory ends.
+    end: u64,
+    /// What wrote it (a build, an update, a compacted copy, a clone) and in which frame.
+    kind: &'static str,
+    frame: u64,
+    /// The job that wrote it ([`next_job`]; 0 for a compacted copy, which has none).
+    job: u64,
+    /// The structure object it was built as (a new one for memory taken anew).
+    object: usize,
+    /// How many builds that object has had: more than one is a bottom level the title
+    /// builds again in place.
+    builds: u32,
 }
 
 struct CompactionState {
@@ -1063,6 +1114,17 @@ struct CompactionState {
     slots: Vec<CompactionSlot>,
     next_hint: usize,
     ready_copies: VecDeque<PendingCompact>,
+    /// By card address: the last build recorded into that memory. A compacted copy is
+    /// made only of the build whose size was asked: the title builds many bottom levels
+    /// again in the same memory every frame ([`crate::rt::reusable`]), the size comes back
+    /// a frame or two after it was asked, and a copy of a later build into a destination
+    /// sized for an earlier one writes past its end when the later one compacts larger,
+    /// over whatever bottom level lies next in the pool.
+    ///
+    /// It is also what an update is checked against ([`CompactionState::built_as`]): no two
+    /// entries overlap, a write over part of another's memory takes that one out.
+    built: std::collections::BTreeMap<u64, LastBuild>,
+    serial: u64,
 }
 
 impl CompactionState {
@@ -1075,7 +1137,80 @@ impl CompactionState {
             slots,
             next_hint: 0,
             ready_copies: VecDeque::new(),
+            built: std::collections::BTreeMap::new(),
+            serial: 0,
         })
+    }
+
+    /// A build (or an update, or a copy) into the memory of `object` is being recorded: its
+    /// number, and how many builds that object has had with it.
+    fn built_now(&mut self, object: &PooledAccelerationStructure, kind: &'static str, frame: u64, job: u64) -> LastBuild {
+        self.serial += 1;
+        let (at, end) = (object.device_address, object.device_address.saturating_add(object.size));
+        let object = std::ptr::from_ref(object) as usize;
+        let builds = match self.built.get(&at) {
+            Some(last) if last.object == object => last.builds.saturating_add(1),
+            _ => 1,
+        };
+        // What this write lies over, in whole or in part, is a built structure no longer.
+        let over: Vec<u64> = self
+            .built
+            .range(..end)
+            .rev()
+            .take_while(|(_, last)| last.end > at)
+            .map(|(&start, _)| start)
+            .collect();
+        for start in over {
+            self.built.remove(&start);
+        }
+        let now = LastBuild { serial: self.serial, end, kind, frame, job, object, builds };
+        self.built.insert(at, now);
+        now
+    }
+
+    /// For a breadcrumb: what was last written where `object` lies, and what lies next to
+    /// it in the pool on either side, as the replay recorded them.
+    fn said_around(&self, object: &PooledAccelerationStructure) -> String {
+        let (at, end) = (object.device_address, object.device_address.saturating_add(object.size));
+        let said = |start: u64, last: &LastBuild| {
+            format!("{} {start:#x}..{:#x} serial {} frame {} job {} builds {}", last.kind, last.end, last.serial, last.frame, last.job, last.builds)
+        };
+        let own = match self.built.get(&at) {
+            Some(last) if last.object == std::ptr::from_ref(object) as usize => format!("here last: {}", said(at, last)),
+            Some(last) => format!("here last ANOTHER OBJECT: {}", said(at, last)),
+            None => "here last: nothing".to_string(),
+        };
+        let before = self.built.range(..at).next_back().map_or("before: nothing".to_string(), |(&start, last)| {
+            format!("before: {} (gap {})", said(start, last), at as i128 - last.end as i128)
+        });
+        let after = self.built.range(at + 1..).next().map_or("after: nothing".to_string(), |(&start, last)| {
+            format!("after: {} (gap {})", said(start, last), start as i128 - end as i128)
+        });
+        format!("{own} | {before} | {after} | serial now {}", self.serial)
+    }
+
+    /// Whether the memory of `object` holds a structure built as that very object, by a
+    /// build, update or copy recorded before now in the order the card runs them, and not
+    /// written over since. An update reads its source as a structure: of memory that holds
+    /// none, the driver's update follows whatever lies there and reads outside every buffer
+    /// (the device is lost; what it reports is the place of the update's own code).
+    ///
+    /// `Some(true)` when it does and the job that wrote it is `expects` (the one the mirror
+    /// chose the update over); `Some(false)` when another job's result lies there: the
+    /// build the update relies on was recorded in a list the card has not run (dropped, or
+    /// still to come), and what lies there may be of another shape, which an update follows
+    /// just as blindly. `None` when no structure of that object lies there at all.
+    fn built_as(&self, object: &PooledAccelerationStructure, expects: Option<u64>) -> Option<bool> {
+        let last = self.built.get(&object.device_address).filter(|last| {
+            last.object == std::ptr::from_ref(object) as usize
+                && last.end == object.device_address.saturating_add(object.size)
+        })?;
+        Some(expects.is_none_or(|job| last.job == job))
+    }
+
+    /// Whether the memory of `object` still holds the build numbered `serial`.
+    fn holds(&self, object: &PooledAccelerationStructure, serial: u64) -> bool {
+        self.built.get(&object.device_address).is_some_and(|last| last.serial == serial)
     }
 
     fn alloc_slot(
@@ -1083,6 +1218,8 @@ impl CompactionState {
         guest_addr: u64,
         src_alloc: Alloc,
         src_as: Arc<PooledAccelerationStructure>,
+        serial: u64,
+        job: u64,
     ) -> Option<u32> {
         let cap = self.slots.len();
         for step in 0..cap {
@@ -1092,6 +1229,8 @@ impl CompactionState {
                     guest_addr,
                     src_alloc,
                     src_as,
+                    serial,
+                    job,
                     submit_seq: 0,
                 };
                 self.next_hint = (idx + 1) % cap;
@@ -1321,6 +1460,16 @@ struct VkRtState {
     tlas_builds: AtomicU64,
     compacted_count: AtomicU64,
     compacted_saved_bytes: AtomicU64,
+    /// Compactions given up because the source was built again after its size was asked:
+    /// by the replay's count of builds there, or by the mirror's entry naming another job.
+    compaction_stale: AtomicU64,
+    /// Builds again in place of a bottom level that may be compacted: no size asked.
+    compaction_not_asked: AtomicU64,
+    /// Compacted copies ready for a bottom level whose entry had meanwhile become another
+    /// build in the same memory: not given to it.
+    compaction_rebuilt: AtomicU64,
+    /// At replay: updates downgraded to full builds (0: source not built there; 1: job mismatch).
+    replay_update_built: [AtomicU64; 2],
     helper_dispatches: AtomicU64,
     leaves_unread_count: AtomicU64,
     records_veto_count: AtomicU64,
@@ -1837,6 +1986,10 @@ pub(crate) fn init(rt_mode: crate::rt::Mode, places: bool) -> bool {
         tlas_builds: AtomicU64::new(0),
         compacted_count: AtomicU64::new(0),
         compacted_saved_bytes: AtomicU64::new(0),
+        compaction_stale: AtomicU64::new(0),
+        compaction_not_asked: AtomicU64::new(0),
+        compaction_rebuilt: AtomicU64::new(0),
+        replay_update_built: [const { AtomicU64::new(0) }; 2],
         helper_dispatches: AtomicU64::new(0),
         leaves_unread_count: AtomicU64::new(0),
         records_veto_count: AtomicU64::new(0),
@@ -1933,6 +2086,43 @@ fn plan_to_vk_geom(
 // Mirror helpers (pure-Rust state reused from `crate::rt`)
 // ---------------------------------------------------------------------------
 
+/// For the report of a lost device: the frame the table was last looked at for the card
+/// (`publish`), the last one it changed in, the last one the title built structures in, and
+/// the last one a compacted copy was recorded in with how many there have been.
+static SAID_FRAMES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// What the walks are told to trace and how old it is, for the report of a lost device: a
+/// row the table still gives the card for a slot that would get none now is a top level
+/// that may be traced after the bottom levels it names were let go.
+pub(crate) fn fault_said() -> Option<String> {
+    let rt = rt_state()?;
+    let frame = crate::frame::current();
+    let [looked, changed, built, compacted, compactions] = SAID_FRAMES.each_ref().map(|f| f.load(Relaxed));
+    let mut out = format!(
+        "frame {frame}; the table last looked at in frame {looked}, last changed in {changed}; structures last built in {built}; a compacted copy last recorded in the present {compacted} ({compactions} so far, {} given up for a source built again, {} builds again in place asked no size)",
+        rt.compaction_stale.load(Relaxed),
+        rt.compaction_not_asked.load(Relaxed)
+    );
+    match crate::rt::mirror_if_free() {
+        Some(m) => {
+            let rows: Vec<String> = m
+                .table
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| row[3] != 0)
+                .map(|(i, row)| format!("{i}: {:#x}+{:#x}", u64::from(row[0]) | u64::from(row[1]) << 32, row[2]))
+                .collect();
+            out.push_str(&format!("; rows the card has: [{}]; slots: {}", rows.join(", "), m.slots.said(frame)));
+        }
+        None => out.push_str("; (the mirror is held)"),
+    }
+    if let Ok(bp) = rt.blas_pool.try_lock() {
+        let soonest = bp.retired.iter().map(|r| r.ready_frame).min();
+        out.push_str(&format!("; bottom levels let go and waiting: {} (the soonest free from frame {soonest:?})", bp.retired.len()));
+    }
+    Some(out)
+}
+
 fn publish(m: &mut Mirror, frame: u64) {
     let sealed = native(mode());
     let now = if sealed {
@@ -1940,6 +2130,10 @@ fn publish(m: &mut Mirror, frame: u64) {
     } else {
         m.slots.table(frame)
     };
+    SAID_FRAMES[0].store(frame, Relaxed);
+    if now != m.table {
+        SAID_FRAMES[1].store(frame, Relaxed);
+    }
     if now != m.table && vulkan_bridge::vk_write_rt_table(&now) {
         m.table = now;
     }
@@ -2017,6 +2211,7 @@ fn make_room(rt: &VkRtState, frame: u64, need: u64) {
 
 fn slots_now(rt: &VkRtState) {
     let frame = crate::frame::current();
+    SAID_FRAMES[2].store(frame, Relaxed);
     let done_seq = vulkan_bridge::vk_completed_seq();
     let flagged = rt
         .decode_verdicts
@@ -2311,7 +2506,7 @@ fn built_vk_bottom(
     }
 
     // Static / non-ALLOW_UPDATE BLASes opt into async compaction on Vulkan.
-    let allow_compaction = (flags & ALLOW_UPDATE == 0) && (flags & PERFORM_UPDATE == 0);
+    let allow_compaction = (flags & ALLOW_UPDATE == 0) && (flags & PERFORM_UPDATE == 0) && compaction_on();
     let query_vk_flags = vk_build_flags(flags & !PERFORM_UPDATE, allow_compaction);
 
     let sizes = match sizes_kept(over, held.as_ref(), keeping) {
@@ -2327,6 +2522,22 @@ fn built_vk_bottom(
             },
             Err(_) => return refuse(held, Refused::NoRoom),
         },
+    };
+    // One too small to be worth compacting is built without the flags compaction adds
+    // (`final_compact`): its sizes are asked again with the flags it is built with, as the
+    // driver's answer holds for those flags alone, and the larger of the two is taken.
+    let compact = allow_compaction && sizes.result >= COMPACTION_MIN_SIZE;
+    let sizes = if allow_compaction && !compact {
+        match rt.engine.query_blas_triangle_sizes(&vk_geoms, vk_build_flags(flags & !PERFORM_UPDATE, false)) {
+            Ok(bs) => Sizes {
+                result: sizes.result.max(bs.acceleration_structure_size),
+                scratch: sizes.scratch.max(bs.build_scratch_size),
+                update_scratch: sizes.update_scratch.max(bs.update_scratch_size),
+            },
+            Err(_) => return refuse(held, Refused::NoRoom),
+        }
+    } else {
+        sizes
     };
 
     let reused = reusable(held.as_ref(), want.retried, frame, sizes.result);
@@ -2365,6 +2576,10 @@ fn built_vk_bottom(
         decode::count(decode::NO_ROOM, 1);
         return refuse(held, Refused::NoRoom);
     }
+
+    // (The job an update reads the result of: the last on what it updates.)
+    let expects = (over == Over::Update).then(|| held.as_ref().map_or(0, |e| e.job));
+    let job_number = next_job();
 
     // Allocate or reuse pooled BLAS storage + VkAccelerationStructureKHR handle.
     let (alloc, dst_as, src_update_as) = match reused {
@@ -2437,11 +2652,12 @@ fn built_vk_bottom(
         _ => None,
     };
 
-    let final_compact = allow_compaction
-        && over != Over::Update
-        && alloc.size >= COMPACTION_MIN_SIZE;
+    // (By the size asked, not the memory's: a small one in larger memory it reuses is
+    // built with the flags its sizes were asked with.)
+    let final_compact = compact && over != Over::Update;
     let final_vk_flags = vk_build_flags(flags & !PERFORM_UPDATE, final_compact);
 
+    let expects = src_update_as.as_ref().and(expects);
     let job = VkBottomJob {
         dest_addr: want.dest,
         title_len: want.title_len,
@@ -2452,6 +2668,9 @@ fn built_vk_bottom(
         vk_flags: final_vk_flags,
         allow_compaction: final_compact,
         scratch_size: scratch_need,
+        build_scratch_size: sizes.scratch,
+        job: job_number,
+        expects,
         reads,
         decode_parts,
         decode_cell: cell.map(|c| c.index),
@@ -2465,6 +2684,7 @@ fn built_vk_bottom(
     entry.sizes = Some(sizes);
     entry.checked = kept_now;
     entry.decoded_in = cell.map(|_| (want.dest, frame));
+    entry.job = job_number;
     Ok((job, entry, over))
 }
 
@@ -3362,6 +3582,8 @@ pub(crate) fn structure_copied_hw(
                 from.static_,
             );
             entry.decoded_in = from.decoded_in;
+            let clone_job = next_job();
+            entry.job = clone_job;
             let (kept, sealed_as) = {
                 let mut m = mirror();
                 entry.named_by = m.slots.card_mask();
@@ -3387,6 +3609,7 @@ pub(crate) fn structure_copied_hw(
                         from_as,
                         dst_as,
                         vk::CopyAccelerationStructureModeKHR::CLONE,
+                        clone_job,
                     );
                     false
                 }),
@@ -3688,7 +3911,11 @@ pub(crate) fn execute_pending_compactions(
     let Some(rt) = rt_state() else {
         return;
     };
-    let batch: Vec<PendingCompact> = {
+    // Those whose source still holds the build the destination was sized for, and the
+    // destinations of the rest (a build recorded since is another structure, of another
+    // compacted size: copied, it could write past the destination's end).
+    // (Each lock by itself: the mirror is never taken under the compaction's.)
+    let drained: Vec<(PendingCompact, bool)> = {
         let Ok(mut comp) = rt.compaction.lock() else {
             return;
         };
@@ -3696,11 +3923,59 @@ pub(crate) fn execute_pending_compactions(
             return;
         }
         let n = comp.ready_copies.len().min(COMPACTION_MAX_PER_BATCH);
-        comp.ready_copies.drain(..n).collect()
+        let drained: Vec<PendingCompact> = comp.ready_copies.drain(..n).collect();
+        drained
+            .into_iter()
+            .map(|c| {
+                let holds = comp.holds(&c.src_as, c.serial);
+                (c, holds)
+            })
+            .collect()
     };
+    // (And the mirror's entry still that build: one the title has built again in the same
+    // memory names a job whose list the card has yet to run.)
+    let (batch, built_again): (Vec<PendingCompact>, Vec<PendingCompact>) = {
+        let m = mirror();
+        let (fresh, stale): (Vec<_>, Vec<_>) = drained.into_iter().partition(|(c, holds)| {
+            let entry = m.map.get(c.guest_addr).filter(|e| e.alloc == c.src_alloc);
+            if let Some(e) = entry.filter(|e| e.job != c.job) {
+                // The case that lost the device: said, as it is rare and tells of itself.
+                let n = rt.compaction_rebuilt.fetch_add(1, Relaxed) + 1;
+                if n <= 16 || n.is_power_of_two() {
+                    tracing::warn!(
+                        dest = format_args!("{:#x}", c.guest_addr),
+                        at = format_args!("{:#x}", c.src_as.device_address),
+                        copied_job = c.job,
+                        job_now = e.job,
+                        updates_now = e.allows_update,
+                        frame,
+                        "[victory-vulkan][rt] a compacted copy is not given to a bottom level the title has built again in the same memory since its size was asked ({n} so far)"
+                    );
+                }
+            }
+            *holds && entry.is_some_and(|e| e.job == c.job)
+        });
+        (fresh.into_iter().map(|(c, _)| c).collect(), stale.into_iter().map(|(c, _)| c).collect())
+    };
+    if !batch.is_empty()
+        && let Ok(mut comp) = rt.compaction.lock()
+    {
+        for c in &batch {
+            comp.built_now(&c.dst_as, "compact", frame, 0);
+        }
+    }
+    if !built_again.is_empty() {
+        rt.compaction_stale.fetch_add(built_again.len() as u64, Relaxed);
+        let mut bp = rt.blas_pool.lock().unwrap_or_else(|e| e.into_inner());
+        for c in built_again {
+            bp.retire_blas_with_as(c.dst_alloc, c.dst_as, frame);
+        }
+    }
     if batch.is_empty() {
         return;
     }
+    SAID_FRAMES[3].store(frame, Relaxed);
+    SAID_FRAMES[4].fetch_add(batch.len() as u64, Relaxed);
     for c in &batch {
         rt.engine.cmd_copy_handle(
             rec,
@@ -3718,8 +3993,18 @@ pub(crate) fn execute_pending_compactions(
     {
         let mut m = mirror();
         for c in batch {
+            // Only while the entry is the very build that was copied. The title may have
+            // built the structure again in the same memory since its size was asked (with
+            // leave to update it, say): the mirror's entry is then that newer build, still
+            // in the same memory, and its job runs after this copy. Given the copy, the
+            // entry would name the old build's compacted copy while the new one is built
+            // into the memory let go here, and the title's next update would be an update
+            // of that copy: of a structure of another shape, built without leave to update.
+            // The driver's update follows it blindly and reads outside every buffer (the
+            // device lost a few seconds into the world, about one run in thirty).
             if let Some(entry) = m.map.get_mut(c.guest_addr)
                 && entry.alloc == c.src_alloc
+                && entry.job == c.job
             {
                 let saved = c.src_alloc.size.saturating_sub(c.dst_alloc.size);
                 entry.alloc = c.dst_alloc;
@@ -3728,6 +4013,7 @@ pub(crate) fn execute_pending_compactions(
                 to_retire_old.push((c.src_alloc, c.src_as));
             } else {
                 // Entry was overwritten or dropped while queued: retire unused compacted copy.
+                rt.compaction_stale.fetch_add(1, Relaxed);
                 to_retire_unused.push((c.dst_alloc, c.dst_as));
             }
         }
@@ -3746,6 +4032,9 @@ pub(crate) fn execute_rt_batch(
     frame: u64,
     tags: &mut VkRtBatchSubmitTags,
     recorded_gpu_work: &mut bool,
+    // Leaves a breadcrumb at a step of the batch (`VICTORY_VK_BREADCRUMBS=3`), with what
+    // the step says of itself (asked only when the breadcrumb is left).
+    mark: &mut dyn FnMut(&mut CommandRecorder<'_>, &'static str, &dyn Fn() -> String),
 ) {
     let Some(rt) = rt_state() else {
         return;
@@ -3803,8 +4092,13 @@ pub(crate) fn execute_rt_batch(
                     .max(exec.scratch_align)
                     .next_multiple_of(exec.scratch_align);
 
-                let avail_d = DECODE_HALF_BYTES.saturating_sub(exec.decode_cursor);
-                let avail_s = SCRATCH_HALF_BYTES.saturating_sub(exec.scratch_cursor);
+                // (From the cursor as the next part will be placed: aligned. Counted from the
+                // cursor itself, a wave could be let in that ended up to 12 bytes past the
+                // ring, and its last part was built from no decoded data at all.)
+                let avail_d = DECODE_HALF_BYTES
+                    .saturating_sub(exec.decode_cursor.next_multiple_of(DECODE_ALIGN));
+                let avail_s = SCRATCH_HALF_BYTES
+                    .saturating_sub(exec.scratch_cursor.next_multiple_of(exec.scratch_align));
 
                 if wave_end == idx {
                     if d_need > avail_d {
@@ -3838,10 +4132,12 @@ pub(crate) fn execute_rt_batch(
                     vk::AccessFlags2::SHADER_WRITE,
                 );
                 exec.reset_decode();
+                mark(rec, "rt: decode ring from its start", &String::new);
             }
             if need_scratch_reset {
                 VulkanRtEngine::cmd_barrier_as_build_to_as_build(rec);
                 exec.reset_scratch();
+                mark(rec, "rt: scratch from its start", &String::new);
             }
 
             let wave = &batch.bottoms[idx..wave_end];
@@ -3850,8 +4146,11 @@ pub(crate) fn execute_rt_batch(
             let mut decode_items: Vec<(u64, u64, [u32; ITEM_WORDS])> = Vec::new();
             let mut touched_decode_slots: Vec<usize> = Vec::new();
 
+            // Builds of this wave left out: a part of theirs found no room in the ring.
+            let mut undecoded: Vec<bool> = Vec::with_capacity(wave.len());
             for b in wave {
                 let mut geoms = b.geoms.clone();
+                let mut short = false;
                 if !b.decode_parts.is_empty() {
                     let cell_idx = b.decode_cell.unwrap_or(0);
                     let slot_idx = (cell_idx as usize) / DECODE_CELLS_PER_SLOT;
@@ -3869,9 +4168,14 @@ pub(crate) fn execute_rt_batch(
                             for item in dp.part.items(dp.src_off, dst_off, cell_idx) {
                                 decode_items.push((dp.copy_id, dp.title_bda, item));
                             }
+                        } else {
+                            // (The geometry still holds the placeholder address the sizes
+                            // were asked with: a build would read from it.)
+                            short = true;
                         }
                     }
                 }
+                undecoded.push(short);
                 patched_geoms.push(geoms);
             }
             for s in touched_decode_slots {
@@ -3900,6 +4204,7 @@ pub(crate) fn execute_rt_batch(
                 if let Some(jobs_bda) = exec.write_host_staging(&rt.dev, raw_bytes, 16, false, tags)
                 {
                     let decoded_bda = exec.decode_base_bda();
+                    mark(rec, "rt: decode", &String::new);
                     for (title_bda, first, end) in runs {
                         if rt.helpers.cmd_decode(
                             rec,
@@ -3922,44 +4227,116 @@ pub(crate) fn execute_rt_batch(
 
             // Build all BLASes in this sub-wave.
             let mut compact_queries: Vec<(vk::AccelerationStructureKHR, u32)> = Vec::new();
-            for (b, geoms) in wave.iter().zip(&patched_geoms) {
-                let scratch_bda = match exec.alloc_scratch(b.scratch_size) {
+            // The structures this wave has written so far, by card address. The builds of a
+            // wave have no barrier between them and the card may run them side by side: a
+            // second build or update of a structure the wave already wrote (or an update
+            // that reads one) waits for the first behind a barrier of its own.
+            let mut written: Vec<u64> = Vec::with_capacity(wave.len());
+            for ((b, geoms), &short) in wave.iter().zip(&patched_geoms).zip(&undecoded) {
+                if short {
+                    continue;
+                }
+                // An update only of the very result the mirror chose to update, as the replay
+                // has built it there: else a build.
+                let source = b.src_update_as.as_ref().map(|src| {
+                    rt.compaction.lock().map_or(Some(true), |comp| comp.built_as(src, b.expects))
+                });
+                let (src_update_as, scratch_size) = match source {
+                    None | Some(Some(true)) => (b.src_update_as.as_ref(), b.scratch_size),
+                    Some(found) => {
+                        let (count, why) = match found {
+                            None => (0, "that the replay has not built there (or that was written over since)"),
+                            Some(_) => (1, "whose last build the card has not run: another job's result lies there"),
+                        };
+                        let n = rt.replay_update_built[count].fetch_add(1, Relaxed) + 1;
+                        if n <= 16 || n.is_power_of_two() {
+                            let around = rt.compaction.lock().map_or(String::new(), |comp| comp.said_around(&b.dst_as));
+                            tracing::warn!(
+                                dest = format_args!("{:#x}", b.dest_addr),
+                                at = format_args!("{:#x}", b.dst_as.device_address),
+                                job = b.job,
+                                expects = ?b.expects,
+                                frame,
+                                "[victory-vulkan][rt] an update of a bottom level {why}: built instead ({n} so far); {around}"
+                            );
+                        }
+                        (None, b.build_scratch_size.max(b.scratch_size))
+                    }
+                };
+                let touched = [Some(b.dst_as.device_address), src_update_as.map(|a| a.device_address)];
+                if touched.iter().flatten().any(|at| written.contains(at)) {
+                    VulkanRtEngine::cmd_barrier_as_build_to_as_build(rec);
+                    written.clear();
+                }
+                written.push(b.dst_as.device_address);
+                let scratch_bda = match exec.alloc_scratch(scratch_size) {
                     Some(bda) => bda,
                     None => {
                         VulkanRtEngine::cmd_barrier_as_build_to_as_build(rec);
                         exec.reset_scratch();
-                        match exec.alloc_scratch(b.scratch_size) {
+                        written.clear();
+                        written.push(b.dst_as.device_address);
+                        match exec.alloc_scratch(scratch_size) {
                             Some(bda) => bda,
                             None => continue,
                         }
                     }
                 };
+                mark(rec, "rt: bottom build", &|| {
+                    let around = rt.compaction.lock().map_or(String::new(), |comp| comp.said_around(&b.dst_as));
+                    let first = geoms.first();
+                    format!(
+                        "{} job={} expects={:?} dest={:#x} as={:#x}+{:#x} geoms={} prims={} v0={:#x} i0={:#x} scratch={scratch_bda:#x}+{scratch_size:#x} decoded_parts={} flags={:?} | {around}",
+                        if src_update_as.is_some() { "update" } else { "build" },
+                        b.job,
+                        b.expects,
+                        b.dest_addr,
+                        b.dst_as.device_address,
+                        b.dst_as.size,
+                        geoms.len(),
+                        geoms.iter().map(|g| u64::from(g.primitive_count)).sum::<u64>(),
+                        first.map_or(0, |g| g.vertex_bda),
+                        first.map_or(0, |g| g.index_bda),
+                        b.decode_parts.len(),
+                        b.vk_flags,
+                    )
+                });
                 rt.engine.cmd_build_blas_triangles_handle(
                     rec,
                     b.dst_as.handle,
-                    b.src_update_as.as_ref().map(|a| a.handle),
+                    src_update_as.map(|a| a.handle),
                     geoms,
                     scratch_bda,
                     b.vk_flags,
                 );
-                if b.src_update_as.is_some() {
+                if src_update_as.is_some() {
                     rt.blas_updates.fetch_add(1, Relaxed);
                 } else {
                     rt.blas_builds.fetch_add(1, Relaxed);
                 }
                 *recorded_gpu_work = true;
 
-                if b.allow_compaction
-                    && let Ok(mut comp) = rt.compaction.lock()
-                    && let Some(q_idx) = comp.alloc_slot(b.dest_addr, b.alloc, Arc::clone(&b.dst_as))
-                {
-                    compact_queries.push((b.dst_as.handle, q_idx));
-                    tags.compaction_slots.push(q_idx);
+                if let Ok(mut comp) = rt.compaction.lock() {
+                    let last = comp.built_now(&b.dst_as, if src_update_as.is_some() { "update" } else { "build" }, frame, b.job);
+                    if b.allow_compaction && last.builds > 1 {
+                        rt.compaction_not_asked.fetch_add(1, Relaxed);
+                    }
+                    // (One the title has built again in place is built again before a
+                    // size comes back: no size is asked of it.)
+                    if b.allow_compaction
+                        && last.builds == 1
+                        && let Some(q_idx) =
+                            comp.alloc_slot(b.dest_addr, b.alloc, Arc::clone(&b.dst_as), last.serial, b.job)
+                    {
+                        compact_queries.push((b.dst_as.handle, q_idx));
+                        tags.compaction_slots.push(q_idx);
+                    }
                 }
             }
 
             // Barrier after BLAS builds before compaction queries or next wave / TLAS builds.
             VulkanRtEngine::cmd_barrier_as_build_to_as_build(rec);
+            mark(rec, "rt: wave done", &String::new);
 
             if !compact_queries.is_empty()
                 && let Ok(comp) = rt.compaction.lock()
@@ -3977,6 +4354,7 @@ pub(crate) fn execute_rt_batch(
     // -----------------------------------------------------------------------
     // 2. Leaves + Places Pass
     // -----------------------------------------------------------------------
+    mark(rec, "rt: leaves", &String::new);
     let fills: Vec<&Fill> = batch
         .bottoms
         .iter()
@@ -4112,6 +4490,7 @@ pub(crate) fn execute_rt_batch(
     //    `rt_records`, because `rt_records(NATIVE=1)` reads bottom seals and
     //    clears `seals[slot]` on missing active instances!)
     // -----------------------------------------------------------------------
+    mark(rec, "rt: seal", &String::new);
     if batch.native_mode {
         // Ensure `rt_decode` verdict writes are visible before `rt_seal` checks decode cells.
         VulkanRtHelpers::cmd_barrier_compute_to_compute(rec);
@@ -4150,6 +4529,7 @@ pub(crate) fn execute_rt_batch(
     // -----------------------------------------------------------------------
     // 5. Records Pass (for non-vetoed `Card` top levels) + Top-level builds
     // -----------------------------------------------------------------------
+    mark(rec, "rt: records", &String::new);
     if !batch.tops.is_empty() {
         let seals_bda = rt
             .leaves_seal_buf
@@ -4281,6 +4661,7 @@ pub(crate) fn execute_rt_batch(
                     }
                 }
             };
+            mark(rec, "rt: top build", &String::new);
             rt.engine.cmd_build_tlas_handle(
                 rec,
                 top.dst_as.handle,
@@ -4312,6 +4693,7 @@ pub(crate) fn execute_rt_batch(
     // -----------------------------------------------------------------------
     // 6. Post-RT trace visibility barriers (AS + leaves/seal + host verdicts)
     // -----------------------------------------------------------------------
+    mark(rec, "rt: end", &String::new);
     if *recorded_gpu_work {
         VulkanRtEngine::cmd_barrier_build_to_trace(rec);
         VulkanRtHelpers::cmd_barrier_compute_to_trace(rec);
@@ -4331,6 +4713,7 @@ pub(crate) fn execute_rt_copy_as(
     src: &PooledAccelerationStructure,
     dst: &PooledAccelerationStructure,
     mode: vk::CopyAccelerationStructureModeKHR,
+    job: u64,
     recorded_gpu_work: &mut bool,
 ) {
     let Some(rt) = rt_state() else {
@@ -4339,6 +4722,9 @@ pub(crate) fn execute_rt_copy_as(
     VulkanRtEngine::cmd_barrier_build_to_build(rec);
     rt.engine.cmd_copy_handle(rec, src.handle, dst.handle, mode);
     VulkanRtEngine::cmd_barrier_build_to_trace(rec);
+    if let Ok(mut comp) = rt.compaction.lock() {
+        comp.built_now(dst, "clone", crate::frame::current(), job);
+    }
     rt.blas_clones.fetch_add(1, Relaxed);
     *recorded_gpu_work = true;
 }
@@ -4485,7 +4871,7 @@ pub(crate) fn on_frame_advance(frame: u64, done_seq: u64, cur_submit_seq: u64, f
     apply_records_verdicts(verdicts, frame);
 
     // Harvest completed async `RtCompactionQueryPool` results (non-blocking!).
-    let mut ready_candidates: Vec<(u64, Alloc, Arc<PooledAccelerationStructure>, u64)> = Vec::new();
+    let mut ready_candidates: Vec<(u64, Alloc, Arc<PooledAccelerationStructure>, u64, u64, u64)> = Vec::new();
     if let Ok(mut comp) = rt.compaction.lock() {
         let cap = comp.slots.len();
         for q_idx in 0..cap {
@@ -4507,16 +4893,21 @@ pub(crate) fn on_frame_advance(frame: u64, done_seq: u64, cur_submit_seq: u64, f
                         guest_addr,
                         src_alloc,
                         src_as,
+                        serial,
+                        job,
                         ..
                     } = prev
                     {
                         let compacted = sizes[0]
                             .max(AS_STORAGE_ALIGN)
                             .next_multiple_of(AS_STORAGE_ALIGN);
-                        if compacted + COMPACTION_MIN_SAVINGS < src_alloc.size
+                        if !comp.holds(&src_as, serial) {
+                            // Built again since: the size is another build's.
+                            rt.compaction_stale.fetch_add(1, Relaxed);
+                        } else if compacted + COMPACTION_MIN_SAVINGS < src_alloc.size
                             && compacted <= (src_alloc.size * 85) / 100
                         {
-                            ready_candidates.push((guest_addr, src_alloc, src_as, compacted));
+                            ready_candidates.push((guest_addr, src_alloc, src_as, compacted, serial, job));
                         }
                     }
                 }
@@ -4532,8 +4923,12 @@ pub(crate) fn on_frame_advance(frame: u64, done_seq: u64, cur_submit_seq: u64, f
             let m = mirror();
             ready_candidates
                 .into_iter()
-                .filter(|(addr, src_alloc, _, _)| {
-                    m.map.get(*addr).is_some_and(|e| e.alloc == *src_alloc)
+                .filter(|(addr, src_alloc, _, _, _, job)| {
+                    let still = m.map.get(*addr).is_some_and(|e| e.alloc == *src_alloc && e.job == *job);
+                    if !still {
+                        rt.compaction_stale.fetch_add(1, Relaxed);
+                    }
+                    still
                 })
                 .collect()
         };
@@ -4541,7 +4936,7 @@ pub(crate) fn on_frame_advance(frame: u64, done_seq: u64, cur_submit_seq: u64, f
         if !live_candidates.is_empty()
             && let Ok(mut bp) = rt.blas_pool.lock()
         {
-            for (guest_addr, src_alloc, src_as, compacted) in live_candidates {
+            for (guest_addr, src_alloc, src_as, compacted, serial, job) in live_candidates {
                 if let Some((dst_alloc, dst_as)) =
                     bp.alloc_blas_existing_only(&rt.engine, compacted, frame)
                 {
@@ -4549,6 +4944,8 @@ pub(crate) fn on_frame_advance(frame: u64, done_seq: u64, cur_submit_seq: u64, f
                         guest_addr,
                         src_alloc,
                         src_as,
+                        serial,
+                        job,
                         dst_alloc,
                         dst_as,
                     });

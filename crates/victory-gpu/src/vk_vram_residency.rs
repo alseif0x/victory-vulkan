@@ -54,18 +54,46 @@ pub fn vram_budget_bytes() -> usize {
     })
 }
 
-/// Reads the configured `VICTORY_VK_VRAM_SLAB_MB` (default `1536` MiB on >= 7 GiB GPUs, else `0`).
+/// Reads the configured `VICTORY_VK_VRAM_SLAB_MB` (default `1536` MiB on >= 7 GiB GPUs, else `0`),
+/// less the pool of [`rt_card_pages_mb`]: that pool is card memory of the same budget, and
+/// taken on top of the slabs it put an 8 GiB card past the line where no texture gets its
+/// first upload (faces in black).
 pub fn vram_slab_cap_mb(dev_local_bytes: u64) -> usize {
     let default_mb = if dev_local_bytes >= (7u64 << 30) {
         DEFAULT_VRAM_SLAB_MB
     } else {
         0
     };
-    std::env::var("VICTORY_VK_VRAM_SLAB_MB")
+    let asked = std::env::var("VICTORY_VK_VRAM_SLAB_MB")
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok())
         .unwrap_or(default_mb)
-        .min(4096)
+        .min(4096);
+    slab_cap_less_pool(asked, rt_card_pages_mb(dev_local_bytes))
+}
+
+/// The slab cap `asked` less the card pages' `pool`, never under half of what was asked (a
+/// pool set larger than the slabs takes no more than that from them); nothing is taken
+/// from no slabs.
+fn slab_cap_less_pool(asked: usize, pool: usize) -> usize {
+    asked.saturating_sub(pool).max(asked / 2)
+}
+
+/// Default pool, in MiB, for the pages of the ray-tracing structures the console's builder
+/// updates in place (`vulkan_bridge::rt_card_pages`).
+pub const DEFAULT_RT_CARD_PAGES_MB: usize = 192;
+
+/// The card-memory pool for the pages of the structures updated in place, in MiB:
+/// `VICTORY_VK_RT_CARD_PAGES` (0: none, the structures stay in the PC's memory as before;
+/// at most 1024), by default [`DEFAULT_RT_CARD_PAGES_MB`] on a card of 7 GiB or more and
+/// none on a smaller one.
+pub fn rt_card_pages_mb(dev_local_bytes: u64) -> usize {
+    let default_mb = if dev_local_bytes >= (7u64 << 30) { DEFAULT_RT_CARD_PAGES_MB } else { 0 };
+    rt_card_pages_mb_of(std::env::var("VICTORY_VK_RT_CARD_PAGES").ok().as_deref(), default_mb)
+}
+
+fn rt_card_pages_mb_of(set: Option<&str>, default_mb: usize) -> usize {
+    set.and_then(|s| s.trim().parse::<usize>().ok()).unwrap_or(default_mb).min(1024)
 }
 
 impl VramResidencyConfig {
@@ -1045,9 +1073,9 @@ pub fn subtract_intervals(
 
 /// Default bounded CPU mirror cache size in MiB for `DEVICE_LOCAL` VRAM slabs
 /// (`slab.mapped.is_null()`). Controlled by `VICTORY_VK_VRAM_MIRROR_MB` (`0` disables).
-pub const DEFAULT_VRAM_MIRROR_MB: usize = 128;
+pub const DEFAULT_VRAM_MIRROR_MB: usize = 384;
 
-/// Reads `VICTORY_VK_VRAM_MIRROR_MB` (default `128` MiB = 2048 × 64 KiB pages, max `512` MiB).
+/// Reads `VICTORY_VK_VRAM_MIRROR_MB` (default `384` MiB = 6144 × 64 KiB pages, max `512` MiB).
 pub fn vram_mirror_max_pages() -> usize {
     static PAGES: OnceLock<usize> = OnceLock::new();
     *PAGES.get_or_init(|| {
@@ -1784,6 +1812,7 @@ mod vk_impl {
 
     impl Drop for VkDeviceLocalBuffer {
         fn drop(&mut self) {
+            victory_vulkan::addresses::gone(self.bda);
             unsafe {
                 self.dev.device.destroy_buffer(self.buffer, None);
                 self.dev.device.free_memory(self.memory, None);
@@ -1843,6 +1872,7 @@ mod vk_impl {
         }
         let bda_info = vk::BufferDeviceAddressInfo::default().buffer(buffer);
         let bda = unsafe { dev.device.get_buffer_device_address(&bda_info) };
+        victory_vulkan::addresses::note(bda, capacity as u64, "title buffer kept on the card");
         Some(Arc::new(VkDeviceLocalBuffer {
             dev,
             buffer,
@@ -2048,6 +2078,11 @@ mod vk_impl {
         map: RwLock<ResidencyMap<Arc<VkDeviceLocalBuffer>>>,
         rb_pool: Mutex<ReadbackStagingPool>,
         pending_cb: Mutex<CopyBackScheduler>,
+        /// By `WcHeap` entry (its start): the ranges of it that the card writes (views to
+        /// write through them were made). What the title's memory holds there is not what
+        /// the card wrote, so an upload of the whole entry at an unlock puts the card's own
+        /// work back to what the title last wrote, or to zeros ([`Self::on_tex_unlocking`]).
+        card_written: Mutex<BTreeMap<usize, Vec<(usize, usize)>>>,
         /// Dedicated fast-path reference to the active `HeapFeed` buffer once created:
         /// `(guest_start, guest_end, vram_chunk_offset, vram_chunk_buffer)`.
         heapfeed_buf: RwLock<Option<(usize, usize, usize, Arc<VkDeviceLocalBuffer>)>>,
@@ -2066,6 +2101,7 @@ mod vk_impl {
             map: RwLock::new(ResidencyMap::new()),
             rb_pool: Mutex::new(ReadbackStagingPool::new()),
             pending_cb: Mutex::new(CopyBackScheduler::new()),
+            card_written: Mutex::new(BTreeMap::new()),
             heapfeed_buf: RwLock::new(None),
         };
         if MANAGER.set(mgr).is_ok() {
@@ -2168,7 +2204,7 @@ mod vk_impl {
     /// Safely copies `[src_va, src_va + dst.len())` into `dst`, zeroing unreadable pages.
     fn read_title_safe(src_va: usize, dst: &mut [u8]) -> bool {
         if crate::safecopy::on() {
-            if unsafe { crate::safecopy::copy(dst.as_mut_ptr(), src_va as *const u8, dst.len()) } {
+            if unsafe { crate::safecopy::copy_title(dst.as_mut_ptr(), src_va as *const u8, dst.len()) } {
                 return true;
             }
         }
@@ -2624,6 +2660,9 @@ mod vk_impl {
                 }
             };
             if let Some(entry) = removed {
+                if Self::spare_written() {
+                    self.card_written.lock().unwrap_or_else(|e| e.into_inner()).remove(&entry.start);
+                }
                 if let Some(ref cb) = entry.copyback {
                     cb.mark_dead();
                 }
@@ -2647,6 +2686,9 @@ mod vk_impl {
             }
             let retire_seq = (self.cb.last_submit_seq)();
             for entry in removed {
+                if Self::spare_written() {
+                    self.card_written.lock().unwrap_or_else(|e| e.into_inner()).remove(&entry.start);
+                }
                 if entry.class == ResidencyClass::HeapFeed {
                     HEAPFEED_END.store(0, Ordering::Release);
                     HEAPFEED_START.store(0, Ordering::Release);
@@ -2686,8 +2728,33 @@ mod vk_impl {
                         sched.record_write(hit.entry_start, hit.entry_len, off, len);
                     }
                 }
+                ResidencyClass::WcHeap if Self::spare_written() => {
+                    let end = va.saturating_add(len).min(hit.entry_start.saturating_add(hit.entry_len));
+                    let mut written = self.card_written.lock().unwrap_or_else(|e| e.into_inner());
+                    let ranges = written.entry(hit.entry_start).or_default();
+                    if !ranges.iter().any(|&(a, b)| a <= va && end <= b) {
+                        // Kept sorted and merged where ranges touch.
+                        ranges.push((va, end));
+                        ranges.sort_unstable();
+                        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+                        for &(a, b) in ranges.iter() {
+                            match merged.last_mut() {
+                                Some(last) if a <= last.1 => last.1 = last.1.max(b),
+                                _ => merged.push((a, b)),
+                            }
+                        }
+                        *ranges = merged;
+                    }
+                }
                 _ => {}
             }
+        }
+
+        /// Whether an upload at an unlock leaves out what the card writes of the buffer
+        /// (`VICTORY_VK_VRAM_SPARE_WRITTEN=1`; off: the whole buffer is uploaded, as before).
+        fn spare_written() -> bool {
+            static ON: OnceLock<bool> = OnceLock::new();
+            *ON.get_or_init(|| std::env::var_os("VICTORY_VK_VRAM_SPARE_WRITTEN").is_some_and(|v| v == "1"))
         }
 
         /// Records behind-submit `vkCmdCopyBuffer` commands for all dirty `CopyBack` ranges
@@ -2916,7 +2983,51 @@ mod vk_impl {
             };
             match class {
                 ResidencyClass::WcHeap | ResidencyClass::BufObj => {
-                    copy_title_and_stage(&self.cb, dst_buf, dst_off, start, len);
+                    // The parts of the buffer the card writes: title memory does not hold what
+                    // the card wrote there, so uploading them puts the card's work back.
+                    if class == ResidencyClass::WcHeap && Self::spare_written() {
+                        let written: Vec<(usize, usize)> = self
+                            .card_written
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get(&start)
+                            .map(|r| {
+                                r.iter()
+                                    .copied()
+                                    .filter(|&(a, b)| a < start + len && b > start)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if written.is_empty() {
+                            copy_title_and_stage(&self.cb, dst_buf, dst_off, start, len);
+                        } else {
+                            let mut at = start;
+                            for &(a, b) in &written {
+                                let a = a.max(start);
+                                if a > at {
+                                    copy_title_and_stage(
+                                        &self.cb,
+                                        dst_buf,
+                                        dst_off + (at - start) as u64,
+                                        at,
+                                        a - at,
+                                    );
+                                }
+                                at = at.max(b);
+                            }
+                            if at < start + len {
+                                copy_title_and_stage(
+                                    &self.cb,
+                                    dst_buf,
+                                    dst_off + (at - start) as u64,
+                                    at,
+                                    start + len - at,
+                                );
+                            }
+                        }
+                    } else {
+                        copy_title_and_stage(&self.cb, dst_buf, dst_off, start, len);
+                    }
                 }
                 ResidencyClass::CopyBack => {
                     if let Some(cb) = cb_opt
@@ -3246,6 +3357,25 @@ pub fn telemetry_snapshot() -> ResidencyTelemetry {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_card_pages_pool_comes_out_of_the_slabs_and_is_set_by_its_switch() {
+        // The launcher's slabs with the default pool, and without one.
+        assert_eq!(slab_cap_less_pool(1280, 192), 1088);
+        assert_eq!(slab_cap_less_pool(1280, 0), 1280);
+        // A pool larger than the slabs takes half of them at most; none from none.
+        assert_eq!(slab_cap_less_pool(256, 1024), 128);
+        assert_eq!(slab_cap_less_pool(0, 192), 0);
+        // Unset: the default for the card; set: what it says, 0 for off, 1024 at most.
+        assert_eq!(rt_card_pages_mb_of(None, 192), 192);
+        assert_eq!(rt_card_pages_mb_of(None, 0), 0);
+        assert_eq!(rt_card_pages_mb_of(Some("0"), 192), 0);
+        assert_eq!(rt_card_pages_mb_of(Some(" 256 "), 192), 256);
+        assert_eq!(rt_card_pages_mb_of(Some("4096"), 192), 1024);
+        // (What does not read as a number is the default, not off.)
+        assert_eq!(rt_card_pages_mb_of(Some("on"), 192), 192);
+    }
+
     use super::*;
 
     #[test]

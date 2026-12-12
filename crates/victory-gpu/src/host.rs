@@ -1773,6 +1773,14 @@ fn create() -> anyhow::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
+        // NVIDIA's graphics stages read user data at rows the driver cannot know
+        // (`victory_shader::emit::USER_ZERO`, upstream #433 / #2811).
+        let is_nvidia = adapter
+            .as_ref()
+            .and_then(|a| a.GetDesc1().ok())
+            .is_some_and(|d| d.VendorId == 0x10DE);
+        victory_shader::emit::set_host_nvidia(is_nvidia);
+        tracing::info!(nvidia = is_nvidia, "host GPU vendor for shader translation");
         let rtv_start = rtvs.GetCPUDescriptorHandleForHeapStart().ptr;
         let dsv_start = dsvs.GetCPUDescriptorHandleForHeapStart().ptr;
         tracing::info!("host D3D12 device ready");
@@ -9282,15 +9290,22 @@ impl Host {
         };
         let mut batch = Batch::reused();
         let (mut copies_us, mut up_us) = (0u64, 0u64);
+        static GPU_ONLY_BUF_COPY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let gpu_only_buf_copy = *GPU_ONLY_BUF_COPY
+            .get_or_init(|| std::env::var_os("VICTORY_VK_GPU_ONLY_BUF_COPY").is_some_and(|v| v == "1"));
         for list in runs {
             let cp_t0 = Instant::now();
             for step in &list.deferred().copies {
                 match step {
                     &Step::Copy(dst, src, len) => {
+                        let in_heap = crate::descriptor::in_shader_heap(dst, len);
+                        if gpu_only_buf_copy && !in_heap {
+                            continue;
+                        }
                         if !batch.due.is_empty() {
                             batch.refresh_textures();
                         }
-                        if crate::heap_marks::on() && crate::descriptor::in_shader_heap(dst, len) {
+                        if crate::heap_marks::on() && in_heap {
                             crate::heap_marks::prep_wrote();
                         }
                         copy_mapped(dst as *mut u8, src as *const u8, len, true);
@@ -9317,10 +9332,14 @@ impl Host {
                         fill();
                     }
                     Step::Placed(p) => {
+                        let in_heap = crate::descriptor::in_shader_heap(p.dst, p.len);
+                        if gpu_only_buf_copy && !in_heap {
+                            continue;
+                        }
                         if !batch.due.is_empty() {
                             batch.refresh_textures();
                         }
-                        if crate::heap_marks::on() && crate::descriptor::in_shader_heap(p.dst, p.len) {
+                        if crate::heap_marks::on() && in_heap {
                             crate::heap_marks::prep_wrote();
                         }
                         let _ = p.prepare(true, false);
@@ -9457,7 +9476,7 @@ impl Host {
         if self.vk_bypass_submit() {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
             self.submit_vulkan_bypass(&runs);
-            crate::list::recycle(lists, &order);
+            crate::list::recycle_deferred(lists, order);
             return;
         }
         late_threads();

@@ -431,6 +431,49 @@ pub(crate) unsafe fn copy(dst: *mut u8, src: *const u8, len: usize) -> bool {
     unsafe { victory_safe_copy(dst, src, len) != 0 }
 }
 
+/// `VICTORY_VK_SOFT_READS` (on unless `0`): [`copy_title`] reads views the runtime keeps in
+/// its books alone from their pages.
+pub(crate) fn soft_reads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VK_SOFT_READS").is_none_or(|v| v != "0"))
+}
+
+/// [`copy`] where the source is title memory: what views the runtime keeps in its books
+/// alone (`VICTORY_SOFT_VIEWS`) show of it is read from their pages, and the views stay as
+/// they are; the rest as [`copy`]. A plain [`copy`] of such a view faults, and the fault
+/// handler makes it a view of the host's: a map under the runtime's lock (which the title's
+/// mapping calls hold for tens of milliseconds) and an unmap later, for bytes that are the
+/// same either way. Measured in the interview (run le1): 2,500 to 6,300 such faults every
+/// 10 s, 2 to 6 s of our threads' time.
+///
+/// # Safety
+/// As [`copy`].
+pub(crate) unsafe fn copy_title(dst: *mut u8, src: *const u8, len: usize) -> bool {
+    let soft = match crate::watch::soft() {
+        Some(soft) if soft_reads() => soft,
+        // SAFETY: the caller's.
+        _ => return unsafe { copy(dst, src, len) },
+    };
+    let mut done = 0;
+    while done < len {
+        let (at, to) = (src.wrapping_add(done), dst.wrapping_add(done));
+        let (mut from_pages, mut n) = (soft.read)(at as usize, to, len - done);
+        // SAFETY: the caller's, for a part of its ranges.
+        if !from_pages && n != 0 && !unsafe { copy(to, at, n) } {
+            // (Noted in the books between the question and the copy: once more.)
+            (from_pages, n) = (soft.read)(at as usize, to, len - done);
+            if !from_pages {
+                return false;
+            }
+        }
+        if n == 0 {
+            return false;
+        }
+        done += n;
+    }
+    true
+}
+
 /// For the fault handler: where a fault at instruction `at` is to go on, if
 /// it is [`copy`]'s.
 pub(crate) fn failing_exit(at: usize) -> Option<usize> {

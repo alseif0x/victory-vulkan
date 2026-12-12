@@ -429,6 +429,10 @@ struct Lower<'a> {
     params: HashMap<Value, (usize, u32)>,
     user_data: Option<V>,
     user_reads: BTreeMap<u32, UserData>,
+    /// The [`super::shader::USER_ZERO`] dword once loaded, and whether it is
+    /// being loaded ([`Self::user_at`]).
+    user_zero: Option<V>,
+    user_zero_loading: bool,
     samplers: Vec<[u32; 4]>,
     descriptors: HashMap<(Site, bool), &'a Source>,
     scalar: HashMap<Site, Address>,
@@ -981,14 +985,39 @@ thread_local! {
 
 /// `VICTORY_SAMPLED_MARKS=1` (off by default): texture reads and samples
 /// through a slot picked from the heap set that slot's bit in
-/// [`super::shader::SLOT_SAMPLED`].
+/// [`super::shader::SLOT_SAMPLED`]. `VICTORY_SAMPLED_MARKS=ps`: those of pixel
+/// shaders alone ([`sampled_marks_pixel_only`]).
 pub fn sampled_marks_on() -> bool {
     #[cfg(test)]
     if let Some(on) = SAMPLED_MARKS_HERE.get() {
         return on;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SAMPLED_MARKS").is_some_and(|v| v == "1"))
+    sampled_marks_mode() != 0
+}
+
+/// Whether the marks are those of pixel shaders alone (`VICTORY_SAMPLED_MARKS=ps`).
+///
+/// The other stages' programs are then what they are without marks, to the byte. With
+/// marks in every stage the large compute programs (a mark at each of their samples) took
+/// the host's driver so long to compile that hundreds were still waiting minutes into a
+/// run, and a backend that holds draws back while such a program is not ready drew nothing;
+/// the textures a surface is drawn with are picked in its pixel shader.
+pub fn sampled_marks_pixel_only() -> bool {
+    #[cfg(test)]
+    if SAMPLED_MARKS_HERE.get().is_some() {
+        return false;
+    }
+    sampled_marks_mode() == 2
+}
+
+/// 0: no marks; 1: every stage's; 2: pixel shaders' alone.
+fn sampled_marks_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var_os("VICTORY_SAMPLED_MARKS").as_deref().and_then(|v| v.to_str()) {
+        Some("1") => 1,
+        Some("ps") => 2,
+        _ => 0,
+    })
 }
 
 /// What the translator was told of the host, for a cache's key: the widest
@@ -997,17 +1026,54 @@ pub fn sampled_marks_on() -> bool {
 /// [`host_rdna`], with the top bit set on any RDNA host: its buffer sizes are
 /// asked through handles of their own, [`Lower::size_handle`]), and whether
 /// the walks ask the card's ray tracing cores ([`set_host_ray_query`]).
+fn user_zero_mode() -> u32 {
+    if !host_nvidia() {
+        return 0;
+    }
+    match env_once!("VICTORY_SHADER_USER_ZERO").and_then(|v| v.to_str()) {
+        Some("1") => 1,
+        Some("ms") => 2,
+        Some("ps") => 3,
+        _ => 0,
+    }
+}
+
 pub fn host_settings() -> [u32; 5] {
-    let rdna = host_rdna() | if host_is_rdna() { 1 << 31 } else { 0 };
+    let uz = user_zero_mode();
+    let rdna = host_rdna()
+        | (uz << 28)
+        | if host_is_rdna() { 1 << 31 } else { 0 };
     [host_max_wave(), super::shader::view_heap_limit(), super::shader::raw_views(), rdna, host_ray_query()]
 }
 
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HOST_NVIDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Tells the translator that the host's shaders run on AMD RDNA hardware
 /// ([`super::rdna_float`]).
 pub fn set_host_rdna(on: bool) {
     HOST_RDNA.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Tells the translator that the host GPU is NVIDIA: its graphics stages add
+/// the host's zero to their user-data rows (`super::shader::USER_ZERO`,
+/// upstream #433 / #2811).
+pub fn set_host_nvidia(on: bool) {
+    HOST_NVIDIA.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the host GPU is NVIDIA's ([`set_host_nvidia`]).
+pub fn host_nvidia() -> bool {
+    HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn user_zero_wanted(stage: HwStage) -> bool {
+    match user_zero_mode() {
+        1 => stage != HwStage::Cs,
+        2 => stage == HwStage::Ms,
+        3 => stage == HwStage::Ps,
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -1754,6 +1820,8 @@ impl<'a> Lower<'a> {
             params: x.res.params.iter().map(|&(v, p, d)| (v, (p, d))).collect(),
             user_data: None,
             user_reads: BTreeMap::new(),
+            user_zero: None,
+            user_zero_loading: false,
             samplers: Vec::new(),
             descriptors: x
                 .res
@@ -3312,6 +3380,22 @@ impl<'a> Lower<'a> {
         };
         let entry = self.s.entry;
         let row = self.s.m.i32(index / 4);
+        // The row plus a dword the host sets to 0 (`USER_ZERO`, upstream #433 / #2811).
+        let row = if self.user_zero_loading || !user_zero_wanted(self.x.native.stage) {
+            row
+        } else {
+            let zero = match self.user_zero {
+                Some(z) => z,
+                None => {
+                    self.user_zero_loading = true;
+                    let z = self.host_word(RootType::Other(super::shader::USER_ZERO), 0, 0);
+                    self.user_zero_loading = false;
+                    self.user_zero = Some(z);
+                    z
+                }
+            };
+            self.s.m.bin(entry, Bin::Add, row, zero)
+        };
         let r = self.s.op(
             entry,
             "cbufferLoadLegacy.i32",
@@ -8966,7 +9050,12 @@ impl<'a> Lower<'a> {
         let h = self.s.heap_handle_at(self.cur, index, sampler, per_lane, props, bounded);
         // A texture (kinds 1 to 9) that is read, not written (no UAV bit).
         let texture = matches!(props.0 & 0xff, 1..=9) && props.0 & 0x1000 == 0;
-        if !sampler && !bounded && texture && sampled_marks_on() {
+        if !sampler
+            && !bounded
+            && texture
+            && sampled_marks_on()
+            && (!sampled_marks_pixel_only() || self.x.native.stage == HwStage::Ps)
+        {
             self.heap_indices.insert(h, (index, per_lane));
         }
         h
@@ -13995,10 +14084,111 @@ impl<'a> Lower<'a> {
                 // network keeps its halves in UINT views; its output was
                 // noise). Both `ResourceHeap` (`SLOT_STRIDES`) and `Table`
                 // (`SLOT_TABLE_STRIDES`, dynamic table snapshots included)
-                // populate the view-kind bits, while the handle stays a float
-                // one (`0x409`), whose raw bits RTX and WARP pass bit-exact
-                // without extra CFG blocks or touching non-d16 shaders.
-                let integer = if typed { self.integer_view(src)? } else { None };
+                // populate the view-kind bits. When the host provides them,
+                // branch to a matching typed handle (`0x405` uint4 / `0x404`
+                // int4 with `bufferStore.i32`, vs `0x409` float4 with
+                // `bufferStore.f32`) so Vulkan / SPIR-V matches the texel
+                // buffer's numeric format (`VUID-vkCmdDispatch-None-08600`)
+                // instead of bitcasting integers through a float UAV handle.
+                if typed {
+                    if *offen || *offset != 0 {
+                        return Err("a typed buffer store at an offset");
+                    }
+                    if let Some((int, signed)) = self.integer_view(src)? {
+                        let idx = index.unwrap_or(self.s.m.i32(0));
+                        let mask = self.s.m.i8(0xF);
+                        let void = self.s.t.void;
+                        let at = self.begin_guarded(guard);
+                        let (int_blk, float_blk, join) = (
+                            self.s.m.new_block(),
+                            self.s.m.new_block(),
+                            self.s.m.new_block(),
+                        );
+                        self.s.m.terminate(self.cur, Term::CondBr(int, int_blk, float_blk));
+
+                        // Float/norm view (`0x409`): widen f16 -> f32 and store via `bufferStore.f32`.
+                        self.cur = float_blk;
+                        let f32t = self.s.t.f32;
+                        let h_float = self.handle(site, src, false, (10 | u, 0x409))?;
+                        let mut fargs = vec![h_float, idx, iu];
+                        for k in 0..count {
+                            let b = self.cur;
+                            let mut x = vals[(k / 2) as usize];
+                            if k % 2 == 1 {
+                                let k16 = self.s.m.i32(16);
+                                x = self.s.m.bin(b, Bin::LShr, x, k16);
+                            }
+                            let f = self.s.op(b, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
+                            fargs.push(f);
+                        }
+                        // The console writes channels past the instruction's last as zero.
+                        for _ in count..4 {
+                            fargs.push(self.s.m.f32(0));
+                        }
+                        fargs.push(mask);
+                        self.s.op(self.cur, "bufferStore.f32", Attr::NoUnwind, void, 69, &fargs);
+                        self.s.m.terminate(self.cur, Term::Br(join));
+
+                        // Integer view: branch on signedness (`0x404` SINT vs `0x405` UINT).
+                        let (sint_blk, uint_blk, int_join) = (
+                            self.s.m.new_block(),
+                            self.s.m.new_block(),
+                            self.s.m.new_block(),
+                        );
+                        self.s.m.terminate(int_blk, Term::CondBr(signed, sint_blk, uint_blk));
+
+                        // SINT view (`0x404`): sign-extend each 16-bit half -> `bufferStore.i32`.
+                        self.cur = sint_blk;
+                        let h_sint = self.handle(site, src, false, (10 | u, 0x404))?;
+                        let mut sargs = vec![h_sint, idx, iu];
+                        for k in 0..count {
+                            let b = self.cur;
+                            let x = vals[(k / 2) as usize];
+                            let k16 = self.s.m.i32(16);
+                            let sext = if k % 2 == 1 {
+                                self.s.m.bin(b, Bin::AShr, x, k16)
+                            } else {
+                                let up = self.s.m.bin(b, Bin::Shl, x, k16);
+                                self.s.m.bin(b, Bin::AShr, up, k16)
+                            };
+                            sargs.push(sext);
+                        }
+                        for _ in count..4 {
+                            sargs.push(self.s.m.i32(0));
+                        }
+                        sargs.push(mask);
+                        self.s.op(self.cur, "bufferStore.i32", Attr::NoUnwind, void, 69, &sargs);
+                        self.s.m.terminate(self.cur, Term::Br(int_join));
+
+                        // UINT view (`0x405`): zero-extend each 16-bit half -> `bufferStore.i32`.
+                        self.cur = uint_blk;
+                        let h_uint = self.handle(site, src, false, (10 | u, 0x405))?;
+                        let mut uargs = vec![h_uint, idx, iu];
+                        for k in 0..count {
+                            let b = self.cur;
+                            let x = vals[(k / 2) as usize];
+                            let zext = if k % 2 == 1 {
+                                let k16 = self.s.m.i32(16);
+                                self.s.m.bin(b, Bin::LShr, x, k16)
+                            } else {
+                                let low = self.s.m.i32(0xFFFF);
+                                self.s.m.bin(b, Bin::And, x, low)
+                            };
+                            uargs.push(zext);
+                        }
+                        for _ in count..4 {
+                            uargs.push(self.s.m.i32(0));
+                        }
+                        uargs.push(mask);
+                        self.s.op(self.cur, "bufferStore.i32", Attr::NoUnwind, void, 69, &uargs);
+                        self.s.m.terminate(self.cur, Term::Br(int_join));
+
+                        self.s.m.terminate(int_join, Term::Br(join));
+                        self.cur = join;
+                        self.end_guarded(at, &[]);
+                        return Ok(());
+                    }
+                }
                 let mut wide = Vec::new();
                 for k in 0..count {
                     let mut x = vals[(k / 2) as usize];
@@ -14010,16 +14200,7 @@ impl<'a> Lower<'a> {
                     let f = self
                         .s
                         .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
-                    let mut w = self.as_int(f);
-                    if let Some((int, signed)) = integer {
-                        let (k16, low) = (self.s.m.i32(16), self.s.m.i32(0xFFFF));
-                        let zero_ext = self.s.m.bin(c, Bin::And, x, low);
-                        let up = self.s.m.bin(c, Bin::Shl, x, k16);
-                        let sign_ext = self.s.m.bin(c, Bin::AShr, up, k16);
-                        let n = self.s.m.select(c, signed, sign_ext, zero_ext);
-                        w = self.s.m.select(c, int, n, w);
-                    }
-                    wide.push(w);
+                    wide.push(self.as_int(f));
                 }
                 vals = wide;
             }
@@ -14092,6 +14273,136 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
+        if typed && d16 {
+            if *offen || matches!(off, V::Inst(_)) || *offset != 0 {
+                return Err("a typed buffer load at an offset");
+            }
+            let Some(Operand::Vector { reg, .. }) = *data else {
+                return Err("a buffer result");
+            };
+            if uav {
+                self.s.flags |= flags::TYPED_UAV_LOADS;
+            }
+            if let Some((int, signed)) = self.integer_view(src)? {
+                // Two 16-bit channels per VGPR (an odd last high half 0).
+                // Branch on view numeric kind so integer views load through
+                // typed integer handles (`0x405` uint4 / `0x404` int4 with
+                // `bufferLoad.i32`) and float/norm views load through `0x409`
+                // (`bufferLoad.f32` + `legacyF32ToF16`).
+                let idx = index.unwrap_or(self.s.m.i32(0));
+                let i32t = self.s.t.i32;
+                let res_i32 = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+                let regs = count.div_ceil(2) as usize;
+                let pack_halves = |m: &mut super::bitcode::Module, b: usize, halves: &[V]| -> Vec<V> {
+                    let k16 = m.i32(16);
+                    let mut out = Vec::with_capacity(halves.len().div_ceil(2));
+                    for pair in halves.chunks(2) {
+                        out.push(match *pair {
+                            [lo, hi] => {
+                                let hi = m.bin(b, Bin::Shl, hi, k16);
+                                m.bin(b, Bin::Or, lo, hi)
+                            }
+                            [lo] => lo,
+                            _ => unreachable!("chunks of one or two"),
+                        });
+                    }
+                    out
+                };
+
+                let (int_blk, float_blk, join) = (
+                    self.s.m.new_block(),
+                    self.s.m.new_block(),
+                    self.s.m.new_block(),
+                );
+                self.s.m.terminate(self.cur, Term::CondBr(int, int_blk, float_blk));
+
+                // Float/norm view (`0x409`): `bufferLoad.f32` -> `legacyF32ToF16` -> pack.
+                self.cur = float_blk;
+                let h_float = self.handle(site, src, false, (10 | u, 0x409))?;
+                let b = self.cur;
+                let rf = self.s.op(
+                    b,
+                    "bufferLoad.f32",
+                    Attr::ReadOnly,
+                    self.s.t.res_ret,
+                    68,
+                    &[h_float, idx, iu],
+                );
+                let mut f_halves = Vec::with_capacity(count as usize);
+                for ch in 0..count {
+                    let f = self.s.m.extract(b, rf, ch);
+                    f_halves.push(self.s.op(b, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f]));
+                }
+                let f_packed = pack_halves(&mut self.s.m, b, &f_halves);
+                let float_tail = self.cur;
+                self.s.m.terminate(float_tail, Term::Br(join));
+
+                // Integer view: branch on signedness (`0x404` SINT vs `0x405` UINT).
+                let (sint_blk, uint_blk, int_join) = (
+                    self.s.m.new_block(),
+                    self.s.m.new_block(),
+                    self.s.m.new_block(),
+                );
+                self.s.m.terminate(int_blk, Term::CondBr(signed, sint_blk, uint_blk));
+
+                // SINT view (`0x404`): `bufferLoad.i32`.
+                self.cur = sint_blk;
+                let h_sint = self.handle(site, src, false, (10 | u, 0x404))?;
+                let b = self.cur;
+                let rs = self.s.op(
+                    b,
+                    "bufferLoad.i32",
+                    Attr::ReadOnly,
+                    res_i32,
+                    68,
+                    &[h_sint, idx, iu],
+                );
+                let s_chans: Vec<V> = (0..count).map(|ch| self.s.m.extract(b, rs, ch)).collect();
+                let sint_tail = self.cur;
+                self.s.m.terminate(sint_tail, Term::Br(int_join));
+
+                // UINT view (`0x405`): `bufferLoad.i32`.
+                self.cur = uint_blk;
+                let h_uint = self.handle(site, src, false, (10 | u, 0x405))?;
+                let b = self.cur;
+                let ru = self.s.op(
+                    b,
+                    "bufferLoad.i32",
+                    Attr::ReadOnly,
+                    res_i32,
+                    68,
+                    &[h_uint, idx, iu],
+                );
+                let u_chans: Vec<V> = (0..count).map(|ch| self.s.m.extract(b, ru, ch)).collect();
+                let uint_tail = self.cur;
+                self.s.m.terminate(uint_tail, Term::Br(int_join));
+
+                // Merge integer channels in `int_join`, mask to low 16 bits, and pack halves.
+                self.cur = int_join;
+                let low = self.s.m.i32(0xFFFF);
+                let mut i_halves = Vec::with_capacity(count as usize);
+                for ch in 0..count as usize {
+                    let phi = self.s.m.phi(int_join, i32t);
+                    self.s
+                        .m
+                        .set_phi(phi, vec![(s_chans[ch], sint_tail), (u_chans[ch], uint_tail)]);
+                    i_halves.push(self.s.m.bin(int_join, Bin::And, phi, low));
+                }
+                let i_packed = pack_halves(&mut self.s.m, int_join, &i_halves);
+                self.s.m.terminate(int_join, Term::Br(join));
+
+                // Merge float and integer packed dwords in `join`.
+                self.cur = join;
+                for k in 0..regs {
+                    let phi = self.s.m.phi(join, i32t);
+                    self.s
+                        .m
+                        .set_phi(phi, vec![(f_packed[k], float_tail), (i_packed[k], int_join)]);
+                    self.write(inst, Reg::V(reg + k as u16), phi, guard);
+                }
+                return Ok(());
+            }
+        }
         let r = if typed {
             if *offen || matches!(off, V::Inst(_)) || *offset != 0 {
                 return Err("a typed buffer load at an offset");
@@ -14158,24 +14469,17 @@ impl<'a> Lower<'a> {
             return Err("a buffer result");
         };
         if d16 {
-            // Two f16 channels per VGPR (an odd last high half 0); the low
-            // 16 bits of an integer view's (see the stores above).
-            let integer = if typed { self.integer_view(src)? } else { None };
+            // Fallback when the descriptor has no view-kind table entry:
+            // two f16 channels per VGPR (an odd last high half 0).
             let k16 = self.s.m.i32(16);
             let i32t = self.s.t.i32;
             for k in 0..count.div_ceil(2) {
                 let mut x = None;
                 for ch in (2 * k..(2 * k + 2).min(count)).rev() {
                     let f = self.s.m.extract(c, r, ch);
-                    let mut h = self
+                    let h = self
                         .s
                         .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f]);
-                    if let Some((int, _)) = integer {
-                        let bits = self.as_int(f);
-                        let low = self.s.m.i32(0xFFFF);
-                        let low = self.s.m.bin(c, Bin::And, bits, low);
-                        h = self.s.m.select(c, int, low, h);
-                    }
                     x = Some(match x {
                         Some(hi) => {
                             let hi = self.s.m.bin(c, Bin::Shl, hi, k16);

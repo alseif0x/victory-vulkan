@@ -202,8 +202,9 @@ pub(crate) fn log(frames: f64) {
     );
 }
 
-/// Threads kept for landing, and the work they are at.
-struct Pool {
+/// Threads kept for landing, and the work they are at. (Also kept by the Vulkan bridge for
+/// the copies of a pass over title memory, under another name.)
+pub(crate) struct Pool {
     state: Mutex<State>,
     more: Condvar,
     idle: Condvar,
@@ -235,7 +236,7 @@ impl Pool {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn new(name: &'static str, threads: usize) -> &'static Pool {
+    pub(crate) fn new(name: &'static str, threads: usize) -> &'static Pool {
         let pool: &'static Pool = Box::leak(Box::new(Pool {
             state: Mutex::new(State { work: None, count: 0, running: 0, panicked: false }),
             more: Condvar::new(),
@@ -301,7 +302,7 @@ impl Pool {
 
     /// Calls `f` with every number below `count`, on the pool's threads and
     /// this one, and returns when every call has.
-    fn each(&self, count: usize, f: &(dyn Fn(usize) + Sync)) {
+    pub(crate) fn each(&self, count: usize, f: &(dyn Fn(usize) + Sync)) {
         if count < 2 || self.threads < 2 {
             (0..count).for_each(f);
             return;

@@ -239,6 +239,14 @@ pub const RT_PLACES_STEP: u32 = RT_PLACES_COUNT * 4;
 /// in the [`SLOT_RT_COUNTS`] buffer at which the counts of the dispatch's
 /// program begin (check mode only).
 pub const USER_RT_COUNTS: u32 = 0x109;
+/// `RootType::Other` code of a user-data dword the host sets to 0. On NVIDIA,
+/// every other user-data read of a graphics stage adds it to its row
+/// (`lower.rs` `user_at`, `user_zero_wanted`), so the row is one the driver
+/// cannot know when it compiles the program: NVIDIA drivers (generations 20 to
+/// 50, drivers 566 to 621, including 620.73.04) return stale values for some
+/// reads of root constants at a constant row in mesh-shader graphics pipelines
+/// (upstream #433 / #2811).
+pub const USER_ZERO: u32 = 0x10a;
 
 /// The check counts of one program in the [`SLOT_RT_COUNTS`] buffer: one
 /// 64-bit count for each of [`rt_count`], its low dword first, added to as
@@ -1717,6 +1725,7 @@ mod tests {
             ("USER_RT_VIEWS", USER_RT_VIEWS),
             ("USER_PIXEL_MASK", USER_PIXEL_MASK),
             ("USER_RT_COUNTS", USER_RT_COUNTS),
+            ("USER_ZERO", USER_ZERO),
             ("VERTEX_BUFFERS", crate::native::VERTEX_BUFFERS),
             ("PIXEL_PIECES", crate::native::PIXEL_PIECES),
             ("COMPUTE_PIECES", crate::native::COMPUTE_PIECES),

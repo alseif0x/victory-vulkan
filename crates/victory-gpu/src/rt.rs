@@ -913,6 +913,10 @@ pub(crate) struct Entry {
     /// update in place, never 0 while it has an id. Rides with the id in the
     /// lookup table's word 7 ([`StructureMap::card_table`]).
     pub generation: u16,
+    /// The number of the job that last built, updated or copied it, where jobs have one
+    /// (the bridge to Vulkan; 0 for none): an update is recorded with the job it relies
+    /// on, and is made a build if that job is not the last the card has run there.
+    pub job: u64,
 }
 
 impl Entry {
@@ -943,6 +947,7 @@ impl Entry {
             checked: Kept::default(),
             seal: 0,
             generation: 0,
+            job: 0,
         }
     }
 }
@@ -1894,6 +1899,31 @@ impl TopSlots {
             }
         }
         table
+    }
+
+    /// For the report of a lost device: every tied slot as it stands in `frame`, and whether
+    /// [`TopSlots::table_native`] would give it a row now (`ROW`).
+    pub(crate) fn said(&self, frame: u64) -> String {
+        let slots: Vec<String> = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.tied)
+            .map(|(i, s)| {
+                format!(
+                    "slot {i}: {:#x}+{:#x} built {} frames ago{}{}{}{}{}",
+                    s.start,
+                    s.len,
+                    frame.saturating_sub(s.built_frame),
+                    if s.card { " card" } else { "" },
+                    if s.card_whole { " whole" } else { "" },
+                    if s.trusted_from == UNTRUSTED { " untrusted" } else { "" },
+                    if s.stale { " stale" } else { "" },
+                    if s.native_row(frame) { " ROW" } else { "" },
+                )
+            })
+            .collect();
+        if slots.is_empty() { "no slot tied".to_string() } else { slots.join("; ") }
     }
 
     /// Whether, in `frame`, some row of [`TopSlots::table_native`] is set.
@@ -3304,6 +3334,16 @@ pub fn seal_said(frames: f64) -> String {
 /// of the driver's).
 pub(crate) fn mirror() -> MutexGuard<'static, Mirror> {
     MIRROR.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The mirror if nothing holds it: for the report of a lost device, which must not wait
+/// for a thread that may never come back.
+pub(crate) fn mirror_if_free() -> Option<MutexGuard<'static, Mirror>> {
+    match MIRROR.try_lock() {
+        Ok(m) => Some(m),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
 }
 
 // ---------------------------------------------------------------------------

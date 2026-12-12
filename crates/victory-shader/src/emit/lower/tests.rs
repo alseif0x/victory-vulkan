@@ -1430,3 +1430,309 @@ fn memory_base_handles_are_not_clamped_at_view_heap_limit() {
         );
     });
 }
+
+/// RDNA2 MUBUF `idxen=1`, `offen=0`, `soffset=0` (const 0 = 0x80).
+const fn mubuf_idxen_test(op: u8, vdata: u8, vaddr: u8, srsrc: u8) -> [u32; 2] {
+    [
+        0x38 << 26 | (op as u32) << 18 | 1 << 13,
+        0x80 << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8 | vaddr as u32,
+    ]
+}
+
+/// RDNA2 SMEM `s_load_dwordx4 s[dst:dst+3], s[base:base+1], byte_offset` (soffset = null).
+const fn s_load_dwordx4_test(dst: u8, base: u8, byte_offset: u32) -> [u32; 2] {
+    [
+        0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1),
+        (125 << 25) | (byte_offset & 0x1F_FFFF),
+    ]
+}
+
+/// Typed `d16` UAV loads and stores (`buffer_load_format_d16_*` /
+/// `buffer_store_format_d16_*`) branch on `VIEW_INTEGER`/`VIEW_SIGNED` so
+/// integer views use typed integer handles (`0x405` uint4 / `0x404` int4) with
+/// `bufferLoad.i32`/`bufferStore.i32`, and float/norm views stay on `0x409`
+/// (`float4`) with `bufferLoad.f32`/`bufferStore.f32`.
+#[test]
+fn typed_d16_table_uav_uses_integer_handles_and_i32_ops() {
+    use super::super::shader::{SLOT_STRIDES, SLOT_TABLE_STRIDES};
+
+    let mut words = Vec::new();
+    words.push(0xBE81_0380); // s_mov_b32 s1, 0
+    // s[8:11] = table[0] (src typed UAV), s[12:15] = table[1] (dst typed UAV).
+    words.extend_from_slice(&s_load_dwordx4_test(8, 0, 0));
+    words.extend_from_slice(&s_load_dwordx4_test(12, 0, 32));
+    // buffer_load_format_d16_xyzw v[2:3], v0, s[8:11], 0 idxen (op 0x83)
+    words.extend_from_slice(&mubuf_idxen_test(0x83, 2, 0, 8));
+    // buffer_store_format_d16_xyzw v[2:3], v0, s[12:15], 0 idxen (op 0x87)
+    words.extend_from_slice(&mubuf_idxen_test(0x87, 2, 0, 12));
+    // buffer_load_format_d16_x v4, v0, s[8:11], 0 idxen (op 0x80)
+    words.extend_from_slice(&mubuf_idxen_test(0x80, 4, 0, 8));
+    // buffer_store_format_d16_x v4, v0, s[12:15], 0 idxen (op 0x84)
+    words.extend_from_slice(&mubuf_idxen_test(0x84, 4, 0, 12));
+    words.push(S_ENDPGM);
+
+    let layout = vec![root(RootType::Table, 0, 0)];
+    let used: Vec<UsedResource> = (0..2u32)
+        .map(|k| UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: k * 8,
+            lower_bound: k,
+            stride: 4,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        })
+        .collect();
+
+    INSPECT_OFFSETS.set(Some(|m| {
+        let load_i32: Vec<_> = m
+            .call_args("dx.op.bufferLoad.i32")
+            .map(|a| m.annotate_props(a[1]))
+            .collect();
+        let load_f32: Vec<_> = m
+            .call_args("dx.op.bufferLoad.f32")
+            .map(|a| m.annotate_props(a[1]))
+            .collect();
+        let store_i32: Vec<_> = m
+            .call_args("dx.op.bufferStore.i32")
+            .map(|a| (m.annotate_props(a[1]), m.int_value(a[8])))
+            .collect();
+        let store_f32: Vec<_> = m
+            .call_args("dx.op.bufferStore.f32")
+            .map(|a| (m.annotate_props(a[1]), m.int_value(a[8])))
+            .collect();
+
+        // 2 d16 loads -> 2 SINT (0x404) + 2 UINT (0x405) i32 loads, 2 FLOAT (0x409) f32 loads.
+        assert_eq!(load_i32.len(), 4, "expected 4 bufferLoad.i32 calls: {load_i32:?}");
+        assert_eq!(
+            load_i32.iter().filter(|&&p| p == Some((10 | 0x1000, 0x405))).count(),
+            2,
+            "expected 2 uint4 UAV bufferLoad.i32 calls: {load_i32:?}"
+        );
+        assert_eq!(
+            load_i32.iter().filter(|&&p| p == Some((10 | 0x1000, 0x404))).count(),
+            2,
+            "expected 2 int4 UAV bufferLoad.i32 calls: {load_i32:?}"
+        );
+        assert_eq!(
+            load_f32,
+            vec![Some((10 | 0x1000, 0x409)); 2],
+            "bufferLoad.f32 must only use float4 (0x409) handles"
+        );
+
+        // 2 d16 stores -> 2 SINT (0x404) + 2 UINT (0x405) i32 stores, 2 FLOAT (0x409) f32 stores, all mask 0xF.
+        assert_eq!(store_i32.len(), 4, "expected 4 bufferStore.i32 calls: {store_i32:?}");
+        assert_eq!(
+            store_i32.iter().filter(|&&p| p == (Some((10 | 0x1000, 0x405)), Some(0xF))).count(),
+            2,
+            "expected 2 uint4 UAV bufferStore.i32 calls: {store_i32:?}"
+        );
+        assert_eq!(
+            store_i32.iter().filter(|&&p| p == (Some((10 | 0x1000, 0x404)), Some(0xF))).count(),
+            2,
+            "expected 2 int4 UAV bufferStore.i32 calls: {store_i32:?}"
+        );
+        assert_eq!(
+            store_f32,
+            vec![(Some((10 | 0x1000, 0x409)), Some(0xF)); 2],
+            "bufferStore.f32 must only use float4 (0x409) handles"
+        );
+    }));
+
+    let lowered = lower_with(&words, layout, used).expect("lower d16 UAV shader");
+    assert!(INSPECT_OFFSETS.get().is_none());
+    assert!(lowered.root_srvs.contains(&SLOT_TABLE_STRIDES));
+    assert!(!lowered.root_srvs.contains(&SLOT_STRIDES));
+}
+
+/// Guarded (narrowed-EXEC) `d16` typed loads and stores across all four widths
+/// (`x`, `xy`, `xyz`, `xyzw`) lower cleanly with valid structured CFG and
+/// matching integer/float typed handles.
+#[test]
+fn typed_d16_guarded_all_widths_lower_with_matching_handles() {
+    use super::super::shader::SLOT_TABLE_STRIDES;
+
+    let mut words = Vec::new();
+    words.push(0xBE81_0380); // s_mov_b32 s1, 0
+    words.extend_from_slice(&s_load_dwordx4_test(8, 0, 0));
+    words.extend_from_slice(&s_load_dwordx4_test(12, 0, 32));
+    // v_cmp_gt_u32 vcc, 4, v0; s_and_saveexec_b32 s16, vcc (narrows EXEC -> lane guard)
+    words.push(0x7D88_0084); // v_cmp_gt_u32_e32 vcc_lo, 4, v0
+    words.push(0xBE90_3C6A); // s_and_saveexec_b32 s16, vcc_lo
+    // d16_x (0x80/0x84), d16_xy (0x81/0x85), d16_xyz (0x82/0x86), d16_xyzw (0x83/0x87)
+    for (load_op, store_op) in [(0x80, 0x84), (0x81, 0x85), (0x82, 0x86), (0x83, 0x87)] {
+        words.extend_from_slice(&mubuf_idxen_test(load_op, 2, 0, 8));
+        words.extend_from_slice(&mubuf_idxen_test(store_op, 2, 0, 12));
+    }
+    words.push(0xBEFE_0310); // s_mov_b32 exec_lo, s16
+    words.push(S_ENDPGM);
+
+    let layout = vec![root(RootType::Table, 0, 0)];
+    let used: Vec<UsedResource> = (0..2u32)
+        .map(|k| UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: k * 8,
+            lower_bound: k,
+            stride: 4,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        })
+        .collect();
+
+    INSPECT_OFFSETS.set(Some(|m| {
+        assert_eq!(m.calls_to("bufferLoad.i32"), 8);
+        assert_eq!(m.calls_to("bufferLoad.f32"), 4);
+        assert_eq!(m.calls_to("bufferStore.i32"), 8);
+        assert_eq!(m.calls_to("bufferStore.f32"), 4);
+        for a in m.call_args("dx.op.bufferLoad.i32") {
+            assert!(matches!(
+                m.annotate_props(a[1]),
+                Some((0x100A, 0x404)) | Some((0x100A, 0x405))
+            ));
+        }
+        for a in m.call_args("dx.op.bufferStore.i32") {
+            assert!(matches!(
+                m.annotate_props(a[1]),
+                Some((0x100A, 0x404)) | Some((0x100A, 0x405))
+            ));
+            assert_eq!(m.int_value(a[8]), Some(0xF));
+        }
+        for a in m.call_args("dx.op.bufferLoad.f32") {
+            assert_eq!(m.annotate_props(a[1]), Some((0x100A, 0x409)));
+        }
+        for a in m.call_args("dx.op.bufferStore.f32") {
+            assert_eq!(m.annotate_props(a[1]), Some((0x100A, 0x409)));
+            assert_eq!(m.int_value(a[8]), Some(0xF));
+        }
+    }));
+    let lowered = lower_with(&words, layout, used).expect("lower guarded d16 all widths");
+    assert!(INSPECT_OFFSETS.get().is_none());
+    assert!(lowered.root_srvs.contains(&SLOT_TABLE_STRIDES));
+}
+
+/// Typed `d16` SRV loads (both `Table` and `ResourceHeap`) emit SRV integer
+/// handles (`(10, 0x405)` / `(10, 0x404)`, without the UAV bit `0x1000`) for
+/// `bufferLoad.i32`, and `(10, 0x409)` for `bufferLoad.f32`.
+#[test]
+fn typed_d16_srv_and_resource_heap_use_matching_typed_handles() {
+    use super::super::shader::{SLOT_STRIDES, SLOT_TABLE_STRIDES};
+
+    // Case 1: Table SRV with buffer_load_format_d16_xy (op 0x81) -> raw UAV store.
+    let mut table_words = Vec::new();
+    table_words.push(0xBE81_0380); // s_mov_b32 s1, 0
+    table_words.extend_from_slice(&s_load_dwordx4_test(8, 0, 0));
+    table_words.extend_from_slice(&s_load_dwordx4_test(12, 0, 32));
+    table_words.extend_from_slice(&mubuf_idxen_test(0x81, 2, 0, 8));
+    // buffer_store_dword v2, v0, s[12:15], 0 offen (op 0x1C)
+    table_words.extend_from_slice(&[
+        0x38 << 26 | 0x1C << 18 | 1 << 12,
+        0x80 << 24 | (12u32 >> 2) << 16 | (2u32 << 8),
+    ]);
+    table_words.push(S_ENDPGM);
+    let table_layout = vec![root(RootType::Table, 0, 0)];
+    let table_used = vec![
+        UsedResource {
+            kind: ResourceType::Srv,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 4,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        },
+        UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 8,
+            lower_bound: 1,
+            stride: 1,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        },
+    ];
+    INSPECT_OFFSETS.set(Some(|m| {
+        let mut load_i32: Vec<_> = m
+            .call_args("dx.op.bufferLoad.i32")
+            .map(|a| m.annotate_props(a[1]))
+            .collect();
+        load_i32.sort();
+        let load_f32: Vec<_> = m
+            .call_args("dx.op.bufferLoad.f32")
+            .map(|a| m.annotate_props(a[1]))
+            .collect();
+        assert_eq!(load_i32, vec![Some((10, 0x404)), Some((10, 0x405))]);
+        assert_eq!(load_f32, vec![Some((10, 0x409))]);
+    }));
+    let lowered = lower_with(&table_words, table_layout, table_used).expect("lower table d16 SRV");
+    assert!(INSPECT_OFFSETS.get().is_none());
+    assert!(lowered.root_srvs.contains(&SLOT_TABLE_STRIDES));
+    assert!(!lowered.root_srvs.contains(&SLOT_STRIDES));
+
+    // Case 2: ResourceHeap SRV with buffer_load_format_d16_x (op 0x80) -> LDS write.
+    let mut heap_words = Vec::new();
+    heap_words.push(0xBE81_0380); // s_mov_b32 s1, 0
+    heap_words.extend_from_slice(&s_load_dwordx4_test(8, 0, 0));
+    heap_words.extend_from_slice(&mubuf_idxen_test(0x80, 2, 0, 8));
+    heap_words.extend_from_slice(&[0xD834_0000, 0x0000_0200]); // ds_write_b32 v0, v2
+    heap_words.push(S_ENDPGM);
+    let heap_layout = vec![root(RootType::ResourceHeap, 0, 0)];
+    INSPECT_OFFSETS.set(Some(|m| {
+        let mut load_i32: Vec<_> = m
+            .call_args("dx.op.bufferLoad.i32")
+            .map(|a| m.annotate_props(a[1]))
+            .collect();
+        load_i32.sort();
+        let load_f32: Vec<_> = m
+            .call_args("dx.op.bufferLoad.f32")
+            .map(|a| m.annotate_props(a[1]))
+            .collect();
+        assert_eq!(load_i32, vec![Some((10, 0x404)), Some((10, 0x405))]);
+        assert_eq!(load_f32, vec![Some((10, 0x409))]);
+    }));
+    let lowered = lower_with(&heap_words, heap_layout, vec![]).expect("lower heap d16 SRV");
+    assert!(INSPECT_OFFSETS.get().is_none());
+    assert!(lowered.root_srvs.contains(&SLOT_STRIDES));
+    assert!(!lowered.root_srvs.contains(&SLOT_TABLE_STRIDES));
+}
+
+/// Non-`d16` typed loads (`buffer_load_format_x`) keep the single float handle
+/// without adding `SLOT_TABLE_STRIDES` or CFG branches.
+#[test]
+fn typed_non_d16_table_load_stays_on_float_handle_without_strides() {
+    use super::super::shader::{SLOT_STRIDES, SLOT_TABLE_STRIDES};
+
+    let mut words = Vec::new();
+    words.push(0xBE81_0380); // s_mov_b32 s1, 0
+    words.extend_from_slice(&s_load_dwordx4_test(8, 0, 0));
+    words.extend_from_slice(&mubuf_idxen_test(0x00, 2, 0, 8)); // buffer_load_format_x
+    words.extend_from_slice(&[0xD834_0000, 0x0000_0200]); // ds_write_b32 v0, v2
+    words.push(S_ENDPGM);
+    let layout = vec![root(RootType::Table, 0, 0)];
+    let used = vec![UsedResource {
+        kind: ResourceType::Srv,
+        root: RootType::Table,
+        table_offset_dwords: 0,
+        lower_bound: 0,
+        stride: 4,
+        dwords: 4,
+        user_data: 0,
+        slot: 0,
+    }];
+    INSPECT_OFFSETS.set(Some(|m| {
+        assert_eq!(m.calls_to("bufferLoad.i32"), 0);
+        let load_f32: Vec<_> = m
+            .call_args("dx.op.bufferLoad.f32")
+            .map(|a| m.annotate_props(a[1]))
+            .collect();
+        assert_eq!(load_f32, vec![Some((10, 0x409))]);
+    }));
+    let lowered = lower_with(&words, layout, used).expect("lower non-d16 typed SRV");
+    assert!(INSPECT_OFFSETS.get().is_none());
+    assert!(!lowered.root_srvs.contains(&SLOT_TABLE_STRIDES));
+    assert!(!lowered.root_srvs.contains(&SLOT_STRIDES));
+}

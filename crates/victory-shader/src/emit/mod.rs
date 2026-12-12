@@ -163,14 +163,14 @@ pub use bitcode::census;
 pub use container::hash as container_hash;
 pub use sampler::StaticSampler;
 pub use lower::{
-    RAY_QUERY_BOUND, RAY_QUERY_CHECK, RAY_QUERY_CHECK_GUIDED, RAY_QUERY_CHECK_NATIVE, RAY_QUERY_MASKED, RAY_QUERY_NATIVE, RAY_QUERY_NATIVE_CARD, RAY_QUERY_OFF, RAY_QUERY_ON, RAY_QUERY_PLACES, host_settings, lds_clamped, lds_clamped_mesh,
-    sampled_marks_on, set_host_max_wave, set_host_ray_query, set_host_rdna, with_pixel_mask, with_program,
+    RAY_QUERY_BOUND, RAY_QUERY_CHECK, RAY_QUERY_CHECK_GUIDED, RAY_QUERY_CHECK_NATIVE, RAY_QUERY_MASKED, RAY_QUERY_NATIVE, RAY_QUERY_NATIVE_CARD, RAY_QUERY_OFF, RAY_QUERY_ON, RAY_QUERY_PLACES, host_nvidia, host_settings, lds_clamped, lds_clamped_mesh,
+    sampled_marks_on, sampled_marks_pixel_only, set_host_max_wave, set_host_nvidia, set_host_ray_query, set_host_rdna, with_pixel_mask, with_program,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, PAIR_MISS_ENTRIES, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_CODE_TABLE, SLOT_CODE_TABLE_PS, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_SAMPLED,
     SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS,
-    USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK, constants_raw, program_key, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
+    USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK, USER_ZERO, constants_raw, program_key, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 // The card's ray tracing cores for the title's walks (`VICTORY_RT_HW`).
 pub use shader::{

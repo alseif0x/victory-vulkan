@@ -485,6 +485,32 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     }
 }
 
+/// Like [`recycle`], but under `VICTORY_VK_BYPASS_D3D12=1` defers dropping
+/// `Detached` lists (and releasing their dynamic descriptor slots, shared
+/// tables, upload buffers, and `HostList`s) onto `CompletionHub` strictly after
+/// the submitted Vulkan batch completes on the GPU.
+#[cfg(windows)]
+pub(crate) fn recycle_deferred(lists: Vec<Detached>, ran: Vec<usize>) {
+    if crate::vulkan_bridge::bypass_d3d12() {
+        struct SendDetachedBatch(Vec<Detached>, Vec<usize>);
+        // SAFETY: `Detached` lists are exclusively owned after submission and
+        // moved to `CompletionHub` for post-GPU recycling, matching `Flight`/`Line`
+        // and `Idle`.
+        unsafe impl Send for SendDetachedBatch {}
+        impl SendDetachedBatch {
+            fn recycle(self) {
+                recycle(self.0, &self.1);
+            }
+        }
+        let batch = SendDetachedBatch(lists, ran);
+        crate::vulkan_bridge::defer_after_submit(Box::new(move || {
+            batch.recycle();
+        }));
+    } else {
+        recycle(lists, &ran);
+    }
+}
+
 /// A wait for a memory value recorded into list `this`, with waits cut
 /// into lists (`crate::queue::cuts`). On the console the queue runs the
 /// list up to the wait, stands there until the value is in memory, and
@@ -1479,7 +1505,9 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             crate::resource::buffer_bytes(dst),
             crate::resource::buffer_bytes(src),
         ) {
-            buffer_copy(this, list, to, from, a.min(b) as usize);
+            let len = a.min(b);
+            crate::vulkan_bridge::record_copy_buffer(list.vk_id(), from as u64, to as u64, len);
+            buffer_copy(this, list, to, from, len as usize);
         }
     }
     #[cfg(not(windows))]
@@ -2453,6 +2481,7 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
         && dst != 0
         && src != 0
     {
+        crate::vulkan_bridge::record_copy_buffer(list.vk_id(), src, dst, len);
         let len = len as usize;
         if list.place_copy(dst as usize, src as usize, len) {
             with_state(this, |_, state| state.copied());
@@ -2464,6 +2493,7 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
             {
                 // SAFETY: both ranges are committed title memory.
                 unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len) };
+                crate::watch::wrote(dst as usize, len);
             }
         });
     }

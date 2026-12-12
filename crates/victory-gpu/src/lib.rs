@@ -316,6 +316,14 @@ pub use rt::rt_check_taken;
 /// (`VICTORY_RT_HW` with `VICTORY_RT_NATIVE=1`, on a card of tier 1.1): false
 /// until the host's device is made, so asked each time.
 pub use rt::on as rt_on;
+/// (`VICTORY_VK_RT_CARD_PAGES=<MiB>`, `0`: off.) The bottom levels at `updated` (title
+/// address, bytes) are updated in place by the builder's call about to be recorded, and
+/// `others` are the extents the same call builds otherwise; under the Vulkan bridge the
+/// whole pages of the first are kept in card memory (`vulkan_bridge::rt_card_pages`).
+#[cfg(windows)]
+pub fn rt_card_pages(updated: &[(u64, u64)], others: &[(u64, u64)]) {
+    vulkan_bridge::rt_card_pages(updated, others);
+}
 /// Whether the native modes (`VICTORY_RT_HW=native`, `native-card` or
 /// `check-native`) are on for the run: [`rt_on`] and one of those values.
 pub use rt::native_on as rt_native;

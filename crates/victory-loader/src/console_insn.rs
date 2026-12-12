@@ -557,6 +557,23 @@ fn writable_to(va: usize, end: usize) -> Option<usize> {
     Some(to.min(end))
 }
 
+/// Whether the bytes `code` at `at` are a patch this module writes over a console instruction:
+/// a jump into one of the stub areas ([`put_stub`], [`patch_clzero`]), the replacement of a
+/// wait ([`wait_patch`]) or the no-ops of `clwb`. The processor raises no illegal-instruction
+/// exception on any of them, so one raised at such a place was raised on what stood there
+/// before.
+fn patched_meanwhile(at: usize, code: &[u8]) -> bool {
+    match *code {
+        [0xe9, a, b, c, d, ..] => {
+            let to = (at as i64 + 5 + i64::from(i32::from_le_bytes([a, b, c, d]))) as usize;
+            let stubs = STUBS.lock().unwrap_or_else(|e| e.into_inner());
+            stubs.iter().any(|&(place, _)| (place..place + STUBS_LEN).contains(&to))
+        }
+        [0x0f, 0x1f, 0x00, ..] | [0xf3, 0x90, 0x90, ..] | [0x90, ..] => true,
+        _ => false,
+    }
+}
+
 /// An illegal instruction at `ctx.Rip`: a console-only one is emulated and stepped over
 /// (`CONTINUE_EXECUTION`); anything else returns 0 (the crash report and the title's handlers
 /// see it).
@@ -585,7 +602,15 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     };
     // SAFETY: `n` bytes at `rip` are readable.
     let code = unsafe { std::slice::from_raw_parts(rip as *const u8, n) };
-    let Some((what, len)) = decode::decode(code) else { return 0 };
+    let Some((what, len)) = decode::decode(code) else {
+        // No console instruction is there now. If what is there is a patch of ours, another
+        // thread faulted at this place first and replaced the instruction between this
+        // thread's fault and this look: the thread goes on at the same place, where the
+        // patch runs. (It was taken for an exception that is not ours and left unhandled,
+        // which ended the run: `0xc000001d` at a place whose bytes were our own jump,
+        // 2026-12-10, as the title entered play with several threads at one `extrq`.)
+        return if patched_meanwhile(rip, code) { CONTINUE_EXECUTION } else { 0 };
+    };
     let code_len = len;
     static SEEN: std::sync::Mutex<Vec<std::mem::Discriminant<ConsoleOnly>>> = std::sync::Mutex::new(Vec::new());
     if let Ok(mut seen) = SEEN.lock()
@@ -767,6 +792,23 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What stands at a place another thread patched between this thread's fault and its
+    /// handler's look is known as a patch; the title's own code is not, nor a jump that does
+    /// not lead into a stub area.
+    #[test]
+    fn a_place_patched_meanwhile_is_known_by_its_bytes() {
+        assert!(patched_meanwhile(0x1000, &[0x0f, 0x1f, 0x00, 0xcc]), "monitorx's replacement");
+        assert!(patched_meanwhile(0x1000, &[0xf3, 0x90, 0x90]), "mwaitx's replacement");
+        assert!(patched_meanwhile(0x1000, &[0x90, 0x90, 0x90]), "clwb's no-ops");
+        // (No stub area is ever made at the null page.)
+        let nowhere = jump(0x1000, 0x40).unwrap();
+        assert!(!patched_meanwhile(0x1000, &nowhere), "a jump that is not into a stub area");
+        assert!(!patched_meanwhile(0x1000, &[0x0f, 0x0b]), "ud2");
+        assert!(!patched_meanwhile(0x1000, &[0x66, 0x0f, 0x78, 0xc0, 0x08, 0x10]), "extrq, not patched");
+        assert!(!patched_meanwhile(0x1000, &[0xe9, 0x00]), "too short for a jump");
+        assert!(!patched_meanwhile(0x1000, &[]));
+    }
 
     #[test]
     fn wait_instructions_are_replaced_inside_sixteen_aligned_bytes() {

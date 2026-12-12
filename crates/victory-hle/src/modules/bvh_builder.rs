@@ -1313,12 +1313,41 @@ extern "system" fn build_batched(this: *mut c_void, list: *mut c_void, count: u3
     let ours = Instant::now();
     let mut seen = extents(this, descs.cast(), count);
     OURS_NANOS[OURS_BUILD_SIZES].fetch_add(nanos(ours.elapsed()), Relaxed);
+    // (`VICTORY_VK_RT_CARD_PAGES`.) The bottom levels this batch updates in place and the
+    // extents it builds otherwise, before the builder records the call: under the Vulkan
+    // bridge the pages of the first are kept in card memory.
+    if rt_card_pages_enabled() {
+        if seen.hw.is_empty() && seen.tops.is_empty() {
+            victory_gpu::rt_card_pages(&[], &[]);
+        } else {
+            let in_place = |b: &&BottomBuild| b.flags & PERFORM_UPDATE != 0 && b.dest != 0 && b.source == b.dest;
+            let updated: Vec<(u64, u64)> = seen.hw.iter().filter(in_place).map(|b| (b.dest, b.title_len)).collect();
+            let others: Vec<(u64, u64)> = seen
+                .hw
+                .iter()
+                .filter(|b| !in_place(b))
+                .map(|b| (b.dest, b.title_len))
+                .chain(seen.tops.iter().map(|t| (t.dest, t.title_len)))
+                .collect();
+            victory_gpu::rt_card_pages(&updated, &others);
+        }
+    }
     // The card's time for the calls the library records here, by what the
     // batch builds (stamps in the title's list, around the call).
     let stamp = stamps_on().then(|| victory_gpu::call_stamp_begin(list.cast_const(), seen.stamp())).flatten();
     let started = Instant::now();
-    // SAFETY: the title's own function, with the title's arguments.
-    unsafe { std::mem::transmute::<*const (), Build>(f)(this, list, count, descs) };
+    // The title's own function, with the title's arguments; or, with the hardware's
+    // structures and `VICTORY_RT_SW_UPDATES=0`, without the batch's updates in place of
+    // bottom levels ([`without_updates`]).
+    match without_updates(descs.cast(), count) {
+        Some(kept) if kept.is_empty() => {}
+        // SAFETY: the title's own function; `kept` are the title's descriptions, fewer.
+        Some(kept) => unsafe {
+            std::mem::transmute::<*const (), Build>(f)(this, list, kept.len() as u32, kept.as_ptr().cast())
+        },
+        // SAFETY: the title's own function, with the title's arguments.
+        None => unsafe { std::mem::transmute::<*const (), Build>(f)(this, list, count, descs) },
+    }
     let took = started.elapsed();
     if let Some(stamp) = stamp {
         victory_gpu::call_stamp_end(list.cast_const(), stamp);
@@ -1345,6 +1374,68 @@ extern "system" fn build_batched(this: *mut c_void, list: *mut c_void, count: u3
     }
     note(BUILD, u64::from(count), took);
 }
+
+/// Whether the Vulkan bridge's card-page pool (`VICTORY_VK_RT_CARD_PAGES`) may be active
+/// for this run: false on D3D12 or when explicitly disabled (`0`), avoiding per-batch
+/// allocations in [`build_batched`].
+fn rt_card_pages_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let vk = std::env::var("VICTORY_BACKEND")
+            .is_ok_and(|v| v.eq_ignore_ascii_case("vulkan") || v.eq_ignore_ascii_case("shadow"));
+        let not_off = std::env::var("VICTORY_VK_RT_CARD_PAGES")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .is_none_or(|mb| mb > 0);
+        vk && not_off
+    })
+}
+
+/// With the hardware's structures and `VICTORY_RT_SW_UPDATES=0`: the batch as the console's
+/// builder is to record it, without its updates in place of bottom levels (a build that
+/// updates the structure it is given, wants nothing told back and is no top level). `None`:
+/// the batch as it is.
+///
+/// Such an update is a skinned mesh in this frame's pose. The hardware's copy of it is
+/// updated all the same, right after the call, and a ray's hit is found in that one; of the
+/// console's structure the hardware's side reads the leaves (which triangle of which
+/// geometry: no update changes them) and the top level's instances, which are built as
+/// before. What is left with the pose of the last build is the boxes of the console's own
+/// bottom level, which only a walk by the console's own programs reads.
+///
+/// A build is left out whole, never a stage of it: the builder's programs feed each other
+/// through memory (`victory_gpu::pipeline`), and they are recorded by the library for the
+/// builds it is given. The card's time for them was most of a frame (the program
+/// `c42a31951201f9a0`, 7 to 25 times a frame at 4 to 10 ms, of 9 to 20 ms for all the
+/// drawing).
+fn without_updates(batch: *const BatchedDesc, count: u32) -> Option<Vec<BatchedDesc>> {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    if !*OFF.get_or_init(|| std::env::var_os("VICTORY_RT_SW_UPDATES").is_some_and(|v| v == "0")) {
+        return None;
+    }
+    if batch.is_null() || count == 0 || count > BATCH_MOST || !victory_gpu::rt_on() {
+        return None;
+    }
+    // SAFETY: `count` descriptions at `batch`, as the title says (read as the library reads them).
+    let all: Vec<BatchedDesc> = (0..count as usize).map(|n| unsafe { batch.add(n).read_unaligned() }).collect();
+    let update = |d: &BatchedDesc| {
+        d.build.inputs.kind == BOTTOM_LEVEL
+            && d.build.inputs.flags & PERFORM_UPDATE != 0
+            && d.build.dest != 0
+            && d.build.source == d.build.dest
+            && d.postbuild_count == 0
+    };
+    let kept: Vec<BatchedDesc> = all.iter().copied().filter(|d| !update(d)).collect();
+    let left = (all.len() - kept.len()) as u64;
+    if left == 0 {
+        return None;
+    }
+    SW_UPDATES_LEFT.fetch_add(left, Relaxed);
+    Some(kept)
+}
+
+/// Updates in place the console's builder was not given ([`without_updates`]), since the start.
+static SW_UPDATES_LEFT: AtomicU64 = AtomicU64::new(0);
 
 /// Builds of one batch looked at for their extents, at most (the title's
 /// batches are of 16).

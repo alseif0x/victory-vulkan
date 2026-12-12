@@ -106,6 +106,11 @@ impl Symbols {
         // SAFETY: the system's own library and functions, by their names and
         // signatures.
         unsafe {
+            // (`VICTORY_TIMELINE_NO_SYMBOLS=1`: addresses stay module+offset. Under Wine the
+            // library faults reading this program's own debug data.)
+            if std::env::var_os("VICTORY_TIMELINE_NO_SYMBOLS").is_some_and(|v| v == "1") {
+                return None;
+            }
             let module = LoadLibraryExA(c"dbghelp.dll".as_ptr().cast(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
             if module.is_null() {
                 return None;

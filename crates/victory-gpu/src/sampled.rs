@@ -61,6 +61,67 @@ static LAST_LOG_MS: AtomicU64 = AtomicU64::new(0);
 /// the idle time, and their bytes.
 pub(crate) static COLD: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
+/// The marks of the Vulkan backend (`VICTORY_SAMPLED_MARKS=1` there): its shaders set the
+/// bits in a buffer of the bridge's own that the PC maps, and [`vk_sweep`] reads and clears
+/// them once a frame. No copy on the card and no fence: the buffer is the PC's memory.
+struct VkMarks {
+    /// By slot: the frame (low 32 bits, at least 1) it was last marked in.
+    seen: Box<[AtomicU32]>,
+    /// The frame of the last sweep (0: none yet).
+    last_sweep: AtomicU64,
+}
+
+static VK_MARKS: std::sync::OnceLock<Option<VkMarks>> = std::sync::OnceLock::new();
+
+fn vk_marks() -> Option<&'static VkMarks> {
+    VK_MARKS
+        .get_or_init(|| {
+            (victory_shader::emit::sampled_marks_on() && crate::vulkan_bridge::bypass_d3d12()).then(|| VkMarks {
+                seen: (0..SAMPLED_MARKS as usize * 32).map(|_| AtomicU32::new(0)).collect(),
+                last_sweep: AtomicU64::new(0),
+            })
+        })
+        .as_ref()
+}
+
+/// Slots [`vk_sweep`] found marked, since the start, and its sweeps.
+pub(crate) static VK_SWEPT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Reads the Vulkan backend's marks at `words` (`len` dwords the PC maps, which shaders set
+/// bits in), notes `frame` for every slot marked, clears them, and adds the slots to
+/// `marked` (no more than its capacity allows without growing past 16,384).
+///
+/// # Safety
+/// `words` is valid for reads and writes of `len` dwords for the call.
+pub(crate) unsafe fn vk_sweep(words: *mut u32, len: usize, frame: u64, marked: &mut Vec<u32>) {
+    let Some(m) = vk_marks() else {
+        return;
+    };
+    let stamp = (frame as u32).max(1);
+    let mut found = 0u64;
+    for w in 0..len.min(used_words()) {
+        // SAFETY: within `len`; the card may set bits meanwhile, and one set between the read
+        // and the clear is told at its next sample.
+        let word = unsafe { AtomicU32::from_ptr(words.add(w)) };
+        if word.load(Relaxed) == 0 {
+            continue;
+        }
+        let mut bits = word.swap(0, Relaxed);
+        found += u64::from(bits.count_ones());
+        while bits != 0 {
+            let slot = w * 32 + bits.trailing_zeros() as usize;
+            m.seen[slot].store(stamp, Relaxed);
+            if marked.len() < 16_384 {
+                marked.push(slot as u32);
+            }
+            bits &= bits - 1;
+        }
+    }
+    m.last_sweep.store(frame.max(1), Relaxed);
+    VK_SWEPT[0].fetch_add(found, Relaxed);
+    VK_SWEPT[1].fetch_add(1, Relaxed);
+}
+
 fn marks() -> Option<&'static Marks> {
     MARKS
         .get_or_init(|| {
@@ -318,6 +379,9 @@ fn consume_readback(m: &Marks, frame: u64) {
 /// Whether a shader marked slot `index` in frame `cutoff` or later; `None`
 /// without marks.
 pub(crate) fn sampled_since(index: u32, cutoff: u64) -> Option<bool> {
+    if let Some(v) = VK_MARKS.get().and_then(|o| o.as_ref()) {
+        return Some(seen_since(v.seen.get(index as usize)?.load(Relaxed), cutoff));
+    }
     let m = MARKS.get()?.as_ref()?;
     Some(seen_since(m.seen.get(index as usize)?.load(Relaxed), cutoff))
 }
@@ -325,6 +389,13 @@ pub(crate) fn sampled_since(index: u32, cutoff: u64) -> Option<bool> {
 /// Whether `VICTORY_SAMPLED_MARKS=1` has read its marks back at least once and a shader marked slot `index` within the last `frames`
 /// frames; `None` when sampled marks are off or still warming up.
 pub(crate) fn sampled_lately(index: u32, frames: u64) -> Option<bool> {
+    if let Some(v) = VK_MARKS.get().and_then(|o| o.as_ref()) {
+        let last = v.last_sweep.load(Relaxed);
+        if last == 0 {
+            return None;
+        }
+        return Some(seen_since(v.seen.get(index as usize)?.load(Relaxed), last.saturating_sub(frames)));
+    }
     let m = MARKS.get()?.as_ref()?;
     // (The last readback's frame; 0: none yet, still warming up.)
     let last = m.last_copy_frame.load(Relaxed);

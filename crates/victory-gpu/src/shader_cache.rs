@@ -202,7 +202,11 @@ fn build() -> [u8; 32] {
         // And sampled-slot marks (`VICTORY_SAMPLED_MARKS=1`): shaders translated
         // with root UAV `u251` (`SLOT_SAMPLED`) must never be served when the
         // switch is off, or `draw` leaves the root UAV unbound and the GPU faults.
-        if victory_shader::emit::sampled_marks_on() {
+        // (`VICTORY_SAMPLED_MARKS=ps`, pixel shaders' alone, is another translation.)
+        if victory_shader::emit::sampled_marks_pixel_only() {
+            bytes.extend_from_slice(b"VICTORY_SAMPLED_MARKS=ps");
+            bytes.push(0);
+        } else if victory_shader::emit::sampled_marks_on() {
             bytes.extend_from_slice(b"VICTORY_SAMPLED_MARKS=1");
             bytes.push(0);
         }
