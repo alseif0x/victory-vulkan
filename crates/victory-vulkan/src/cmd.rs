@@ -1131,6 +1131,22 @@ impl<'a> CommandRecorder<'a> {
         Ok(())
     }
 
+    /// Whether [`CommandRecorder::checkpoint`] leaves a mark (the device has
+    /// `VK_NV_device_diagnostic_checkpoints`).
+    pub fn has_checkpoints(&self) -> bool {
+        self.ring.dev.ext_checkpoints.is_some()
+    }
+
+    /// Leaves `marker` at this place of the list: once the device is lost,
+    /// `VulkanDevice::checkpoints_reached` says the last marks the card got to. Nothing
+    /// without the extension.
+    pub fn checkpoint(&mut self, marker: u64) {
+        if let Some(ext) = self.ring.dev.ext_checkpoints.as_ref() {
+            // SAFETY: a list being recorded; the marker is a number, never read as a pointer.
+            unsafe { ext.cmd_set_checkpoint(self.cmd, marker as usize as *const std::ffi::c_void) };
+        }
+    }
+
     pub fn dispatch(&mut self, group_x: u32, group_y: u32, group_z: u32) {
         unsafe {
             self.ring

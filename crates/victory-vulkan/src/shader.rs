@@ -1757,15 +1757,16 @@ pub fn create_mesh_graphics_pipeline(
 ///
 /// For multi-subgroup (`wg_threads > 32`) divergent early-return guards around
 /// barrier-bearing bodies (e.g. `if (x >= width || y >= height) return;` or
-/// `OpGroupNonUniformAll(Subgroup)` wave-skips) whose body has no
-/// `PhysicalStorageBuffer` accesses or impure helper calls, the entry branch is
+/// `OpGroupNonUniformAll(Subgroup)` wave-skips) whose body has no impure helper
+/// calls or unhandled `PhysicalStorageBuffer` dereferences, the entry branch is
 /// neutralized so all lanes converge at every `OpControlBarrier`, and for per-lane
-/// divergent guards every memory-mutating side effect inside the body
-/// (`OpImageWrite`, non-`Function`/`Private` `OpStore`/`OpCopyMemory*`, and
-/// mutating `OpAtomic*`) is structured-CFG predicated on the original guard
-/// condition so out-of-bounds lanes cannot corrupt LDS, buffers, or images.
-/// Any remaining genuinely thread/subgroup-divergent barriers are safely
-/// downgraded to `OpMemoryBarrier`.
+/// divergent guards every memory-mutating side effect and `PhysicalStorageBuffer`
+/// memory read inside the body (`OpImageWrite`, non-`Function`/`Private` `OpStore`,
+/// `OpCopyMemory*` touching non-private or PSB memory, mutating `OpAtomic*`, and
+/// `PhysicalStorageBuffer` `OpLoad`/`OpAtomicLoad`) is structured-CFG predicated
+/// on the original guard condition so out-of-bounds lanes cannot corrupt LDS,
+/// buffers, or images or fault on arbitrary BDA pointers. Any remaining genuinely
+/// thread/subgroup-divergent barriers are safely downgraded to `OpMemoryBarrier`.
 pub fn sanitize_divergent_barriers(words: &[u32]) -> (Vec<u32>, usize) {
     use std::collections::{HashMap, HashSet};
 
@@ -1774,6 +1775,12 @@ pub fn sanitize_divergent_barriers(words: &[u32]) -> (Vec<u32>, usize) {
     const OP_EXT_INST: u32 = 12;
     const OP_EXEC_MODE: u32 = 16;
     const OP_TYPE_BOOL: u32 = 20;
+    const OP_TYPE_INT: u32 = 21;
+    const OP_TYPE_FLOAT: u32 = 22;
+    const OP_TYPE_VECTOR: u32 = 23;
+    const OP_TYPE_MATRIX: u32 = 24;
+    const OP_TYPE_ARRAY: u32 = 28;
+    const OP_TYPE_STRUCT: u32 = 30;
     const OP_TYPE_POINTER: u32 = 32;
     const OP_CONSTANT_TRUE: u32 = 41;
     const OP_CONSTANT_FALSE: u32 = 42;
@@ -1794,15 +1801,19 @@ pub fn sanitize_divergent_barriers(words: &[u32]) -> (Vec<u32>, usize) {
     const OP_IN_BOUNDS_PTR_ACCESS_CHAIN: u32 = 70;
     const OP_DECORATE: u32 = 71;
     const OP_VECTOR_SHUFFLE: u32 = 79;
+    const OP_COMPOSITE_CONSTRUCT: u32 = 80;
     const OP_COMPOSITE_EXTRACT: u32 = 81;
     const OP_COMPOSITE_INSERT: u32 = 82;
+    const OP_COPY_OBJECT: u32 = 83;
     const OP_IMAGE_WRITE: u32 = 99;
     const OP_CONVERT_PTR_TO_U: u32 = 117;
     const OP_CONVERT_U_TO_PTR: u32 = 120;
+    const OP_BITCAST: u32 = 124;
     const OP_IADD: u32 = 128;
     const OP_LOGICAL_OR: u32 = 166;
     const OP_LOGICAL_AND: u32 = 167;
     const OP_LOGICAL_NOT: u32 = 168;
+    const OP_SELECT: u32 = 169;
     const OP_INOT_EQUAL: u32 = 171;
     const OP_UGREATER_THAN_EQUAL: u32 = 174;
     const OP_ULESS_THAN: u32 = 176;
@@ -1830,6 +1841,9 @@ pub fn sanitize_divergent_barriers(words: &[u32]) -> (Vec<u32>, usize) {
     const OP_GROUP_NON_UNIFORM_ALL: u32 = 334;
     const OP_GROUP_NON_UNIFORM_BROADCAST_FIRST: u32 = 338;
     const OP_GROUP_NON_UNIFORM_IADD: u32 = 349;
+    const OP_PTR_EQUAL: u32 = 401;
+    const OP_PTR_NOT_EQUAL: u32 = 402;
+    const OP_PTR_DIFF: u32 = 403;
     const OP_TERMINATE_INVOCATION: u32 = 4416;
     const OP_TRACE_RAY_KHR: u32 = 4445;
     const OP_EXECUTE_CALLABLE_KHR: u32 = 4446;
@@ -1867,6 +1881,7 @@ pub fn sanitize_divergent_barriers(words: &[u32]) -> (Vec<u32>, usize) {
     let mut const_null_by_ty: HashMap<u32, u32> = HashMap::new();
     let mut type_bool_end: HashMap<u32, usize> = HashMap::new();
     let mut type_def_end: HashMap<u32, usize> = HashMap::new();
+    let mut null_capable_types: HashSet<u32> = HashSet::new();
     let mut ptr_type_sc: HashMap<u32, u32> = HashMap::new();
     let mut global_id_type: HashMap<u32, u32> = HashMap::new();
     let mut global_div_ids: HashSet<u32> = HashSet::new();
@@ -1894,10 +1909,28 @@ pub fn sanitize_divergent_barriers(words: &[u32]) -> (Vec<u32>, usize) {
             }
             19..=38 if wc >= 2 => {
                 type_def_end.insert(inst[1], i + wc);
-                if op == OP_TYPE_BOOL {
-                    type_bool_end.insert(inst[1], i + wc);
-                } else if op == OP_TYPE_POINTER && wc >= 4 {
-                    ptr_type_sc.insert(inst[1], inst[2]);
+                match op {
+                    OP_TYPE_BOOL => {
+                        type_bool_end.insert(inst[1], i + wc);
+                        null_capable_types.insert(inst[1]);
+                    }
+                    OP_TYPE_INT | OP_TYPE_FLOAT => {
+                        null_capable_types.insert(inst[1]);
+                    }
+                    OP_TYPE_VECTOR | OP_TYPE_MATRIX | OP_TYPE_ARRAY if wc >= 4 => {
+                        if null_capable_types.contains(&inst[2]) {
+                            null_capable_types.insert(inst[1]);
+                        }
+                    }
+                    OP_TYPE_STRUCT => {
+                        if inst[2..].iter().all(|m| null_capable_types.contains(m)) {
+                            null_capable_types.insert(inst[1]);
+                        }
+                    }
+                    OP_TYPE_POINTER if wc >= 4 => {
+                        ptr_type_sc.insert(inst[1], inst[2]);
+                    }
+                    _ => {}
                 }
             }
             OP_DECORATE if wc >= 4 && inst[2] == 11 => {
@@ -2068,6 +2101,30 @@ pub fn sanitize_divergent_barriers(words: &[u32]) -> (Vec<u32>, usize) {
     }
 
     #[inline]
+    fn is_psb_ptr(
+        pid: u32,
+        id_type: &HashMap<u32, u32>,
+        ptr_type_sc: &HashMap<u32, u32>,
+    ) -> bool {
+        id_type
+            .get(&pid)
+            .and_then(|ty| ptr_type_sc.get(ty))
+            == Some(&SC_PHYSICAL_STORAGE_BUFFER)
+    }
+
+    #[inline]
+    fn is_psb_load(
+        op: u32,
+        inst: &[u32],
+        id_type: &HashMap<u32, u32>,
+        ptr_type_sc: &HashMap<u32, u32>,
+    ) -> bool {
+        matches!(op, OP_LOAD | OP_ATOMIC_LOAD)
+            && inst.len() >= 4
+            && is_psb_ptr(inst[3], id_type, ptr_type_sc)
+    }
+
+    #[inline]
     fn is_mutating_void_side_effect(
         op: u32,
         inst: &[u32],
@@ -2076,14 +2133,97 @@ pub fn sanitize_divergent_barriers(words: &[u32]) -> (Vec<u32>, usize) {
     ) -> bool {
         match op {
             OP_IMAGE_WRITE | OP_ATOMIC_STORE | OP_ATOMIC_FLAG_CLEAR => true,
-            OP_STORE | OP_COPY_MEMORY | OP_COPY_MEMORY_SIZED if inst.len() >= 3 => {
+            OP_STORE if inst.len() >= 3 => {
                 let sc = id_type
                     .get(&inst[1])
                     .and_then(|ty| ptr_type_sc.get(ty))
                     .copied();
                 !matches!(sc, Some(SC_FUNCTION | SC_PRIVATE))
             }
+            OP_COPY_MEMORY | OP_COPY_MEMORY_SIZED if inst.len() >= 3 => {
+                let dst_sc = id_type
+                    .get(&inst[1])
+                    .and_then(|ty| ptr_type_sc.get(ty))
+                    .copied();
+                let src_sc = id_type
+                    .get(&inst[2])
+                    .and_then(|ty| ptr_type_sc.get(ty))
+                    .copied();
+                !matches!(dst_sc, Some(SC_FUNCTION | SC_PRIVATE))
+                    || src_sc == Some(SC_PHYSICAL_STORAGE_BUFFER)
+            }
             _ => false,
+        }
+    }
+
+    /// Returns true if `inst` is an unexpected/unhandled `PhysicalStorageBuffer` operation
+    /// that cannot be proven memory-safe or cleanly predicated in an inactive lane.
+    #[inline]
+    fn is_unhandled_psb_op(
+        op: u32,
+        inst: &[u32],
+        id_type: &HashMap<u32, u32>,
+        ptr_type_sc: &HashMap<u32, u32>,
+    ) -> bool {
+        let wc = inst.len();
+        match op {
+            // Pure PSB pointer address / value operations (perform no memory access).
+            OP_UNDEF
+            | OP_CONVERT_U_TO_PTR
+            | OP_CONVERT_PTR_TO_U
+            | OP_BITCAST
+            | OP_ACCESS_CHAIN
+            | OP_IN_BOUNDS_ACCESS_CHAIN
+            | OP_PTR_ACCESS_CHAIN
+            | OP_IN_BOUNDS_PTR_ACCESS_CHAIN
+            | OP_COMPOSITE_CONSTRUCT
+            | OP_COMPOSITE_EXTRACT
+            | OP_COMPOSITE_INSERT
+            | OP_COPY_OBJECT
+            | OP_SELECT
+            | OP_PHI
+            | OP_PTR_EQUAL
+            | OP_PTR_NOT_EQUAL
+            | OP_PTR_DIFF => false,
+
+            // Memory operations explicitly predicated by block-splitting (with result-type
+            // null-capability checked for OpLoad / OpAtomicLoad / value-returning OpAtomic*).
+            OP_LOAD | OP_ATOMIC_LOAD if wc >= 4 => false,
+            OP_STORE | OP_COPY_MEMORY if wc >= 3 => false,
+            OP_COPY_MEMORY_SIZED if wc >= 4 => false,
+            OP_ATOMIC_STORE | OP_ATOMIC_FLAG_CLEAR => false,
+            _ if is_mutating_value_atomic(op) && wc >= 4 => false,
+
+            // Function calls are checked via `fn_impure` (which retains `is_psb_instruction`).
+            OP_FUNCTION_CALL => false,
+
+            // Standard instructions that may carry literal bitmask/index operands and never
+            // dereference PhysicalStorageBuffer pointers.
+            0 | 8 | OP_NO_LINE | OP_VECTOR_SHUFFLE | 86..=108 | 305..=314 | 5281..=5284
+            | OP_CONTROL_BARRIER | OP_MEMORY_BARRIER | OP_LOOP_MERGE | OP_SELECTION_MERGE
+            | OP_LABEL | OP_BRANCH | OP_BRANCH_COND | OP_SWITCH | OP_RETURN | OP_RETURN_VALUE
+            | OP_UNREACHABLE | OP_LIFETIME_START | OP_LIFETIME_STOP | 333..=375
+            | 4450..=4455 => false,
+
+            // OpExtInst: every operand from inst[5..] is an SSA ID.
+            OP_EXT_INST => {
+                (wc >= 3 && ptr_type_sc.get(&inst[1]) == Some(&SC_PHYSICAL_STORAGE_BUFFER))
+                    || (wc > 5
+                        && inst[5..]
+                            .iter()
+                            .any(|&id| is_psb_ptr(id, id_type, ptr_type_sc)))
+            }
+
+            // Any other opcode (e.g. OpCooperativeMatrixLoad/Store*, OpArrayLength,
+            // OpGenericCastToPtr*, or future extension memory ops): disqualify if its result
+            // type is a PSB pointer or any operand is a PSB pointer ID.
+            _ => {
+                (wc >= 2 && ptr_type_sc.get(&inst[1]) == Some(&SC_PHYSICAL_STORAGE_BUFFER))
+                    || (wc >= 2
+                        && inst[1..]
+                            .iter()
+                            .any(|&id| is_psb_ptr(id, id_type, ptr_type_sc)))
+            }
         }
     }
 
@@ -2103,12 +2243,7 @@ pub fn sanitize_divergent_barriers(words: &[u32]) -> (Vec<u32>, usize) {
         {
             return true;
         }
-        let check_ptr = |pid: u32| -> bool {
-            id_type
-                .get(&pid)
-                .and_then(|ty| ptr_type_sc.get(ty))
-                == Some(&SC_PHYSICAL_STORAGE_BUFFER)
-        };
+        let check_ptr = |pid: u32| -> bool { is_psb_ptr(pid, id_type, ptr_type_sc) };
         match op {
             OP_STORE | OP_ATOMIC_STORE | OP_ATOMIC_FLAG_CLEAR if wc >= 2 => check_ptr(inst[1]),
             OP_COPY_MEMORY | OP_COPY_MEMORY_SIZED if wc >= 3 => {
@@ -2653,11 +2788,11 @@ pub fn sanitize_divergent_barriers(words: &[u32]) -> (Vec<u32>, usize) {
 
         // Iteratively run phi-folding + post-dominance + uniformity taint analysis.
         // Whenever a multi-subgroup (`wg_threads > 32`) divergent early-return guard
-        // around a barrier-bearing body (with no PhysicalStorageBuffer accesses or
-        // impure helper calls) is discovered, neutralize its entry branch so all lanes
-        // converge at every barrier, record its guard predicate for every block in the
-        // body, and re-run the analysis so any nested or remaining divergent barriers
-        // are accurately classified.
+        // around a barrier-bearing body (with no impure helper calls or unhandled
+        // PhysicalStorageBuffer dereferences) is discovered, neutralize its entry
+        // branch so all lanes converge at every barrier, record its guard predicate
+        // for every block in the body, and re-run the analysis so any nested or
+        // remaining divergent barriers are accurately classified.
         loop {
             // Iteratively fold boolean and u32 OpPhis whose only remaining live incoming
             // edges share the same constant value (eliminates dead 4096 abort checks and
@@ -2954,12 +3089,17 @@ pub fn sanitize_divergent_barriers(words: &[u32]) -> (Vec<u32>, usize) {
                     for &ii in &blocks[bi].inst_indices {
                         let (off, op, wc) = insts[ii];
                         let inst = &words[off..off + wc];
-                        if op == OP_STORE && wc >= 3 {
+                        if matches!(op, OP_STORE | OP_COPY_MEMORY | OP_COPY_MEMORY_SIZED)
+                            && wc >= 3
+                        {
                             if let Some(&root) = priv_ptr_base.get(&inst[1])
                                 && !div_ids.contains(&root)
                                 && (bar_div[bi]
                                     || div_ids.contains(&inst[1])
-                                    || div_ids.contains(&inst[2]))
+                                    || div_ids.contains(&inst[2])
+                                    || (matches!(op, OP_COPY_MEMORY | OP_COPY_MEMORY_SIZED)
+                                        && block_preds.contains_key(&bi)
+                                        && is_psb_ptr(inst[2], &id_type, &ptr_type_sc)))
                             {
                                 div_ids.insert(root);
                                 changed = true;
@@ -3018,8 +3158,12 @@ pub fn sanitize_divergent_barriers(words: &[u32]) -> (Vec<u32>, usize) {
                                     | OP_ATOMIC_FMAX_EXT
                                     | OP_ATOMIC_FADD_EXT
                             )
+                            || (block_preds.contains_key(&bi)
+                                && is_psb_load(op, inst, &id_type, &ptr_type_sc))
                         {
-                            // OpAtomic* return values are unique per invocation.
+                            // OpAtomic* return values are unique per invocation, and
+                            // predicated PhysicalStorageBuffer loads in neutralized bodies
+                            // become divergent via OpPhi(loaded, null).
                             true
                         } else {
                             // Slice only actual SSA ID operands (exclude literal opcodes/indices).
@@ -3125,15 +3269,16 @@ pub fn sanitize_divergent_barriers(words: &[u32]) -> (Vec<u32>, usize) {
                         continue;
                     }
 
-                    // Ensure the body contains NO PhysicalStorageBuffer accesses, NO impure helper
-                    // calls, NO mesh/kill/terminate instructions, and every value-returning
-                    // OpAtomic* has a valid type for OpConstantNull synthesis.
+                    // Ensure the body contains NO unhandled PhysicalStorageBuffer dereferences,
+                    // NO impure helper calls, NO mesh/kill/terminate instructions, and every
+                    // value-returning OpAtomic* or PhysicalStorageBuffer OpLoad/OpAtomicLoad
+                    // has a non-pointer null-capable type for OpConstantNull synthesis.
                     let mut disqualified = false;
                     'body_chk: for &u in &body_blocks {
                         for &ii in &blocks[u].inst_indices {
                             let (off, op, wc) = insts[ii];
                             let inst = &words[off..off + wc];
-                            if is_psb_instruction(op, inst, &id_type, &ptr_type_sc)
+                            if is_unhandled_psb_op(op, inst, &id_type, &ptr_type_sc)
                                 || matches!(
                                     op,
                                     OP_VARIABLE
@@ -3154,10 +3299,13 @@ pub fn sanitize_divergent_barriers(words: &[u32]) -> (Vec<u32>, usize) {
                                 disqualified = true;
                                 break 'body_chk;
                             }
-                            if is_mutating_value_atomic(op)
-                                && wc >= 4
-                                && !const_null_by_ty.contains_key(&inst[1])
-                                && !type_def_end.contains_key(&inst[1])
+                            if (is_mutating_value_atomic(op)
+                                || is_psb_load(op, inst, &id_type, &ptr_type_sc))
+                                && (wc < 4
+                                    || ptr_type_sc.contains_key(&inst[1])
+                                    || !null_capable_types.contains(&inst[1])
+                                    || (!const_null_by_ty.contains_key(&inst[1])
+                                        && !type_def_end.contains_key(&inst[1])))
                             {
                                 disqualified = true;
                                 break 'body_chk;
@@ -3276,12 +3424,14 @@ pub fn sanitize_divergent_barriers(words: &[u32]) -> (Vec<u32>, usize) {
                     }
                 }
 
-                // Only split blocks that actually contain at least one mutating side effect.
+                // Only split blocks that actually contain at least one mutating side effect
+                // or PhysicalStorageBuffer memory load.
                 let has_side_effect = blk.inst_indices[prologue_end..epilogue_start].iter().any(|&ii| {
                     let (off, op, wc) = insts[ii];
                     let inst = &words[off..off + wc];
                     is_mutating_void_side_effect(op, inst, &id_type, &ptr_type_sc)
                         || is_mutating_value_atomic(op)
+                        || is_psb_load(op, inst, &id_type, &ptr_type_sc)
                 });
                 if !has_side_effect {
                     continue;
@@ -3334,9 +3484,10 @@ pub fn sanitize_divergent_barriers(words: &[u32]) -> (Vec<u32>, usize) {
                     let (off, op, wc) = insts[ii];
                     let inst = &words[off..off + wc];
                     let is_void_se = is_mutating_void_side_effect(op, inst, &id_type, &ptr_type_sc);
-                    let is_val_atomic = is_mutating_value_atomic(op);
+                    let is_val_se = is_mutating_value_atomic(op)
+                        || is_psb_load(op, inst, &id_type, &ptr_type_sc);
 
-                    if !is_void_se && !is_val_atomic {
+                    if !is_void_se && !is_val_se {
                         if op == OP_CONTROL_BARRIER && wc == 4 && downgrade_offsets.contains(&off) {
                             blk_out.push((3 << 16) | OP_MEMORY_BARRIER);
                             blk_out.push(inst[2]);
@@ -3350,7 +3501,8 @@ pub fn sanitize_divergent_barriers(words: &[u32]) -> (Vec<u32>, usize) {
                     }
 
                     // Coalesce consecutive void side effects; emit each value-returning atomic
-                    // in its own split so its OpPhi result is immediately available.
+                    // or PhysicalStorageBuffer load in its own split so its OpPhi result is
+                    // immediately available.
                     let run_end = if is_void_se {
                         let mut end = k + 1;
                         while end < epilogue_start {
@@ -3427,11 +3579,14 @@ pub fn sanitize_divergent_barriers(words: &[u32]) -> (Vec<u32>, usize) {
                     ]);
                     blk_out.extend_from_slice(&[(2 << 16) | OP_LABEL, exec_lbl]);
 
-                    let mut atomic_phi: Option<(u32, u32, u32)> = None;
+                    let mut val_phi: Option<(u32, u32, u32)> = None;
                     for &sii in &blk.inst_indices[k..run_end] {
                         let (soff, sop, swc) = insts[sii];
                         let sinst = &words[soff..soff + swc];
-                        if is_mutating_value_atomic(sop) && swc >= 4 {
+                        if (is_mutating_value_atomic(sop)
+                            || is_psb_load(sop, sinst, &id_type, &ptr_type_sc))
+                            && swc >= 4
+                        {
                             let res_ty = sinst[1];
                             let orig_res = sinst[2];
                             let fresh_res = next_id;
@@ -3440,7 +3595,7 @@ pub fn sanitize_divergent_barriers(words: &[u32]) -> (Vec<u32>, usize) {
                             blk_out.push(res_ty);
                             blk_out.push(fresh_res);
                             blk_out.extend_from_slice(&sinst[3..]);
-                            atomic_phi = Some((res_ty, orig_res, fresh_res));
+                            val_phi = Some((res_ty, orig_res, fresh_res));
                         } else {
                             blk_out.extend_from_slice(sinst);
                         }
@@ -3449,7 +3604,7 @@ pub fn sanitize_divergent_barriers(words: &[u32]) -> (Vec<u32>, usize) {
                     blk_out.extend_from_slice(&[(2 << 16) | OP_BRANCH, merge_lbl]);
                     blk_out.extend_from_slice(&[(2 << 16) | OP_LABEL, merge_lbl]);
 
-                    if let Some((res_ty, orig_res, fresh_res)) = atomic_phi {
+                    if let Some((res_ty, orig_res, fresh_res)) = val_phi {
                         let null_id = if let Some(&id) = const_null_by_ty.get(&res_ty) {
                             id
                         } else {
@@ -4595,11 +4750,12 @@ mod barrier_tests {
     }
 
     #[test]
-    fn sanitize_skips_early_return_neutralization_when_body_uses_psb() {
+    fn sanitize_predicates_psb_convert_and_load_in_early_return_body() {
         // Multi-warp (LocalSize 256) shader with divergent early return before barrier whose
-        // body dereferences a PhysicalStorageBuffer pointer via OpConvertUToPtr. Must NOT
-        // neutralize the early return (OOB lanes must never dereference raw BDA pointers);
-        // instead falls back to downgrading OpControlBarrier -> OpMemoryBarrier.
+        // body computes a PhysicalStorageBuffer pointer via OpConvertUToPtr (pure) and loads
+        // a u32 Aligned 4 from PSB. The early return MUST be neutralized so all warps converge
+        // at OpControlBarrier (downgraded == 0), while the PSB OpLoad is predicated inside
+        // `if (active)` with OpPhi(fresh, null) so OOB lanes never dereference the BDA pointer.
         let words: Vec<u32> = vec![
             0x0723_0203, 0x0001_0600, 0, 100, 0,
             (2 << 16) | 17, 1,    // OpCapability Shader
@@ -4634,7 +4790,7 @@ mod barrier_tests {
             (2 << 16) | 248, 55,
             (4 << 16) | 120, 16, 57, 24, // %57 = OpConvertUToPtr PSB %24
             (6 << 16) | 61, 5, 58, 57, 2, 4, // OpLoad Aligned 4 from PSB
-            (4 << 16) | 224, 21, 21, 22, // OpControlBarrier -> MUST be downgraded!
+            (4 << 16) | 224, 21, 21, 22, // OpControlBarrier -> MUST be preserved!
             (2 << 16) | 249, 56,
             (2 << 16) | 248, 56,
             (1 << 16) | 253,
@@ -4645,14 +4801,529 @@ mod barrier_tests {
         run_spirv_val(&words, "synthetic PSB early-return input");
 
         let (out, downgraded) = sanitize_divergent_barriers(&words);
-        assert_eq!(downgraded, 1, "PSB body must not be neutralized; barrier must downgrade");
-        assert_eq!(count_opcode(&out, 224), 0);
-        assert_eq!(count_opcode(&out, 225), 1);
-        // Entry branch must still test %53 unchanged.
-        assert!(out.windows(4).any(|w| w == [(4 << 16) | 250, 53, 56, 55]));
+        assert_eq!(downgraded, 0, "PSB OpLoad must be predicated so OpControlBarrier is preserved");
+        assert_eq!(count_opcode(&out, 224), 1);
+        assert_eq!(count_opcode(&out, 225), 0);
+        // Entry branch must be neutralized (no longer branches on %53 to %56/%55).
+        assert!(!out.windows(4).any(|w| w == [(4 << 16) | 250, 53, 56, 55]));
+        // PSB OpLoad %58 must be merged via OpPhi and preserve `Aligned 4`.
+        assert!(out.windows(3).any(|w| w == [(7 << 16) | 245, 5, 58]));
+        assert!(out.windows(3).any(|w| w == [57, 2, 4]));
+        // 1 original OpSelectionMerge + 1 guarded split for the PSB OpLoad.
+        assert_eq!(count_opcode(&out, 247), 2);
 
         #[cfg(unix)]
         run_spirv_val(&out, "synthetic PSB early-return sanitized");
+
+        let (out2, downgraded2) = sanitize_divergent_barriers(&out);
+        assert_eq!(downgraded2, 0);
+        assert_eq!(out2, out, "PSB load predication must be idempotent");
+    }
+
+    #[test]
+    fn sanitize_predicates_psb_bitcast_access_chain_load_and_preserves_reduction_barriers() {
+        // Complete valid SPIR-V 1.6 compute shader matching the facial-reduction shader shape:
+        // - LocalSize 4 64 1 (256 threads / 8 warps), Workgroup [512 x u32] shared memory
+        // - Per-thread bounds early-return (`lid.y >= 48 -> return`)
+        // - PushConstant BDA (v2uint) -> OpBitcast to PSB RuntimeArray struct ->
+        //   OpInBoundsAccessChain -> TWO OpLoad %float Aligned 4 in the same block
+        // - Inner OpSelectionMerge whose merge block has an OpPhi referencing the split block
+        // - Workgroup OpStore/OpLoad + 2 OpControlBarriers (Workgroup)
+        let words: Vec<u32> = vec![
+            0x0723_0203, 0x0001_0600, 0, 120, 0,
+            (2 << 16) | 17, 1,    // OpCapability Shader
+            (2 << 16) | 17, 5347, // OpCapability PhysicalStorageBufferAddresses
+            (3 << 16) | 14, 5348, 1, // OpMemoryModel PhysicalStorageBuffer64 GLSL450
+            (8 << 16) | 15, 5, 1, 0x6E69_616D, 0, 10, 11, 12, // EntryPoint main %10 %11 %12
+            (6 << 16) | 16, 1, 17, 4, 64, 1, // LocalSize 4 64 1
+            // Decorations
+            (4 << 16) | 71, 10, 11, 27,   // %10 BuiltIn LocalInvocationId
+            (3 << 16) | 71, 20, 2,        // %20 Block (PushConstant struct)
+            (5 << 16) | 72, 20, 0, 35, 0, // %20 member 0 Offset 0
+            (4 << 16) | 71, 22, 6, 4,     // %22 ArrayStride 4 (RuntimeArray float)
+            (3 << 16) | 71, 23, 2,        // %23 Block (PSB float array struct)
+            (5 << 16) | 72, 23, 0, 35, 0, // %23 member 0 Offset 0
+            // Types
+            (2 << 16) | 19, 2,              // %2 = void
+            (3 << 16) | 33, 3, 2,           // %3 = fn() -> void
+            (2 << 16) | 20, 4,              // %4 = bool
+            (4 << 16) | 21, 5, 32, 0,       // %5 = u32
+            (3 << 16) | 22, 6, 32,          // %6 = f32
+            (4 << 16) | 23, 7, 5, 3,        // %7 = v3uint
+            (4 << 16) | 23, 8, 5, 2,        // %8 = v2uint
+            (4 << 16) | 32, 14, 1, 7,       // %14 = ptr Input v3uint
+            (4 << 16) | 32, 15, 1, 5,       // %15 = ptr Input u32
+            (4 << 16) | 43, 5, 30, 0,       // %30 = u32 0
+            (4 << 16) | 43, 5, 31, 1,       // %31 = u32 1
+            (4 << 16) | 43, 5, 32, 2,       // %32 = u32 2 (Scope Workgroup)
+            (4 << 16) | 43, 5, 33, 264,     // %33 = u32 264 (AcquireRelease|WorkgroupMemory)
+            (4 << 16) | 43, 5, 34, 512,     // %34 = u32 512
+            (4 << 16) | 43, 5, 35, 48,      // %35 = u32 48
+            (4 << 16) | 43, 6, 36, 0,       // %36 = f32 0.0
+            (4 << 16) | 28, 16, 5, 34,      // %16 = u32[512]
+            (4 << 16) | 32, 17, 4, 16,      // %17 = ptr Workgroup u32[512]
+            (4 << 16) | 32, 18, 4, 5,       // %18 = ptr Workgroup u32
+            (3 << 16) | 30, 20, 8,          // %20 = struct { v2uint } (PushConstant)
+            (4 << 16) | 32, 21, 9, 20,      // %21 = ptr PushConstant %20
+            (4 << 16) | 32, 19, 9, 8,       // %19 = ptr PushConstant v2uint
+            (3 << 16) | 29, 22, 6,          // %22 = RuntimeArray f32
+            (3 << 16) | 30, 23, 22,         // %23 = struct { RuntimeArray f32 }
+            (4 << 16) | 32, 24, 5349, 23,   // %24 = ptr PhysicalStorageBuffer %23
+            (4 << 16) | 32, 25, 5349, 6,    // %25 = ptr PhysicalStorageBuffer f32
+            // Global variables
+            (4 << 16) | 59, 14, 10, 1,      // %10 = LocalInvocationId
+            (4 << 16) | 59, 17, 11, 4,      // %11 = Workgroup LDS [512 x u32]
+            (4 << 16) | 59, 21, 12, 9,      // %12 = PushConstant BDA
+            // OpFunction %1
+            (5 << 16) | 54, 2, 1, 0, 3,
+            // Block %50 (entry): early-return if lid.y >= 48
+            (2 << 16) | 248, 50,
+            (5 << 16) | 65, 15, 51, 10, 31, // &lid.y
+            (4 << 16) | 61, 5, 52, 51,      // %52 = lid.y
+            (5 << 16) | 174, 4, 53, 52, 35, // %53 = (lid.y >= 48) [DIVERGENT]
+            (5 << 16) | 65, 19, 54, 12, 30, // &push_const.bda
+            (4 << 16) | 61, 8, 55, 54,      // %55 = v2uint BDA
+            (3 << 16) | 247, 70, 0,         // OpSelectionMerge %70 None
+            (4 << 16) | 250, 53, 70, 56,    // if (%53) return(%70) else body(%56)
+            // Block %56 (body): 2 PSB OpLoads in the same block + inner selection + OpPhi
+            (2 << 16) | 248, 56,
+            (4 << 16) | 124, 24, 57, 55,    // %57 = OpBitcast PSB %55
+            (6 << 16) | 66, 25, 58, 57, 30, 30, // %58 = OpInBoundsAccessChain %57 0 0
+            (6 << 16) | 61, 6, 59, 58, 2, 4, // %59 = OpLoad %f32 %58 Aligned 4 (PSB load #1)
+            (6 << 16) | 66, 25, 60, 57, 30, 31, // %60 = OpInBoundsAccessChain %57 0 1
+            (6 << 16) | 61, 6, 61, 60, 2, 4, // %61 = OpLoad %f32 %60 Aligned 4 (PSB load #2)
+            (5 << 16) | 129, 6, 62, 59, 61,  // %62 = OpFAdd %59 %61
+            (5 << 16) | 184, 4, 63, 62, 36,  // %63 = OpFOrdGreaterThan %62 0.0
+            (3 << 16) | 247, 65, 0,          // inner OpSelectionMerge %65 None
+            (4 << 16) | 250, 63, 64, 65,     // if (%63) %64 else %65
+            // Block %64
+            (2 << 16) | 248, 64,
+            (5 << 16) | 129, 6, 66, 62, 59,  // %66 = %62 + %59
+            (2 << 16) | 249, 65,
+            // Block %65 (inner merge with OpPhi referencing %56 and %64, then LDS + 2 barriers)
+            (2 << 16) | 248, 65,
+            (7 << 16) | 245, 6, 67, 62, 56, 66, 64, // %67 = OpPhi(%62 from %56, %66 from %64)
+            (4 << 16) | 124, 5, 68, 67,      // %68 = OpBitcast %u32 %67
+            (5 << 16) | 65, 18, 69, 11, 52,  // %69 = &lds[lid.y]
+            (3 << 16) | 62, 69, 68,          // Workgroup OpStore (predicated)
+            (4 << 16) | 224, 32, 32, 33,     // OpControlBarrier #1 (PRESERVED)
+            (4 << 16) | 61, 5, 71, 69,       // Workgroup OpLoad
+            (3 << 16) | 62, 69, 71,          // Workgroup OpStore (predicated)
+            (4 << 16) | 224, 32, 32, 33,     // OpControlBarrier #2 (PRESERVED)
+            (2 << 16) | 249, 70,
+            // Block %70 (early-return merge)
+            (2 << 16) | 248, 70,
+            (1 << 16) | 253,
+            (1 << 16) | 56,
+        ];
+
+        #[cfg(unix)]
+        run_spirv_val(&words, "LocalSize 4x64x1 PSB reduction input");
+
+        let (out, downgraded) = sanitize_divergent_barriers(&words);
+        assert_eq!(downgraded, 0, "both reduction barriers must be preserved");
+        assert_eq!(count_opcode(&out, 224), 2, "expected 2 OpControlBarriers");
+        assert_eq!(count_opcode(&out, 225), 0, "expected 0 OpMemoryBarriers");
+        // Both PSB OpLoads (%59, %61) must be predicated with OpPhi and retain Aligned 4.
+        assert!(out.windows(3).any(|w| w == [(7 << 16) | 245, 6, 59]));
+        assert!(out.windows(3).any(|w| w == [(7 << 16) | 245, 6, 61]));
+        assert!(out.windows(3).any(|w| w == [58, 2, 4]));
+        assert!(out.windows(3).any(|w| w == [60, 2, 4]));
+        // Inner merge OpPhi %67 must have predecessor %56 updated to post-split exit label.
+        assert!(
+            !out.windows(7).any(|w| w == [(7 << 16) | 245, 6, 67, 62, 56, 66, 64]),
+            "OpPhi %67 must update predecessor %56 after splitting block %56"
+        );
+        // 2 original selections + 2 PSB loads + 2 Workgroup stores = 6 OpSelectionMerge.
+        assert_eq!(count_opcode(&out, 247), 6);
+
+        #[cfg(unix)]
+        run_spirv_val(&out, "LocalSize 4x64x1 PSB reduction sanitized");
+
+        let (out2, downgraded2) = sanitize_divergent_barriers(&out);
+        assert_eq!(downgraded2, 0);
+        assert_eq!(out2, out, "LocalSize 4x64x1 PSB reduction sanitize must be idempotent");
+    }
+
+    #[test]
+    fn sanitize_disqualifies_psb_load_returning_pointer_or_non_null_struct_or_impure_helper() {
+        // Case A: PSB OpLoad returning a PhysicalStorageBuffer pointer type.
+        // OpConstantNull is illegal for PhysicalStorageBuffer pointers in Vulkan 1.3, so the
+        // sanitizer MUST disqualify cleanly and fall back to downgrading OpControlBarrier.
+        let ptr_load_words: Vec<u32> = vec![
+            0x0723_0203, 0x0001_0600, 0, 100, 0,
+            (2 << 16) | 17, 1,    // OpCapability Shader
+            (2 << 16) | 17, 5347, // OpCapability PhysicalStorageBufferAddresses
+            (2 << 16) | 17, 11,   // OpCapability Int64
+            (3 << 16) | 14, 5348, 1, // OpMemoryModel PhysicalStorageBuffer64 GLSL450
+            (6 << 16) | 15, 5, 1, 0x6E69_616D, 0, 10,
+            (6 << 16) | 16, 1, 17, 256, 1, 1,
+            (4 << 16) | 71, 10, 11, 27,
+            (2 << 16) | 19, 2,
+            (3 << 16) | 33, 3, 2,
+            (2 << 16) | 20, 4,
+            (4 << 16) | 21, 5, 32, 0,
+            (4 << 16) | 21, 6, 64, 0,
+            (4 << 16) | 23, 7, 5, 3,
+            (4 << 16) | 32, 14, 1, 7,
+            (4 << 16) | 32, 15, 1, 5,
+            (4 << 16) | 32, 16, 5349, 5,  // %16 = ptr PSB u32
+            (4 << 16) | 32, 17, 5349, 16, // %17 = ptr PSB (ptr PSB u32)
+            (4 << 16) | 43, 5, 20, 0,
+            (4 << 16) | 43, 5, 21, 2,
+            (4 << 16) | 43, 5, 22, 264,
+            (4 << 16) | 43, 5, 23, 100,
+            (5 << 16) | 43, 6, 24, 0x1000, 0,
+            (4 << 16) | 59, 14, 10, 1,
+            (5 << 16) | 54, 2, 1, 0, 3,
+            (2 << 16) | 248, 50,
+            (5 << 16) | 65, 15, 51, 10, 20,
+            (4 << 16) | 61, 5, 52, 51,
+            (5 << 16) | 174, 4, 53, 52, 23,
+            (3 << 16) | 247, 56, 0,
+            (4 << 16) | 250, 53, 56, 55,
+            (2 << 16) | 248, 55,
+            (4 << 16) | 120, 17, 57, 24,     // %57 = OpConvertUToPtr (ptr PSB (ptr PSB u32))
+            (6 << 16) | 61, 16, 58, 57, 2, 8, // %58 = OpLoad (ptr PSB u32) Aligned 8 -> DISQUALIFY
+            (4 << 16) | 224, 21, 21, 22,
+            (2 << 16) | 249, 56,
+            (2 << 16) | 248, 56,
+            (1 << 16) | 253,
+            (1 << 16) | 56,
+        ];
+
+        #[cfg(unix)]
+        run_spirv_val(&ptr_load_words, "PSB pointer-returning load input");
+
+        let (out_ptr, dg_ptr) = sanitize_divergent_barriers(&ptr_load_words);
+        assert_eq!(dg_ptr, 1, "PSB load returning pointer must disqualify cleanly");
+        assert_eq!(count_opcode(&out_ptr, 224), 0);
+        assert_eq!(count_opcode(&out_ptr, 225), 1);
+        assert!(out_ptr.windows(4).any(|w| w == [(4 << 16) | 250, 53, 56, 55]));
+        #[cfg(unix)]
+        run_spirv_val(&out_ptr, "PSB pointer-returning load sanitized");
+
+        // Case B: PSB OpLoad returning a struct that contains a PSB pointer member.
+        // OpConstantNull on such a struct is also illegal in Vulkan 1.3 -> MUST disqualify.
+        let struct_ptr_load_words: Vec<u32> = vec![
+            0x0723_0203, 0x0001_0600, 0, 100, 0,
+            (2 << 16) | 17, 1,
+            (2 << 16) | 17, 5347,
+            (2 << 16) | 17, 11,
+            (3 << 16) | 14, 5348, 1,
+            (6 << 16) | 15, 5, 1, 0x6E69_616D, 0, 10,
+            (6 << 16) | 16, 1, 17, 256, 1, 1,
+            (4 << 16) | 71, 10, 11, 27,
+            (3 << 16) | 71, 18, 2,        // %18 Block
+            (5 << 16) | 72, 18, 0, 35, 0, // %18 member 0 Offset 0
+            (2 << 16) | 19, 2,
+            (3 << 16) | 33, 3, 2,
+            (2 << 16) | 20, 4,
+            (4 << 16) | 21, 5, 32, 0,
+            (4 << 16) | 21, 6, 64, 0,
+            (4 << 16) | 23, 7, 5, 3,
+            (4 << 16) | 32, 14, 1, 7,
+            (4 << 16) | 32, 15, 1, 5,
+            (4 << 16) | 32, 16, 5349, 5,  // %16 = ptr PSB u32
+            (3 << 16) | 30, 18, 16,       // %18 = struct { ptr PSB u32 }
+            (4 << 16) | 32, 19, 5349, 18, // %19 = ptr PSB %18
+            (4 << 16) | 43, 5, 20, 0,
+            (4 << 16) | 43, 5, 21, 2,
+            (4 << 16) | 43, 5, 22, 264,
+            (4 << 16) | 43, 5, 23, 100,
+            (5 << 16) | 43, 6, 24, 0x1000, 0,
+            (4 << 16) | 59, 14, 10, 1,
+            (5 << 16) | 54, 2, 1, 0, 3,
+            (2 << 16) | 248, 50,
+            (5 << 16) | 65, 15, 51, 10, 20,
+            (4 << 16) | 61, 5, 52, 51,
+            (5 << 16) | 174, 4, 53, 52, 23,
+            (3 << 16) | 247, 56, 0,
+            (4 << 16) | 250, 53, 56, 55,
+            (2 << 16) | 248, 55,
+            (4 << 16) | 120, 19, 57, 24,      // %57 = OpConvertUToPtr (ptr PSB %18)
+            (6 << 16) | 61, 18, 58, 57, 2, 8, // %58 = OpLoad %18 Aligned 8 -> DISQUALIFY
+            (4 << 16) | 224, 21, 21, 22,
+            (2 << 16) | 249, 56,
+            (2 << 16) | 248, 56,
+            (1 << 16) | 253,
+            (1 << 16) | 56,
+        ];
+
+        #[cfg(unix)]
+        run_spirv_val(&struct_ptr_load_words, "PSB struct-with-ptr load input");
+
+        let (out_st, dg_st) = sanitize_divergent_barriers(&struct_ptr_load_words);
+        assert_eq!(dg_st, 1, "PSB load returning struct-with-ptr must disqualify cleanly");
+        assert_eq!(count_opcode(&out_st, 224), 0);
+        assert_eq!(count_opcode(&out_st, 225), 1);
+        #[cfg(unix)]
+        run_spirv_val(&out_st, "PSB struct-with-ptr load sanitized");
+
+        // Case C: Helper function containing PSB ops must remain marked `fn_impure` and
+        // disqualify early-return neutralization.
+        let helper_psb_words: Vec<u32> = vec![
+            0x0723_0203, 0x0001_0600, 0, 100, 0,
+            (2 << 16) | 17, 1,
+            (2 << 16) | 17, 5347,
+            (2 << 16) | 17, 11,
+            (3 << 16) | 14, 5348, 1,
+            (6 << 16) | 15, 5, 1, 0x6E69_616D, 0, 10,
+            (6 << 16) | 16, 1, 17, 256, 1, 1,
+            (4 << 16) | 71, 10, 11, 27,
+            (2 << 16) | 19, 2,
+            (3 << 16) | 33, 3, 2,
+            (2 << 16) | 20, 4,
+            (4 << 16) | 21, 5, 32, 0,
+            (4 << 16) | 21, 6, 64, 0,
+            (4 << 16) | 23, 7, 5, 3,
+            (4 << 16) | 33, 8, 5, 6,      // %8 = fn(u64) -> u32
+            (4 << 16) | 32, 14, 1, 7,
+            (4 << 16) | 32, 15, 1, 5,
+            (4 << 16) | 32, 16, 5349, 5,
+            (4 << 16) | 43, 5, 20, 0,
+            (4 << 16) | 43, 5, 21, 2,
+            (4 << 16) | 43, 5, 22, 264,
+            (4 << 16) | 43, 5, 23, 100,
+            (5 << 16) | 43, 6, 24, 0x1000, 0,
+            (4 << 16) | 59, 14, 10, 1,
+            // Helper function %30 doing PSB load
+            (5 << 16) | 54, 5, 30, 0, 8,
+            (3 << 16) | 55, 6, 31,          // %31 = param u64
+            (2 << 16) | 248, 32,
+            (4 << 16) | 120, 16, 33, 31,    // %33 = OpConvertUToPtr PSB
+            (6 << 16) | 61, 5, 34, 33, 2, 4, // %34 = OpLoad u32 Aligned 4
+            (2 << 16) | 254, 34,            // OpReturnValue %34
+            (1 << 16) | 56,
+            // Entry main %1
+            (5 << 16) | 54, 2, 1, 0, 3,
+            (2 << 16) | 248, 50,
+            (5 << 16) | 65, 15, 51, 10, 20,
+            (4 << 16) | 61, 5, 52, 51,
+            (5 << 16) | 174, 4, 53, 52, 23,
+            (3 << 16) | 247, 56, 0,
+            (4 << 16) | 250, 53, 56, 55,
+            (2 << 16) | 248, 55,
+            (5 << 16) | 57, 5, 58, 30, 24,  // OpFunctionCall %30(%24) -> IMPURE!
+            (4 << 16) | 224, 21, 21, 22,
+            (2 << 16) | 249, 56,
+            (2 << 16) | 248, 56,
+            (1 << 16) | 253,
+            (1 << 16) | 56,
+        ];
+
+        #[cfg(unix)]
+        run_spirv_val(&helper_psb_words, "PSB helper-function call input");
+
+        let (out_hlp, dg_hlp) = sanitize_divergent_barriers(&helper_psb_words);
+        assert_eq!(dg_hlp, 1, "call to helper with PSB ops must remain impure and disqualify");
+        assert_eq!(count_opcode(&out_hlp, 224), 0);
+        assert_eq!(count_opcode(&out_hlp, 225), 1);
+        #[cfg(unix)]
+        run_spirv_val(&out_hlp, "PSB helper-function call sanitized");
+    }
+
+    #[test]
+    fn sanitize_predicates_psb_copy_memory_and_taints_uniform_psb_load_guarding_barrier() {
+        // Case A: OpCopyMemory from PSB source into a Function variable must be predicated
+        // inside `if (active)` so inactive lanes never dereference the PSB source pointer.
+        let copy_mem_words: Vec<u32> = vec![
+            0x0723_0203, 0x0001_0600, 0, 100, 0,
+            (2 << 16) | 17, 1,
+            (2 << 16) | 17, 5347,
+            (2 << 16) | 17, 11,
+            (3 << 16) | 14, 5348, 1,
+            (6 << 16) | 15, 5, 1, 0x6E69_616D, 0, 10,
+            (6 << 16) | 16, 1, 17, 256, 1, 1,
+            (4 << 16) | 71, 10, 11, 27,
+            (2 << 16) | 19, 2,
+            (3 << 16) | 33, 3, 2,
+            (2 << 16) | 20, 4,
+            (4 << 16) | 21, 5, 32, 0,
+            (4 << 16) | 21, 6, 64, 0,
+            (4 << 16) | 23, 7, 5, 3,
+            (4 << 16) | 32, 14, 1, 7,
+            (4 << 16) | 32, 15, 1, 5,
+            (4 << 16) | 32, 16, 5349, 5, // ptr PSB u32
+            (4 << 16) | 32, 17, 7, 5,    // ptr Function u32
+            (4 << 16) | 43, 5, 20, 0,
+            (4 << 16) | 43, 5, 21, 2,
+            (4 << 16) | 43, 5, 22, 264,
+            (4 << 16) | 43, 5, 23, 100,
+            (5 << 16) | 43, 6, 24, 0x1000, 0,
+            (4 << 16) | 59, 14, 10, 1,
+            (5 << 16) | 54, 2, 1, 0, 3,
+            (2 << 16) | 248, 50,
+            (4 << 16) | 59, 17, 49, 7,     // %49 = OpVariable Function u32
+            (5 << 16) | 65, 15, 51, 10, 20,
+            (4 << 16) | 61, 5, 52, 51,
+            (5 << 16) | 174, 4, 53, 52, 23,
+            (3 << 16) | 247, 56, 0,
+            (4 << 16) | 250, 53, 56, 55,
+            (2 << 16) | 248, 55,
+            (4 << 16) | 120, 16, 57, 24,        // %57 = OpConvertUToPtr PSB
+            (5 << 16) | 63, 49, 57, 2, 4,       // OpCopyMemory %49(Func) %57(PSB) Aligned 4
+            (4 << 16) | 224, 21, 21, 22,        // OpControlBarrier (PRESERVED)
+            (2 << 16) | 249, 56,
+            (2 << 16) | 248, 56,
+            (1 << 16) | 253,
+            (1 << 16) | 56,
+        ];
+
+        #[cfg(unix)]
+        run_spirv_val(&copy_mem_words, "PSB OpCopyMemory to Function var input");
+
+        let (out_cm, dg_cm) = sanitize_divergent_barriers(&copy_mem_words);
+        assert_eq!(dg_cm, 0);
+        assert_eq!(count_opcode(&out_cm, 224), 1);
+        assert_eq!(count_opcode(&out_cm, 225), 0);
+        // 1 original OpSelectionMerge + 1 guarded split around OpCopyMemory.
+        assert_eq!(count_opcode(&out_cm, 247), 2);
+        #[cfg(unix)]
+        run_spirv_val(&out_cm, "PSB OpCopyMemory to Function var sanitized");
+        let (out_cm2, dg_cm2) = sanitize_divergent_barriers(&out_cm);
+        assert_eq!(dg_cm2, 0);
+        assert_eq!(out_cm2, out_cm);
+
+        // Case B: A uniform PSB OpLoad inside a neutralized divergent early-return becomes
+        // divergent after OpPhi(fresh, null) predication. If its result gates an inner branch
+        // containing an OpControlBarrier, the sanitizer MUST taint it as divergent and
+        // downgrade that inner barrier on Pass 1 (preventing GPU deadlock) and stay idempotent.
+        let uniform_psb_branch_words: Vec<u32> = vec![
+            0x0723_0203, 0x0001_0600, 0, 100, 0,
+            (2 << 16) | 17, 1,
+            (2 << 16) | 17, 5347,
+            (2 << 16) | 17, 11,
+            (3 << 16) | 14, 5348, 1,
+            (6 << 16) | 15, 5, 1, 0x6E69_616D, 0, 10,
+            (6 << 16) | 16, 1, 17, 256, 1, 1,
+            (4 << 16) | 71, 10, 11, 27,
+            (2 << 16) | 19, 2,
+            (3 << 16) | 33, 3, 2,
+            (2 << 16) | 20, 4,
+            (4 << 16) | 21, 5, 32, 0,
+            (4 << 16) | 21, 6, 64, 0,
+            (4 << 16) | 23, 7, 5, 3,
+            (4 << 16) | 32, 14, 1, 7,
+            (4 << 16) | 32, 15, 1, 5,
+            (4 << 16) | 32, 16, 5349, 5,
+            (4 << 16) | 43, 5, 20, 0,
+            (4 << 16) | 43, 5, 21, 2,
+            (4 << 16) | 43, 5, 22, 264,
+            (4 << 16) | 43, 5, 23, 100,
+            (5 << 16) | 43, 6, 24, 0x1000, 0,
+            (4 << 16) | 59, 14, 10, 1,
+            (5 << 16) | 54, 2, 1, 0, 3,
+            (2 << 16) | 248, 50,
+            (5 << 16) | 65, 15, 51, 10, 20,
+            (4 << 16) | 61, 5, 52, 51,
+            (5 << 16) | 174, 4, 53, 52, 23, // %53 = (lid.x >= 100) [DIVERGENT]
+            (3 << 16) | 247, 62, 0,
+            (4 << 16) | 250, 53, 62, 55,
+            (2 << 16) | 248, 55,
+            (4 << 16) | 120, 16, 57, 24,      // uniform PSB ptr
+            (6 << 16) | 61, 5, 58, 57, 2, 4,  // predicated PSB OpLoad -> becomes DIVERGENT!
+            (5 << 16) | 171, 4, 59, 58, 20,   // %59 = (%58 != 0)
+            (3 << 16) | 247, 61, 0,
+            (4 << 16) | 250, 59, 60, 61,      // inner branch controlled by predicated PSB load
+            (2 << 16) | 248, 60,
+            (4 << 16) | 224, 21, 21, 22,      // inner barrier -> MUST downgrade (not deadlock)!
+            (2 << 16) | 249, 61,
+            (2 << 16) | 248, 61,
+            (4 << 16) | 224, 21, 21, 22,      // post-merge barrier -> PRESERVED (makes %61 non-return-chain)
+            (2 << 16) | 249, 62,
+            (2 << 16) | 248, 62,
+            (1 << 16) | 253,
+            (1 << 16) | 56,
+        ];
+
+        #[cfg(unix)]
+        run_spirv_val(&uniform_psb_branch_words, "predicated uniform PSB load barrier input");
+
+        let (out_ub, dg_ub) = sanitize_divergent_barriers(&uniform_psb_branch_words);
+        assert_eq!(dg_ub, 1, "inner barrier gated by predicated PSB load must be downgraded");
+        assert_eq!(count_opcode(&out_ub, 224), 1, "post-merge barrier must remain preserved");
+        assert_eq!(count_opcode(&out_ub, 225), 1, "inner barrier must downgrade to OpMemoryBarrier");
+        #[cfg(unix)]
+        run_spirv_val(&out_ub, "predicated uniform PSB load barrier sanitized");
+        let (out_ub2, dg_ub2) = sanitize_divergent_barriers(&out_ub);
+        assert_eq!(dg_ub2, 0);
+        assert_eq!(out_ub2, out_ub, "predicated uniform PSB load sanitize must be idempotent");
+    }
+
+    #[test]
+    fn sanitize_preserves_all_6_barriers_in_real_d16_psb_facial_shaders() {
+        let cache_dir = std::path::Path::new(
+            "/mnt/nvme2/home/cdmonio/projects/games/GTA.6.Recomp-InsaneRamZes/Launcher/rtx-profile/broadside-rt/vk-spv-cache",
+        );
+        if !cache_dir.exists() {
+            return;
+        }
+        // Live d16-lowered facial reduction shaders (7de0f9db96ddd295 & 3d65925d7cd4a39a)
+        // captured with the old blanket PSB disqualification (`cb=0, mb=6`). Restoring their
+        // 6 OpMemoryBarriers back to OpControlBarriers yields the exact pre-sanitizer SPIR-V.
+        let targets = [
+            (
+                "7de0f9db96ddd295 (d16 PSB)",
+                "1e7f607a7f117b65b242f5815f82e8774316d560019a684167e14b8284a46aad.spv",
+                6usize,
+            ),
+            (
+                "3d65925d7cd4a39a (d16 PSB)",
+                "00da5696502c51c1a28b80c2d91fa21a66edf3a219fd8b67c5b1bfcbcabaf1f3.spv",
+                6usize,
+            ),
+        ];
+        for (label, filename, expected_barriers) in targets {
+            let path = cache_dir.join(filename);
+            if !path.exists() {
+                continue;
+            }
+            let bytes = std::fs::read(&path).expect("read cached d16 spv");
+            assert_eq!(bytes.len() % 4, 0);
+            let cached_words: Vec<u32> = bytes
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+
+            // Reconstruct pre-sanitizer SPIR-V: OpMemoryBarrier(scope, sem) ->
+            // OpControlBarrier(scope, scope, sem).
+            let mut raw_words: Vec<u32> = Vec::with_capacity(cached_words.len() + expected_barriers);
+            raw_words.extend_from_slice(&cached_words[..5]);
+            let mut i = 5usize;
+            while i < cached_words.len() {
+                let w0 = cached_words[i];
+                let op = w0 & 0xFFFF;
+                let wc = (w0 >> 16) as usize;
+                assert!(wc > 0 && i + wc <= cached_words.len());
+                if op == 225 && wc == 3 {
+                    raw_words.push((4 << 16) | 224);
+                    raw_words.push(cached_words[i + 1]);
+                    raw_words.push(cached_words[i + 1]);
+                    raw_words.push(cached_words[i + 2]);
+                } else {
+                    raw_words.extend_from_slice(&cached_words[i..i + wc]);
+                }
+                i += wc;
+            }
+            assert_eq!(count_opcode(&raw_words, 224), expected_barriers, "{label} raw cb");
+            assert_eq!(count_opcode(&raw_words, 225), 0, "{label} raw mb");
+
+            #[cfg(unix)]
+            run_spirv_val(&raw_words, &format!("{label} pre-sanitizer"));
+
+            let (out, downgraded) = sanitize_divergent_barriers(&raw_words);
+            assert_eq!(downgraded, 0, "{label} must downgrade 0 barriers");
+            assert_eq!(count_opcode(&out, 224), expected_barriers, "{label} sanitized cb");
+            assert_eq!(count_opcode(&out, 225), 0, "{label} sanitized mb");
+
+            #[cfg(unix)]
+            run_spirv_val(&out, &format!("{label} sanitized"));
+
+            let (out2, downgraded2) = sanitize_divergent_barriers(&out);
+            assert_eq!(downgraded2, 0, "{label} pass 2 downgrade");
+            assert_eq!(out2, out, "{label} must be idempotent");
+        }
     }
 
     #[test]

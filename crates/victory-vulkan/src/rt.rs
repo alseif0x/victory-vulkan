@@ -143,6 +143,7 @@ impl RtBuffer {
         };
         let bda_info = vk::BufferDeviceAddressInfo::default().buffer(buffer);
         let device_address = unsafe { dev.device.get_buffer_device_address(&bda_info) };
+        crate::addresses::note(device_address, alloc_size, "ray tracing buffer");
         Ok(Self {
             dev,
             buffer,
@@ -175,6 +176,7 @@ impl RtBuffer {
 
 impl Drop for RtBuffer {
     fn drop(&mut self) {
+        crate::addresses::gone(self.device_address);
         unsafe {
             if !self.mapped.is_null() {
                 self.dev.device.unmap_memory(self.memory);

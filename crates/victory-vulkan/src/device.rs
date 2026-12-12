@@ -175,6 +175,7 @@ pub struct DeviceCapabilities {
     pub has_descriptor_buffer: bool,
     pub has_descriptor_indexing: bool,
     pub has_mutable_descriptor_type: bool,
+    pub has_null_descriptor: bool,
     pub has_dynamic_rendering: bool,
     pub has_timeline_semaphore: bool,
     pub has_mesh_shader: bool,
@@ -220,6 +221,11 @@ pub struct VulkanDevice {
     pub ext_mesh_shader: Option<ash::ext::mesh_shader::Device>,
     pub ext_acceleration_structure: Option<ash::khr::acceleration_structure::Device>,
     pub ext_host_image_copy: Option<ash::ext::host_image_copy::Device>,
+    /// `VK_EXT_device_fault`, for [`VulkanDevice::fault_report`].
+    pub ext_device_fault: Option<ash::ext::device_fault::Device>,
+    /// `VK_NV_device_diagnostic_checkpoints`, for `CommandRecorder::checkpoint` and
+    /// [`VulkanDevice::checkpoints_reached`].
+    pub ext_checkpoints: Option<ash::nv::device_diagnostic_checkpoints::Device>,
     pub ext_low_latency2: Option<ash::nv::low_latency2::Device>,
     pub ext_present_wait: Option<ash::khr::present_wait::Device>,
     pub ext_present_wait2: Option<PresentWait2Device>,
@@ -439,6 +445,12 @@ impl VulkanDevice {
         let has_present_wait2_ext =
             has_present_id2_ext && has_ext(KHR_PRESENT_WAIT2_NAME);
         let has_optical_flow_ext = has_ext(ash::nv::optical_flow::NAME);
+        let has_device_fault_ext = has_ext(ash::ext::device_fault::NAME);
+        // Marks in the command stream that a lost device can be asked about, to know which
+        // command it was at: only for the breadcrumbs that leave them
+        // (`VICTORY_VK_BREADCRUMBS=3`), so a device made without them is as it always was.
+        let enable_checkpoints = has_ext(ash::nv::device_diagnostic_checkpoints::NAME)
+            && std::env::var_os("VICTORY_VK_BREADCRUMBS").is_some_and(|v| v == "3");
 
         if !has_external_memory_host {
             bail!("GPU '{device_name}' lacks required VK_EXT_external_memory_host");
@@ -545,6 +557,7 @@ impl VulkanDevice {
         let mut feat_present_id2 = PhysicalDevicePresentId2FeaturesKHR::default();
         let mut feat_present_wait2 = PhysicalDevicePresentWait2FeaturesKHR::default();
         let mut feat_ofa = vk::PhysicalDeviceOpticalFlowFeaturesNV::default();
+        let mut feat_fault = vk::PhysicalDeviceFaultFeaturesEXT::default();
         let supported_base = {
             let mut feat2 = vk::PhysicalDeviceFeatures2::default()
                 .push_next(&mut feat11)
@@ -592,6 +605,9 @@ impl VulkanDevice {
             if has_optical_flow_ext {
                 feat2 = feat2.push_next(&mut feat_ofa);
             }
+            if has_device_fault_ext {
+                feat2 = feat2.push_next(&mut feat_fault);
+            }
             if has_present_id2_ext {
                 feat_present_id2.p_next = feat2.p_next;
                 feat2.p_next = (&mut feat_present_id2 as *mut PhysicalDevicePresentId2FeaturesKHR).cast();
@@ -604,12 +620,16 @@ impl VulkanDevice {
             feat2.features
         };
         let enable_mesh_shader = has_mesh_shader && feat_mesh.mesh_shader == vk::TRUE;
+        // What the driver knows of a lost device (`VulkanDevice::fault_report`): asked only
+        // then, costs nothing until then.
+        let enable_device_fault = has_device_fault_ext && feat_fault.device_fault == vk::TRUE;
         let enable_barycentric =
             has_fragment_shader_barycentric && feat_bary.fragment_shader_barycentric == vk::TRUE;
         let enable_robustness2 = has_robustness2
             && (feat_robust2.robust_buffer_access2 == vk::TRUE
                 || feat_robust2.robust_image_access2 == vk::TRUE
                 || feat_robust2.null_descriptor == vk::TRUE);
+        let enable_null_descriptor = enable_robustness2 && feat_robust2.null_descriptor == vk::TRUE;
         let enable_accel_struct = has_deferred_host_ops
             && has_accel_struct
             && feat_accel.acceleration_structure == vk::TRUE;
@@ -726,6 +746,12 @@ impl VulkanDevice {
         }
         if enable_robustness2 {
             enabled_exts.push(ash::ext::robustness2::NAME.as_ptr());
+        }
+        if enable_device_fault {
+            enabled_exts.push(ash::ext::device_fault::NAME.as_ptr());
+        }
+        if enable_checkpoints {
+            enabled_exts.push(ash::nv::device_diagnostic_checkpoints::NAME.as_ptr());
         }
         if enable_accel_struct {
             enabled_exts.push(ash::khr::deferred_host_operations::NAME.as_ptr());
@@ -943,6 +969,10 @@ impl VulkanDevice {
         if enable_robustness2 {
             dev_info = dev_info.push_next(&mut enable_robust2);
         }
+        let mut enable_fault = vk::PhysicalDeviceFaultFeaturesEXT::default().device_fault(true);
+        if enable_device_fault {
+            dev_info = dev_info.push_next(&mut enable_fault);
+        }
         if enable_accel_struct {
             dev_info = dev_info.push_next(&mut enable_accel);
         }
@@ -999,6 +1029,10 @@ impl VulkanDevice {
             .then(|| ash::khr::acceleration_structure::Device::new(&instance, &device));
         let ext_host_image_copy = enable_host_image_copy
             .then(|| ash::ext::host_image_copy::Device::new(&instance, &device));
+        let ext_device_fault =
+            enable_device_fault.then(|| ash::ext::device_fault::Device::new(&instance, &device));
+        let ext_checkpoints = enable_checkpoints
+            .then(|| ash::nv::device_diagnostic_checkpoints::Device::new(&instance, &device));
         let ext_low_latency2 = enable_low_latency2
             .then(|| ash::nv::low_latency2::Device::new(&instance, &device));
         let ext_present_wait = enable_present_wait
@@ -1087,6 +1121,7 @@ impl VulkanDevice {
             has_descriptor_buffer,
             has_descriptor_indexing: feat12.descriptor_indexing == vk::TRUE,
             has_mutable_descriptor_type,
+            has_null_descriptor: enable_null_descriptor,
             has_dynamic_rendering: true,
             has_timeline_semaphore: true,
             has_mesh_shader: enable_mesh_shader,
@@ -1134,6 +1169,8 @@ impl VulkanDevice {
             ext_mesh_shader,
             ext_acceleration_structure,
             ext_host_image_copy,
+            ext_device_fault,
+            ext_checkpoints,
             ext_low_latency2,
             ext_present_wait,
             ext_present_wait2,
@@ -1358,6 +1395,22 @@ impl VulkanDevice {
         }
     }
 
+    pub(crate) fn bind_sparse_graphics_queue(
+        &self,
+        binds: &[vk::BindSparseInfo<'_>],
+        fence: vk::Fence,
+    ) -> Result<()> {
+        let _guard = self
+            .graphics_queue_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            self.device
+                .queue_bind_sparse(self.graphics_queue, binds, fence)
+                .context("vkQueueBindSparse(graphics) failed")
+        }
+    }
+
     /// Submits `submits` to the dedicated DMA transfer queue (`Fam 1`) when present,
     /// cleanly falling back to `graphics_queue` (`Fam 0`) otherwise.
     pub(crate) fn submit_transfer_queue2(
@@ -1425,6 +1478,85 @@ impl VulkanDevice {
             supports_quad_control: self.caps.has_quad_control,
             supports_float_controls2: self.caps.has_float_controls2,
         }
+    }
+
+    /// What the driver says of the fault that lost this device (`VK_EXT_device_fault`): its
+    /// description, then the addresses it names (kind, address, precision) and its own codes.
+    /// `None` without the extension, or if the driver has nothing to say. To be asked once
+    /// the device is lost, not before.
+    pub fn fault_report(&self) -> Option<String> {
+        use std::fmt::Write as _;
+        let ext = self.ext_device_fault.as_ref()?;
+        let ask = ext.fp().get_device_fault_info_ext;
+        let mut counts = vk::DeviceFaultCountsEXT::default();
+        // SAFETY: a counts-only query; the device handle is live.
+        let got = unsafe { ask(self.device.handle(), &mut counts, std::ptr::null_mut()) };
+        if got != vk::Result::SUCCESS && got != vk::Result::INCOMPLETE {
+            return Some(format!("no fault information ({got:?})"));
+        }
+        // (The vendor's binary dump is not asked for: the feature is not enabled.)
+        counts.vendor_binary_size = 0;
+        let mut addresses = vec![vk::DeviceFaultAddressInfoEXT::default(); counts.address_info_count as usize];
+        let mut vendor = vec![vk::DeviceFaultVendorInfoEXT::default(); counts.vendor_info_count as usize];
+        let mut info = vk::DeviceFaultInfoEXT::default();
+        info.p_address_infos = if addresses.is_empty() { std::ptr::null_mut() } else { addresses.as_mut_ptr() };
+        info.p_vendor_infos = if vendor.is_empty() { std::ptr::null_mut() } else { vendor.as_mut_ptr() };
+        // SAFETY: the arrays are as long as the counts say.
+        let got = unsafe { ask(self.device.handle(), &mut counts, &mut info) };
+        if got != vk::Result::SUCCESS && got != vk::Result::INCOMPLETE {
+            return Some(format!("no fault information ({got:?})"));
+        }
+        let text = |chars: &[std::ffi::c_char]| {
+            let bytes: Vec<u8> = chars.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect();
+            String::from_utf8_lossy(&bytes).into_owned()
+        };
+        let mut out = text(&info.description);
+        for a in addresses.iter().take(counts.address_info_count as usize) {
+            let _ = write!(
+                out,
+                " | {:?} at {:#x} (to {:#x}): {}",
+                a.address_type,
+                a.reported_address,
+                a.address_precision,
+                crate::addresses::said_of(a.reported_address & !a.address_precision.saturating_sub(1), a.address_precision)
+            );
+        }
+        for v in vendor.iter().take(counts.vendor_info_count as usize) {
+            let _ = write!(
+                out,
+                " | vendor: {} code {:#x} data {:#x}",
+                text(&v.description),
+                v.vendor_fault_code,
+                v.vendor_fault_data
+            );
+        }
+        Some(out)
+    }
+
+    /// The last mark (`CommandRecorder::checkpoint`) each pipeline stage of the graphics queue
+    /// got to, as the driver says once the device is lost
+    /// (`VK_NV_device_diagnostic_checkpoints`): the command it was at lies after the mark the
+    /// end of the pipeline reached and no later than the one its start reached. Empty
+    /// without the extension, or when the driver has none to give.
+    pub fn checkpoints_reached(&self) -> Vec<(vk::PipelineStageFlags, u64)> {
+        let Some(ext) = self.ext_checkpoints.as_ref() else {
+            return Vec::new();
+        };
+        let _guard = self
+            .graphics_queue_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let ask = ext.fp().get_queue_checkpoint_data_nv;
+        let mut count = 0u32;
+        // SAFETY: a count-only query on a live queue handle, serialized with queue submissions.
+        unsafe { ask(self.graphics_queue, &mut count, std::ptr::null_mut()) };
+        let mut data = vec![vk::CheckpointDataNV::default(); count as usize];
+        if data.is_empty() {
+            return Vec::new();
+        }
+        // SAFETY: the array is as long as the count says, and `graphics_queue_lock` is held.
+        unsafe { ask(self.graphics_queue, &mut count, data.as_mut_ptr()) };
+        data.iter().take(count as usize).map(|c| (c.stage, c.p_checkpoint_marker as u64)).collect()
     }
 
     /// Selects a `HOST_COHERENT` memory type matching `type_bits` (falling back to any matching type).

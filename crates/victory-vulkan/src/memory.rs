@@ -26,6 +26,7 @@ pub struct HostImportRegion {
 
 impl Drop for HostImportRegion {
     fn drop(&mut self) {
+        crate::addresses::gone(self.device_address);
         unsafe {
             self.dev.device.destroy_buffer(self.buffer, None);
             self.dev.device.free_memory(self.memory, None);
@@ -149,6 +150,7 @@ impl HostMemoryPool {
 
         let bda_info = vk::BufferDeviceAddressInfo::default().buffer(buffer);
         let device_address = unsafe { self.dev.device.get_buffer_device_address(&bda_info) };
+        crate::addresses::note(device_address, size as u64, "import of title memory");
 
         let region = Arc::new(HostImportRegion {
             dev: self.dev.clone(),

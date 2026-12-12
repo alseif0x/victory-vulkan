@@ -4,6 +4,7 @@
 //! native x86-64 Linux (`libvulkan.so.1`) and can also be loaded via
 //! `vulkan-1.dll` / `winevulkan.so` during staged migration away from Wine.
 
+pub mod addresses;
 pub mod ambient;
 mod ambient_spv;
 pub mod backend;

@@ -716,7 +716,8 @@ impl VulkanTexture {
             let submit = vk::SubmitInfo2::default()
                 .command_buffer_infos(std::slice::from_ref(&cmd_info))
                 .signal_semaphore_infos(std::slice::from_ref(&sig_info));
-            d.queue_submit2(self.dev.graphics_queue, &[submit], vk::Fence::null())?;
+            self.dev
+                .submit_graphics_queue2(&[submit], vk::Fence::null())?;
         }
         fence.wait_host(sig_val, u64::MAX)?;
         unsafe { d.destroy_command_pool(pool, None) };

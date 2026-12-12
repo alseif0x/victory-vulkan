@@ -3,7 +3,7 @@
 //!
 //! Allows large contiguous guest heaps (such as GTA 6's ~956 MiB `MEM_PRIVATE` write-combined
 //! rendering heap) to expose a **single** contiguous 64-bit `VkDeviceAddress` (`BDA`) with zero
-//! artificial 64 MiB splits, while committing physical 2 MiB tiles on demand from a capped
+//! artificial 64 MiB splits, while committing physical 256 KiB tiles on demand from a capped
 //! `DEVICE_LOCAL` VRAM pool (608 GB/s GDDR6X) with seamless `HOST_VISIBLE` overflow on the
 //! exact same BDA if active tiles exceed the VRAM cap.
 
@@ -16,11 +16,11 @@ use ash::vk;
 
 use crate::device::VulkanDevice;
 
-/// Default physical tile granularity for sparse buffer bindings (`2 MiB`, exact multiple of
-/// standard 64 KiB sparse alignment).
-pub const SPARSE_TILE_BYTES: usize = 2 << 20;
+/// Default physical tile granularity for sparse buffer bindings (`256 KiB`, exact 4x multiple of
+/// standard 64 KiB sparse alignment — keeps active 16 GiB sparse arenas compact inside GDDR6X VRAM).
+pub const SPARSE_TILE_BYTES: usize = 256 << 10;
 
-/// Physical backing block size allocated from Vulkan (`32 MiB` = 16 tiles per `VkDeviceMemory`).
+/// Physical backing block size allocated from Vulkan (`32 MiB` = 128 tiles per `VkDeviceMemory`).
 const SPARSE_BLOCK_BYTES: usize = 32 << 20;
 
 /// Tile state stored lock-free per tile in [`SparseVramBuffer`].
@@ -65,9 +65,12 @@ pub struct SparseMemoryPool {
     dev: Arc<VulkanDevice>,
     timeline: vk::Semaphore,
     timeline_next: AtomicU64,
+    last_signaled_val: AtomicU64,
+    last_completed_val: AtomicU64,
     has_pending: AtomicBool,
     vram_budget_bytes: usize,
     vram_uav_reserve_bytes: usize,
+    bind_submit_lock: Mutex<()>,
     inner: Mutex<SparsePoolInner>,
 }
 
@@ -101,9 +104,12 @@ impl SparseMemoryPool {
             dev,
             timeline,
             timeline_next: AtomicU64::new(1),
+            last_signaled_val: AtomicU64::new(0),
+            last_completed_val: AtomicU64::new(0),
             has_pending: AtomicBool::new(false),
             vram_budget_bytes,
             vram_uav_reserve_bytes: vram_uav_reserve_bytes.min(vram_budget_bytes),
+            bind_submit_lock: Mutex::new(()),
             inner: Mutex::new(SparsePoolInner {
                 vram_blocks: Vec::new(),
                 host_blocks: Vec::new(),
@@ -229,6 +235,28 @@ impl SparseMemoryPool {
                 .saturating_sub(self.vram_uav_reserve_bytes)
         };
 
+        // Where sparse buffers take `DEVICE_LOCAL` memory alone (e.g. NVIDIA 620: type bits 0b10),
+        // `find_host_visible_coherent_memory_type` falls back to that same `DEVICE_LOCAL` type.
+        // Never allow host overflow to bypass `vram_budget_bytes` with card memory: warn once and
+        // return `None` when the VRAM budget is exhausted.
+        let host_type = self
+            .dev
+            .find_host_visible_coherent_memory_type(memory_type_bits);
+        let host_is_card = host_type.is_none_or(|t| {
+            self.dev.memory_properties.memory_types[t as usize]
+                .property_flags
+                .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+        });
+        if host_is_card {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::warn!(
+                    memory_type_bits = format_args!("{memory_type_bits:#b}"),
+                    vram_budget_mb = self.vram_budget_bytes >> 20,
+                    "sparse buffers take card memory alone here: host overflow disabled to enforce vram_budget_bytes"
+                );
+            });
+        }
         let mut bound: Option<(vk::DeviceMemory, u64, u8)> = None;
         if g.vram_bound_bytes.saturating_add(tile_len) <= vram_limit
             && let Some(vram_type) = self.dev.find_device_local_memory_type(memory_type_bits)
@@ -248,9 +276,8 @@ impl SparseMemoryPool {
         }
 
         if bound.is_none()
-            && let Some(host_type) = self
-                .dev
-                .find_host_visible_coherent_memory_type(memory_type_bits)
+            && !host_is_card
+            && let Some(host_type) = host_type
             && let Some((mem, off)) = Self::alloc_slice_from(
                 &self.dev,
                 &mut g.host_blocks,
@@ -281,26 +308,49 @@ impl SparseMemoryPool {
         Some(kind)
     }
 
+    fn pending_timeline_wait(&self) -> Option<(vk::Semaphore, u64)> {
+        let sig = self.last_signaled_val.load(Ordering::Acquire);
+        if sig == 0 || sig <= self.last_completed_val.load(Ordering::Acquire) {
+            return None;
+        }
+        let done = unsafe {
+            self.dev
+                .device
+                .get_semaphore_counter_value(self.timeline)
+                .unwrap_or(0)
+        };
+        self.last_completed_val.fetch_max(done, Ordering::Release);
+        (sig > done).then_some((self.timeline, sig))
+    }
+
     /// Submits all queued `vk::SparseMemoryBind` operations on `graphics_queue` in a single
-    /// `vkQueueBindSparse` call signaling this pool's timeline semaphore.
-    ///
-    /// Callers MUST hold external queue synchronization (e.g. `cmd_ring` mutex) and pass any
-    /// returned `(semaphore, value)` to the next `vkQueueSubmit2` wait list.
+    /// `vkQueueBindSparse` call signaling this pool's timeline semaphore, OR returns the latest
+    /// still-in-flight bind signal `(timeline, val)` so subsequent `vkQueueSubmit2` calls NEVER
+    /// race ahead of GPU MMU page-table updates.
     pub fn flush_pending_binds(&self) -> Result<Option<(vk::Semaphore, u64)>> {
         if !self.has_pending.load(Ordering::Acquire) {
-            return Ok(None);
+            return Ok(self.pending_timeline_wait());
         }
+        let _submit_guard = self
+            .bind_submit_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let binds = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let g = &mut *guard;
+            let g = &mut *guard;
             if g.pending_binds.is_empty() {
                 self.has_pending.store(false, Ordering::Release);
-                return Ok(None);
+                Vec::new()
+            } else {
+                // Keep `has_pending` set until `bind_sparse_graphics_queue` succeeds and
+                // `last_signaled_val` is updated so concurrent callers synchronize via
+                // `bind_submit_lock` instead of taking the fast path with a stale timeline value.
+                std::mem::take(&mut g.pending_binds)
             }
-            self.has_pending.store(false, Ordering::Release);
-            g.bind_submits += 1;
-            std::mem::take(&mut g.pending_binds)
         };
+        if binds.is_empty() {
+            return Ok(self.pending_timeline_wait());
+        }
 
         let mut by_buf: HashMap<vk::Buffer, Vec<vk::SparseMemoryBind>> = HashMap::new();
         for (buf, bind) in binds {
@@ -326,11 +376,29 @@ impl SparseMemoryPool {
             .signal_semaphores(&sig_sems)
             .push_next(&mut tl_info);
 
-        unsafe {
-            self.dev
-                .device
-                .queue_bind_sparse(self.dev.graphics_queue, &[bind_info], vk::Fence::null())
-                .context("vkQueueBindSparse failed")?;
+        let bind_res = self
+            .dev
+            .bind_sparse_graphics_queue(&[bind_info], vk::Fence::null());
+        drop(buffer_binds);
+        if let Err(err) = bind_res {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut restored: Vec<(vk::Buffer, vk::SparseMemoryBind)> = buf_vecs
+                .into_iter()
+                .flat_map(|(buf, list)| list.into_iter().map(move |b| (buf, b)))
+                .collect();
+            restored.append(&mut guard.pending_binds);
+            guard.pending_binds = restored;
+            self.has_pending.store(true, Ordering::Release);
+            return Err(err);
+        }
+
+        self.last_signaled_val.fetch_max(sig_val, Ordering::Release);
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.bind_submits += 1;
+            if guard.pending_binds.is_empty() {
+                self.has_pending.store(false, Ordering::Release);
+            }
         }
         Ok(Some((self.timeline, sig_val)))
     }
@@ -353,7 +421,7 @@ impl Drop for SparseMemoryPool {
 }
 
 /// One contiguous virtual `VkBuffer` + 64-bit `VkDeviceAddress` (`BDA`) backed on demand by
-/// 2 MiB tiles from a [`SparseMemoryPool`].
+/// 256 KiB tiles from a [`SparseMemoryPool`].
 pub struct SparseVramBuffer {
     dev: Arc<VulkanDevice>,
     pub buffer: vk::Buffer,
@@ -414,6 +482,7 @@ impl SparseVramBuffer {
             unsafe { dev.device.destroy_buffer(buffer, None) };
             bail!("vkGetBufferDeviceAddress returned 0 for sparse buffer");
         }
+        crate::addresses::note(bda, capacity as u64, "sparse-vram");
         let tile_count = capacity.div_ceil(tile_bytes);
         let tile_states: Box<[AtomicU8]> = (0..tile_count)
             .map(|_| AtomicU8::new(TILE_UNBOUND))
@@ -543,6 +612,7 @@ impl SparseVramBuffer {
 
 impl Drop for SparseVramBuffer {
     fn drop(&mut self) {
+        crate::addresses::gone(self.bda);
         unsafe {
             self.dev.device.destroy_buffer(self.buffer, None);
         }

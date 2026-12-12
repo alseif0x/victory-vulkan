@@ -177,6 +177,8 @@ pub struct DescriptorBufferHeap {
     pub total_bytes: u64,
     fast_ssbo: Option<FastSsboEncoder>,
     probe_summary: String,
+    null_slot: [u8; 64],
+    null_slot_nonzero: bool,
 }
 
 // SAFETY: GPU memory pointer is valid for the lifetime of `DescriptorBufferHeap`;
@@ -321,8 +323,63 @@ impl DescriptorBufferHeap {
         };
         unsafe { std::ptr::write_bytes(mapped, 0, total_bytes as usize) };
 
+        // Probe the driver's exact hardware null descriptor for image slots.
+        // On NVIDIA (`VK_EXT_descriptor_buffer` + `nullDescriptor`), a null
+        // `SAMPLED_IMAGE` / `STORAGE_IMAGE` handle is `0xFFFFFFFF` (4 bytes),
+        // whereas all-zeroes (`0x00000000`) aliases hardware TIC #0 (a real live
+        // texture!). Writing `[null_img_bytes, 0..0]` into `MUTABLE_EXT` slots
+        // (when `sampled_image_descriptor_size <= 8 && stride >= 16`) yields a
+        // true null image descriptor while keeping the upper bytes (`range`/`count`)
+        // zero so `STORAGE_BUFFER` and `TEXEL_BUFFER` reads also cleanly return 0
+        // under `robustBufferAccess2`.
+        let mut null_slot = [0u8; 64];
+        let probe_null_img = match descriptor_type {
+            vk::DescriptorType::SAMPLED_IMAGE => {
+                let len = dev.caps.sampled_image_descriptor_size;
+                (len > 0 && len <= stride && stride <= 64)
+                    .then_some((vk::DescriptorType::SAMPLED_IMAGE, len))
+            }
+            vk::DescriptorType::STORAGE_IMAGE => {
+                let len = dev.caps.storage_image_descriptor_size;
+                (len > 0 && len <= stride && stride <= 64)
+                    .then_some((vk::DescriptorType::STORAGE_IMAGE, len))
+            }
+            vk::DescriptorType::MUTABLE_EXT => {
+                let len = dev.caps.sampled_image_descriptor_size;
+                (len > 0 && len <= 8 && stride >= 16 && stride <= 64)
+                    .then_some((vk::DescriptorType::SAMPLED_IMAGE, len))
+            }
+            _ => None,
+        };
+        if let Some((probe_ty, img_desc_len)) = probe_null_img {
+            if dev.caps.has_null_descriptor {
+                let null_img_info = vk::DescriptorGetInfoEXT::default().ty(probe_ty);
+                unsafe { ext_db.get_descriptor(&null_img_info, &mut null_slot[..img_desc_len]) };
+            } else if img_desc_len <= 4 {
+                // Without `robustness2.nullDescriptor`, calling `vkGetDescriptorEXT` with a null
+                // image pointer is invalid; fall back to `0xFF` for compact index handles (leaving
+                // trailing bytes `0x00`) and all-zeroes for larger SRD descriptors.
+                null_slot[..img_desc_len].fill(0xFF);
+            }
+        }
+        let null_slot_nonzero = null_slot[..stride.min(64)].iter().any(|&b| b != 0);
+        if null_slot_nonzero {
+            let base = binding_offset as usize;
+            let limit = total_bytes as usize;
+            for i in 0..(slot_count as usize) {
+                let off = base + i * stride;
+                if off + stride > limit {
+                    break;
+                }
+                unsafe {
+                    std::ptr::copy_nonoverlapping(null_slot.as_ptr(), mapped.add(off), stride);
+                }
+            }
+        }
+
         let bda_info = vk::BufferDeviceAddressInfo::default().buffer(buffer);
         let device_address = unsafe { dev.device.get_buffer_device_address(&bda_info) };
+        crate::addresses::note(device_address, total_bytes as u64, "descriptor heap");
 
         let (fast_ssbo, probe_summary) = if matches!(
             descriptor_type,
@@ -349,6 +406,8 @@ impl DescriptorBufferHeap {
             total_bytes,
             fast_ssbo,
             probe_summary,
+            null_slot,
+            null_slot_nonzero,
         })
     }
 
@@ -421,7 +480,7 @@ impl DescriptorBufferHeap {
             bail!("Device does not support VK_KHR_acceleration_structure");
         }
         if as_bda == 0 {
-            return self.write_null(slot);
+            return self.write_null_zero(slot);
         }
         let ext_db = self
             .dev
@@ -456,7 +515,8 @@ impl DescriptorBufferHeap {
         {
             let mut tmp = [0u8; 64];
             tmp[..16].copy_from_slice(&bytes16);
-            return self.write_raw_slot_pair(slot, twin_slot, &tmp, None);
+            self.write_raw_slot_pair(slot, twin_slot, &tmp, None)?;
+            return Ok(());
         }
         let ext_db = self
             .dev
@@ -630,8 +690,38 @@ impl DescriptorBufferHeap {
         self.write_raw_descriptor(ext_db, slot, desc_len, &get_info)
     }
 
-    /// Zeroes out `slot` in mapped GPU memory (null/cleared descriptor).
+    /// Writes the probed hardware null descriptor into `slot` (e.g. `0xFFFFFFFF`
+    /// + zero tail on NVIDIA `MUTABLE_EXT` so cleared slots neither alias image
+    /// TIC #0 nor expose non-zero SSBO/texel range).
     pub fn write_null(&self, slot: u32) -> Result<()> {
+        if slot >= self.slot_count {
+            bail!("Descriptor slot {slot} out of bounds (max {})", self.slot_count);
+        }
+        let byte_off = self.binding_offset as usize + (slot as usize) * self.stride;
+        if byte_off + self.stride > self.total_bytes as usize {
+            bail!(
+                "Descriptor null write overflows buffer ({byte_off}+{} > {})",
+                self.stride,
+                self.total_bytes
+            );
+        }
+        if self.null_slot_nonzero {
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    self.null_slot.as_ptr(),
+                    self.mapped.add(byte_off),
+                    self.stride,
+                );
+            }
+        } else {
+            unsafe { std::ptr::write_bytes(self.mapped.add(byte_off), 0, self.stride) };
+        }
+        Ok(())
+    }
+
+    /// Zeroes out `slot` in mapped GPU memory (used for null `ACCELERATION_STRUCTURE_KHR`
+    /// where a 64-bit zero device address encodes a null TLAS).
+    pub fn write_null_zero(&self, slot: u32) -> Result<()> {
         if slot >= self.slot_count {
             bail!("Descriptor slot {slot} out of bounds (max {})", self.slot_count);
         }
@@ -887,6 +977,7 @@ impl DescriptorBufferHeap {
 
 impl Drop for DescriptorBufferHeap {
     fn drop(&mut self) {
+        crate::addresses::gone(self.device_address);
         unsafe {
             self.dev.device.unmap_memory(self.memory);
             self.dev.device.destroy_buffer(self.buffer, None);
