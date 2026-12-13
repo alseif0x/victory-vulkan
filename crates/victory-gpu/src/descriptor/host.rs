@@ -198,6 +198,9 @@ pub(crate) struct HostHeap {
     /// New ones of them that wait for a draw ([`HostHeap::copied_wait`]),
     /// by the frame they were found in.
     waiting: Mutex<std::collections::VecDeque<(u64, Vec<u32>)>>,
+    /// Lock-free mirror of the earliest frame in `waiting` (`u64::MAX` when empty),
+    /// letting `sync_heaps_needed()` and `copied_before()` skip the mutex in O(1).
+    waiting_earliest: std::sync::atomic::AtomicU64,
     /// The slots made from a texture whose memory was found away, with what
     /// they were made from and when that was
     /// ([`HostHeap::texture_slot_gone`]).
@@ -3370,6 +3373,7 @@ impl HostHeap {
             quick: (0..count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
             copied: Mutex::new(Vec::new()),
             waiting: Mutex::default(),
+            waiting_earliest: std::sync::atomic::AtomicU64::new(u64::MAX),
             away: Mutex::default(),
             gone_slots: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
@@ -4150,8 +4154,26 @@ impl HostHeap {
                 clear_vk_slot_for(slot, self.raw_twin_slot(slot), Some(&view));
                 continue;
             }
-            if let Some(kept) = make(&view, self.at(slot)) {
-                crate::vulkan_bridge::on_descriptor_view(slot, self.raw_twin_slot(slot), self.sampler, &view);
+            if vk_bypass_buf_views() {
+                if let Some(has_kept) = vk_bypass_view_kept_opt(&view) {
+                    crate::vulkan_bridge::on_descriptor_view_ex(
+                        slot,
+                        self.raw_twin_slot(slot),
+                        self.sampler,
+                        slot >= self.count,
+                        &view,
+                    );
+                    self.vk_kept_set(slot, has_kept);
+                    remade += 1;
+                }
+            } else if let Some(kept) = make(&view, self.at(slot)) {
+                crate::vulkan_bridge::on_descriptor_view_ex(
+                    slot,
+                    self.raw_twin_slot(slot),
+                    self.sampler,
+                    slot >= self.count,
+                    &view,
+                );
                 self.put(slot);
                 self.keep(slot, kept);
                 remade += 1;
@@ -4289,6 +4311,22 @@ impl HostHeap {
         let late = Some(crate::frame::current());
         job.then(move || {
             let flip = Flip { after: 0, heap, index, handle, key, late };
+            FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
+        });
+    }
+
+    /// [`HostHeap::texture_slot_flip`] of a mip promotion whose upload `job`
+    /// runs asynchronously on `texture::ahead`: leaves the existing coarse-mip
+    /// descriptor visible (without calling `show_later` / `neutral_for`) until
+    /// `job` completes on the GPU timeline, then flips seamlessly to the finer view.
+    pub(crate) fn texture_slot_flip_ahead(&self, job: &crate::texture::ahead::Job, index: u32, handle: u64) {
+        let key = record_key(handle);
+        if key == 0 {
+            return;
+        }
+        let heap = std::ptr::from_ref(self) as usize;
+        job.then(move || {
+            let flip = Flip { after: 0, heap, index, handle, key, late: None };
             FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
         });
     }
@@ -4438,8 +4476,30 @@ impl HostHeap {
             if !self.sampler && sampler_in_views(&view, "a published texture slot") {
                 clear_vk_slot_for(index, self.raw_twin_slot(index), Some(&view));
                 (false, stale)
+            } else if vk_bypass_buf_views() {
+                if let Some(has_kept) = vk_bypass_view_kept_opt(&view) {
+                    crate::vulkan_bridge::on_descriptor_view_ex(
+                        index,
+                        self.raw_twin_slot(index),
+                        self.sampler,
+                        index >= self.count,
+                        &view,
+                    );
+                    self.quick_is(index, 0);
+                    self.made.set(index, key);
+                    self.vk_kept_set(index, has_kept);
+                    (true, stale)
+                } else {
+                    (false, stale)
+                }
             } else if let Some(kept) = make(&view, self.at(index)) {
-                crate::vulkan_bridge::on_descriptor_view(index, self.raw_twin_slot(index), self.sampler, &view);
+                crate::vulkan_bridge::on_descriptor_view_ex(
+                    index,
+                    self.raw_twin_slot(index),
+                    self.sampler,
+                    index >= self.count,
+                    &view,
+                );
                 self.put(index);
                 self.quick_is(index, 0);
                 self.clear_twin(index);
@@ -4513,16 +4573,45 @@ impl HostHeap {
                 clear_vk_slot_for(f.index, self.raw_twin_slot(f.index), Some(&view));
                 continue;
             }
-            if let Some(kept) = make(&view, self.at(f.index)) {
-                crate::vulkan_bridge::on_descriptor_view(f.index, self.raw_twin_slot(f.index), self.sampler, &view);
+            let flipped_ok = if vk_bypass_buf_views() {
+                if let Some(has_kept) = vk_bypass_view_kept_opt(&view) {
+                    crate::vulkan_bridge::on_descriptor_view_ex(
+                        f.index,
+                        self.raw_twin_slot(f.index),
+                        self.sampler,
+                        f.index >= self.count,
+                        &view,
+                    );
+                    #[cfg(feature = "diagnostics")]
+                    note_before(f.index, shown, if f.late.is_some() { "shown after its upload" } else { "flip" });
+                    self.quick_is(f.index, 0);
+                    self.made.set(f.index, f.key);
+                    self.vk_kept_set(f.index, has_kept);
+                    true
+                } else {
+                    false
+                }
+            } else if let Some(kept) = make(&view, self.at(f.index)) {
+                crate::vulkan_bridge::on_descriptor_view_ex(
+                    f.index,
+                    self.raw_twin_slot(f.index),
+                    self.sampler,
+                    f.index >= self.count,
+                    &view,
+                );
                 #[cfg(feature = "diagnostics")]
                 note_before(f.index, shown, if f.late.is_some() { "shown after its upload" } else { "flip" });
                 self.put(f.index);
-                #[cfg(feature = "diagnostics")]
-                let was = shown;
                 self.quick_is(f.index, 0);
                 self.made.set(f.index, f.key);
                 self.keep(f.index, kept);
+                true
+            } else {
+                false
+            };
+            if flipped_ok {
+                #[cfg(feature = "diagnostics")]
+                let was = shown;
                 #[cfg(feature = "diagnostics")]
                 if f.late.is_some() && was != 0 {
                     same_bytes(was, f.key);
@@ -5254,10 +5343,16 @@ impl HostHeap {
             self.keep(index, stand_in);
             return;
         }
-        crate::vulkan_bridge::on_descriptor_view(index, self.raw_twin_slot(index), self.sampler, view);
-        if vk_bypass_buf_views() && index >= self.count {
-            let made = make_twinned(view, self.at(index), self.twin(index)).is_some();
-            self.write_stride(index, if made { view_stride_word(view) } else { 0 });
+        let is_dynamic = index >= self.count;
+        crate::vulkan_bridge::on_descriptor_view_ex(
+            index,
+            self.raw_twin_slot(index),
+            self.sampler,
+            is_dynamic,
+            view,
+        );
+        if vk_bypass_buf_views() && is_dynamic {
+            self.write_stride(index, view_stride_word(view));
             return;
         }
         let kept = make_twinned(view, self.at(index), self.twin(index));
@@ -5295,18 +5390,25 @@ impl HostHeap {
             if vk_bypass && let Some(made) = views.made.get(&words) {
                 let raw_slot = self.raw_twin_slot(index);
                 if let Some(ref cached) = made.vk_cached
-                    && crate::vulkan_bridge::write_cached_descriptor_slot(index, raw_slot, cached)
+                    && crate::vulkan_bridge::write_cached_descriptor_slot_ex(index, raw_slot, true, cached)
                 {
                     self.write_stride(index, made.stride_word);
                     return Some(made.listed);
                 }
-                crate::vulkan_bridge::on_descriptor_view(index, raw_slot, false, &made.view);
+                crate::vulkan_bridge::on_descriptor_view_ex(index, raw_slot, false, true, &made.view);
                 self.write_stride(index, made.stride_word);
                 return Some(made.listed);
             }
+            let is_dynamic = index >= self.count;
             let twins = self.twins.get(index as usize).is_some();
             let emit = |made: &ListView, views: &ListViews| -> Listed {
-                crate::vulkan_bridge::on_descriptor_view(index, self.raw_twin_slot(index), false, &made.view);
+                crate::vulkan_bridge::on_descriptor_view_ex(
+                    index,
+                    self.raw_twin_slot(index),
+                    false,
+                    is_dynamic,
+                    &made.view,
+                );
                 self.copy_from(index, views.slot(made.at));
                 if made.twin && twins {
                     self.copy_from(self.raw + index, views.slot(made.at + 1));
@@ -5331,7 +5433,6 @@ impl HostHeap {
                 return None;
             }
             let twin = twinned(&view);
-            let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
             let stride_word = view_stride_word(&view);
             let listed = Listed {
                 kind: crate::draw::view_kind(&view),
@@ -5340,9 +5441,10 @@ impl HostHeap {
                 tabled: None,
             };
             if vk_bypass {
-                let vk_cached = crate::vulkan_bridge::on_descriptor_view_cacheable(
+                let vk_cached = crate::vulkan_bridge::on_descriptor_view_cacheable_ex(
                     index,
                     self.raw_twin_slot(index),
+                    true,
                     &view,
                 );
                 self.write_stride(index, stride_word);
@@ -5353,13 +5455,14 @@ impl HostHeap {
                         at,
                         twin,
                         stride_word,
-                        kept,
+                        kept: None,
                         listed,
                         vk_cached,
                     },
                 );
                 return Some(listed);
             }
+            let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
             let entry = ListView {
                 view,
                 at,
@@ -5891,17 +5994,38 @@ impl HostHeap {
     /// New records the title copied into slots `slots` in `frame` wait for
     /// the draw that may read them through a table.
     pub(crate) fn copied_wait(&self, frame: u64, slots: Vec<u32>) {
-        self.waiting.lock().unwrap_or_else(|e| e.into_inner()).push_back((frame, slots));
+        let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+        waiting.push_back((frame, slots));
+        self.waiting_earliest.store(
+            waiting.front().map_or(u64::MAX, |e| e.0),
+            std::sync::atomic::Ordering::Release,
+        );
+    }
+
+    /// Lock-free check for whether any waited copied slots are due at `frame`.
+    #[inline]
+    pub(crate) fn has_waiting_due(&self, frame: u64) -> bool {
+        self.waiting_earliest
+            .load(std::sync::atomic::Ordering::Acquire)
+            .saturating_add(COPIED_GRACE)
+            <= frame
     }
 
     /// The slots that have waited long enough at `frame`
     /// ([`HostHeap::copied_wait`]), each once.
     pub(crate) fn copied_before(&self, frame: u64) -> Vec<u32> {
+        if !self.has_waiting_due(frame) {
+            return Vec::new();
+        }
         let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
         while waiting.front().is_some_and(|(written, _)| written + COPIED_GRACE <= frame) {
             out.extend(waiting.pop_front().into_iter().flat_map(|(_, slots)| slots));
         }
+        self.waiting_earliest.store(
+            waiting.front().map_or(u64::MAX, |e| e.0),
+            std::sync::atomic::Ordering::Release,
+        );
         drop(waiting);
         out.sort_unstable();
         out.dedup();
@@ -6080,28 +6204,56 @@ impl HostHeap {
             self.quick_is(index, 0);
             self.made.set(index, if later { 0 } else { key });
             let sampler_in_view = !self.sampler && sampler_in_views(&view, "a title slot mirrored");
-            let kept = if later || sampler_in_view {
-                if !self.sampler {
-                    clear_vk_slot_for(index, self.raw_twin_slot(index), Some(&view));
+            if vk_bypass_buf_views() {
+                let has_kept = if later || sampler_in_view {
+                    if !self.sampler {
+                        clear_vk_slot_for(index, self.raw_twin_slot(index), Some(&view));
+                    }
+                    false
+                } else {
+                    crate::vulkan_bridge::on_descriptor_view_ex(
+                        index,
+                        self.raw_twin_slot(index),
+                        self.sampler,
+                        index >= self.count,
+                        &view,
+                    );
+                    vk_bypass_view_kept_opt(&view).unwrap_or(false)
+                };
+                self.vk_kept_set(index, has_kept);
+                self.quick_is(index, if later { 0 } else { key });
+                drop(held);
+                self.unmake_stale(index, stale);
+            } else {
+                let kept = if later || sampler_in_view {
+                    if !self.sampler {
+                        clear_vk_slot_for(index, self.raw_twin_slot(index), Some(&view));
+                    }
+                    None
+                } else {
+                    crate::vulkan_bridge::on_descriptor_view_ex(
+                        index,
+                        self.raw_twin_slot(index),
+                        self.sampler,
+                        index >= self.count,
+                        &view,
+                    );
+                    make_twinned(&view, self.at(index), self.twin(index))
+                };
+                let stand_in = if kept.is_none() && !self.sampler {
+                    neutral_for(&view, self.at(index))
+                } else {
+                    None
+                };
+                if kept.is_some() || !self.sampler {
+                    self.put(index);
                 }
-                None
-            } else {
-                crate::vulkan_bridge::on_descriptor_view(index, self.raw_twin_slot(index), self.sampler, &view);
-                make_twinned(&view, self.at(index), self.twin(index))
-            };
-            let stand_in = if kept.is_none() && !self.sampler {
-                neutral_for(&view, self.at(index))
-            } else {
-                None
-            };
-            if kept.is_some() || !self.sampler {
-                self.put(index);
+                self.twin_made(index, kept.is_some() && twinned(&view));
+                self.keep(index, kept.flatten().or(stand_in));
+                self.quick_is(index, if later { 0 } else { key });
+                drop(held);
+                self.unmake_stale(index, stale);
             }
-            self.twin_made(index, kept.is_some() && twinned(&view));
-            self.keep(index, kept.flatten().or(stand_in));
-            self.quick_is(index, if later { 0 } else { key });
-            drop(held);
-            self.unmake_stale(index, stale);
         }
         Some(view)
     }
@@ -6692,6 +6844,49 @@ fn vk_bypass_buf_views() -> bool {
     static KEEP_D3D12_VIEWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     crate::vulkan_bridge::bypass_d3d12()
         && !*KEEP_D3D12_VIEWS.get_or_init(|| crate::switch::on("VICTORY_VK_D3D12_VIEWS"))
+}
+
+/// Fast `vk_bypass_buf_views()` equivalent of `make_twinned(view, ...).map(|k| k.is_some())`:
+/// returns `Some(true)` if the view references a live texture resource, `Some(false)` for
+/// valid buffer/constant/sampler views, or `None` if no valid backing exists — with zero
+/// D3D12 `Create*View` calls and zero COM `ID3D12Resource` `AddRef`/`Release`.
+fn vk_bypass_view_kept_opt(view: &View) -> Option<bool> {
+    match view {
+        View::Constant(..) | View::Sampler(_) | View::ConsoleSampler(_) => Some(false),
+        View::Shader(resource, desc) => {
+            let r = *resource as crate::object::This;
+            if crate::resource::host_copy(r).is_some() {
+                Some(true)
+            } else if crate::resource::buffer_bytes(r).is_some() && desc.is_some() {
+                Some(false)
+            } else if desc.is_some_and(|d| d[1] == 11) {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        View::Unordered(resource, _, desc) => {
+            let r = *resource as crate::object::This;
+            if crate::resource::host_resource(r).is_some() {
+                Some(true)
+            } else if crate::resource::buffer_bytes(r).is_some() && desc.is_some() {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        View::Placed(_, resource, _desc) => {
+            if let Some(inner) = placed_texture(view) {
+                return vk_bypass_view_kept_opt(&inner);
+            }
+            const BUFFER: u32 = 1;
+            if resource[0] != BUFFER {
+                return None;
+            }
+            let len = u64::from(resource[4]) | u64::from(resource[5]) << 32;
+            (len != 0).then_some(false)
+        }
+    }
 }
 
 fn buffer_srv(
@@ -11757,6 +11952,18 @@ mod view_limit_tests {
         assert!(!sampler_in_views(&View::Shader(0, None), "test"));
         assert!(!sampler_in_views(&View::Unordered(0, 0, None), "test"));
         assert!(!sampler_in_views(&View::Placed(false, [0; 14], [0; 16]), "test"));
+    }
+
+    #[test]
+    fn vk_bypass_view_kept_opt_handles_tlas_srv() {
+        assert_eq!(
+            vk_bypass_view_kept_opt(&View::Shader(0, Some([0, 11, 0, 0, 0, 0, 0, 0, 0, 0]))),
+            Some(false)
+        );
+        assert_eq!(
+            vk_bypass_view_kept_opt(&View::Shader(0, Some([0, 1, 0, 0, 0, 0, 0, 0, 0, 0]))),
+            None
+        );
     }
 }
 

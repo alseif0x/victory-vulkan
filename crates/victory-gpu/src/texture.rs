@@ -44,7 +44,9 @@ pub(crate) struct Staging {
     _piece: Option<crate::pool::StagingPiece>,
     /// Cached CPU staging buffer used under pure-Vulkan `bypass_d3d12()`,
     /// avoiding D3D12 upload-heap allocation and slow uncached WC reads.
-    _cpu_buf: Option<Box<[u8]>>,
+    /// Stored as `MaybeUninit<u8>` so `leave == true` (`detile_covers`) skips
+    /// redundant zero-fill without undefined behavior.
+    _cpu_buf: Option<Box<[std::mem::MaybeUninit<u8>]>>,
     /// Its bytes.
     #[cfg(feature = "diagnostics")]
     size: u64,
@@ -2409,29 +2411,31 @@ impl Staging {
                 }
             }
         }
-        let mut all_ok = true;
+        self.zero_if_unwritten();
+        let mut subs: Vec<crate::vulkan_bridge::VkSubresourceUpload> =
+            Vec::with_capacity(self.footprints.len());
         for (i, (fp, &rows)) in self.footprints.iter().zip(self.rows.iter()).enumerate() {
             let (mip_level, array_layer) = self.part(i);
             if self.on_demand && mip_level < 32 && (held & (1 << mip_level)) == 0 {
                 continue;
             }
-            let max_bytes = self.bytes.saturating_sub(fp.Offset);
-            if !crate::vulkan_bridge::on_texture_uploaded(
-                resource,
-                self.data,
-                fp.Offset,
+            subs.push(crate::vulkan_bridge::VkSubresourceUpload {
+                offset: fp.Offset,
                 mip_level,
                 array_layer,
-                fp.Footprint.Width,
-                fp.Footprint.Height,
-                fp.Footprint.Depth.max(1),
-                fp.Footprint.RowPitch,
+                width: fp.Footprint.Width,
+                height: fp.Footprint.Height,
+                depth: fp.Footprint.Depth.max(1),
+                row_pitch: fp.Footprint.RowPitch,
                 rows,
-                max_bytes,
-            ) {
-                all_ok = false;
-            }
+                src_max_bytes: self.bytes.saturating_sub(fp.Offset),
+            });
         }
+        let all_ok = if subs.is_empty() {
+            true
+        } else {
+            crate::vulkan_bridge::on_texture_uploaded_batch(resource, self.data, &subs, self.mips)
+        };
         if !all_ok {
             self.uploaded.store(false, Relaxed);
             self.dirty.store(true, Relaxed);
@@ -3730,9 +3734,19 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
             crate::residency::note_staging_deferred();
             return None;
         }
-        let mut buf = vec![0u8; upload_bytes as usize].into_boxed_slice();
-        let ptr = buf.as_mut_ptr();
-        (None, None, 0, ptr, false, Some(buf))
+        if leave {
+            // `detile_covers` proved `detile_cpu` overwrites every texel read by copies:
+            // skip zero-fill allocation overhead and set `unzeroed = true` so
+            // `zero_if_unwritten()` still zero-fills if the texture memory was unreadable.
+            let mut buf = Box::<[u8]>::new_uninit_slice(upload_bytes as usize);
+            let ptr = buf.as_mut_ptr().cast::<u8>();
+            STAGING_ZEROS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            (None, None, 0, ptr, true, Some(buf))
+        } else {
+            let mut buf = Box::<[u8]>::new_zeroed_slice(upload_bytes as usize);
+            let ptr = buf.as_mut_ptr().cast::<u8>();
+            (None, None, 0, ptr, false, Some(buf))
+        }
     } else {
         let pooled_piece = if gpu.is_some() { None } else { crate::pool::staging(host, upload_bytes, leave) };
         match pooled_piece {

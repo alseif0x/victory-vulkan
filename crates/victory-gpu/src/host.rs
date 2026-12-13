@@ -9275,10 +9275,10 @@ impl Host {
         let prep_t0 = Instant::now();
         let ids: Vec<usize> = runs.iter().map(|r| r.vk_id()).collect();
         let has_vk_cmds = ids.iter().any(|&id| crate::vulkan_bridge::has_recorded_cmds(id));
-        // Skip waking/stalling `victory-heap-sync` on empty upload-only lists (35–40×/frame);
-        // when real Vulkan draw/dispatch work is present, honor `heap_marks` so we reuse
-        // already-requested rounds instead of queueing redundant syncs.
-        let heaps_synced = if has_vk_cmds {
+        // Skip waking/stalling `victory-heap-sync` on empty upload-only lists (35–40×/frame)
+        // OR when zero hooked/waited/unhooked heap slots are dirty (`sync_heaps_needed()`);
+        // when real work is present, honor `heap_marks` so we reuse already-requested rounds.
+        let heaps_synced = if has_vk_cmds && crate::descriptor::sync_heaps_needed() {
             let mark = crate::heap_marks::needed();
             if mark != 0 {
                 Some(crate::descriptor::begin_sync_heaps_after(mark))
@@ -9289,12 +9289,56 @@ impl Host {
             None
         };
         let mut batch = Batch::reused();
-        let (mut copies_us, mut up_us) = (0u64, 0u64);
+        let (mut copies_us, mut up_us, mut tx_us) = (0u64, 0u64, 0u64);
+        let mut prep_touched_heap = false;
         static GPU_ONLY_BUF_COPY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let gpu_only_buf_copy = *GPU_ONLY_BUF_COPY
             .get_or_init(|| std::env::var_os("VICTORY_VK_GPU_ONLY_BUF_COPY").is_some_and(|v| v == "1"));
-        for list in runs {
+        // Batch `Step::Texture` and `prelude_uploads` across consecutive lists in `runs`
+        // (flushing only on `Copy`/`Run`/`Host`/`Placed` ordering boundaries) so all
+        // remaining synchronous texture refreshes run in ONE parallel `batch.refresh_textures()`.
+        let mut pending_prelude: Vec<usize> = Vec::new();
+        let flush_textures_and_preludes = |batch: &mut Batch,
+                                           pending_prelude: &mut Vec<usize>,
+                                           tx_us: &mut u64,
+                                           up_us: &mut u64| {
+            if !batch.due.is_empty() {
+                let t0 = Instant::now();
+                batch.refresh_textures();
+                *tx_us += t0.elapsed().as_micros() as u64;
+            }
+            if !pending_prelude.is_empty() {
+                let t0 = Instant::now();
+                for idx in pending_prelude.drain(..) {
+                    for (upload, _) in runs[idx].prelude_uploads(batch) {
+                        upload.upload_to_vulkan();
+                    }
+                }
+                *up_us += t0.elapsed().as_micros() as u64;
+            }
+        };
+        for (list_idx, list) in runs.iter().enumerate() {
+            // Check whether this list contains any ordering boundary (`Copy`/`Run`/`Host`/`Placed`)
+            // while holding no other `deferred()` lock: if so, flush prior lists' textures and
+            // `prelude_uploads` up front so `pending_prelude` is empty before we hold `list.deferred()`
+            // (preventing self-deadlock if the title submits the same list twice in one call).
+            let has_boundary = !pending_prelude.is_empty() && {
+                list.deferred().copies.iter().any(|step| match step {
+                    &Step::Copy(dst, _, len) => {
+                        !gpu_only_buf_copy || crate::descriptor::in_shader_heap(dst, len)
+                    }
+                    Step::Run(..) | Step::Host(..) => true,
+                    Step::Placed(p) => {
+                        !gpu_only_buf_copy || crate::descriptor::in_shader_heap(p.dst, p.len)
+                    }
+                    _ => false,
+                })
+            };
+            if has_boundary {
+                flush_textures_and_preludes(&mut batch, &mut pending_prelude, &mut tx_us, &mut up_us);
+            }
             let cp_t0 = Instant::now();
+            let flushed_before = tx_us + up_us;
             for step in &list.deferred().copies {
                 match step {
                     &Step::Copy(dst, src, len) => {
@@ -9303,20 +9347,30 @@ impl Host {
                             continue;
                         }
                         if !batch.due.is_empty() {
+                            let t0 = Instant::now();
                             batch.refresh_textures();
+                            tx_us += t0.elapsed().as_micros() as u64;
                         }
-                        if crate::heap_marks::on() && in_heap {
-                            crate::heap_marks::prep_wrote();
+                        if in_heap {
+                            prep_touched_heap = true;
+                            if crate::heap_marks::on() {
+                                crate::heap_marks::prep_wrote();
+                            }
                         }
                         copy_mapped(dst as *mut u8, src as *const u8, len, true);
                         crate::watch::wrote(dst, len);
                     }
                     Step::Run(work) | Step::Host(work, _) => {
                         if !batch.due.is_empty() {
+                            let t0 = Instant::now();
                             batch.refresh_textures();
+                            tx_us += t0.elapsed().as_micros() as u64;
                         }
-                        if matches!(step, Step::Run(_)) && crate::heap_marks::on() {
-                            crate::heap_marks::prep_wrote();
+                        if matches!(step, Step::Run(_)) {
+                            prep_touched_heap = true;
+                            if crate::heap_marks::on() {
+                                crate::heap_marks::prep_wrote();
+                            }
                         }
                         work();
                     }
@@ -9324,7 +9378,9 @@ impl Host {
                         if batch.texture_due(staging) {
                             batch.due.push(staging.clone());
                             if !wide_textures() {
+                                let t0 = Instant::now();
                                 batch.refresh_textures();
+                                tx_us += t0.elapsed().as_micros() as u64;
                             }
                         }
                     }
@@ -9337,10 +9393,15 @@ impl Host {
                             continue;
                         }
                         if !batch.due.is_empty() {
+                            let t0 = Instant::now();
                             batch.refresh_textures();
+                            tx_us += t0.elapsed().as_micros() as u64;
                         }
-                        if crate::heap_marks::on() && in_heap {
-                            crate::heap_marks::prep_wrote();
+                        if in_heap {
+                            prep_touched_heap = true;
+                            if crate::heap_marks::on() {
+                                crate::heap_marks::prep_wrote();
+                            }
                         }
                         let _ = p.prepare(true, false);
                     }
@@ -9350,19 +9411,23 @@ impl Host {
                     | Step::GpuWrite(..) => {}
                 }
             }
-            copies_us += cp_t0.elapsed().as_micros() as u64;
-            let up_t0 = Instant::now();
-            for (upload, _) in list.prelude_uploads(&mut batch) {
-                upload.upload_to_vulkan();
+            let elapsed_cp = cp_t0.elapsed().as_micros() as u64;
+            let flushed_during = (tx_us + up_us).saturating_sub(flushed_before);
+            copies_us += elapsed_cp.saturating_sub(flushed_during);
+            if list.has_prelude_uploads.load(Ordering::Relaxed) {
+                pending_prelude.push(list_idx);
             }
-            up_us += up_t0.elapsed().as_micros() as u64;
         }
-        let tx_t0 = Instant::now();
-        batch.refresh_textures();
-        let tx_us = tx_t0.elapsed().as_micros() as u64;
+        flush_textures_and_preludes(&mut batch, &mut pending_prelude, &mut tx_us, &mut up_us);
         let (hs_us, mw_us) = if let Some(heaps_synced) = heaps_synced {
             let heaps_began = Instant::now();
             drop(heaps_synced);
+            if prep_touched_heap {
+                // Prep steps (`Copy`/`Placed` into shader heap or `Step::Run`) ran
+                // after `heaps_synced` was begun; run a serialized post-prep round
+                // synchronously before `make_waiting()` and `on_lists_submitted`.
+                drop(crate::descriptor::begin_sync_heaps());
+            }
             let hs = heaps_began.elapsed().as_micros() as u64;
             if crate::heap_marks::on() {
                 crate::heap_marks::heaps_waited(hs * 1000);
@@ -9371,6 +9436,29 @@ impl Host {
             crate::descriptor::make_waiting();
             let mw = mw_t0.elapsed().as_micros() as u64;
             (hs, mw)
+        } else if has_vk_cmds {
+            let hs = if prep_touched_heap || crate::descriptor::sync_heaps_needed() {
+                let heaps_began = Instant::now();
+                drop(crate::descriptor::begin_sync_heaps());
+                let hs = heaps_began.elapsed().as_micros() as u64;
+                if crate::heap_marks::on() {
+                    crate::heap_marks::heaps_waited(hs * 1000);
+                }
+                hs
+            } else {
+                0
+            };
+            let mw_t0 = Instant::now();
+            crate::descriptor::make_waiting();
+            (hs, mw_t0.elapsed().as_micros() as u64)
+        } else if prep_touched_heap {
+            let heaps_began = Instant::now();
+            drop(crate::descriptor::begin_sync_heaps());
+            let hs = heaps_began.elapsed().as_micros() as u64;
+            if crate::heap_marks::on() {
+                crate::heap_marks::heaps_waited(hs * 1000);
+            }
+            (hs, 0)
         } else {
             (0, 0)
         };
@@ -12960,7 +13048,9 @@ impl HostList {
         if waiting.is_empty() {
             return Vec::new();
         }
-        batch.refresh_textures();
+        if !batch.due.is_empty() {
+            batch.refresh_textures();
+        }
         waiting
             .into_iter()
             .filter_map(|upload| upload.finish_refresh().map(|first| (upload, first)))

@@ -27,9 +27,10 @@ use victory_vulkan::rt_helpers::{
     DECODE_ITEM_WORDS, LEAVES_ITEM_WORDS, RECORDS_CELL_WORDS,
 };
 use victory_vulkan::{
-    AS_STORAGE_ALIGN, AabbGeometryDesc, CommandRecorder, DecodeParams, LeavesParams,
-    PooledAccelerationStructure, RecordsParams, RtBuffer, RtCompactionQueryPool, SealParams,
-    TriangleGeometryDesc, VulkanDevice, VulkanRtEngine, VulkanRtHelpers, vk,
+    AS_STORAGE_ALIGN, AabbGeometryDesc, BlasBatchItem, BlasGeometryInput, CommandRecorder,
+    DecodeParams, LeavesParams, PooledAccelerationStructure, RecordsParams, RtBuffer,
+    RtCompactionQueryPool, SealParams, TriangleGeometryDesc, VulkanDevice, VulkanRtEngine,
+    VulkanRtHelpers, vk,
 };
 
 use crate::rt::decode::{self, ITEM_WORDS, Part};
@@ -4225,13 +4226,67 @@ pub(crate) fn execute_rt_batch(
                 }
             }
 
-            // Build all BLASes in this sub-wave.
+            // Build all BLASes in this sub-wave, batching independent triangle BLAS builds
+            // into single `vkCmdBuildAccelerationStructuresKHR` calls (`cmd_build_blas_batch`)
+            // and holding `rt.compaction` once for the entire wave instead of 2x per BLAS.
             let mut compact_queries: Vec<(vk::AccelerationStructureKHR, u32)> = Vec::new();
-            // The structures this wave has written so far, by card address. The builds of a
-            // wave have no barrier between them and the card may run them side by side: a
-            // second build or update of a structure the wave already wrote (or an update
-            // that reads one) waits for the first behind a barrier of its own.
+            // The structures this sub-batch has written so far, by card address. The builds of
+            // a batch have no barrier between them and the card may run them side by side: a
+            // second build or update of a structure the batch already wrote (or an update that
+            // reads one) flushes the batch first and waits behind an AS_BUILD -> AS_BUILD barrier.
             let mut written: Vec<u64> = Vec::with_capacity(wave.len());
+            struct PendingBlas<'a> {
+                dst: vk::AccelerationStructureKHR,
+                src: Option<vk::AccelerationStructureKHR>,
+                geoms: &'a [TriangleGeometryDesc],
+                scratch_bda: u64,
+                flags: vk::BuildAccelerationStructureFlagsKHR,
+            }
+            let mut pending_batch: Vec<PendingBlas<'_>> = Vec::with_capacity(wave.len());
+            let mut batch_geoms: Vec<BlasGeometryInput> = Vec::new();
+            let flush_blas_batch = |rec: &mut CommandRecorder<'_>,
+                                    pending: &mut Vec<PendingBlas<'_>>,
+                                    flat_geoms: &mut Vec<BlasGeometryInput>| {
+                if pending.is_empty() {
+                    return;
+                }
+                if pending.len() == 1 {
+                    let p = &pending[0];
+                    rt.engine.cmd_build_blas_triangles_handle(
+                        rec,
+                        p.dst,
+                        p.src,
+                        p.geoms,
+                        p.scratch_bda,
+                        p.flags,
+                    );
+                } else {
+                    flat_geoms.clear();
+                    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(pending.len());
+                    for p in pending.iter() {
+                        let s = flat_geoms.len();
+                        flat_geoms.extend(p.geoms.iter().copied().map(BlasGeometryInput::Triangles));
+                        spans.push((s, flat_geoms.len()));
+                    }
+                    let items: Vec<BlasBatchItem<'_>> = pending
+                        .iter()
+                        .zip(&spans)
+                        .map(|(p, &(s, e))| BlasBatchItem {
+                            geometries: &flat_geoms[s..e],
+                            flags: p.flags,
+                            dst: p.dst,
+                            src: p.src,
+                            scratch_bda: p.scratch_bda,
+                        })
+                        .collect();
+                    rt.engine.cmd_build_blas_batch(rec, &items);
+                }
+                pending.clear();
+            };
+
+            let mut comp_guard = rt.compaction.lock().ok();
+            let mut wave_builds = 0u64;
+            let mut wave_updates = 0u64;
             for ((b, geoms), &short) in wave.iter().zip(&patched_geoms).zip(&undecoded) {
                 if short {
                     continue;
@@ -4239,7 +4294,7 @@ pub(crate) fn execute_rt_batch(
                 // An update only of the very result the mirror chose to update, as the replay
                 // has built it there: else a build.
                 let source = b.src_update_as.as_ref().map(|src| {
-                    rt.compaction.lock().map_or(Some(true), |comp| comp.built_as(src, b.expects))
+                    comp_guard.as_ref().map_or(Some(true), |comp| comp.built_as(src, b.expects))
                 });
                 let (src_update_as, scratch_size) = match source {
                     None | Some(Some(true)) => (b.src_update_as.as_ref(), b.scratch_size),
@@ -4250,7 +4305,9 @@ pub(crate) fn execute_rt_batch(
                         };
                         let n = rt.replay_update_built[count].fetch_add(1, Relaxed) + 1;
                         if n <= 16 || n.is_power_of_two() {
-                            let around = rt.compaction.lock().map_or(String::new(), |comp| comp.said_around(&b.dst_as));
+                            let around = comp_guard
+                                .as_ref()
+                                .map_or(String::new(), |comp| comp.said_around(&b.dst_as));
                             tracing::warn!(
                                 dest = format_args!("{:#x}", b.dest_addr),
                                 at = format_args!("{:#x}", b.dst_as.device_address),
@@ -4265,6 +4322,7 @@ pub(crate) fn execute_rt_batch(
                 };
                 let touched = [Some(b.dst_as.device_address), src_update_as.map(|a| a.device_address)];
                 if touched.iter().flatten().any(|at| written.contains(at)) {
+                    flush_blas_batch(rec, &mut pending_batch, &mut batch_geoms);
                     VulkanRtEngine::cmd_barrier_as_build_to_as_build(rec);
                     written.clear();
                 }
@@ -4272,6 +4330,7 @@ pub(crate) fn execute_rt_batch(
                 let scratch_bda = match exec.alloc_scratch(scratch_size) {
                     Some(bda) => bda,
                     None => {
+                        flush_blas_batch(rec, &mut pending_batch, &mut batch_geoms);
                         VulkanRtEngine::cmd_barrier_as_build_to_as_build(rec);
                         exec.reset_scratch();
                         written.clear();
@@ -4283,7 +4342,9 @@ pub(crate) fn execute_rt_batch(
                     }
                 };
                 mark(rec, "rt: bottom build", &|| {
-                    let around = rt.compaction.lock().map_or(String::new(), |comp| comp.said_around(&b.dst_as));
+                    let around = comp_guard
+                        .as_ref()
+                        .map_or(String::new(), |comp| comp.said_around(&b.dst_as));
                     let first = geoms.first();
                     format!(
                         "{} job={} expects={:?} dest={:#x} as={:#x}+{:#x} geoms={} prims={} v0={:#x} i0={:#x} scratch={scratch_bda:#x}+{scratch_size:#x} decoded_parts={} flags={:?} | {around}",
@@ -4301,22 +4362,21 @@ pub(crate) fn execute_rt_batch(
                         b.vk_flags,
                     )
                 });
-                rt.engine.cmd_build_blas_triangles_handle(
-                    rec,
-                    b.dst_as.handle,
-                    src_update_as.map(|a| a.handle),
-                    geoms,
+                pending_batch.push(PendingBlas {
+                    dst: b.dst_as.handle,
+                    src: src_update_as.map(|a| a.handle),
+                    geoms: geoms.as_slice(),
                     scratch_bda,
-                    b.vk_flags,
-                );
+                    flags: b.vk_flags,
+                });
                 if src_update_as.is_some() {
-                    rt.blas_updates.fetch_add(1, Relaxed);
+                    wave_updates += 1;
                 } else {
-                    rt.blas_builds.fetch_add(1, Relaxed);
+                    wave_builds += 1;
                 }
                 *recorded_gpu_work = true;
 
-                if let Ok(mut comp) = rt.compaction.lock() {
+                if let Some(comp) = comp_guard.as_deref_mut() {
                     let last = comp.built_now(&b.dst_as, if src_update_as.is_some() { "update" } else { "build" }, frame, b.job);
                     if b.allow_compaction && last.builds > 1 {
                         rt.compaction_not_asked.fetch_add(1, Relaxed);
@@ -4333,19 +4393,27 @@ pub(crate) fn execute_rt_batch(
                     }
                 }
             }
+            flush_blas_batch(rec, &mut pending_batch, &mut batch_geoms);
+            if wave_builds > 0 {
+                rt.blas_builds.fetch_add(wave_builds, Relaxed);
+            }
+            if wave_updates > 0 {
+                rt.blas_updates.fetch_add(wave_updates, Relaxed);
+            }
 
             // Barrier after BLAS builds before compaction queries or next wave / TLAS builds.
             VulkanRtEngine::cmd_barrier_as_build_to_as_build(rec);
             mark(rec, "rt: wave done", &String::new);
 
             if !compact_queries.is_empty()
-                && let Ok(comp) = rt.compaction.lock()
+                && let Some(comp) = comp_guard.as_deref()
             {
                 for &(as_handle, q_idx) in &compact_queries {
                     comp.pool.cmd_reset_range(rec, q_idx, 1);
                     comp.pool.cmd_write_compacted_size(rec, as_handle, q_idx);
                 }
             }
+            drop(comp_guard);
 
             idx = wave_end;
         }
@@ -4691,18 +4759,26 @@ pub(crate) fn execute_rt_batch(
     }
 
     // -----------------------------------------------------------------------
-    // 6. Post-RT trace visibility barriers (AS + leaves/seal + host verdicts)
+    // 6. Post-RT trace visibility barrier (single merged union of AS + leaves/seal + host verdicts)
     // -----------------------------------------------------------------------
     mark(rec, "rt: end", &String::new);
     if *recorded_gpu_work {
-        VulkanRtEngine::cmd_barrier_build_to_trace(rec);
-        VulkanRtHelpers::cmd_barrier_compute_to_trace(rec);
-        // Make host-visible decode/records verdict writes coherent for CPU readback on fence.
+        let mut dst_stage = vk::PipelineStageFlags2::COMPUTE_SHADER
+            | vk::PipelineStageFlags2::FRAGMENT_SHADER
+            | vk::PipelineStageFlags2::VERTEX_SHADER
+            | vk::PipelineStageFlags2::HOST;
+        if rec.device().caps.has_mesh_shader {
+            dst_stage |= vk::PipelineStageFlags2::MESH_SHADER_EXT;
+        }
         rec.memory_barrier(
-            vk::PipelineStageFlags2::COMPUTE_SHADER,
-            vk::AccessFlags2::SHADER_WRITE,
-            vk::PipelineStageFlags2::HOST,
-            vk::AccessFlags2::HOST_READ,
+            vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR
+                | vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_COPY_KHR
+                | vk::PipelineStageFlags2::COMPUTE_SHADER,
+            vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR | vk::AccessFlags2::SHADER_WRITE,
+            dst_stage,
+            vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR
+                | vk::AccessFlags2::SHADER_READ
+                | vk::AccessFlags2::HOST_READ,
         );
     }
     let _ = frame;

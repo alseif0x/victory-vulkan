@@ -333,6 +333,15 @@ impl RangeList {
         let (a, b) = self.ranges[idx - 1];
         (a <= at && end <= b).then_some((a, b))
     }
+
+    #[inline]
+    fn overlaps(&self, lo: usize, hi: usize) -> bool {
+        if hi <= lo || self.ranges.is_empty() {
+            return false;
+        }
+        let idx = self.ranges.partition_point(|&(a, _)| a < hi);
+        idx > 0 && self.ranges[idx - 1].1 > lo
+    }
 }
 
 #[derive(Default)]
@@ -359,11 +368,22 @@ static GRAPHICS_HEAP_BUF_END: AtomicUsize = AtomicUsize::new(0);
 /// Number of currently live entries in `VramResidencyManager::map` (lock-free fast check
 /// so `wsync` takes zero locks when no `DEVICE_LOCAL` resident buffers exist).
 static RESIDENT_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// Monotonic generation bumped on every `VramResidencyManager::map` insert or removal
+/// (`insert`, `leave_bufobj`, `release_exact`, `release_overlapping`) so BDA/descriptor
+/// caches in `vulkan_bridge` immediately invalidate any retired or reused VRAM BDA.
+static RESIDENCY_GEN: AtomicU64 = AtomicU64::new(1);
 
 /// Returns true if at least one buffer/heap is currently resident in `DEVICE_LOCAL` VRAM.
 #[inline]
 pub fn any_resident() -> bool {
     RESIDENT_COUNT.load(Ordering::Acquire) > 0
+}
+
+/// Returns the current monotonic VRAM residency mutation generation (`>= 1`).
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn residency_gen() -> u64 {
+    RESIDENCY_GEN.load(Ordering::Acquire)
 }
 
 /// Registers a 32-bit graphics-heap reservation stretch (e.g. from `port.rs::open_region`
@@ -375,6 +395,7 @@ pub fn register_graphics_heap(base: usize, len: usize) {
     let mut tab = RESERVATIONS.write().unwrap_or_else(|e| e.into_inner());
     if tab.graphics_heaps.add(base, len) {
         HAS_GRAPHICS_HEAP.store(true, Ordering::Release);
+        RESIDENCY_GEN.fetch_add(1, Ordering::AcqRel);
         tracing::info!(
             base = format_args!("{base:#x}"),
             mb = len >> 20,
@@ -438,8 +459,10 @@ pub fn on_xmem_virtual_alloc(base: usize, len: usize, kind: u32, flags: u64, pro
         return;
     }
     let mut tab = RESERVATIONS.write().unwrap_or_else(|e| e.into_inner());
+    let mut bumped = false;
     if is_alias && tab.alias_pools.add(base, len) {
         HAS_ALIAS_POOL.store(true, Ordering::Release);
+        bumped = true;
         tracing::info!(
             base = format_args!("{base:#x}"),
             mb = len >> 20,
@@ -447,6 +470,7 @@ pub fn on_xmem_virtual_alloc(base: usize, len: usize, kind: u32, flags: u64, pro
         );
     }
     if is_wc && tab.wc_heaps.add(base, len) {
+        bumped = true;
         tracing::info!(
             base = format_args!("{base:#x}"),
             mb = len >> 20,
@@ -462,11 +486,15 @@ pub fn on_xmem_virtual_alloc(base: usize, len: usize, kind: u32, flags: u64, pro
     }
     if is_gfx_heap && tab.graphics_heaps.add(base, len) {
         HAS_GRAPHICS_HEAP.store(true, Ordering::Release);
+        bumped = true;
         tracing::info!(
             base = format_args!("{base:#x}"),
             mb = len >> 20,
             "[victory-vram] registered graphics heap reservation (Class 2)"
         );
+    }
+    if bumped {
+        RESIDENCY_GEN.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -489,6 +517,8 @@ pub fn on_xmem_free(base: usize, len: usize) {
     tab.wc_heaps.remove_overlapping(base, len);
     tab.coherent_heaps.remove_overlapping(base, len);
     tab.graphics_heaps.remove_overlapping(base, len);
+    HAS_ALIAS_POOL.store(!tab.alias_pools.ranges.is_empty(), Ordering::Release);
+    HAS_GRAPHICS_HEAP.store(!tab.graphics_heaps.ranges.is_empty(), Ordering::Release);
 }
 
 #[inline]
@@ -534,6 +564,40 @@ pub fn graphics_heap_span(at: usize, len: usize) -> Option<(usize, usize)> {
         .read()
         .ok()
         .and_then(|t| t.graphics_heaps.span_containing(at, len))
+}
+
+#[inline]
+fn overlaps_promotable_reservation_with(
+    lo: usize,
+    hi: usize,
+    alias_enabled: bool,
+    heapfeed_enabled: bool,
+) -> bool {
+    if hi <= lo {
+        return false;
+    }
+    let check_alias = alias_enabled && HAS_ALIAS_POOL.load(Ordering::Acquire);
+    let check_gfx = heapfeed_enabled && HAS_GRAPHICS_HEAP.load(Ordering::Acquire);
+    if !check_alias && !check_gfx {
+        return false;
+    }
+    RESERVATIONS.read().map_or(true, |t| {
+        (check_alias && t.alias_pools.overlaps(lo, hi))
+            || (check_gfx && t.graphics_heaps.overlaps(lo, hi))
+    })
+}
+
+/// Returns true if `[lo, hi)` intersects any reservation table that `lookup_or_promote`
+/// can promote on demand (`AliasPool` when enabled, or `HeapFeed` graphics heap when
+/// enabled).
+///
+/// Note: `WcHeap` / `BufObj` / `CopyBack` (`wc_heaps` / `coherent_heaps`) are never
+/// promoted on demand inside `lookup_or_promote`; they enter `VramResidencyManager::map`
+/// explicitly via `promote_range` (which bumps `RESIDENCY_GEN` and is caught by
+/// `VramResidencyManager::overlaps_any`).
+#[inline]
+pub fn overlaps_promotable_reservation(lo: usize, hi: usize) -> bool {
+    overlaps_promotable_reservation_with(lo, hi, aliaspool_env_on(), heapfeed_env_on())
 }
 
 // ---------------------------------------------------------------------------
@@ -1073,9 +1137,11 @@ pub fn subtract_intervals(
 
 /// Default bounded CPU mirror cache size in MiB for `DEVICE_LOCAL` VRAM slabs
 /// (`slab.mapped.is_null()`). Controlled by `VICTORY_VK_VRAM_MIRROR_MB` (`0` disables).
-pub const DEFAULT_VRAM_MIRROR_MB: usize = 384;
+/// 512 MiB = 8192 × 64 KiB pages = 32 MiB/shard across 16 shards, covering the hot
+/// working set of `832 MiB` VRAM slabs without `StageFull` churn.
+pub const DEFAULT_VRAM_MIRROR_MB: usize = 512;
 
-/// Reads `VICTORY_VK_VRAM_MIRROR_MB` (default `384` MiB = 6144 × 64 KiB pages, max `512` MiB).
+/// Reads `VICTORY_VK_VRAM_MIRROR_MB` (default `512` MiB = 8192 × 64 KiB pages, max `1024` MiB).
 pub fn vram_mirror_max_pages() -> usize {
     static PAGES: OnceLock<usize> = OnceLock::new();
     *PAGES.get_or_init(|| {
@@ -1083,9 +1149,148 @@ pub fn vram_mirror_max_pages() -> usize {
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
             .unwrap_or(DEFAULT_VRAM_MIRROR_MB)
-            .min(512);
+            .min(1024);
         (mb << 20) / 65_536
     })
+}
+
+/// Scalar fallback computing coalesced `(offset, len)` changed runs between `now` and `was`
+/// where consecutive changed bytes separated by `<= gap` bytes are merged into one run.
+fn changed_runs_scalar_into(now: &[u8], was: &[u8], gap: usize, out: &mut Vec<(usize, usize)>) {
+    out.clear();
+    let n = now.len().min(was.len());
+    let mut i = 0usize;
+    let mut run_start: Option<usize> = None;
+    let mut run_end: usize = 0;
+
+    while i < n {
+        if now[i] != was[i] {
+            let s = i;
+            i += 1;
+            while i < n && now[i] != was[i] {
+                i += 1;
+            }
+            match run_start {
+                Some(_) if s <= run_end.saturating_add(gap) => {
+                    run_end = i;
+                }
+                Some(rs) => {
+                    out.push((rs, run_end - rs));
+                    run_start = Some(s);
+                    run_end = i;
+                }
+                None => {
+                    run_start = Some(s);
+                    run_end = i;
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    if let Some(rs) = run_start {
+        out.push((rs, run_end - rs));
+    }
+}
+
+/// AVX2 64B/iter diff loop computing bit-exact coalesced `(offset, len)` changed runs
+/// between `now` and `was`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn changed_runs_avx2_inner(now: &[u8], was: &[u8], gap: usize, out: &mut Vec<(usize, usize)>) {
+    use std::arch::x86_64::*;
+    out.clear();
+    let n = now.len().min(was.len());
+    let ap = now.as_ptr();
+    let bp = was.as_ptr();
+    let mut i = 0usize;
+    let mut run_start: Option<usize> = None;
+    let mut run_end: usize = 0;
+
+    #[inline(always)]
+    fn push_diff(
+        start: usize,
+        end: usize,
+        gap: usize,
+        run_start: &mut Option<usize>,
+        run_end: &mut usize,
+        out: &mut Vec<(usize, usize)>,
+    ) {
+        match *run_start {
+            Some(_) if start <= (*run_end).saturating_add(gap) => {
+                *run_end = end;
+            }
+            Some(rs) => {
+                out.push((rs, *run_end - rs));
+                *run_start = Some(start);
+                *run_end = end;
+            }
+            None => {
+                *run_start = Some(start);
+                *run_end = end;
+            }
+        }
+    }
+
+    while i + 64 <= n {
+        // SAFETY: `i + 64 <= n <= now.len(), was.len()`.
+        let a0 = unsafe { _mm256_loadu_si256(ap.add(i).cast()) };
+        let b0 = unsafe { _mm256_loadu_si256(bp.add(i).cast()) };
+        let a1 = unsafe { _mm256_loadu_si256(ap.add(i + 32).cast()) };
+        let b1 = unsafe { _mm256_loadu_si256(bp.add(i + 32).cast()) };
+        let eq0 = _mm256_cmpeq_epi8(a0, b0);
+        let eq1 = _mm256_cmpeq_epi8(a1, b1);
+        let both_eq = _mm256_and_si256(eq0, eq1);
+        if _mm256_movemask_epi8(both_eq) == -1i32 {
+            i += 64;
+            continue;
+        }
+        let m0 = (!_mm256_movemask_epi8(eq0) as u32) as u64;
+        let m1 = (!_mm256_movemask_epi8(eq1) as u32) as u64;
+        let mut diff_mask = m0 | (m1 << 32);
+        while diff_mask != 0 {
+            let lo = diff_mask.trailing_zeros() as usize;
+            let shifted = diff_mask >> lo;
+            let run_len = (!shifted).trailing_zeros() as usize;
+            push_diff(i + lo, i + lo + run_len, gap, &mut run_start, &mut run_end, out);
+            if lo + run_len >= 64 {
+                break;
+            }
+            diff_mask &= !(((1u64 << run_len) - 1) << lo);
+        }
+        i += 64;
+    }
+
+    while i < n {
+        if now[i] != was[i] {
+            let s = i;
+            i += 1;
+            while i < n && now[i] != was[i] {
+                i += 1;
+            }
+            push_diff(s, i, gap, &mut run_start, &mut run_end, out);
+        } else {
+            i += 1;
+        }
+    }
+    if let Some(rs) = run_start {
+        out.push((rs, run_end - rs));
+    }
+}
+
+/// Computes coalesced `(offset, len)` changed runs between `now` and `was`,
+/// dispatching to AVX2 64B/iter on x86_64 when supported at runtime and falling
+/// back to the bit-exact scalar implementation otherwise.
+pub fn changed_runs_fast_into(now: &[u8], was: &[u8], gap: usize, out: &mut Vec<(usize, usize)>) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: runtime feature check verified AVX2 support.
+            unsafe { changed_runs_avx2_inner(now, was, gap, out) };
+            return;
+        }
+    }
+    changed_runs_scalar_into(now, was, gap, out);
 }
 
 /// Result of diffing a 64 KiB guest page against `VramSlabMirrorCache`.
@@ -1099,37 +1304,45 @@ pub enum MirrorDiffResult {
     StageFull,
 }
 
-struct MirrorSlot {
+const MIRROR_SHARDS: usize = 16;
+
+#[inline]
+fn mirror_shard_idx(slab_raw: u64, page_idx: usize) -> usize {
+    ((slab_raw.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (page_idx as u64)) & 15) as usize
+}
+
+struct ClockEntry {
+    key: (u64, usize),
     data: Box<[u8; 65_536]>,
     valid_len: usize,
-    last_tick: u64,
+    ref_bit: bool,
 }
 
-/// Bounded O(log N) LRU 64 KiB page mirror cache enabling AVX2 sub-page diffing on
-/// `DEVICE_LOCAL` VRAM slabs (`slab.mapped.is_null()`), eliminating unconditional 64 KiB
-/// staging copies on false-dirty pages without any `V0 -> V1 -> V0` GPU-in-flight race.
-pub struct VramSlabMirrorCache {
+struct MirrorShard {
     max_pages: usize,
-    tick: u64,
-    slots: HashMap<(u64, usize), MirrorSlot>,
-    /// `last_tick -> (slab_raw, dst_off)` for exact O(log N) LRU eviction.
-    lru: BTreeMap<u64, (u64, usize)>,
+    index: HashMap<(u64, usize), usize>,
+    entries: Vec<Option<ClockEntry>>,
+    free_slots: Vec<usize>,
+    clock_hand: usize,
     free_bufs: Vec<Box<[u8; 65_536]>>,
-    pub hits: u64,
-    pub misses: u64,
-    pub false_dirty: u64,
-    pub evictions: u64,
-    pub bytes_saved: u64,
+    has_unaligned: bool,
+    hits: u64,
+    misses: u64,
+    false_dirty: u64,
+    evictions: u64,
+    bytes_saved: u64,
 }
 
-impl VramSlabMirrorCache {
-    pub fn new(max_pages: usize) -> Self {
+impl MirrorShard {
+    fn new(max_pages: usize) -> Self {
         Self {
             max_pages,
-            tick: 0,
-            slots: HashMap::with_capacity(max_pages.min(1024)),
-            lru: BTreeMap::new(),
+            index: HashMap::with_capacity(max_pages.min(128)),
+            entries: Vec::with_capacity(max_pages.min(128)),
+            free_slots: Vec::new(),
+            clock_hand: 0,
             free_bufs: Vec::new(),
+            has_unaligned: false,
             hits: 0,
             misses: 0,
             false_dirty: 0,
@@ -1138,43 +1351,73 @@ impl VramSlabMirrorCache {
         }
     }
 
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.slots.len()
-    }
-
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.slots.is_empty()
-    }
-
-    #[inline]
-    pub fn max_pages(&self) -> usize {
-        self.max_pages
-    }
-
     fn alloc_buf(&mut self) -> Box<[u8; 65_536]> {
         self.free_bufs
             .pop()
             .unwrap_or_else(|| Box::new([0u8; 65_536]))
     }
 
-    fn evict_one(&mut self) {
-        let Some((&oldest_tick, &evict_key)) = self.lru.iter().next() else {
-            return;
-        };
-        self.lru.remove(&oldest_tick);
-        if let Some(old) = self.slots.remove(&evict_key) {
+    fn evict_one(&mut self) -> Option<usize> {
+        let n = self.entries.len();
+        if n == 0 || self.index.is_empty() {
+            return None;
+        }
+        // Two passes around the clock ring suffice: pass 1 clears `ref_bit` on hot
+        // entries and evicts the first cold entry; pass 2 guarantees finding an entry.
+        for _ in 0..(n * 2 + 1) {
+            if self.clock_hand >= n {
+                self.clock_hand = 0;
+            }
+            let idx = self.clock_hand;
+            self.clock_hand += 1;
+            if self.clock_hand >= n {
+                self.clock_hand = 0;
+            }
+            let Some(slot) = self.entries[idx].as_mut() else {
+                continue;
+            };
+            if slot.ref_bit {
+                slot.ref_bit = false;
+                continue;
+            }
+            let old = self.entries[idx].take().unwrap();
+            self.index.remove(&old.key);
             self.evictions += 1;
-            if self.free_bufs.len() < 64 {
+            if self.free_bufs.len() < 4 {
                 self.free_bufs.push(old.data);
             }
+            return Some(idx);
         }
+        None
     }
 
-    /// Diffs `now` against the cached mirror for `(slab_raw, dst_off)` using `diff_fn`
-    /// (typically AVX2 `changed_runs` + `coalesce_changed_runs`), updating the mirror in-place.
-    pub fn diff_or_seed<F>(
+    fn insert_entry(&mut self, key: (u64, usize), data: Box<[u8; 65_536]>, valid_len: usize) {
+        if (key.1 & 0xFFFF) != 0 {
+            self.has_unaligned = true;
+        }
+        let slot_idx = if self.index.len() >= self.max_pages {
+            self.evict_one().unwrap_or_else(|| {
+                let idx = self.entries.len();
+                self.entries.push(None);
+                idx
+            })
+        } else if let Some(idx) = self.free_slots.pop() {
+            idx
+        } else {
+            let idx = self.entries.len();
+            self.entries.push(None);
+            idx
+        };
+        self.entries[slot_idx] = Some(ClockEntry {
+            key,
+            data,
+            valid_len,
+            ref_bit: false,
+        });
+        self.index.insert(key, slot_idx);
+    }
+
+    fn diff_or_seed<F>(
         &mut self,
         slab_raw: u64,
         dst_off: usize,
@@ -1184,15 +1427,14 @@ impl VramSlabMirrorCache {
     where
         F: FnOnce(&[u8], &[u8]) -> Vec<(usize, usize)>,
     {
-        if self.max_pages == 0 || now.is_empty() || now.len() > 65_536 {
+        if self.max_pages == 0 {
             return MirrorDiffResult::StageFull;
         }
         let key = (slab_raw, dst_off);
-        if let Some(slot) = self.slots.get_mut(&key) {
-            self.lru.remove(&slot.last_tick);
-            self.tick = self.tick.wrapping_add(1);
-            slot.last_tick = self.tick;
-            self.lru.insert(self.tick, key);
+        if let Some(&idx) = self.index.get(&key)
+            && let Some(slot) = self.entries[idx].as_mut()
+        {
+            slot.ref_bit = true;
             if slot.valid_len == now.len() {
                 self.hits += 1;
                 let runs = diff_fn(now, &slot.data[..now.len()]);
@@ -1216,75 +1458,290 @@ impl VramSlabMirrorCache {
             return MirrorDiffResult::StageFull;
         }
         self.misses += 1;
-        if self.slots.len() >= self.max_pages {
-            self.evict_one();
-        }
         let mut buf = self.alloc_buf();
         buf[..now.len()].copy_from_slice(now);
-        self.tick = self.tick.wrapping_add(1);
-        let tick = self.tick;
-        self.slots.insert(
-            key,
-            MirrorSlot {
-                data: buf,
-                valid_len: now.len(),
-                last_tick: tick,
-            },
-        );
-        self.lru.insert(tick, key);
+        self.insert_entry(key, buf, now.len());
         MirrorDiffResult::StageFull
     }
 
-    /// Overwrites an existing mirror entry (or seeds it) after an unconditional full-page stage
-    /// (e.g. on a GPU-written page where the prior mirror was invalidated by GPU writes).
-    pub fn seed_page(&mut self, slab_raw: u64, dst_off: usize, now: &[u8]) {
-        if self.max_pages == 0 || now.is_empty() || now.len() > 65_536 {
+    fn seed_page(&mut self, slab_raw: u64, dst_off: usize, now: &[u8]) {
+        if self.max_pages == 0 {
             return;
         }
         let key = (slab_raw, dst_off);
-        if let Some(slot) = self.slots.get_mut(&key) {
-            self.lru.remove(&slot.last_tick);
-            self.tick = self.tick.wrapping_add(1);
-            slot.last_tick = self.tick;
+        if let Some(&idx) = self.index.get(&key)
+            && let Some(slot) = self.entries[idx].as_mut()
+        {
+            slot.ref_bit = true;
             slot.data[..now.len()].copy_from_slice(now);
             slot.valid_len = now.len();
-            self.lru.insert(self.tick, key);
             return;
-        }
-        if self.slots.len() >= self.max_pages {
-            self.evict_one();
         }
         let mut buf = self.alloc_buf();
         buf[..now.len()].copy_from_slice(now);
-        self.tick = self.tick.wrapping_add(1);
-        let tick = self.tick;
-        self.slots.insert(
-            key,
-            MirrorSlot {
-                data: buf,
-                valid_len: now.len(),
-                last_tick: tick,
-            },
-        );
-        self.lru.insert(tick, key);
+        self.insert_entry(key, buf, now.len());
     }
 
-    /// Invalidates all cached pages intersecting `[off_lo, off_hi)` on `slab_raw`.
-    pub fn invalidate_range(&mut self, slab_raw: u64, off_lo: usize, off_hi: usize) {
-        if self.slots.is_empty() || off_lo >= off_hi {
+    fn invalidate_exact_if_overlapping(
+        &mut self,
+        slab_raw: u64,
+        dst_off: usize,
+        off_lo: usize,
+        off_hi: usize,
+    ) {
+        let key = (slab_raw, dst_off);
+        let Some(&idx) = self.index.get(&key) else {
+            return;
+        };
+        let overlaps = self.entries[idx]
+            .as_ref()
+            .is_some_and(|slot| dst_off < off_hi && dst_off.saturating_add(slot.valid_len) > off_lo);
+        if overlaps {
+            self.index.remove(&key);
+            if let Some(old) = self.entries[idx].take()
+                && self.free_bufs.len() < 4
+            {
+                self.free_bufs.push(old.data);
+            }
+            self.free_slots.push(idx);
+        }
+    }
+
+    fn invalidate_range_retain(&mut self, slab_raw: u64, off_lo: usize, off_hi: usize) {
+        if self.index.is_empty() {
             return;
         }
-        let mut removed = Vec::new();
-        self.slots.retain(|&(s_raw, dst_off), slot| {
-            if s_raw == slab_raw && dst_off < off_hi && dst_off.saturating_add(slot.valid_len) > off_lo {
-                removed.push(slot.last_tick);
+        let entries = &mut self.entries;
+        let free_slots = &mut self.free_slots;
+        let free_bufs = &mut self.free_bufs;
+        self.index.retain(|&(s_raw, dst_off), &mut idx| {
+            let Some(slot) = entries[idx].as_ref() else {
+                return false;
+            };
+            if s_raw == slab_raw
+                && dst_off < off_hi
+                && dst_off.saturating_add(slot.valid_len) > off_lo
+            {
+                if let Some(old) = entries[idx].take()
+                    && free_bufs.len() < 4
+                {
+                    free_bufs.push(old.data);
+                }
+                free_slots.push(idx);
                 false
             } else {
                 true
             }
         });
-        for t in removed {
-            self.lru.remove(&t);
+    }
+}
+
+/// Bounded 16-way sharded O(1) clock-hand 64 KiB page mirror cache enabling parallel
+/// AVX2 sub-page diffing on `DEVICE_LOCAL` VRAM slabs (`slab.mapped.is_null()`) with
+/// zero outer mutex contention, eliminating unconditional 64 KiB staging copies on
+/// false-dirty pages without any `V0 -> V1 -> V0` GPU-in-flight race.
+pub struct VramSlabMirrorCache {
+    max_pages: usize,
+    has_unaligned: AtomicBool,
+    shards: [Mutex<MirrorShard>; MIRROR_SHARDS],
+}
+
+impl VramSlabMirrorCache {
+    pub fn new(max_pages: usize) -> Self {
+        let per_shard = max_pages.div_ceil(MIRROR_SHARDS);
+        Self {
+            max_pages,
+            has_unaligned: AtomicBool::new(false),
+            shards: std::array::from_fn(|_| Mutex::new(MirrorShard::new(per_shard))),
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).index.len())
+            .sum()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.shards
+            .iter()
+            .all(|s| s.lock().unwrap_or_else(|e| e.into_inner()).index.is_empty())
+    }
+
+    #[inline]
+    pub fn max_pages(&self) -> usize {
+        self.max_pages
+    }
+
+    pub fn hits(&self) -> u64 {
+        self.shards
+            .iter()
+            .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).hits)
+            .sum()
+    }
+
+    pub fn misses(&self) -> u64 {
+        self.shards
+            .iter()
+            .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).misses)
+            .sum()
+    }
+
+    pub fn false_dirty(&self) -> u64 {
+        self.shards
+            .iter()
+            .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).false_dirty)
+            .sum()
+    }
+
+    pub fn evictions(&self) -> u64 {
+        self.shards
+            .iter()
+            .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).evictions)
+            .sum()
+    }
+
+    pub fn bytes_saved(&self) -> u64 {
+        self.shards
+            .iter()
+            .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).bytes_saved)
+            .sum()
+    }
+
+    /// Diffs `now` against the cached mirror for `(slab_raw, dst_off)` using the built-in
+    /// AVX2 64B/iter diff loop (with scalar fallback, 64-byte coalescing gap), populating
+    /// `out_runs` and updating the mirror in-place.
+    pub fn diff_and_update(
+        &self,
+        slab_raw: u64,
+        dst_off: usize,
+        now: &[u8],
+        out_runs: &mut Vec<(usize, usize)>,
+    ) -> MirrorDiffResult {
+        out_runs.clear();
+        self.diff_or_seed(slab_raw, dst_off, now, |a, b| {
+            changed_runs_fast_into(a, b, 64, out_runs);
+            out_runs.clone()
+        })
+    }
+
+    /// Diffs `now` against the cached mirror for `(slab_raw, dst_off)` using `diff_fn`
+    /// (typically AVX2 `changed_runs` + `coalesce_changed_runs`), updating the mirror in-place.
+    pub fn diff_or_seed<F>(
+        &self,
+        slab_raw: u64,
+        dst_off: usize,
+        now: &[u8],
+        diff_fn: F,
+    ) -> MirrorDiffResult
+    where
+        F: FnOnce(&[u8], &[u8]) -> Vec<(usize, usize)>,
+    {
+        if self.max_pages == 0 || now.is_empty() || now.len() > 65_536 {
+            return MirrorDiffResult::StageFull;
+        }
+        if (dst_off & 0xFFFF) != 0 {
+            self.has_unaligned.store(true, Ordering::Release);
+        }
+        let s_idx = mirror_shard_idx(slab_raw, dst_off >> 16);
+        let mut shard = self.shards[s_idx].lock().unwrap_or_else(|e| e.into_inner());
+        shard.diff_or_seed(slab_raw, dst_off, now, diff_fn)
+    }
+
+    /// Overwrites an existing mirror entry (or seeds it) after an unconditional full-page stage
+    /// (e.g. on a GPU-written page where the prior mirror was invalidated by GPU writes).
+    pub fn seed_page(&self, slab_raw: u64, dst_off: usize, now: &[u8]) {
+        if self.max_pages == 0 || now.is_empty() || now.len() > 65_536 {
+            return;
+        }
+        if (dst_off & 0xFFFF) != 0 {
+            self.has_unaligned.store(true, Ordering::Release);
+        }
+        let s_idx = mirror_shard_idx(slab_raw, dst_off >> 16);
+        let mut shard = self.shards[s_idx].lock().unwrap_or_else(|e| e.into_inner());
+        shard.seed_page(slab_raw, dst_off, now);
+    }
+
+    /// Invalidates all cached pages intersecting `[off_lo, off_hi)` on `slab_raw`.
+    ///
+    /// Probes only the affected pages in `[off_lo >> 16 ..= (off_hi - 1) >> 16]` for
+    /// spans `< 256` pages (locking each touched shard at most once), and locks each of
+    /// the 16 shards once to retain for spans `>= 256` pages.
+    pub fn invalidate_range(&self, slab_raw: u64, off_lo: usize, off_hi: usize) {
+        if self.max_pages == 0 || off_lo >= off_hi {
+            return;
+        }
+        let last_page = (off_hi - 1) >> 16;
+        if !self.has_unaligned.load(Ordering::Acquire) {
+            let first_page = off_lo >> 16;
+            let page_span = last_page - first_page + 1;
+            if page_span >= 256 {
+                for shard_mtx in &self.shards {
+                    let mut shard = shard_mtx.lock().unwrap_or_else(|e| e.into_inner());
+                    shard.invalidate_range_retain(slab_raw, off_lo, off_hi);
+                }
+            } else if page_span <= MIRROR_SHARDS {
+                for page_idx in first_page..=last_page {
+                    let s_idx = mirror_shard_idx(slab_raw, page_idx);
+                    let mut shard = self.shards[s_idx].lock().unwrap_or_else(|e| e.into_inner());
+                    if shard.has_unaligned {
+                        shard.invalidate_range_retain(slab_raw, off_lo, off_hi);
+                    } else {
+                        shard.invalidate_exact_if_overlapping(
+                            slab_raw,
+                            page_idx << 16,
+                            off_lo,
+                            off_hi,
+                        );
+                    }
+                }
+            } else {
+                let h =
+                    (slab_raw.wrapping_mul(0x9e37_79b9_7f4a_7c15) as usize) & (MIRROR_SHARDS - 1);
+                for (s_idx, shard_mtx) in self.shards.iter().enumerate() {
+                    let mut shard = shard_mtx.lock().unwrap_or_else(|e| e.into_inner());
+                    if shard.index.is_empty() {
+                        continue;
+                    }
+                    if shard.has_unaligned {
+                        shard.invalidate_range_retain(slab_raw, off_lo, off_hi);
+                    } else {
+                        let want_mod = h ^ s_idx;
+                        let delta = want_mod.wrapping_sub(first_page & (MIRROR_SHARDS - 1))
+                            & (MIRROR_SHARDS - 1);
+                        let mut page_idx = first_page + delta;
+                        while page_idx <= last_page {
+                            shard.invalidate_exact_if_overlapping(
+                                slab_raw,
+                                page_idx << 16,
+                                off_lo,
+                                off_hi,
+                            );
+                            page_idx += MIRROR_SHARDS;
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        // Unaligned entries exist: an entry starting in `(off_lo - 65_535) >> 16` can
+        // extend past `off_lo`, so scan every affected shard in `[p_lo..=last_page]`.
+        let p_lo = off_lo.saturating_sub(65_535) >> 16;
+        if last_page - p_lo >= MIRROR_SHARDS - 1 {
+            for shard_mtx in &self.shards {
+                let mut shard = shard_mtx.lock().unwrap_or_else(|e| e.into_inner());
+                shard.invalidate_range_retain(slab_raw, off_lo, off_hi);
+            }
+        } else {
+            for page_idx in p_lo..=last_page {
+                let s_idx = mirror_shard_idx(slab_raw, page_idx);
+                let mut shard = self.shards[s_idx].lock().unwrap_or_else(|e| e.into_inner());
+                shard.invalidate_range_retain(slab_raw, off_lo, off_hi);
+            }
         }
     }
 }
@@ -2281,6 +2738,9 @@ mod vk_impl {
 
         /// Fast lookup of `[va, va + len)` in the 5-class residency table.
         pub fn lookup(&self, va: usize, len: usize) -> Option<ResidentHit> {
+            if !any_resident() {
+                return None;
+            }
             let map = self.map.read().ok()?;
             let e = map.lookup(va, len)?;
             let delta = va - e.start;
@@ -2294,6 +2754,15 @@ mod vk_impl {
                 open_locks: e.open_locks,
                 copyback: e.copyback.clone(),
             })
+        }
+
+        /// Returns true if any active `DEVICE_LOCAL` resident entry intersects `[lo, hi)`.
+        #[inline]
+        pub fn overlaps_any(&self, lo: usize, hi: usize) -> bool {
+            if hi <= lo || !any_resident() {
+                return false;
+            }
+            self.map.read().map_or(true, |m| m.overlaps(lo, hi))
         }
 
         /// Returns sorted, non-overlapping resident `[start, end)` intervals intersecting
@@ -2318,7 +2787,11 @@ mod vk_impl {
             let hf_end = HEAPFEED_END.load(Ordering::Acquire);
             if hf_end != 0 {
                 let hf_start = HEAPFEED_START.load(Ordering::Acquire);
-                if hf_start <= lo && hi <= hf_end {
+                if hf_start != 0
+                    && hf_start <= lo
+                    && hi <= hf_end
+                    && HEAPFEED_END.load(Ordering::Acquire) == hf_end
+                {
                     return true;
                 }
             }
@@ -2444,6 +2917,7 @@ mod vk_impl {
                 });
                 if ok {
                     RESIDENT_COUNT.store(map.len(), Ordering::Release);
+                    RESIDENCY_GEN.fetch_add(1, Ordering::AcqRel);
                 }
                 ok
             };
@@ -2532,6 +3006,7 @@ mod vk_impl {
                 });
                 if ok {
                     RESIDENT_COUNT.store(map.len(), Ordering::Release);
+                    RESIDENCY_GEN.fetch_add(1, Ordering::AcqRel);
                 }
                 ok
             };
@@ -2623,7 +3098,10 @@ mod vk_impl {
                     .is_some_and(|e| e.class == ResidencyClass::BufObj && e.start == start)
                 {
                     let e = map.remove_exact(start);
-                    RESIDENT_COUNT.store(map.len(), Ordering::Release);
+                    if e.is_some() {
+                        RESIDENT_COUNT.store(map.len(), Ordering::Release);
+                        RESIDENCY_GEN.fetch_add(1, Ordering::AcqRel);
+                    }
                     e
                 } else {
                     None
@@ -2653,7 +3131,10 @@ mod vk_impl {
                 });
                 if should_remove {
                     let e = map.remove_exact(start);
-                    RESIDENT_COUNT.store(map.len(), Ordering::Release);
+                    if e.is_some() {
+                        RESIDENT_COUNT.store(map.len(), Ordering::Release);
+                        RESIDENCY_GEN.fetch_add(1, Ordering::AcqRel);
+                    }
                     e
                 } else {
                     None
@@ -2678,7 +3159,10 @@ mod vk_impl {
             let removed = {
                 let mut map = self.map.write().unwrap_or_else(|e| e.into_inner());
                 let r = map.remove_overlapping(at, len);
-                RESIDENT_COUNT.store(map.len(), Ordering::Release);
+                if !r.is_empty() {
+                    RESIDENT_COUNT.store(map.len(), Ordering::Release);
+                    RESIDENCY_GEN.fetch_add(1, Ordering::AcqRel);
+                }
                 r
             };
             if removed.is_empty() {
@@ -2705,33 +3189,75 @@ mod vk_impl {
             }
         }
 
+        /// Notes a GPU write (UAV bind or `CopyBuffer` destination) to `[va, va + len)`
+        /// using an already-resolved `(class, entry_start, entry_len)` without a second
+        /// `self.lookup()` / `Arc::clone`.
+        pub fn note_gpu_write_hit(&self, hit: &ResidentHit, va: usize, len: usize, is_copy_dest: bool) {
+            self.note_gpu_write_inner(hit.class, hit.entry_start, hit.entry_len, va, len, is_copy_dest);
+        }
+
         /// Notes a GPU write (UAV bind or `CopyBuffer` destination) to `[va, va + len)`.
+        /// - For `HeapFeed` / `AliasPool`: no-op (lock-free `HeapFeed` fast-path skips `self.map.read()`).
         /// - For `BufObj`: triggers `Leave` so host mirroring takes over safely.
         /// - For `CopyBack`: schedules the written sub-range for behind-submit async copyback.
         pub fn note_gpu_write(&self, va: usize, len: usize, is_copy_dest: bool) {
-            let hit = match self.lookup(va, len) {
-                Some(h) => h,
-                None => return,
+            if !any_resident() {
+                return;
+            }
+            // Lock-free fast path for the 174 MiB `HeapFeed` buffer: GPU writes to HeapFeed
+            // require no action, avoiding a redundant `self.map.read()` + `Arc::clone` after
+            // `lookup_or_promote`.
+            let hf_end = HEAPFEED_END.load(Ordering::Acquire);
+            if hf_end != 0 {
+                let hf_start = HEAPFEED_START.load(Ordering::Acquire);
+                if hf_start != 0
+                    && hf_start <= va
+                    && va.saturating_add(len) <= hf_end
+                    && HEAPFEED_END.load(Ordering::Acquire) == hf_end
+                {
+                    return;
+                }
+            }
+            let found = {
+                let Ok(map) = self.map.read() else {
+                    return;
+                };
+                let Some(e) = map.lookup(va, len) else {
+                    return;
+                };
+                (e.class, e.start, e.len())
             };
-            match hit.class {
+            self.note_gpu_write_inner(found.0, found.1, found.2, va, len, is_copy_dest);
+        }
+
+        fn note_gpu_write_inner(
+            &self,
+            class: ResidencyClass,
+            entry_start: usize,
+            entry_len: usize,
+            va: usize,
+            len: usize,
+            is_copy_dest: bool,
+        ) {
+            match class {
                 ResidencyClass::BufObj => {
                     let why = if is_copy_dest {
                         BufObjLeave::CopyDest
                     } else {
                         BufObjLeave::ShaderWrites
                     };
-                    self.leave_bufobj(hit.entry_start, why);
+                    self.leave_bufobj(entry_start, why);
                 }
                 ResidencyClass::CopyBack => {
-                    let off = va.saturating_sub(hit.entry_start);
+                    let off = va.saturating_sub(entry_start);
                     if let Ok(mut sched) = self.pending_cb.lock() {
-                        sched.record_write(hit.entry_start, hit.entry_len, off, len);
+                        sched.record_write(entry_start, entry_len, off, len);
                     }
                 }
                 ResidencyClass::WcHeap if Self::spare_written() => {
-                    let end = va.saturating_add(len).min(hit.entry_start.saturating_add(hit.entry_len));
+                    let end = va.saturating_add(len).min(entry_start.saturating_add(entry_len));
                     let mut written = self.card_written.lock().unwrap_or_else(|e| e.into_inner());
-                    let ranges = written.entry(hit.entry_start).or_default();
+                    let ranges = written.entry(entry_start).or_default();
                     if !ranges.iter().any(|&(a, b)| a <= va && end <= b) {
                         // Kept sorted and merged where ranges touch.
                         ranges.push((va, end));
@@ -3711,7 +4237,10 @@ mod tests {
 
     #[test]
     fn vram_slab_mirror_cache_diffs_false_dirty_and_evicts_lru() {
-        let mut cache = VramSlabMirrorCache::new(2);
+        assert_eq!(DEFAULT_VRAM_MIRROR_MB, 512);
+        // 32 total pages across 16 shards -> 2 pages per shard.
+        // Pages 0, 16, 32 (`dst_off` = 0, 16<<16, 32<<16) all hash to the exact same shard!
+        let cache = VramSlabMirrorCache::new(32);
         let simple_diff = |a: &[u8], b: &[u8]| -> Vec<(usize, usize)> {
             let mut runs = Vec::new();
             let mut i = 0;
@@ -3732,38 +4261,296 @@ mod tests {
         let mut p0 = vec![0x11u8; 65_536];
         let p1 = vec![0x22u8; 65_536];
         let p2 = vec![0x33u8; 65_536];
+        let off0 = 0usize;
+        let off1 = 16usize << 16;
+        let off2 = 32usize << 16;
+        assert_eq!(mirror_shard_idx(1, off0 >> 16), mirror_shard_idx(1, off1 >> 16));
+        assert_eq!(mirror_shard_idx(1, off0 >> 16), mirror_shard_idx(1, off2 >> 16));
 
         // 1. First touch of page 0 -> Miss -> StageFull + seed mirror
-        assert_eq!(cache.diff_or_seed(1, 0, &p0, simple_diff), MirrorDiffResult::StageFull);
+        assert_eq!(cache.diff_or_seed(1, off0, &p0, simple_diff), MirrorDiffResult::StageFull);
         assert_eq!(cache.len(), 1);
-        assert_eq!(cache.misses, 1);
+        assert_eq!(cache.misses(), 1);
 
         // 2. False-dirty repeat of page 0 -> Hit -> Unchanged (0 bytes staged!)
-        assert_eq!(cache.diff_or_seed(1, 0, &p0, simple_diff), MirrorDiffResult::Unchanged);
-        assert_eq!(cache.false_dirty, 1);
-        assert_eq!(cache.bytes_saved, 65_536);
+        assert_eq!(cache.diff_or_seed(1, off0, &p0, simple_diff), MirrorDiffResult::Unchanged);
+        assert_eq!(cache.false_dirty(), 1);
+        assert_eq!(cache.bytes_saved(), 65_536);
 
         // 3. Sub-page 16-byte modification -> Hit -> ChangedRuns([(1024, 16)])
         p0[1024..1040].fill(0xAA);
         assert_eq!(
-            cache.diff_or_seed(1, 0, &p0, simple_diff),
+            cache.diff_or_seed(1, off0, &p0, simple_diff),
             MirrorDiffResult::ChangedRuns(vec![(1024, 16)])
         );
         // Immediate repeat sees updated mirror -> Unchanged!
-        assert_eq!(cache.diff_or_seed(1, 0, &p0, simple_diff), MirrorDiffResult::Unchanged);
+        assert_eq!(cache.diff_or_seed(1, off0, &p0, simple_diff), MirrorDiffResult::Unchanged);
 
-        // 4. Insert page 1, touch page 0 (making page 1 the LRU), then insert page 2 -> evicts page 1!
-        assert_eq!(cache.diff_or_seed(1, 65_536, &p1, simple_diff), MirrorDiffResult::StageFull);
-        assert_eq!(cache.diff_or_seed(1, 0, &p0, simple_diff), MirrorDiffResult::Unchanged);
-        assert_eq!(cache.diff_or_seed(1, 131_072, &p2, simple_diff), MirrorDiffResult::StageFull);
+        // 4. Insert page 16 (same shard), touch page 0 (hot), then insert page 32 -> evicts page 16!
+        assert_eq!(cache.diff_or_seed(1, off1, &p1, simple_diff), MirrorDiffResult::StageFull);
+        assert_eq!(cache.diff_or_seed(1, off0, &p0, simple_diff), MirrorDiffResult::Unchanged);
+        assert_eq!(cache.diff_or_seed(1, off2, &p2, simple_diff), MirrorDiffResult::StageFull);
         assert_eq!(cache.len(), 2);
-        assert_eq!(cache.evictions, 1);
-        // Page 0 is still hot (Unchanged), page 1 was evicted (StageFull)
-        assert_eq!(cache.diff_or_seed(1, 0, &p0, simple_diff), MirrorDiffResult::Unchanged);
-        assert_eq!(cache.diff_or_seed(1, 65_536, &p1, simple_diff), MirrorDiffResult::StageFull);
+        assert_eq!(cache.evictions(), 1);
+        // Page 0 is still hot (Unchanged), page 16 was evicted (StageFull)
+        assert_eq!(cache.diff_or_seed(1, off0, &p0, simple_diff), MirrorDiffResult::Unchanged);
+        assert_eq!(cache.diff_or_seed(1, off1, &p1, simple_diff), MirrorDiffResult::StageFull);
 
         // 5. Range invalidation clears page 0
-        cache.invalidate_range(1, 0, 65_536);
-        assert_eq!(cache.diff_or_seed(1, 0, &p0, simple_diff), MirrorDiffResult::StageFull);
+        cache.invalidate_range(1, off0, off0 + 65_536);
+        assert_eq!(cache.diff_or_seed(1, off0, &p0, simple_diff), MirrorDiffResult::StageFull);
+    }
+
+    #[test]
+    fn vram_slab_mirror_avx2_diff_matches_scalar_bit_exact() {
+        let mut a = vec![0x5Au8; 65_536];
+        let mut b = a.clone();
+        let mut fast = Vec::new();
+        let mut scalar = Vec::new();
+
+        // Identical
+        changed_runs_fast_into(&a, &b, 64, &mut fast);
+        changed_runs_scalar_into(&a, &b, 64, &mut scalar);
+        assert_eq!(fast, scalar);
+        assert!(fast.is_empty());
+
+        // Single bytes at 0, 31, 32, 63, 64, 65, 65535 and unaligned runs across 64B boundaries
+        for &pos in &[0usize, 31, 32, 63, 64, 65, 191, 192, 1023, 1024, 1088, 65_535] {
+            a[pos] ^= 0xFF;
+        }
+        a[4090..4170].fill(0xAA);
+        a[8192..8256].fill(0xCC);
+        for gap in [0usize, 1, 16, 64, 256] {
+            changed_runs_fast_into(&a, &b, gap, &mut fast);
+            changed_runs_scalar_into(&a, &b, gap, &mut scalar);
+            assert_eq!(fast, scalar, "mismatch for gap={gap}");
+        }
+
+        // Tail length not a multiple of 64
+        let a_tail = &a[..137];
+        let b_tail = &b[..137];
+        changed_runs_fast_into(a_tail, b_tail, 16, &mut fast);
+        changed_runs_scalar_into(a_tail, b_tail, 16, &mut scalar);
+        assert_eq!(fast, scalar);
+
+        // Entire 64 KiB different
+        b.fill(0x00);
+        a.fill(0xFF);
+        changed_runs_fast_into(&a, &b, 64, &mut fast);
+        changed_runs_scalar_into(&a, &b, 64, &mut scalar);
+        assert_eq!(fast, scalar);
+        assert_eq!(fast, vec![(0, 65_536)]);
+
+        // diff_and_update round-trip (&self, populating `out_runs`)
+        let cache = VramSlabMirrorCache::new(64);
+        let mut out_runs = Vec::new();
+        assert_eq!(cache.diff_and_update(7, 0, &b, &mut out_runs), MirrorDiffResult::StageFull);
+        assert!(out_runs.is_empty());
+        assert_eq!(cache.diff_and_update(7, 0, &b, &mut out_runs), MirrorDiffResult::Unchanged);
+        assert!(out_runs.is_empty());
+        b[128..140].fill(0x77);
+        assert_eq!(
+            cache.diff_and_update(7, 0, &b, &mut out_runs),
+            MirrorDiffResult::ChangedRuns(vec![(128, 12)])
+        );
+        assert_eq!(out_runs, vec![(128, 12)]);
+        assert_eq!(cache.diff_and_update(7, 0, &b, &mut out_runs), MirrorDiffResult::Unchanged);
+        assert!(out_runs.is_empty());
+    }
+
+    #[test]
+    fn vram_slab_mirror_sharded_concurrent_and_range_invalidation() {
+        let cache = Arc::new(VramSlabMirrorCache::new(512));
+        // 4 threads concurrently seeding, diffing, and updating disjoint pages across all 16 shards
+        std::thread::scope(|scope| {
+            for t in 0..4usize {
+                let c = Arc::clone(&cache);
+                scope.spawn(move || {
+                    let mut out_runs = Vec::new();
+                    let mut buf = vec![(0x10 + t) as u8; 65_536];
+                    for p in 0..32usize {
+                        let off = (t * 32 + p) << 16;
+                        assert_eq!(
+                            c.diff_and_update(42, off, &buf, &mut out_runs),
+                            MirrorDiffResult::StageFull
+                        );
+                        assert_eq!(
+                            c.diff_and_update(42, off, &buf, &mut out_runs),
+                            MirrorDiffResult::Unchanged
+                        );
+                        buf[64..80].fill(0xEE);
+                        assert_eq!(
+                            c.diff_and_update(42, off, &buf, &mut out_runs),
+                            MirrorDiffResult::ChangedRuns(vec![(64, 16)])
+                        );
+                        buf[64..80].fill((0x10 + t) as u8);
+                        c.seed_page(42, off, &buf);
+                        assert_eq!(
+                            c.diff_and_update(42, off, &buf, &mut out_runs),
+                            MirrorDiffResult::Unchanged
+                        );
+                    }
+                });
+            }
+        });
+        assert_eq!(cache.len(), 128);
+
+        // Medium-span aligned invalidation (16 < 24 < 256 pages) clears pages [10..34)
+        cache.invalidate_range(42, 10 << 16, 34 << 16);
+        assert_eq!(cache.len(), 128 - 24);
+        let mut out_runs = Vec::new();
+        let probe = vec![0x10u8; 65_536];
+        assert_eq!(
+            cache.diff_and_update(42, 9 << 16, &probe, &mut out_runs),
+            MirrorDiffResult::Unchanged
+        );
+        assert_eq!(
+            cache.diff_and_update(42, 10 << 16, &probe, &mut out_runs),
+            MirrorDiffResult::StageFull
+        );
+
+        // Wide-span aligned invalidation (>= 256 pages) clears all remaining pages on slab 42
+        cache.invalidate_range(42, 0, 300 << 16);
+        assert!(cache.is_empty());
+
+        // Unaligned entry crossing a 64 KiB page boundary is still invalidated by a range
+        // hitting only its trailing half in the next 64 KiB page.
+        let unaligned_off = 0xF000usize;
+        cache.seed_page(99, unaligned_off, &probe);
+        assert_eq!(cache.len(), 1);
+        cache.invalidate_range(99, 0x12000, 0x13000);
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn residency_map_overlaps_and_split_brain_guard_cover_all_boundary_cases() {
+        let mut map = ResidencyMap::<u32>::new();
+        let mk = |start: usize, len: usize, class: ResidencyClass, bda: u64| ResidencyEntry {
+            start,
+            end: start + len,
+            class,
+            alloc: Suballoc {
+                handle: 1,
+                chunk_id: Some(0),
+                offset: 0,
+                size: len,
+                bda,
+            },
+            generation: 1,
+            open_locks: 0,
+            borrowed: false,
+            copyback: None,
+        };
+
+        // Empty map never overlaps.
+        assert!(!map.overlaps(0x2000_0000, 0x3000_0000));
+
+        // Insert a WcHeap entry [0x2010_0000, 0x2020_0000) and a BufObj entry [0x2040_0000, 0x2050_0000)
+        // inside a simulated 16 MiB HostImportRegion [0x2000_0000, 0x2100_0000).
+        let region_lo = 0x2000_0000usize;
+        let region_hi = 0x2100_0000usize;
+        let wc_lo = 0x2010_0000usize;
+        let wc_len = 0x0010_0000usize;
+        let wc_hi = wc_lo + wc_len;
+        let bo_lo = 0x2040_0000usize;
+        let bo_len = 0x0010_0000usize;
+        let bo_hi = bo_lo + bo_len;
+        assert!(map.insert(mk(wc_lo, wc_len, ResidencyClass::WcHeap, 0xA000_0000)));
+        assert!(map.insert(mk(bo_lo, bo_len, ResidencyClass::BufObj, 0xB000_0000)));
+
+        // Degenerate / empty ranges never overlap.
+        assert!(!map.overlaps(wc_lo, wc_lo));
+        assert!(!map.overlaps(wc_hi, wc_lo));
+
+        // Disjoint left (including exact touching), disjoint gap, and disjoint right.
+        assert!(!map.overlaps(region_lo, wc_lo));
+        assert!(!map.overlaps(wc_hi, bo_lo));
+        assert!(!map.overlaps(bo_hi, region_hi));
+
+        // Partial left overlap, partial right overlap, exact, contained, enclosing, multi-entry.
+        assert!(map.overlaps(wc_lo - 0x1000, wc_lo + 1));
+        assert!(map.overlaps(wc_hi - 1, wc_hi + 0x1000));
+        assert!(map.overlaps(wc_lo, wc_hi));
+        assert!(map.overlaps(wc_lo + 0x1000, wc_hi - 0x1000));
+        assert!(map.overlaps(region_lo, region_hi));
+        assert!(map.overlaps(wc_lo + 0x1000, bo_lo + 0x1000));
+
+        // Removing both entries restores non-overlapping state for the enclosing region.
+        assert!(map.remove_exact(wc_lo).is_some());
+        assert!(map.overlaps(region_lo, region_hi));
+        assert!(map.remove_exact(bo_lo).is_some());
+        assert!(!map.overlaps(region_lo, region_hi));
+    }
+
+    #[test]
+    fn promotable_reservation_overlap_and_residency_gen_bumps() {
+        // Use a dedicated disjoint address window so parallel tests remain isolated.
+        let alias_base = 0x6000_0000_0000usize;
+        let alias_len = 0x0100_0000usize;
+        let alias_end = alias_base + alias_len;
+
+        let gfx_base = 0x6002_0000_0000usize;
+        let gfx_len = 0x0100_0000usize;
+        let gfx_end = gfx_base + gfx_len;
+
+        let wc_base = 0x6004_0000_0000usize;
+        let wc_len = 0x0100_0000usize;
+
+        // 1. AliasPool registration bumps RESIDENCY_GEN and reports overlap across all boundary cases.
+        let gen0 = residency_gen();
+        on_xmem_virtual_alloc(
+            alias_base,
+            alias_len,
+            XMEM_ALIAS_POOL.0,
+            XMEM_ALIAS_POOL.1,
+            XMEM_ALIAS_POOL.2,
+        );
+        let gen1 = residency_gen();
+        assert!(gen1 > gen0, "AliasPool registration must bump RESIDENCY_GEN");
+
+        assert!(!overlaps_promotable_reservation_with(alias_base, alias_base, true, false));
+        assert!(!overlaps_promotable_reservation_with(alias_base - 0x1000, alias_base, true, false));
+        assert!(!overlaps_promotable_reservation_with(alias_end, alias_end + 0x1000, true, false));
+        assert!(overlaps_promotable_reservation_with(alias_base - 0x1000, alias_base + 1, true, false));
+        assert!(overlaps_promotable_reservation_with(alias_end - 1, alias_end + 0x1000, true, false));
+        assert!(overlaps_promotable_reservation_with(alias_base + 0x1000, alias_end - 0x1000, true, false));
+        assert!(overlaps_promotable_reservation_with(alias_base - 0x1000, alias_end + 0x1000, true, false));
+        assert!(!overlaps_promotable_reservation_with(alias_base, alias_end, false, false));
+        if aliaspool_env_on() {
+            assert!(overlaps_promotable_reservation(alias_base - 0x1000, alias_end + 0x1000));
+            assert!(!overlaps_promotable_reservation(alias_end, alias_end + 0x1000));
+        }
+
+        // 2. GraphicsHeap registration bumps RESIDENCY_GEN; only blocks TLS caching when HeapFeed is enabled.
+        let gen2 = residency_gen();
+        register_graphics_heap(gfx_base, gfx_len);
+        let gen3 = residency_gen();
+        assert!(gen3 > gen2, "register_graphics_heap must bump RESIDENCY_GEN");
+
+        assert!(overlaps_promotable_reservation_with(gfx_base - 0x1000, gfx_base + 0x1000, false, true));
+        assert!(overlaps_promotable_reservation_with(gfx_base + 0x1000, gfx_end - 0x1000, false, true));
+        assert!(overlaps_promotable_reservation_with(gfx_base - 0x1000, gfx_end + 0x1000, false, true));
+        assert!(!overlaps_promotable_reservation_with(gfx_end, gfx_end + 0x1000, false, true));
+        // When HeapFeed is disabled, graphics_heaps must not disable TLS caching for the 174 MiB MappedShadow.
+        assert!(!overlaps_promotable_reservation_with(gfx_base, gfx_end, true, false));
+
+        // 3. WcHeap registration bumps RESIDENCY_GEN so any stale TLS span is invalidated.
+        let gen4 = residency_gen();
+        on_xmem_virtual_alloc(
+            wc_base,
+            wc_len,
+            XMEM_WC_HEAP.0,
+            XMEM_WC_HEAP.1,
+            XMEM_WC_HEAP.2,
+        );
+        let gen5 = residency_gen();
+        assert!(gen5 > gen4, "WcHeap registration must bump RESIDENCY_GEN");
+
+        // Clean up global reservations so parallel tests remain isolated.
+        on_xmem_free(alias_base, alias_len);
+        on_xmem_free(gfx_base, gfx_len);
+        on_xmem_free(wc_base, wc_len);
+        assert!(!overlaps_promotable_reservation_with(alias_base, alias_end, true, true));
+        assert!(!overlaps_promotable_reservation_with(gfx_base, gfx_end, true, true));
     }
 }

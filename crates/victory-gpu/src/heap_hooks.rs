@@ -133,6 +133,15 @@ struct Image {
 
 static IMAGE: std::sync::RwLock<Option<Image>> = std::sync::RwLock::new(None);
 static HOOKED: AtomicBool = AtomicBool::new(false);
+/// Set on every hooked slot note, `adopt_now`, and `tell_watch` drain; cleared
+/// before `take()` scans `t.marks`. Combined with `CELLS.any` and `TELL_IN_FLIGHT`
+/// to let `sync_heaps_needed()` short-circuit in O(1) when zero slots changed.
+static ANY_DIRTY: AtomicBool = AtomicBool::new(false);
+static TELL_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+/// O(1) dirty flag for `reguard()`: set whenever a watch unmap/remap/free/alloc/
+/// unguard/fault touches the hooked heap (or at `adopt_now`), cleared once every
+/// block of the hooked heap is confirmed guarded.
+static ANY_UNGUARDED: AtomicBool = AtomicBool::new(true);
 
 /// The heap's first byte and length as the stubs compare them before they
 /// save anything (16 bytes beside the stubs, given by the launcher): kept with
@@ -255,6 +264,8 @@ fn adopt_now(start: usize, count: usize) -> bool {
     // compares first, after the cells').
     CELLS.len.store(len as u64, Release);
     mirror(start as u64, len as u64);
+    ANY_DIRTY.store(true, Release);
+    ANY_UNGUARDED.store(true, Release);
     *adopted = Some(Tables {
         start,
         count,
@@ -277,6 +288,8 @@ pub(crate) fn let_go(start: u64) {
     if adopted.as_ref().is_some_and(|t| t.start == start as usize) {
         mirror(start, 0);
         CELLS.len.store(0, Release);
+        ANY_DIRTY.store(false, Release);
+        ANY_UNGUARDED.store(false, Release);
         *adopted = None;
         tracing::info!(
             start = format_args!("{start:#x}"),
@@ -409,6 +422,7 @@ fn note(at: usize, n: usize, note: u8) {
             }
         }
     }
+    ANY_DIRTY.store(true, Release);
 }
 
 /// Our own record (`crate::descriptor` view creation) of `bytes` at `at`:
@@ -573,6 +587,52 @@ pub(crate) fn views_gone(at: usize, len: usize) {
         // SAFETY: the tables are leaked, as long as the length says.
         unsafe { (*deltas.add(block)).store(0, Release) };
     }
+    ANY_UNGUARDED.store(true, Release);
+}
+
+/// Marks the hooked heap as potentially having unguarded blocks whenever
+/// `watch` unmaps, remaps, frees, allocates, or opens `[at, at + len)`.
+#[inline]
+pub(crate) fn note_unguarded(at: usize, len: usize) {
+    if touches(at, len) {
+        ANY_UNGUARDED.store(true, Release);
+    }
+}
+
+/// Marks the hooked heap as potentially having an unguarded block when `watch`
+/// clears protection on 64 KiB `block`.
+#[inline]
+pub(crate) fn note_unguarded_block(block: usize) {
+    let (base, len) = heap();
+    if len != 0 {
+        let at = block * BLOCK;
+        if at < base + len && base < at + BLOCK {
+            ANY_UNGUARDED.store(true, Release);
+        }
+    }
+}
+
+/// Fast check for whether any hooked slot was written or any block of the
+/// hooked heap needs re-guarding since the last `take()`.
+///
+/// After checking `ANY_DIRTY` / `CELLS.any` / `TELL_IN_FLIGHT` / `ANY_UNGUARDED`,
+/// scans `t.marks[b * LINE]` under `ADOPTED.read()` so it is 100% linearizable
+/// with the ASM stub (which writes `blocks[B * LINE] = 1` unconditionally before
+/// `xchg told` and before returning to guest code).
+#[inline]
+pub(crate) fn has_dirty() -> bool {
+    if ANY_DIRTY.load(Acquire)
+        || CELLS.any.load(Acquire) != 0
+        || TELL_IN_FLIGHT.load(Acquire) != 0
+        || ANY_UNGUARDED.load(Acquire)
+    {
+        return true;
+    }
+    let adopted = ADOPTED.read().unwrap_or_else(|e| e.into_inner());
+    let Some(t) = adopted.as_ref() else {
+        return false;
+    };
+    (0..t.blocks).any(|b| t.marks[b * LINE].load(Acquire) != 0)
 }
 
 /// Tells the write watch of the heap's blocks written through our view since
@@ -581,22 +641,29 @@ pub(crate) fn views_gone(at: usize, len: usize) {
 /// memory with takes them again.
 #[inline]
 pub(crate) fn tell_watch() {
-    if !HOOKED.load(Relaxed) || CELLS.any.load(Relaxed) == 0 || CELLS.any.swap(0, AcqRel) == 0 {
+    if !HOOKED.load(Relaxed) || CELLS.any.load(Relaxed) == 0 {
         return;
     }
-    let (base, len) = heap();
-    let told = CELLS.told.load(Acquire);
-    if len == 0 || told.is_null() {
-        return;
-    }
-    for block in 0..len.div_ceil(BLOCK) {
-        // SAFETY: the table is leaked, as long as the length says.
-        let mark = unsafe { &*told.add(block * LINE) };
-        if mark.load(Relaxed) != 0 && mark.swap(0, AcqRel) != 0 {
-            crate::watch::written_beside(base + block * BLOCK);
-            COUNTS[TOLD].fetch_add(1, Relaxed);
+    TELL_IN_FLIGHT.fetch_add(1, AcqRel);
+    if CELLS.any.swap(0, AcqRel) != 0 {
+        let (base, len) = heap();
+        let told = CELLS.told.load(Acquire);
+        if len != 0 && !told.is_null() {
+            for block in 0..len.div_ceil(BLOCK) {
+                // SAFETY: the table is leaked, as long as the length says.
+                let mark = unsafe { &*told.add(block * LINE) };
+                if mark.load(Relaxed) != 0 && mark.swap(0, AcqRel) != 0 {
+                    crate::watch::written_beside(base + block * BLOCK);
+                    COUNTS[TOLD].fetch_add(1, Relaxed);
+                }
+            }
         }
+        // Mark `ANY_DIRTY` AFTER clearing `told` so a concurrent `take()` that
+        // clears `ANY_DIRTY` before `told` is reset never misses a subsequent stub
+        // write whose `xchg told` observed 1.
+        ANY_DIRTY.store(true, Release);
     }
+    TELL_IN_FLIGHT.fetch_sub(1, Release);
 }
 
 /// At a round of the sync of the heap at `start` (`take`: its watch's
@@ -607,6 +674,9 @@ pub(crate) fn tell_watch() {
 pub(crate) fn reguard(start: u64, take: impl Fn(usize, usize) -> Vec<(usize, usize)>) {
     let (base, len) = heap();
     if len == 0 || base != start as usize {
+        return;
+    }
+    if !ANY_UNGUARDED.swap(false, AcqRel) {
         return;
     }
     let (first, last) = (base / BLOCK, (base + len).div_ceil(BLOCK));
@@ -627,6 +697,11 @@ pub(crate) fn reguard(start: u64, take: impl Fn(usize, usize) -> Vec<(usize, usi
             note(at, end - at, RECORD);
         }
     }
+    // If any block stayed unguarded (e.g. resting or guarded asynchronously via
+    // `VICTORY_GUARD_LATER=1`), re-check on the next round until all are guarded.
+    if !(first..last).all(|block| crate::watch::guards_any(block * BLOCK, 1)) {
+        ANY_UNGUARDED.store(true, Release);
+    }
 }
 
 /// The slots of the heap at `start` written with records since the last
@@ -634,8 +709,12 @@ pub(crate) fn reguard(start: u64, take: impl Fn(usize, usize) -> Vec<(usize, usi
 /// `None` if it is not the hooked heap. Slots noted as no record, or given
 /// back, are cleared and left out: they are not read.
 pub(crate) fn take(start: u64) -> Option<Vec<(u32, u32)>> {
+    // Drain any `CELLS.any == 1` into `watch` & reset `told` bits before clearing
+    // `ANY_DIRTY`, so future stub writes to the same block will set `CELLS.any = 1`.
+    tell_watch();
     let adopted = ADOPTED.read().unwrap_or_else(|e| e.into_inner());
     let t = adopted.as_ref().filter(|t| t.start == start as usize)?;
+    ANY_DIRTY.swap(false, AcqRel);
     let mut runs: Vec<(u32, u32)> = Vec::new();
     let mut seen = [0u64; 4];
     let mut blocks = 0;
@@ -962,6 +1041,7 @@ pub(crate) fn guard_fault(
     let Some(heap_at) = heap_at else {
         return;
     };
+    ANY_UNGUARDED.store(true, Release);
     if !strict() {
         dynamic(rip, context, heap_at);
         return;

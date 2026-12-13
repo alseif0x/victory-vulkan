@@ -32,7 +32,7 @@ pub(crate) const LISTED: u8 = 3;
 
 /// Bytes of title memory on their way at most: past it uploads go into the
 /// lists, as before.
-const MOST: u64 = 96 << 20;
+const MOST: u64 = 128 << 20;
 /// Bytes and textures of one submission at most.
 const BATCH: (u64, usize) = (16 << 20, 64);
 
@@ -124,16 +124,23 @@ struct WaitingGuard;
 
 impl WaitingGuard {
     fn enter() -> Self {
-        WAITING_CALLERS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        let _q = QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
-        QUEUE.1.notify_all();
+        WAITING_CALLERS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        {
+            let _q = QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
+            QUEUE.1.notify_all();
+        }
+        // Flush any uploads deferred onto the next render batch so `drain()`/`listed()`
+        // never wait on a render batch while blocking the submit thread.
+        if crate::vulkan_bridge::bypass_d3d12() {
+            let _ = crate::vulkan_bridge::flush_pending_uploads_async();
+        }
         Self
     }
 }
 
 impl Drop for WaitingGuard {
     fn drop(&mut self) {
-        WAITING_CALLERS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        WAITING_CALLERS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -147,40 +154,81 @@ pub(crate) fn in_flight() -> usize {
 /// copy had run, the longest; askings turned down; waits of lists.
 static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
-/// Takes the first upload of `resource`'s levels from `first` on, `there` of
-/// whose bytes are mapped (`u64::MAX`: not known). `None`: the list's.
-pub(crate) fn take(resource: This, first: u32, there: u64) -> Option<Taken> {
-    if on() { claim(resource, first, there) } else { None }
+/// Takes the upload of `resource`'s levels from `first` on, `there` of whose
+/// bytes are mapped (`u64::MAX`: not known). `shows_other` is true for mip
+/// promotions under Vulkan bypass where an existing coarse view remains visible
+/// until the finer upload lands. `None`: the list's.
+pub(crate) fn take(resource: This, first: u32, there: u64, shows_other: bool) -> Option<Taken> {
+    if on() { claim(resource, first, there, shows_other) } else { None }
 }
 
-fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
+fn claim(resource: This, first: u32, there: u64, shows_other: bool) -> Option<Taken> {
     workers()?;
     let turned_down = || {
         STATS[4].fetch_add(1, Relaxed);
         None
     };
     let copy = crate::resource::host_copy(resource)?;
-    if copy.ahead.load(Relaxed) == PENDING {
+    if copy.ahead.load(std::sync::atomic::Ordering::Acquire) == PENDING {
         let way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
-        return way.iter().find(|(serial, _)| *serial == copy.serial).map(|(_, job)| Taken::Known(job.clone()));
+        return way
+            .iter()
+            .rev()
+            .find(|(serial, _)| *serial == copy.serial)
+            .and_then(|(_, job)| (job.staging.first <= first).then(|| Taken::Known(job.clone())))
+            .or_else(turned_down);
     }
+    let vk_bypass = crate::vulkan_bridge::bypass_d3d12();
     let most = if crate::residency::limited_host_ram() { 32 << 20 } else { MOST };
     if !crate::residency::allow_staging_growth(false)
         || BYTES.load(Relaxed) >= most
         || copy.flags() & 0x7 != 0
-        || copy.state.load(Relaxed) != 0
-        || copy.grown.load(Relaxed)
+        || (!vk_bypass && copy.state.load(Relaxed) != 0)
+        || (!vk_bypass && copy.grown.load(Relaxed))
         || copy.tiled.is_some()
-        || copy.holds.lock().unwrap_or_else(|e| e.into_inner()).is_some()
-        || (!crate::vulkan_bridge::bypass_d3d12() && !crate::pool::fresh(&copy.texture))
+        || (!(vk_bypass && shows_other) && copy.holds.lock().unwrap_or_else(|e| e.into_inner()).is_some())
+        || (!vk_bypass && !crate::pool::fresh(&copy.texture))
         || super::host_wrote(resource as usize)
         || crate::resource::is_aliased(resource)
     {
         return turned_down();
     }
-    if copy.ahead.compare_exchange(NONE, PENDING, Relaxed, Relaxed).is_err() {
-        return turned_down();
-    }
+    let prev_state = if vk_bypass {
+        let mut cur = copy.ahead.load(std::sync::atomic::Ordering::Acquire);
+        let mut acquired = false;
+        while cur == NONE || cur == DONE || (shows_other && cur == LISTED) {
+            match copy.ahead.compare_exchange(
+                cur,
+                PENDING,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    acquired = true;
+                    break;
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+        if !acquired {
+            return turned_down();
+        }
+        cur
+    } else {
+        if copy
+            .ahead
+            .compare_exchange(
+                NONE,
+                PENDING,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return turned_down();
+        }
+        NONE
+    };
     super::PICKING.set(Some(there));
     let staging = super::staging(resource, &copy, first);
     super::PICKING.set(None);
@@ -188,11 +236,14 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         !s.on_demand
             && !s.is_gpu()
             && !s.movie_plane()
-            && s.first == s.level0
+            && (vk_bypass || s.first == s.level0)
             && !s.uploaded.load(Relaxed)
             && s.once.load(Relaxed)
     }) else {
-        copy.ahead.store(LISTED, Relaxed);
+        copy.ahead.store(
+            if prev_state == DONE { DONE } else { LISTED },
+            std::sync::atomic::Ordering::Release,
+        );
         return turned_down();
     };
     if super::no_wait() && super::fill_unlocked() {
@@ -387,13 +438,41 @@ impl Worker {
                         break;
                     }
                 }
-                if let Some(seq) = crate::vulkan_bridge::flush_pending_uploads_async() {
-                    crate::vulkan_bridge::defer_on_upload(
-                        seq,
-                        Box::new(move || finish_inner(jobs, true)),
-                    );
+                let flush_now = |jobs: Vec<Arc<Job>>| {
+                    if let Some(seq) = crate::vulkan_bridge::flush_pending_uploads_async() {
+                        crate::vulkan_bridge::defer_on_upload(
+                            seq,
+                            Box::new(move || finish_inner(jobs, true)),
+                        );
+                    } else {
+                        finish_inner(jobs, true);
+                    }
+                };
+                if WAITING_CALLERS.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                    flush_now(jobs);
                 } else {
-                    finish_inner(jobs, true);
+                    let shared = Arc::new(Mutex::new(Some(jobs)));
+                    let shared_cb = Arc::clone(&shared);
+                    if crate::vulkan_bridge::defer_on_next_upload_submit(Box::new(move || {
+                        let taken = shared_cb
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take();
+                        if let Some(jobs) = taken {
+                            finish_inner(jobs, true);
+                        }
+                    })) {
+                        // Dekker check: if a `drain()`/`listed()` entered concurrently
+                        // right before `defer_on_next_upload_submit` queued `cb`, flush now.
+                        if WAITING_CALLERS.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                            let _ = crate::vulkan_bridge::flush_pending_uploads_async();
+                        }
+                    } else {
+                        let taken = shared.lock().unwrap_or_else(|e| e.into_inner()).take();
+                        if let Some(jobs) = taken {
+                            flush_now(jobs);
+                        }
+                    }
                 }
                 continue;
             }
@@ -473,7 +552,7 @@ fn finish_inner(jobs: Vec<Arc<Job>>, defer_flip: bool) {
         job.staging.uploaded.store(true, Relaxed);
         job.staging.dirty.store(false, Relaxed);
         job.staging.note_held();
-        job.copy.ahead.store(DONE, Relaxed);
+        job.copy.ahead.store(DONE, std::sync::atomic::Ordering::Release);
         BYTES.fetch_sub(job.staging.read as u64, Relaxed);
     }
     for job in &jobs {
@@ -501,7 +580,7 @@ fn finish_inner(jobs: Vec<Arc<Job>>, defer_flip: bool) {
     // their `FLIPS` entries so `drain()` observes every flip ready to apply.
     {
         let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
-        way.retain(|(serial, _)| !jobs.iter().any(|job| job.copy.serial == *serial));
+        way.retain(|(_, j)| !jobs.iter().any(|done| Arc::ptr_eq(j, done)));
         IN_FLIGHT.store(way.len(), std::sync::atomic::Ordering::Release);
         LANDED.notify_all();
     }
@@ -679,17 +758,17 @@ mod tests {
             return;
         }
         assert!(!there(texture));
-        let Some(Taken::New(job)) = claim(texture, 0, u64::MAX) else { panic!("not taken") };
+        let Some(Taken::New(job)) = claim(texture, 0, u64::MAX, false) else { panic!("not taken") };
         let (told, heard) = std::sync::mpsc::channel();
         let also = told.clone();
-        let Some(Taken::Known(same)) = claim(texture, 0, u64::MAX) else { panic!("not known") };
+        let Some(Taken::Known(same)) = claim(texture, 0, u64::MAX, false) else { panic!("not known") };
         assert!(Arc::ptr_eq(&job, &same));
         job.then(move || told.send(1).unwrap());
         same.then(move || also.send(2).unwrap());
         send(&job);
         let wait = std::time::Duration::from_secs(20);
         assert_eq!((heard.recv_timeout(wait), heard.recv_timeout(wait)), (Ok(1), Ok(2)));
-        assert!(there(texture) && claim(texture, 0, u64::MAX).is_none());
+        assert!(there(texture) && claim(texture, 0, u64::MAX, false).is_none());
         // Level 0 as the card has it, and as the layout says.
         let layout = crate::resource::texture_memory(texture)
             .and_then(|(_, d)| crate::resource::texture_layout(&d).map(|t| t.planes[0].layout.clone()))
@@ -755,7 +834,7 @@ mod tests {
         if !crate::pool::fresh(&copy.texture) {
             return;
         }
-        let Some(Taken::New(job)) = claim(texture, 0, u64::MAX) else { panic!("not taken") };
+        let Some(Taken::New(job)) = claim(texture, 0, u64::MAX, false) else { panic!("not taken") };
         let ran = Arc::new(AtomicBool::new(false));
         let flag = ran.clone();
         job.then(move || flag.store(true, std::sync::atomic::Ordering::Release));

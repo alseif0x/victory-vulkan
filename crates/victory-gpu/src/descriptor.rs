@@ -502,6 +502,23 @@ fn sync_early() -> Option<std::time::Duration> {
 /// The thread's work: rounds asked for, rounds done.
 #[cfg(windows)]
 static SYNC_ROUNDS: (std::sync::Mutex<(u64, u64)>, std::sync::Condvar) = (std::sync::Mutex::new((0, 0)), std::sync::Condvar::new());
+/// Lock-free mirrors of `SYNC_ROUNDS` plus whether `victory-heap-sync` is
+/// currently executing a `sync_heaps()` round (asked or early). Lets
+/// `sync_heaps_needed()` observe pending/in-flight rounds without taking
+/// `SYNC_ROUNDS.0` on the common idle path.
+#[cfg(windows)]
+static SYNC_IN_FLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(windows)]
+static SYNC_ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(windows)]
+static SYNC_DONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(windows)]
+#[inline]
+fn sync_rounds_pending() -> bool {
+    use std::sync::atomic::Ordering::Acquire;
+    SYNC_IN_FLIGHT.load(Acquire) || SYNC_DONE.load(Acquire) < SYNC_ASKED.load(Acquire)
+}
 
 /// [`sync_heaps`], begun; done when it is dropped (with [`sync_aside`]), or
 /// when this returns.
@@ -522,12 +539,24 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
             // (The submitting thread waits for its rounds.)
             let mut priority = crate::cores::Priority::new();
             let rounds = || SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
-            /// A round is over, however it ends.
-            struct Over;
-            impl Drop for Over {
+            /// Marks a `sync_heaps()` round as over (even on panic), advancing
+            /// `SYNC_ROUNDS.1` / `SYNC_DONE` under the lock for asked rounds
+            /// before clearing `SYNC_IN_FLIGHT` and waking waiters.
+            struct RoundGuard {
+                asked: bool,
+            }
+            impl Drop for RoundGuard {
                 fn drop(&mut self) {
-                    SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner()).1 += 1;
-                    SYNC_ROUNDS.1.notify_all();
+                    if self.asked {
+                        let mut r = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
+                        r.1 += 1;
+                        SYNC_DONE.store(r.1, std::sync::atomic::Ordering::Release);
+                        SYNC_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+                        drop(r);
+                        SYNC_ROUNDS.1.notify_all();
+                    } else {
+                        SYNC_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+                    }
                 }
             }
             // Between the rounds asked for, while submissions come.
@@ -548,12 +577,16 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
                         break;
                     }
                 }
+                // Set `SYNC_IN_FLIGHT` BEFORE releasing `SYNC_ROUNDS.0` for BOTH `asked`
+                // and `early` rounds so `sync_heaps_needed()` cannot see a false idle
+                // state after `sync_heaps()` drains `heap_hooks::take()` / `written.take()`.
+                SYNC_IN_FLIGHT.store(true, std::sync::atomic::Ordering::SeqCst);
                 drop(r);
+                let _guard = RoundGuard { asked };
                 priority.keep();
-                let _over = asked.then(|| {
+                if asked {
                     last = std::time::Instant::now();
-                    Over
-                });
+                }
                 let _round =
                     crate::timeline::span(if asked { "the heaps' records, for a submission" } else { "the heaps' records, early" });
                 let _ = std::panic::catch_unwind(sync_heaps);
@@ -568,6 +601,7 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
     let mut rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
     rounds.0 += 1;
     let mine = rounds.0;
+    SYNC_ASKED.store(mine, std::sync::atomic::Ordering::Release);
     drop(rounds);
     SYNC_ROUNDS.1.notify_all();
     SyncedHeaps(Some(mine))
@@ -590,6 +624,9 @@ pub(crate) fn begin_sync_heaps_after(mark: u64) -> SyncedHeaps {
     }
     let asked = rounds.0 < mark;
     rounds.0 = rounds.0.max(mark);
+    if asked {
+        SYNC_ASKED.store(rounds.0, std::sync::atomic::Ordering::Release);
+    }
     drop(rounds);
     use crate::heap_marks::{EARLY_ROUNDS, LATE_ROUNDS, STATS};
     if asked {
@@ -617,6 +654,7 @@ pub(crate) fn round_after_now() -> u64 {
     let (round, ask) = crate::heap_marks::round_after(rounds.0, rounds.1);
     if ask {
         rounds.0 = round;
+        SYNC_ASKED.store(round, std::sync::atomic::Ordering::Release);
         drop(rounds);
         SYNC_ROUNDS.1.notify_all();
         crate::heap_marks::STATS[crate::heap_marks::ROUNDS_ASKED].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -660,6 +698,48 @@ impl Drop for SyncedHeaps {
         drop(rounds);
         SYNCED[6].fetch_add(began.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
     }
+}
+
+/// Lock-free / fast O(1) check for whether `sync_heaps()` has any pending work
+/// (in-flight or queued `victory-heap-sync` round, hooked slots dirty, hooked heap
+/// unguarded, waited slots due, or an unhooked placed shader-visible heap with
+/// newly written pages). Allows `submit_vulkan_bypass` to skip waking/waiting on
+/// `victory-heap-sync` when idle and zero slots changed.
+#[cfg(windows)]
+pub(crate) fn sync_heaps_needed() -> bool {
+    if !sync_on() {
+        return false;
+    }
+    if sync_rounds_pending() {
+        return true;
+    }
+    let frame = crate::frame::current();
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    if heaps.is_empty() {
+        return false;
+    }
+    for &(start, _end, at) in heaps.iter() {
+        // SAFETY: registered heaps are live while `SHADER_HEAPS` is held.
+        let heap = unsafe { &*(at as *const Heap) };
+        let (Some(Some(host)), Some(written)) = (heap.host.get(), &heap.written) else {
+            continue;
+        };
+        if host.has_waiting_due(frame) {
+            return true;
+        }
+        if crate::heap_hooks::adopted(start) {
+            if crate::heap_hooks::has_dirty() {
+                return true;
+            }
+        } else if !written.is_clean() {
+            return true;
+        }
+    }
+    // Close the TOCTOU window where `victory-heap-sync` started an `early` or
+    // `asked` round and drained `heap_hooks::take()` / `written.take()` between
+    // the initial check above and the dirty-flag reads.
+    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+    sync_rounds_pending()
 }
 
 /// Mirrors records copied directly into placed shader-visible heaps. Calls
@@ -748,6 +828,9 @@ pub(crate) fn sync_heaps() {
                 }
             }
         }
+        if parts.is_empty() {
+            continue;
+        }
         // The hooks' runs are short: more of them a job.
         let pages_a_job = if hooked { pages_a_job.max(parts.len() / 48) } else { pages_a_job };
         // A few pages a thread at a time: read, compared with what was last
@@ -756,10 +839,12 @@ pub(crate) fn sync_heaps() {
         let began = std::time::Instant::now();
         let copied = host.copied_begin(step as usize);
         let samplers = heap.samplers();
-        // (A hooked round is read through the kernel, as the donor's: a run of
-        // marked slots is no page, and the heap's memory is read-only at the
-        // title's addresses by design.)
-        let in_place = sync_in_place() && step == 32 && crate::safecopy::on() && !hooked;
+        // Hooked heap pages are read-only at the title's addresses and readable
+        // in place via `safecopy::changed` whenever no soft view overlaps the heap
+        // (avoiding per-run `page_bytes` copy + `host::read_into` soft-lock).
+        let no_soft_overlap = !hooked
+            || crate::watch::soft_runs(start as usize, (end - start) as usize).is_empty();
+        let in_place = sync_in_place() && step == 32 && crate::safecopy::on() && no_soft_overlap;
         let found: Vec<std::sync::Mutex<SyncPart>> = parts.chunks(pages_a_job).map(|_| Default::default()).collect();
         crate::land::each_view(true, found.len(), &|n| {
             let mut out = SyncPart::default();
@@ -781,8 +866,10 @@ pub(crate) fn sync_heaps() {
                     // fails where a page is not there.
                     let whole =
                         unsafe { copied.changes_in_place(first as u32, lead as *const u8, count as usize, &mut bits, &mut changed) };
-                    out.pages += 1;
-                    out.views += u64::from(crate::watch::guarded(from, to));
+                    if !hooked {
+                        out.pages += 1;
+                        out.views += u64::from(crate::watch::guarded(from, to));
+                    }
                     out.bytes += (to - from) as u64;
                     out.looked += count;
                     out.short += u64::from(!whole);

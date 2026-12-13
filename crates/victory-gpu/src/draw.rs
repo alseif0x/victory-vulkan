@@ -4710,39 +4710,60 @@ impl State {
         let _in_pass = InPass(crate::descriptor::IN_TEXTURE_PASS.replace(true));
         let entered = std::time::Instant::now();
         let mut memory = crate::host::host().and_then(|h| h.video_memory());
-        // Under the Vulkan bridge, the card past four fifths of its budget: the bridge's
-        // textures that no slot shows any more are let go with their host copies, down to
-        // seven tenths (`crate::vulkan_bridge::trim_unshown_textures`), those nothing used
-        // for `VICTORY_VK_TRIM_IDLE_FRAMES` frames (64; 0: none are). Here, before the pass
-        // holds anything, once in sixteen frames.
+        // Under the Vulkan bridge, proactively trim unshown textures once past 85% of
+        // budget (at most once every 16 frames, capped at 256 MiB per pass) to hold live
+        // non-RT textures around 832–960 MiB and keep 320–384 MiB of reusable DEVICE_LOCAL
+        // block headroom available for new draws and late RTs. Default idle window is 96
+        // frames (env `VICTORY_VK_TRIM_IDLE_FRAMES`, 0 disables), stepping down to
+        // `idle.min(60)` once `used > budget`.
         if crate::vulkan_bridge::bypass_d3d12() {
             static IDLE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
             static LOOKED: AtomicU64 = AtomicU64::new(0);
             let idle = *IDLE.get_or_init(|| {
-                std::env::var("VICTORY_VK_TRIM_IDLE_FRAMES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(64)
+                std::env::var("VICTORY_VK_TRIM_IDLE_FRAMES")
+                    .ok()
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(96)
             });
             let now = crate::frame::current();
             if idle != 0
                 && let Some([budget, used, ..]) = memory
-                && used > budget / 100 * 80
-                && now >= LOOKED.load(Ordering::Relaxed) + 16
+                && used > budget.saturating_mul(85) / 100
+                && now >= LOOKED.load(Ordering::Relaxed).saturating_add(16)
             {
                 LOOKED.store(now, Ordering::Relaxed);
-                crate::vulkan_bridge::trim_unshown_textures(used - budget / 100 * 70, idle);
+                let non_rt = crate::vulkan_bridge::non_rt_tex_bytes_live();
+                let free = crate::vulkan_bridge::vram_blocks_free().unwrap_or(0);
+                let need_non_rt = if non_rt > (960 << 20) {
+                    non_rt.saturating_sub(832 << 20)
+                } else {
+                    0
+                };
+                let need_free = if free < (320 << 20) && non_rt > (512 << 20) {
+                    (384u64 << 20).saturating_sub(free)
+                } else {
+                    0
+                };
+                let need = need_non_rt.max(need_free).min(256 << 20);
+                if need > 0 {
+                    let eff_idle = if used > budget { idle.min(60) } else { idle };
+                    crate::vulkan_bridge::trim_unshown_textures(need, eff_idle);
+                }
             }
         }
         // The room for the first uploads of slots no shader has sampled yet, below: what the
-        // card's blocks hold free beyond a reserve (a texture that fits there takes none of
-        // the card's memory), or what is left up to a line a little past the budget
-        // (`vk_ahead`), whichever is more; and none from halfway between that line and the one
-        // that stops every first upload, which is left to the slots shaders do sample (a
-        // texture that fits no gap of the blocks takes a new block all the same).
+        // card's DEVICE_LOCAL blocks hold free beyond a reserve (at least 192 MiB reserved for
+        // visible textures — a texture that fits in surplus holes takes zero new card VRAM),
+        // or what remains below `budget`, whichever is more; disabled halfway between `over`
+        // and the hard 512 MiB ceiling.
         let mut ahead_room = match (crate::vulkan_bridge::bypass_d3d12(), vk_ahead(), memory) {
             (true, Some((reserve, over)), Some([budget, used, ..]))
-                if used < budget.saturating_add(over + ((512 << 20) - over) / 2) =>
+                if used < budget.saturating_add(over).saturating_add((512u64 << 20).saturating_sub(over) / 2) =>
             {
-                let in_blocks = crate::vulkan_bridge::vram_blocks_free().map_or(0, |free| free.saturating_sub(reserve));
-                in_blocks.max(budget.saturating_add(over).saturating_sub(used))
+                let in_blocks = crate::vulkan_bridge::vram_blocks_free()
+                    .map_or(0, |free| free.saturating_sub(reserve.max(192 << 20)));
+                let under_budget = budget.saturating_sub(used);
+                in_blocks.max(under_budget)
             }
             _ => 0,
         };
@@ -5333,14 +5354,25 @@ impl State {
                     let made =
                         rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle)));
                     if !made {
-                        if !ahead {
-                            HEAP_TEXTURES_HELD_SKIP.fetch_add(1, Ordering::Relaxed);
-                            outcome(slot_outcome::HELD);
-                            tells.tell(index, write, Told::Held(frame + most));
-                            continue;
+                        if ahead {
+                            ahead_room -= takes;
+                            crate::vulkan_bridge::note_uploaded_ahead(takes);
+                        } else {
+                            // Even when `used > budget + 512 MiB` (`past`), still admit visible
+                            // (`marked || asked_first`) textures that fit inside existing
+                            // DEVICE_LOCAL free space (plus 16 MiB headroom), so a transient
+                            // DXGI `used` spike can never starve on-screen surfaces.
+                            let fits_visible_in_blocks = visible
+                                && takes <= AHEAD_MOST
+                                && crate::vulkan_bridge::vram_blocks_free()
+                                    .is_some_and(|f| f >= takes.saturating_add(16 << 20));
+                            if !fits_visible_in_blocks {
+                                HEAP_TEXTURES_HELD_SKIP.fetch_add(1, Ordering::Relaxed);
+                                outcome(slot_outcome::HELD);
+                                tells.tell(index, write, Told::Held(frame + most));
+                                continue;
+                            }
                         }
-                        ahead_room -= takes;
-                        crate::vulkan_bridge::note_uploaded_ahead(takes);
                     }
                 }
             }
@@ -5547,14 +5579,21 @@ impl State {
                 });
                 continue;
             }
-            // The first upload of a texture no list has used: on a queue of
-            // its own, and the slot shows it as soon as that has run.
-            let ahead = if late
+            // The first upload of a texture no list has used (or under Vulkan bypass, a
+            // `shows_other` mip promotion): on the async `ahead` workers, flipping the slot
+            // only after GPU upload completion (for `shows_other`, keeping the existing coarse
+            // descriptor visible with zero neutral-grey flash).
+            let ahead = if (late || (shows_other && crate::vulkan_bridge::bypass_d3d12()))
                 && !tabled
                 && (crate::vulkan_bridge::bypass_d3d12() || texture.is_some_and(crate::pool::fresh))
             {
                 rest(3, || {
-                    crate::texture::ahead::take(resource, first, there.filter(|_| partly.is_none()).unwrap_or(u64::MAX))
+                    crate::texture::ahead::take(
+                        resource,
+                        first,
+                        there.filter(|_| partly.is_none()).unwrap_or(u64::MAX),
+                        shows_other,
+                    )
                 })
             } else {
                 None
@@ -5564,7 +5603,11 @@ impl State {
                 let (Taken::New(job) | Taken::Known(job)) = ahead;
                 rest(3, || {
                     if let Some(handle) = heap.handle(index) {
-                        host.texture_slot_show_ahead(job, index, handle);
+                        if shows_other {
+                            host.texture_slot_flip_ahead(job, index, handle);
+                        } else {
+                            host.texture_slot_show_ahead(job, index, handle);
+                        }
                     }
                     if let Taken::New(job) = ahead {
                         crate::texture::ahead::send(job);
@@ -5576,6 +5619,7 @@ impl State {
                 break;
             }
             let late = late && ahead.is_none();
+            let shows_other = shows_other && ahead.is_none();
             let _ = crate::residency::take_staging_deferred();
             if let Some(view) = &view
                 && ahead.is_none()
