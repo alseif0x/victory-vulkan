@@ -169,6 +169,9 @@ impl VulkanTexture {
             bail!("No DEVICE_LOCAL memory type for VkImage");
         };
 
+        // Route all textures through unified `pool_class = 0` so late 3D RTs/DSVs/UAVs reuse
+        // evicted sampled-texture holes inside existing DEVICE_LOCAL blocks without adding
+        // separate pool rounding slack or triggering fresh vkAllocateMemory calls.
         let alloc = match dev
             .vram
             .allocate(&dev.device, mem_type, req.size, req.alignment)
@@ -313,12 +316,7 @@ impl VulkanTexture {
         if format == self.format {
             return None;
         }
-        let feat = unsafe {
-            self.dev
-                .instance
-                .get_physical_device_format_properties(self.dev.physical_device, format)
-        }
-        .optimal_tiling_features;
+        let feat = self.dev.format_optimal_tiling_features(format);
         let mut allowed = vk::ImageUsageFlags::empty();
         if feat.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE) {
             allowed |= vk::ImageUsageFlags::SAMPLED;
@@ -423,12 +421,7 @@ impl VulkanTexture {
             && clamped_mip_count == 1
             && (clamped_first > 0 || clamped_w_size < mip_depth)
             && {
-                let feat = unsafe {
-                    self.dev
-                        .instance
-                        .get_physical_device_format_properties(self.dev.physical_device, format)
-                }
-                .optimal_tiling_features;
+                let feat = self.dev.format_optimal_tiling_features(format);
                 feat.contains(vk::FormatFeatureFlags::STORAGE_IMAGE)
             };
 

@@ -4,10 +4,11 @@
 
 use std::ffi::CString;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use anyhow::{Context, Result, bail};
 use ash::vk;
+use ash::vk::Handle as _;
 
 use crate::device::VulkanDevice;
 use crate::shader::create_shader_module;
@@ -223,6 +224,202 @@ pub struct GraphicsPipelineCreate<'a> {
     pub state: &'a GraphicsPipelineState,
 }
 
+#[inline]
+fn canonical_f32_bits(v: f32) -> u32 {
+    if v == 0.0 {
+        0.0f32.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct StaticSamplerKey {
+    mag_filter: i32,
+    min_filter: i32,
+    mipmap_mode: i32,
+    address_u: i32,
+    address_v: i32,
+    address_w: i32,
+    mip_lod_bias_bits: u32,
+    anisotropy_enable: bool,
+    max_anisotropy_bits: u32,
+    compare_enable: bool,
+    compare_op: i32,
+    min_lod_bits: u32,
+    max_lod_bits: u32,
+    border_color: i32,
+    reduction_mode: i32,
+}
+
+impl From<&StaticSamplerDesc> for StaticSamplerKey {
+    fn from(d: &StaticSamplerDesc) -> Self {
+        Self {
+            mag_filter: d.mag_filter.as_raw(),
+            min_filter: d.min_filter.as_raw(),
+            mipmap_mode: d.mipmap_mode.as_raw(),
+            address_u: d.address_u.as_raw(),
+            address_v: d.address_v.as_raw(),
+            address_w: d.address_w.as_raw(),
+            mip_lod_bias_bits: canonical_f32_bits(d.mip_lod_bias),
+            anisotropy_enable: d.anisotropy_enable,
+            max_anisotropy_bits: canonical_f32_bits(d.max_anisotropy.max(1.0)),
+            compare_enable: d.compare_enable,
+            compare_op: d.compare_op.as_raw(),
+            min_lod_bits: canonical_f32_bits(d.min_lod),
+            max_lod_bits: canonical_f32_bits(d.max_lod),
+            border_color: d.border_color.as_raw(),
+            reduction_mode: d.reduction_mode.as_raw(),
+        }
+    }
+}
+
+/// Canonical deduplication key for shared `VkPipelineLayout` handles on a `VulkanDevice`.
+///
+/// Keyed by exact `(res_set_layout, samp_set_layout, stage_flags, pc_bytes, static_samplers)`
+/// so identical pipeline ABIs share a single `VkPipelineLayout` (maximizing `CommandRecorder`
+/// descriptor-buffer offset & embedded-sampler cache hits) while preserving exact
+/// `VkPushConstantRange::size` hashes for `vk-pipeline-cache.bin` and NVIDIA `GLCache`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct PipelineLayoutKey {
+    res_set_layout: u64,
+    samp_set_layout: u64,
+    stage_flags: u32,
+    pc_bytes: u32,
+    static_samplers: Vec<StaticSamplerKey>,
+}
+
+/// Reference-counted RAII owner for a deduplicated canonical `VkPipelineLayout`
+/// (plus its optional Set 2 `EMBEDDED_IMMUTABLE_SAMPLERS_EXT` layout & samplers).
+///
+/// Never destroyed in `VulkanPipeline::drop` directly: destroyed only when the last
+/// `Arc<SharedPipelineLayout>` drops.
+pub(crate) struct SharedPipelineLayout {
+    dev: Arc<VulkanDevice>,
+    key: PipelineLayoutKey,
+    pub(crate) layout: vk::PipelineLayout,
+    pub(crate) static_sampler_set_layout: Option<vk::DescriptorSetLayout>,
+    static_samplers: Vec<vk::Sampler>,
+}
+
+// SAFETY: Vulkan pipeline layout, descriptor set layout, and immutable sampler handles
+// are immutable and thread-safe to share/bind across threads and command buffers.
+unsafe impl Send for SharedPipelineLayout {}
+unsafe impl Sync for SharedPipelineLayout {}
+
+impl Drop for SharedPipelineLayout {
+    fn drop(&mut self) {
+        {
+            let mut cache = self
+                .dev
+                .pipeline_layout_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if cache.get(&self.key).is_some_and(|w| w.strong_count() == 0) {
+                cache.remove(&self.key);
+            }
+        }
+        unsafe {
+            self.dev.device.destroy_pipeline_layout(self.layout, None);
+            if let Some(sl) = self.static_sampler_set_layout {
+                self.dev.device.destroy_descriptor_set_layout(sl, None);
+            }
+            for &s in &self.static_samplers {
+                self.dev.device.destroy_sampler(s, None);
+            }
+        }
+    }
+}
+
+fn get_or_create_shared_layout(
+    dev: &Arc<VulkanDevice>,
+    res_set_layout: vk::DescriptorSetLayout,
+    samp_set_layout: vk::DescriptorSetLayout,
+    stage_flags: vk::ShaderStageFlags,
+    pc_bytes: u32,
+    static_sampler_descs: &[StaticSamplerDesc],
+) -> Result<Arc<SharedPipelineLayout>> {
+    let key = PipelineLayoutKey {
+        res_set_layout: res_set_layout.as_raw(),
+        samp_set_layout: samp_set_layout.as_raw(),
+        stage_flags: stage_flags.as_raw(),
+        pc_bytes,
+        static_samplers: static_sampler_descs
+            .iter()
+            .map(StaticSamplerKey::from)
+            .collect(),
+    };
+
+    {
+        let cache = dev
+            .pipeline_layout_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = cache.get(&key).and_then(Weak::upgrade) {
+            return Ok(existing);
+        }
+    }
+
+    let (static_layout, static_samplers) =
+        create_static_sampler_set(dev, static_sampler_descs, stage_flags)?;
+
+    let mut set_layouts = Vec::with_capacity(2 + usize::from(static_layout.is_some()));
+    set_layouts.push(res_set_layout);
+    set_layouts.push(samp_set_layout);
+    if let Some(sl) = static_layout {
+        set_layouts.push(sl);
+    }
+    let pc_range = vk::PushConstantRange::default()
+        .stage_flags(stage_flags)
+        .offset(0)
+        .size(pc_bytes);
+    let pc_ranges = if pc_bytes > 0 {
+        std::slice::from_ref(&pc_range)
+    } else {
+        &[]
+    };
+
+    let layout_info = vk::PipelineLayoutCreateInfo::default()
+        .set_layouts(&set_layouts)
+        .push_constant_ranges(pc_ranges);
+    let layout = match unsafe { dev.device.create_pipeline_layout(&layout_info, None) } {
+        Ok(l) => l,
+        Err(e) => {
+            unsafe {
+                if let Some(sl) = static_layout {
+                    dev.device.destroy_descriptor_set_layout(sl, None);
+                }
+                for s in static_samplers {
+                    dev.device.destroy_sampler(s, None);
+                }
+            }
+            return Err(e).context("vkCreatePipelineLayout(canonical) failed");
+        }
+    };
+
+    let created = Arc::new(SharedPipelineLayout {
+        dev: dev.clone(),
+        key: key.clone(),
+        layout,
+        static_sampler_set_layout: static_layout,
+        static_samplers,
+    });
+
+    let mut cache = dev
+        .pipeline_layout_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = cache.get(&key).and_then(Weak::upgrade) {
+        // Release the cache mutex BEFORE dropping our duplicate Arc so
+        // `SharedPipelineLayout::drop` cannot deadlock on `pipeline_layout_cache`.
+        drop(cache);
+        drop(created);
+        return Ok(existing);
+    }
+    cache.insert(key, Arc::downgrade(&created));
+    Ok(created)
+}
+
 /// Compiled native Vulkan Compute, Vertex+Pixel, Vertex+Geometry+Pixel, or Mesh+Pixel pipeline.
 pub struct VulkanPipeline {
     dev: Arc<VulkanDevice>,
@@ -232,8 +429,8 @@ pub struct VulkanPipeline {
     pub is_mesh: bool,
     pub push_constant_bytes: u32,
     pub push_constant_stages: vk::ShaderStageFlags,
-    static_sampler_set_layout: Option<vk::DescriptorSetLayout>,
-    static_samplers: Vec<vk::Sampler>,
+    pub(crate) has_dynamic_vertex_stride: bool,
+    shared_layout: Arc<SharedPipelineLayout>,
 }
 
 // SAFETY: Vulkan pipeline, layout, and immutable sampler handles are thread-safe to share/bind.
@@ -318,7 +515,7 @@ fn create_static_sampler_set(
 impl VulkanPipeline {
     /// Returns `true` if this pipeline's layout includes Set 2 (`EMBEDDED_IMMUTABLE_SAMPLERS_EXT`).
     pub fn has_static_samplers(&self) -> bool {
-        self.static_sampler_set_layout.is_some()
+        self.shared_layout.static_sampler_set_layout.is_some()
     }
 
     /// Creates a native `VkComputePipeline` matching the `victory-shader` ABI
@@ -335,51 +532,21 @@ impl VulkanPipeline {
         let module = create_shader_module(&dev, create.spirv)?;
         let ep = CString::new(create.entry_point)?;
 
-        let (static_layout, static_samplers) = match create_static_sampler_set(
+        let shared_layout = match get_or_create_shared_layout(
             &dev,
-            create.static_samplers,
+            res_set_layout,
+            samp_set_layout,
             vk::ShaderStageFlags::COMPUTE,
+            pc_bytes,
+            create.static_samplers,
         ) {
-            Ok(v) => v,
+            Ok(l) => l,
             Err(e) => {
                 unsafe { dev.device.destroy_shader_module(module, None) };
                 return Err(e);
             }
         };
-
-        let mut set_layouts = vec![res_set_layout, samp_set_layout];
-        if let Some(sl) = static_layout {
-            set_layouts.push(sl);
-        }
-        let pc_ranges = if pc_bytes > 0 {
-            vec![
-                vk::PushConstantRange::default()
-                    .stage_flags(vk::ShaderStageFlags::COMPUTE)
-                    .offset(0)
-                    .size(pc_bytes),
-            ]
-        } else {
-            vec![]
-        };
-
-        let layout_info = vk::PipelineLayoutCreateInfo::default()
-            .set_layouts(&set_layouts)
-            .push_constant_ranges(&pc_ranges);
-        let layout = match unsafe { dev.device.create_pipeline_layout(&layout_info, None) } {
-            Ok(l) => l,
-            Err(e) => {
-                unsafe {
-                    dev.device.destroy_shader_module(module, None);
-                    if let Some(sl) = static_layout {
-                        dev.device.destroy_descriptor_set_layout(sl, None);
-                    }
-                    for s in static_samplers {
-                        dev.device.destroy_sampler(s, None);
-                    }
-                }
-                return Err(e).context("vkCreatePipelineLayout(compute) failed");
-            }
-        };
+        let layout = shared_layout.layout;
 
         let stage_info = vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::COMPUTE)
@@ -403,14 +570,7 @@ impl VulkanPipeline {
             Ok(pipes) => pipes[0],
             Err((_, e)) => {
                 unsafe {
-                    dev.device.destroy_pipeline_layout(layout, None);
                     dev.device.destroy_shader_module(module, None);
-                    if let Some(sl) = static_layout {
-                        dev.device.destroy_descriptor_set_layout(sl, None);
-                    }
-                    for s in static_samplers {
-                        dev.device.destroy_sampler(s, None);
-                    }
                 }
                 return Err(e).context("vkCreateComputePipelines(victory_abi) failed");
             }
@@ -425,8 +585,8 @@ impl VulkanPipeline {
             is_mesh: false,
             push_constant_bytes: pc_bytes,
             push_constant_stages: vk::ShaderStageFlags::COMPUTE,
-            static_sampler_set_layout: static_layout,
-            static_samplers,
+            has_dynamic_vertex_stride: false,
+            shared_layout,
         })
     }
 
@@ -510,42 +670,14 @@ impl VulkanPipeline {
             pc_stages |= vk::ShaderStageFlags::FRAGMENT;
         }
 
-        let (static_layout, static_samplers) =
-            match create_static_sampler_set(&dev, create.static_samplers, pc_stages) {
-                Ok(v) => v,
-                Err(e) => {
-                    unsafe {
-                        if let Some(pm) = pixel_mod {
-                            dev.device.destroy_shader_module(pm, None);
-                        }
-                        if let Some(gm) = gs_mod {
-                            dev.device.destroy_shader_module(gm, None);
-                        }
-                        dev.device.destroy_shader_module(geom_mod, None);
-                    }
-                    return Err(e);
-                }
-            };
-
-        let mut set_layouts = vec![res_set_layout, samp_set_layout];
-        if let Some(sl) = static_layout {
-            set_layouts.push(sl);
-        }
-        let pc_ranges = if pc_bytes > 0 {
-            vec![
-                vk::PushConstantRange::default()
-                    .stage_flags(pc_stages)
-                    .offset(0)
-                    .size(pc_bytes),
-            ]
-        } else {
-            vec![]
-        };
-
-        let layout_info = vk::PipelineLayoutCreateInfo::default()
-            .set_layouts(&set_layouts)
-            .push_constant_ranges(&pc_ranges);
-        let layout = match unsafe { dev.device.create_pipeline_layout(&layout_info, None) } {
+        let shared_layout = match get_or_create_shared_layout(
+            &dev,
+            res_set_layout,
+            samp_set_layout,
+            pc_stages,
+            pc_bytes,
+            create.static_samplers,
+        ) {
             Ok(l) => l,
             Err(e) => {
                 unsafe {
@@ -556,16 +688,11 @@ impl VulkanPipeline {
                         dev.device.destroy_shader_module(gm, None);
                     }
                     dev.device.destroy_shader_module(geom_mod, None);
-                    if let Some(sl) = static_layout {
-                        dev.device.destroy_descriptor_set_layout(sl, None);
-                    }
-                    for s in static_samplers {
-                        dev.device.destroy_sampler(s, None);
-                    }
                 }
-                return Err(e).context("vkCreatePipelineLayout(graphics) failed");
+                return Err(e);
             }
         };
+        let layout = shared_layout.layout;
 
         let mut stages = vec![
             vk::PipelineShaderStageCreateInfo::default()
@@ -683,7 +810,6 @@ impl VulkanPipeline {
             Ok(pipes) => pipes[0],
             Err((_, e)) => {
                 unsafe {
-                    dev.device.destroy_pipeline_layout(layout, None);
                     if let Some(pm) = pixel_mod {
                         dev.device.destroy_shader_module(pm, None);
                     }
@@ -691,12 +817,6 @@ impl VulkanPipeline {
                         dev.device.destroy_shader_module(gm, None);
                     }
                     dev.device.destroy_shader_module(geom_mod, None);
-                    if let Some(sl) = static_layout {
-                        dev.device.destroy_descriptor_set_layout(sl, None);
-                    }
-                    for s in static_samplers {
-                        dev.device.destroy_sampler(s, None);
-                    }
                 }
                 return Err(e).context("vkCreateGraphicsPipelines(victory_abi) failed");
             }
@@ -720,23 +840,241 @@ impl VulkanPipeline {
             is_mesh,
             push_constant_bytes: pc_bytes,
             push_constant_stages: pc_stages,
-            static_sampler_set_layout: static_layout,
-            static_samplers,
+            has_dynamic_vertex_stride: !is_mesh && st.dynamic_vertex_stride,
+            shared_layout,
         })
     }
 }
 
 impl Drop for VulkanPipeline {
     fn drop(&mut self) {
+        // Destroy only the pipeline handle; the canonical `VkPipelineLayout` and any
+        // Set 2 embedded static samplers are reference-counted by `self.shared_layout`
+        // and destroyed automatically only when the last referencing pipeline drops.
         unsafe {
             self.dev.device.destroy_pipeline(self.pipeline, None);
-            self.dev.device.destroy_pipeline_layout(self.layout, None);
-            if let Some(sl) = self.static_sampler_set_layout {
-                self.dev.device.destroy_descriptor_set_layout(sl, None);
-            }
-            for &s in &self.static_samplers {
-                self.dev.device.destroy_sampler(s, None);
-            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cmd::CommandRing;
+    use crate::descriptors::DescriptorBufferHeap;
+
+    /// Minimal valid SPIR-V 1.3 compute shader (`layout(local_size_x=1) in; void main() {}`).
+    fn minimal_compute_spirv() -> Vec<u32> {
+        vec![
+            0x0723_0203,              // SPIR-V magic
+            0x0001_0300,              // Version 1.3
+            0,                        // Generator
+            5,                        // Bound
+            0,                        // Schema
+            (2 << 16) | 17, 1,        // OpCapability Shader
+            (3 << 16) | 14, 0, 1,     // OpMemoryModel Logical GLSL450
+            (5 << 16) | 15, 5, 4, u32::from_le_bytes(*b"main"), 0, // OpEntryPoint GLCompute %4 "main"
+            (6 << 16) | 16, 4, 17, 1, 1, 1, // OpExecutionMode %4 LocalSize 1 1 1
+            (2 << 16) | 19, 1,        // %1 = OpTypeVoid
+            (3 << 16) | 33, 2, 1,     // %2 = OpTypeFunction %1
+            (5 << 16) | 54, 1, 4, 0, 2, // %4 = OpFunction %1 None %2
+            (2 << 16) | 248, 3,       // %3 = OpLabel
+            (1 << 16) | 253,          // OpReturn
+            (1 << 16) | 56,           // OpFunctionEnd
+        ]
+    }
+
+    #[test]
+    fn canonical_pipeline_layout_dedup_cache_hits_and_safe_drop() {
+        let Ok(dev) = VulkanDevice::new() else {
+            return;
+        };
+        if !dev.caps.has_descriptor_buffer {
+            return;
+        }
+        let res_heap = DescriptorBufferHeap::new(dev.clone(), vk::DescriptorType::MUTABLE_EXT, 64)
+            .expect("res_heap");
+        let samp_heap = DescriptorBufferHeap::new(dev.clone(), vk::DescriptorType::SAMPLER, 16)
+            .expect("samp_heap");
+        let spv = minimal_compute_spirv();
+
+        // 1. Two compute PSOs with the same push constant size (64B) must share the exact
+        //    same canonical VkPipelineLayout; a distinct push constant size (16B) gets its
+        //    own layout so VkPushConstantRange::size matches driver pipeline caches exactly.
+        let pso1 = VulkanPipeline::new_compute(
+            dev.clone(),
+            None,
+            res_heap.set_layout,
+            samp_heap.set_layout,
+            &ComputePipelineCreate {
+                spirv: &spv,
+                entry_point: "main",
+                push_constant_bytes: 64,
+                static_samplers: &[],
+            },
+        )
+        .expect("pso1");
+        let pso2 = VulkanPipeline::new_compute(
+            dev.clone(),
+            None,
+            res_heap.set_layout,
+            samp_heap.set_layout,
+            &ComputePipelineCreate {
+                spirv: &spv,
+                entry_point: "main",
+                push_constant_bytes: 64,
+                static_samplers: &[],
+            },
+        )
+        .expect("pso2");
+        assert_eq!(pso1.layout, pso2.layout, "same-PC compute PSOs must share 1 canonical layout");
+        assert_eq!(pso1.push_constant_bytes, 64);
+        assert_eq!(pso2.push_constant_bytes, 64);
+        assert_eq!(pso1.push_constant_stages, vk::ShaderStageFlags::COMPUTE);
+        assert!(!pso1.has_static_samplers());
+        assert_eq!(dev.cached_pipeline_layout_count(), 1);
+
+        // 2. Different PC size (0B / 16B) gets a distinct layout preserving cache hash parity.
+        let pso_zero_pc = VulkanPipeline::new_compute(
+            dev.clone(),
+            None,
+            res_heap.set_layout,
+            samp_heap.set_layout,
+            &ComputePipelineCreate {
+                spirv: &spv,
+                entry_point: "main",
+                push_constant_bytes: 0,
+                static_samplers: &[],
+            },
+        )
+        .expect("pso_zero_pc");
+        assert_ne!(pso_zero_pc.layout, pso1.layout);
+        assert_eq!(dev.cached_pipeline_layout_count(), 2);
+
+        // 3. Static-sampler compute PSOs with identical sampler descs and PC size share 1 layout.
+        let samplers = [StaticSamplerDesc::default()];
+        let pso_s1 = VulkanPipeline::new_compute(
+            dev.clone(),
+            None,
+            res_heap.set_layout,
+            samp_heap.set_layout,
+            &ComputePipelineCreate {
+                spirv: &spv,
+                entry_point: "main",
+                push_constant_bytes: 128,
+                static_samplers: &samplers,
+            },
+        )
+        .expect("pso_s1");
+        let pso_s2 = VulkanPipeline::new_compute(
+            dev.clone(),
+            None,
+            res_heap.set_layout,
+            samp_heap.set_layout,
+            &ComputePipelineCreate {
+                spirv: &spv,
+                entry_point: "main",
+                push_constant_bytes: 128,
+                static_samplers: &samplers,
+            },
+        )
+        .expect("pso_s2");
+        assert_eq!(pso_s1.layout, pso_s2.layout);
+        assert_ne!(pso_s1.layout, pso1.layout);
+        assert!(pso_s1.has_static_samplers());
+        assert!(pso_s2.has_static_samplers());
+        assert_eq!(dev.cached_pipeline_layout_count(), 3);
+
+        // 4. Verify CommandRecorder hits both descriptor-offset and embedded-sampler caches
+        //    across PSO switches sharing canonical layouts, and executes cleanly on GPU.
+        let mut ring = CommandRing::new(dev.clone()).expect("CommandRing::new");
+        {
+            let mut rec = ring.begin().expect("begin");
+            rec.bind_compute_pipeline(&pso1);
+            rec.bind_descriptor_heaps(
+                vk::PipelineBindPoint::COMPUTE,
+                pso1.layout,
+                &res_heap,
+                &samp_heap,
+            )
+            .expect("bind pso1 heaps");
+            assert_eq!(rec.desc_offset_emits, 1);
+            rec.push_victory_abi(pso1.layout, pso1.push_constant_stages, &[], &[1, 2, 3, 4])
+                .expect("push pso1");
+            rec.dispatch(1, 1, 1);
+
+            // Switching to pso2 (same canonical layout): 0 extra vkCmdSetDescriptorBufferOffsetsEXT!
+            rec.bind_compute_pipeline(&pso2);
+            rec.bind_descriptor_heaps(
+                vk::PipelineBindPoint::COMPUTE,
+                pso2.layout,
+                &res_heap,
+                &samp_heap,
+            )
+            .expect("bind pso2 heaps");
+            assert_eq!(rec.desc_offset_emits, 1, "pso2 must hit canonical layout offset cache");
+            rec.push_victory_abi(pso2.layout, pso2.push_constant_stages, &[], &[7u32; 16])
+                .expect("push pso2");
+            rec.dispatch(1, 1, 1);
+
+            // Switch to static-sampler layout (pso_s1 -> pso_s2): 1 offset + 1 embedded bind total.
+            rec.bind_compute_pipeline(&pso_s1);
+            rec.bind_descriptor_heaps(
+                vk::PipelineBindPoint::COMPUTE,
+                pso_s1.layout,
+                &res_heap,
+                &samp_heap,
+            )
+            .expect("bind pso_s1 heaps");
+            rec.bind_embedded_samplers(vk::PipelineBindPoint::COMPUTE, pso_s1.layout, 2)
+                .expect("bind pso_s1 embedded");
+            assert_eq!(rec.desc_offset_emits, 2);
+            assert_eq!(rec.embedded_sampler_emits, 1);
+            rec.dispatch(1, 1, 1);
+
+            rec.bind_compute_pipeline(&pso_s2);
+            rec.bind_descriptor_heaps(
+                vk::PipelineBindPoint::COMPUTE,
+                pso_s2.layout,
+                &res_heap,
+                &samp_heap,
+            )
+            .expect("bind pso_s2 heaps");
+            rec.bind_embedded_samplers(vk::PipelineBindPoint::COMPUTE, pso_s2.layout, 2)
+                .expect("bind pso_s2 embedded");
+            assert_eq!(rec.desc_offset_emits, 2, "pso_s2 must hit offset cache");
+            assert_eq!(rec.embedded_sampler_emits, 1, "pso_s2 must hit embedded sampler cache");
+            rec.dispatch(1, 1, 1);
+
+            rec.submit_and_wait().expect("submit batch 1");
+        }
+
+        // 5. Safe drop: dropping pso1 MUST NOT destroy the shared VkPipelineLayout still used by pso2.
+        drop(pso1);
+        assert_eq!(dev.cached_pipeline_layout_count(), 3);
+        {
+            let mut rec = ring.begin().expect("begin after pso1 drop");
+            rec.bind_compute_pipeline(&pso2);
+            rec.bind_descriptor_heaps(
+                vk::PipelineBindPoint::COMPUTE,
+                pso2.layout,
+                &res_heap,
+                &samp_heap,
+            )
+            .expect("bind pso2 heaps after pso1 drop");
+            rec.push_victory_abi(pso2.layout, pso2.push_constant_stages, &[], &[9u32; 16])
+                .expect("push pso2 after pso1 drop");
+            rec.dispatch(1, 1, 1);
+            rec.submit_and_wait().expect("submit after pso1 drop");
+        }
+
+        // 6. Dropping all remaining pipelines cleanly frees every cached layout (0 leaks).
+        drop(pso2);
+        assert_eq!(dev.cached_pipeline_layout_count(), 2);
+        drop(pso_zero_pc);
+        drop(pso_s1);
+        assert_eq!(dev.cached_pipeline_layout_count(), 1);
+        drop(pso_s2);
+        assert_eq!(dev.cached_pipeline_layout_count(), 0);
     }
 }

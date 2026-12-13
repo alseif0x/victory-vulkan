@@ -2,13 +2,20 @@
 //! multi-queue hardware parallelism (Graphics + Async DMA + Async Compute + Optical Flow),
 //! `VK_EXT_host_image_copy`, `VK_NV_low_latency2`, and `VK_KHR_present_wait`/`present_wait2`.
 
+use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_void};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use anyhow::{Context, Result, bail};
 use ash::vk;
 
+use crate::pipeline::{PipelineLayoutKey, SharedPipelineLayout};
 use crate::vram::{DEFAULT_BLOCK_SIZE, VramAllocator};
+
+static NEXT_DEVICE_ID: AtomicU64 = AtomicU64::new(1);
+const FORMAT_FEATURE_CACHED_BIT: u64 = 1u64 << 32;
+const FORMAT_FEATURE_FAST_TABLE_LEN: usize = 256;
 
 /// Extension name for `VK_KHR_present_id2` (Vulkan 1.4 / driver 620+).
 pub const KHR_PRESENT_ID2_NAME: &CStr = c"VK_KHR_present_id2";
@@ -242,6 +249,10 @@ pub struct VulkanDevice {
     pub optical_flow_queue_family: Option<u32>,
     pub optical_flow_queue: Option<Mutex<vk::Queue>>,
     pub(crate) graphics_queue_lock: Mutex<()>,
+    pub(crate) device_id: u64,
+    pub(crate) pipeline_layout_cache: Mutex<HashMap<PipelineLayoutKey, Weak<SharedPipelineLayout>>>,
+    format_features_fast: Box<[AtomicU64]>,
+    format_features_ext: RwLock<HashMap<vk::Format, vk::FormatFeatureFlags>>,
     pub memory_properties: vk::PhysicalDeviceMemoryProperties,
     pub vram: VramAllocator,
     pub caps: DeviceCapabilities,
@@ -1187,6 +1198,13 @@ impl VulkanDevice {
             optical_flow_queue_family,
             optical_flow_queue,
             graphics_queue_lock: Mutex::new(()),
+            device_id: NEXT_DEVICE_ID.fetch_add(1, Ordering::Relaxed),
+            pipeline_layout_cache: Mutex::new(HashMap::new()),
+            format_features_fast: (0..FORMAT_FEATURE_FAST_TABLE_LEN)
+                .map(|_| AtomicU64::new(0))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            format_features_ext: RwLock::new(HashMap::new()),
             memory_properties,
             vram,
             caps,
@@ -1249,6 +1267,64 @@ impl VulkanDevice {
             && self.ext_optical_flow.is_some()
             && self.optical_flow_queue.is_some()
             && self.optical_flow_queue_family.is_some()
+    }
+
+    /// Returns cached `optimal_tiling_features` from `vkGetPhysicalDeviceFormatProperties`
+    /// for `format`.
+    ///
+    /// Standard Vulkan format enum values (`0..256`) are served by a single relaxed atomic
+    /// load with zero locks and zero FFI calls after first query; extended format enum values
+    /// fall back to an `RwLock<HashMap>`.
+    pub fn format_optimal_tiling_features(&self, format: vk::Format) -> vk::FormatFeatureFlags {
+        let raw = format.as_raw();
+        if let Ok(idx) = usize::try_from(raw)
+            && let Some(slot) = self.format_features_fast.get(idx)
+        {
+            let cached = slot.load(Ordering::Relaxed);
+            if cached != 0 {
+                return vk::FormatFeatureFlags::from_raw(cached as u32);
+            }
+            let feat = unsafe {
+                self.instance
+                    .get_physical_device_format_properties(self.physical_device, format)
+            }
+            .optimal_tiling_features;
+            slot.store(
+                u64::from(feat.as_raw()) | FORMAT_FEATURE_CACHED_BIT,
+                Ordering::Relaxed,
+            );
+            return feat;
+        }
+        {
+            let guard = self
+                .format_features_ext
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(&feat) = guard.get(&format) {
+                return feat;
+            }
+        }
+        let feat = unsafe {
+            self.instance
+                .get_physical_device_format_properties(self.physical_device, format)
+        }
+        .optimal_tiling_features;
+        let mut guard = self
+            .format_features_ext
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.insert(format, feat);
+        feat
+    }
+
+    /// Returns the number of live deduplicated canonical `VkPipelineLayout` entries
+    /// currently referenced by active `VulkanPipeline`s on this device.
+    pub fn cached_pipeline_layout_count(&self) -> usize {
+        let cache = self
+            .pipeline_layout_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.values().filter(|w| w.strong_count() > 0).count()
     }
 
     /// Returns `true` if `format` supports optimal-tiling `VK_EXT_host_image_copy` transfers.
@@ -1624,6 +1700,25 @@ impl VulkanDevice {
         }
         self.find_host_visible_coherent_memory_type(type_bits)
     }
+
+    /// Returns the total free bytes inside pooled (non-dedicated) `VramAllocator` blocks
+    /// backed by `DEVICE_LOCAL` memory types (excluding any `HOST_VISIBLE` spill blocks).
+    pub fn device_local_vram_free_bytes(&self) -> u64 {
+        let count = self
+            .memory_properties
+            .memory_type_count
+            .min(self.memory_properties.memory_types.len() as u32);
+        let mut total = 0u64;
+        for i in 0..count {
+            if self.memory_properties.memory_types[i as usize]
+                .property_flags
+                .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            {
+                total = total.saturating_add(self.vram.free_bytes_for_mem_type(i));
+            }
+        }
+        total
+    }
 }
 
 impl Drop for VulkanDevice {
@@ -1763,5 +1858,97 @@ mod tests {
             assert!(!in_fmts.is_empty());
             assert!(!out_fmts.is_empty());
         }
+    }
+
+    #[test]
+    fn format_optimal_tiling_features_cache_matches_vulkan_for_standard_and_extended_formats() {
+        let Ok(dev) = VulkanDevice::new() else {
+            return;
+        };
+        let test_formats = [
+            vk::Format::UNDEFINED, // empty features must still set CACHED sentinel bit
+            vk::Format::R8G8B8A8_UNORM,
+            vk::Format::R8G8B8A8_SRGB,
+            vk::Format::R16G16B16A16_SFLOAT,
+            vk::Format::R32_UINT,
+            vk::Format::D32_SFLOAT,
+            vk::Format::D24_UNORM_S8_UINT,
+            vk::Format::BC1_RGBA_UNORM_BLOCK,
+            vk::Format::BC7_UNORM_BLOCK,
+            // Extended enum values outside 0..256 (RwLock<HashMap> fallback):
+            vk::Format::G8B8G8R8_422_UNORM,
+            vk::Format::ASTC_4X4_SFLOAT_BLOCK,
+        ];
+
+        for fmt in test_formats {
+            let expected = unsafe {
+                dev.instance
+                    .get_physical_device_format_properties(dev.physical_device, fmt)
+            }
+            .optimal_tiling_features;
+            let first = dev.format_optimal_tiling_features(fmt);
+            let second = dev.format_optimal_tiling_features(fmt);
+            assert_eq!(first, expected, "first query mismatch for {fmt:?}");
+            assert_eq!(second, expected, "cached query mismatch for {fmt:?}");
+        }
+
+        // Verify fast-path atomic sentinel is set even for UNDEFINED (empty feature flags).
+        let undef_slot = dev.format_features_fast[vk::Format::UNDEFINED.as_raw() as usize]
+            .load(Ordering::Relaxed);
+        assert_ne!(undef_slot, 0, "UNDEFINED must be marked cached via sentinel bit");
+        assert_eq!(
+            vk::FormatFeatureFlags::from_raw(undef_slot as u32),
+            vk::FormatFeatureFlags::empty()
+        );
+
+        // Verify extended formats populated the RwLock<HashMap> fallback table.
+        let ext = dev.format_features_ext.read().unwrap();
+        assert!(ext.contains_key(&vk::Format::G8B8G8R8_422_UNORM));
+        assert!(ext.contains_key(&vk::Format::ASTC_4X4_SFLOAT_BLOCK));
+    }
+
+    #[test]
+    fn device_local_vram_free_bytes_excludes_host_visible_spill_blocks() {
+        let Ok(dev) = VulkanDevice::new() else {
+            return;
+        };
+        let Some(dev_mt) = dev.find_device_local_memory_type(u32::MAX) else {
+            return;
+        };
+        assert_eq!(dev.device_local_vram_free_bytes(), 0);
+
+        let dev_alloc = dev
+            .vram
+            .allocate(&dev.device, dev_mt, 1 << 20, 4096)
+            .expect("DEVICE_LOCAL pooled alloc");
+        let after_dev_alloc = dev.device_local_vram_free_bytes();
+        assert_eq!(after_dev_alloc, DEFAULT_BLOCK_SIZE - (1 << 20));
+        assert_eq!(after_dev_alloc, dev.vram.free_bytes_for_mem_type(dev_mt));
+
+        // Allocate a HOST_VISIBLE (non-DEVICE_LOCAL) spill block: must NOT be counted as free VRAM!
+        let host_only_mt = (0..dev.memory_properties.memory_type_count).find(|&i| {
+            let flags = dev.memory_properties.memory_types[i as usize].property_flags;
+            flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE)
+                && !flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+        });
+        if let Some(hmt) = host_only_mt {
+            let host_alloc = dev
+                .vram
+                .allocate(&dev.device, hmt, 1 << 20, 4096)
+                .expect("HOST_VISIBLE spill pooled alloc");
+            assert_eq!(
+                dev.vram.free_bytes_for_mem_type(hmt),
+                DEFAULT_BLOCK_SIZE - (1 << 20)
+            );
+            assert_eq!(
+                dev.device_local_vram_free_bytes(),
+                after_dev_alloc,
+                "HOST_VISIBLE spill blocks must never be counted in device_local_vram_free_bytes"
+            );
+            dev.vram.free(&dev.device, host_alloc);
+        }
+
+        dev.vram.free(&dev.device, dev_alloc);
+        assert_eq!(dev.device_local_vram_free_bytes(), DEFAULT_BLOCK_SIZE);
     }
 }

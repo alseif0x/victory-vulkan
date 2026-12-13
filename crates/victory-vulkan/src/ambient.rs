@@ -23,6 +23,7 @@ use crate::ambient_spv::{
 use crate::cmd::CommandRecorder;
 use crate::device::VulkanDevice;
 use crate::texture::{TextureDesc, TextureKind, VulkanTexture};
+use crate::vram::VramAllocation;
 
 const RING_SETS: usize = 64;
 const CX: u32 = 64;
@@ -62,9 +63,9 @@ pub struct IndirectLightFilter {
     device: Arc<VulkanDevice>,
     sampler: vk::Sampler,
     cells_buffer: vk::Buffer,
-    cells_memory: vk::DeviceMemory,
+    cells_alloc: VramAllocation,
     points_buffer: vk::Buffer,
-    points_memory: vk::DeviceMemory,
+    points_alloc: VramAllocation,
     ema_buffer: vk::Buffer,
     ema_memory: vk::DeviceMemory,
     ema_ptr: *mut f32,
@@ -85,6 +86,56 @@ pub struct IndirectLightFilter {
     reflect: ComputePass,
 }
 
+struct InitGuard<'a> {
+    device: &'a VulkanDevice,
+    sampler: Option<vk::Sampler>,
+    cells: Option<(vk::Buffer, VramAllocation)>,
+    points: Option<(vk::Buffer, VramAllocation)>,
+    ema_buffer: Option<vk::Buffer>,
+    ema_memory: Option<vk::DeviceMemory>,
+    ema_mapped: bool,
+    desc_pool: Option<vk::DescriptorPool>,
+    passes: Vec<ComputePass>,
+}
+
+impl Drop for InitGuard<'_> {
+    fn drop(&mut self) {
+        let raw = &self.device.device;
+        unsafe {
+            for p in &self.passes {
+                raw.destroy_pipeline(p.pipeline, None);
+                raw.destroy_pipeline_layout(p.layout, None);
+                raw.destroy_descriptor_set_layout(p.dsl, None);
+            }
+            if let Some(pool) = self.desc_pool.take() {
+                raw.destroy_descriptor_pool(pool, None);
+            }
+            if let Some(mem) = self.ema_memory.take() {
+                if self.ema_mapped {
+                    raw.unmap_memory(mem);
+                }
+                if let Some(buf) = self.ema_buffer.take() {
+                    raw.destroy_buffer(buf, None);
+                }
+                raw.free_memory(mem, None);
+            } else if let Some(buf) = self.ema_buffer.take() {
+                raw.destroy_buffer(buf, None);
+            }
+            if let Some((buf, alloc)) = self.points.take() {
+                raw.destroy_buffer(buf, None);
+                self.device.vram.free(raw, alloc);
+            }
+            if let Some((buf, alloc)) = self.cells.take() {
+                raw.destroy_buffer(buf, None);
+                self.device.vram.free(raw, alloc);
+            }
+            if let Some(sampler) = self.sampler.take() {
+                raw.destroy_sampler(sampler, None);
+            }
+        }
+    }
+}
+
 // SAFETY: `IndirectLightFilter` owns its persistently mapped `ema_ptr` and Vulkan handles,
 // and all mutations occur behind `&mut self` (e.g. a mutex).
 unsafe impl Send for IndirectLightFilter {}
@@ -94,6 +145,17 @@ impl IndirectLightFilter {
     /// host-coherent EMA buffer, and descriptor rings.
     pub fn new(device: Arc<VulkanDevice>) -> Result<Self> {
         let raw = &device.device;
+        let mut guard = InitGuard {
+            device: &device,
+            sampler: None,
+            cells: None,
+            points: None,
+            ema_buffer: None,
+            ema_memory: None,
+            ema_mapped: false,
+            desc_pool: None,
+            passes: Vec::with_capacity(7),
+        };
 
         let sampler_info = vk::SamplerCreateInfo::default()
             .mag_filter(vk::Filter::LINEAR)
@@ -105,11 +167,16 @@ impl IndirectLightFilter {
             .max_lod(0.0);
         let sampler = unsafe { raw.create_sampler(&sampler_info, None) }
             .context("vkCreateSampler for IndirectLightFilter")?;
+        guard.sampler = Some(sampler);
 
-        let (cells_buffer, cells_memory) = create_device_storage_buffer(&device, CELL_BYTES)
-            .context("allocate device-local cells buffer for IndirectLightFilter")?;
-        let (points_buffer, points_memory) = create_device_storage_buffer(&device, POINT_BYTES)
-            .context("allocate device-local points buffer for IndirectLightFilter")?;
+        guard.cells = Some(
+            create_device_storage_buffer(&device, CELL_BYTES)
+                .context("allocate device-local cells buffer for IndirectLightFilter")?,
+        );
+        guard.points = Some(
+            create_device_storage_buffer(&device, POINT_BYTES)
+                .context("allocate device-local points buffer for IndirectLightFilter")?,
+        );
 
         // 64-byte HOST_VISIBLE | HOST_COHERENT buffer zero-initialized for temporal EMA vec4.
         let buf_info = vk::BufferCreateInfo::default()
@@ -118,6 +185,7 @@ impl IndirectLightFilter {
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         let ema_buffer = unsafe { raw.create_buffer(&buf_info, None) }
             .context("vkCreateBuffer for IndirectLightFilter EMA")?;
+        guard.ema_buffer = Some(ema_buffer);
         let req = unsafe { raw.get_buffer_memory_requirements(ema_buffer) };
         let mem_type = device
             .find_host_memory_type(req.memory_type_bits)
@@ -127,12 +195,14 @@ impl IndirectLightFilter {
             .memory_type_index(mem_type);
         let ema_memory = unsafe { raw.allocate_memory(&alloc_info, None) }
             .context("vkAllocateMemory for IndirectLightFilter EMA")?;
+        guard.ema_memory = Some(ema_memory);
         let ema_ptr = unsafe {
             raw.bind_buffer_memory(ema_buffer, ema_memory, 0)
                 .context("vkBindBufferMemory for IndirectLightFilter EMA")?;
             let ptr = raw
                 .map_memory(ema_memory, 0, 64, vk::MemoryMapFlags::empty())
                 .context("vkMapMemory for IndirectLightFilter EMA")?;
+            guard.ema_mapped = true;
             std::ptr::write_bytes(ptr.cast::<u8>(), 0, 64);
             ptr.cast::<f32>()
         };
@@ -190,105 +260,137 @@ impl IndirectLightFilter {
             .pool_sizes(&pool_sizes);
         let desc_pool = unsafe { raw.create_descriptor_pool(&pool_info, None) }
             .context("vkCreateDescriptorPool for IndirectLightFilter")?;
+        guard.desc_pool = Some(desc_pool);
 
-        let keep = build_pass(
-            raw,
-            desc_pool,
-            &[
-                binding(0, vk::DescriptorType::COMBINED_IMAGE_SAMPLER),
-                binding(1, vk::DescriptorType::STORAGE_BUFFER),
-            ],
-            8,
-            AMBIENT_KEEP_SPV,
-        )
-        .context("build ambient_keep pipeline")?;
+        guard.passes.push(
+            build_pass(
+                raw,
+                desc_pool,
+                &[
+                    binding(0, vk::DescriptorType::COMBINED_IMAGE_SAMPLER),
+                    binding(1, vk::DescriptorType::STORAGE_BUFFER),
+                ],
+                8,
+                AMBIENT_KEEP_SPV,
+            )
+            .context("build ambient_keep pipeline")?,
+        );
 
-        let mean = build_pass(
-            raw,
-            desc_pool,
-            &[
-                binding(0, vk::DescriptorType::STORAGE_BUFFER),
-                binding(1, vk::DescriptorType::STORAGE_BUFFER),
-            ],
-            8,
-            AMBIENT_MEAN_SPV,
-        )
-        .context("build ambient_mean pipeline")?;
+        guard.passes.push(
+            build_pass(
+                raw,
+                desc_pool,
+                &[
+                    binding(0, vk::DescriptorType::STORAGE_BUFFER),
+                    binding(1, vk::DescriptorType::STORAGE_BUFFER),
+                ],
+                8,
+                AMBIENT_MEAN_SPV,
+            )
+            .context("build ambient_mean pipeline")?,
+        );
 
-        let place = build_pass(
-            raw,
-            desc_pool,
-            &[
-                binding(0, vk::DescriptorType::COMBINED_IMAGE_SAMPLER),
-                binding(1, vk::DescriptorType::STORAGE_BUFFER),
-            ],
-            16,
-            AMBIENT_PLACE_SPV,
-        )
-        .context("build ambient_place pipeline")?;
+        guard.passes.push(
+            build_pass(
+                raw,
+                desc_pool,
+                &[
+                    binding(0, vk::DescriptorType::COMBINED_IMAGE_SAMPLER),
+                    binding(1, vk::DescriptorType::STORAGE_BUFFER),
+                ],
+                16,
+                AMBIENT_PLACE_SPV,
+            )
+            .context("build ambient_place pipeline")?,
+        );
 
-        let gather = build_pass(
-            raw,
-            desc_pool,
-            &[
-                binding(0, vk::DescriptorType::COMBINED_IMAGE_SAMPLER),
-                binding(1, vk::DescriptorType::STORAGE_BUFFER),
-                binding(2, vk::DescriptorType::STORAGE_BUFFER),
-            ],
-            16,
-            AMBIENT_GATHER_SPV,
-        )
-        .context("build ambient_gather pipeline")?;
+        guard.passes.push(
+            build_pass(
+                raw,
+                desc_pool,
+                &[
+                    binding(0, vk::DescriptorType::COMBINED_IMAGE_SAMPLER),
+                    binding(1, vk::DescriptorType::STORAGE_BUFFER),
+                    binding(2, vk::DescriptorType::STORAGE_BUFFER),
+                ],
+                16,
+                AMBIENT_GATHER_SPV,
+            )
+            .context("build ambient_gather pipeline")?,
+        );
 
-        let raise = build_pass(
-            raw,
-            desc_pool,
-            &[
-                binding(0, vk::DescriptorType::STORAGE_IMAGE),
-                binding(1, vk::DescriptorType::COMBINED_IMAGE_SAMPLER),
-                binding(2, vk::DescriptorType::STORAGE_BUFFER),
-                binding(3, vk::DescriptorType::STORAGE_BUFFER),
-            ],
-            40,
-            AMBIENT_RAISE_SPV,
-        )
-        .context("build ambient_raise pipeline")?;
+        guard.passes.push(
+            build_pass(
+                raw,
+                desc_pool,
+                &[
+                    binding(0, vk::DescriptorType::STORAGE_IMAGE),
+                    binding(1, vk::DescriptorType::COMBINED_IMAGE_SAMPLER),
+                    binding(2, vk::DescriptorType::STORAGE_BUFFER),
+                    binding(3, vk::DescriptorType::STORAGE_BUFFER),
+                ],
+                40,
+                AMBIENT_RAISE_SPV,
+            )
+            .context("build ambient_raise pipeline")?,
+        );
 
-        let air = build_pass(
-            raw,
-            desc_pool,
-            &[
-                binding(0, vk::DescriptorType::STORAGE_IMAGE),
-                binding(1, vk::DescriptorType::STORAGE_BUFFER),
-                binding(2, vk::DescriptorType::STORAGE_BUFFER),
-                binding(3, vk::DescriptorType::COMBINED_IMAGE_SAMPLER),
-            ],
-            24,
-            AMBIENT_AIR_SPV,
-        )
-        .context("build ambient_air pipeline")?;
+        guard.passes.push(
+            build_pass(
+                raw,
+                desc_pool,
+                &[
+                    binding(0, vk::DescriptorType::STORAGE_IMAGE),
+                    binding(1, vk::DescriptorType::STORAGE_BUFFER),
+                    binding(2, vk::DescriptorType::STORAGE_BUFFER),
+                    binding(3, vk::DescriptorType::COMBINED_IMAGE_SAMPLER),
+                ],
+                24,
+                AMBIENT_AIR_SPV,
+            )
+            .context("build ambient_air pipeline")?,
+        );
 
-        let reflect = build_pass(
-            raw,
-            desc_pool,
-            &[
-                binding(0, vk::DescriptorType::STORAGE_IMAGE),
-                binding(1, vk::DescriptorType::COMBINED_IMAGE_SAMPLER),
-                binding(2, vk::DescriptorType::STORAGE_BUFFER),
-                binding(3, vk::DescriptorType::STORAGE_BUFFER),
-            ],
-            40,
-            AMBIENT_REFLECT_SPV,
-        )
-        .context("build ambient_reflect pipeline")?;
+        guard.passes.push(
+            build_pass(
+                raw,
+                desc_pool,
+                &[
+                    binding(0, vk::DescriptorType::STORAGE_IMAGE),
+                    binding(1, vk::DescriptorType::COMBINED_IMAGE_SAMPLER),
+                    binding(2, vk::DescriptorType::STORAGE_BUFFER),
+                    binding(3, vk::DescriptorType::STORAGE_BUFFER),
+                ],
+                40,
+                AMBIENT_REFLECT_SPV,
+            )
+            .context("build ambient_reflect pipeline")?,
+        );
+
+        let sampler = guard.sampler.take().unwrap();
+        let (cells_buffer, cells_alloc) = guard.cells.take().unwrap();
+        let (points_buffer, points_alloc) = guard.points.take().unwrap();
+        let ema_buffer = guard.ema_buffer.take().unwrap();
+        let ema_memory = guard.ema_memory.take().unwrap();
+        let desc_pool = guard.desc_pool.take().unwrap();
+        let mut passes = guard.passes.drain(..);
+        let keep = passes.next().unwrap();
+        let mean = passes.next().unwrap();
+        let place = passes.next().unwrap();
+        let gather = passes.next().unwrap();
+        let raise = passes.next().unwrap();
+        let air = passes.next().unwrap();
+        let reflect = passes.next().unwrap();
+        drop(passes);
+        drop(guard);
 
         Ok(Self {
             device,
             sampler,
             cells_buffer,
-            cells_memory,
+            cells_alloc,
             points_buffer,
-            points_memory,
+            points_alloc,
             ema_buffer,
             ema_memory,
             ema_ptr,
@@ -1089,9 +1191,9 @@ impl Drop for IndirectLightFilter {
             raw.destroy_buffer(self.ema_buffer, None);
             raw.free_memory(self.ema_memory, None);
             raw.destroy_buffer(self.points_buffer, None);
-            raw.free_memory(self.points_memory, None);
+            self.device.vram.free(raw, self.points_alloc);
             raw.destroy_buffer(self.cells_buffer, None);
-            raw.free_memory(self.cells_memory, None);
+            self.device.vram.free(raw, self.cells_alloc);
             raw.destroy_sampler(self.sampler, None);
         }
     }
@@ -1100,7 +1202,7 @@ impl Drop for IndirectLightFilter {
 fn create_device_storage_buffer(
     device: &VulkanDevice,
     size: u64,
-) -> Result<(vk::Buffer, vk::DeviceMemory)> {
+) -> Result<(vk::Buffer, VramAllocation)> {
     let raw = &device.device;
     let buf_info = vk::BufferCreateInfo::default()
         .size(size)
@@ -1108,16 +1210,36 @@ fn create_device_storage_buffer(
         .sharing_mode(vk::SharingMode::EXCLUSIVE);
     let buffer = unsafe { raw.create_buffer(&buf_info, None) }.context("vkCreateBuffer")?;
     let req = unsafe { raw.get_buffer_memory_requirements(buffer) };
-    let mem_type = device
+    let Some(mem_type) = device
         .find_device_local_memory_type(req.memory_type_bits)
         .or_else(|| device.find_host_memory_type(req.memory_type_bits))
-        .context("no suitable memory type for IndirectLightFilter storage buffer")?;
-    let alloc_info = vk::MemoryAllocateInfo::default()
-        .allocation_size(req.size)
-        .memory_type_index(mem_type);
-    let memory = unsafe { raw.allocate_memory(&alloc_info, None) }.context("vkAllocateMemory")?;
-    unsafe { raw.bind_buffer_memory(buffer, memory, 0) }.context("vkBindBufferMemory")?;
-    Ok((buffer, memory))
+    else {
+        unsafe { raw.destroy_buffer(buffer, None) };
+        anyhow::bail!("no suitable memory type for IndirectLightFilter storage buffer");
+    };
+    let alloc = match device.vram.allocate(raw, mem_type, req.size, req.alignment) {
+        Ok(a) => a,
+        Err(primary_err) => {
+            if let Some(fallback_type) = device
+                .find_host_memory_type(req.memory_type_bits)
+                .filter(|&ft| ft != mem_type)
+                && let Ok(a) = device
+                    .vram
+                    .allocate(raw, fallback_type, req.size, req.alignment)
+            {
+                a
+            } else {
+                unsafe { raw.destroy_buffer(buffer, None) };
+                return Err(primary_err);
+            }
+        }
+    };
+    if let Err(e) = unsafe { raw.bind_buffer_memory(buffer, alloc.memory, alloc.offset) } {
+        unsafe { raw.destroy_buffer(buffer, None) };
+        device.vram.free(raw, alloc);
+        return Err(e).context("vkBindBufferMemory");
+    }
+    Ok((buffer, alloc))
 }
 
 fn binding(slot: u32, ty: vk::DescriptorType) -> vk::DescriptorSetLayoutBinding<'static> {
@@ -1148,13 +1270,26 @@ fn build_pass(
     let pl_info = vk::PipelineLayoutCreateInfo::default()
         .set_layouts(&set_layouts)
         .push_constant_ranges(&pc_ranges);
-    let layout = unsafe { raw.create_pipeline_layout(&pl_info, None) }
-        .context("vkCreatePipelineLayout")?;
+    let layout = match unsafe { raw.create_pipeline_layout(&pl_info, None) } {
+        Ok(l) => l,
+        Err(e) => {
+            unsafe { raw.destroy_descriptor_set_layout(dsl, None) };
+            return Err(e).context("vkCreatePipelineLayout");
+        }
+    };
 
-    let module = unsafe {
+    let module = match unsafe {
         raw.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(spv), None)
-    }
-    .context("vkCreateShaderModule")?;
+    } {
+        Ok(m) => m,
+        Err(e) => {
+            unsafe {
+                raw.destroy_pipeline_layout(layout, None);
+                raw.destroy_descriptor_set_layout(dsl, None);
+            }
+            return Err(e).context("vkCreateShaderModule");
+        }
+    };
     let stage = vk::PipelineShaderStageCreateInfo::default()
         .stage(vk::ShaderStageFlags::COMPUTE)
         .module(module)
@@ -1166,14 +1301,32 @@ fn build_pass(
     unsafe {
         raw.destroy_shader_module(module, None);
     }
-    let pipeline = res.map_err(|(_, e)| anyhow::anyhow!("vkCreateComputePipelines: {e}"))?[0];
+    let pipeline = match res {
+        Ok(pipelines) => pipelines[0],
+        Err((_, e)) => {
+            unsafe {
+                raw.destroy_pipeline_layout(layout, None);
+                raw.destroy_descriptor_set_layout(dsl, None);
+            }
+            return Err(anyhow::anyhow!("vkCreateComputePipelines: {e}"));
+        }
+    };
 
     let alloc_layouts = vec![dsl; RING_SETS];
     let alloc_info = vk::DescriptorSetAllocateInfo::default()
         .descriptor_pool(pool)
         .set_layouts(&alloc_layouts);
-    let sets = unsafe { raw.allocate_descriptor_sets(&alloc_info) }
-        .context("vkAllocateDescriptorSets")?;
+    let sets = match unsafe { raw.allocate_descriptor_sets(&alloc_info) } {
+        Ok(s) => s,
+        Err(e) => {
+            unsafe {
+                raw.destroy_pipeline(pipeline, None);
+                raw.destroy_pipeline_layout(layout, None);
+                raw.destroy_descriptor_set_layout(dsl, None);
+            }
+            return Err(e).context("vkAllocateDescriptorSets");
+        }
+    };
 
     Ok(ComputePass {
         dsl,
@@ -1182,4 +1335,62 @@ fn build_pass(
         sets,
         cursor: 0,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn indirect_light_filter_suballocates_buffers_via_vram_allocator_and_frees_on_drop() {
+        let Ok(dev) = VulkanDevice::new() else {
+            return;
+        };
+        assert_eq!(dev.vram.stats().live_allocations, 0);
+
+        let filter = IndirectLightFilter::new(dev.clone()).expect("IndirectLightFilter::new");
+        let stats_live = dev.vram.stats();
+        // cells_buffer + points_buffer + dummy_depth + dummy_trans all sub-allocated in VramAllocator.
+        assert_eq!(stats_live.live_allocations, 4);
+        assert_eq!(stats_live.block_count, 1);
+        assert!(stats_live.used_bytes >= CELL_BYTES + POINT_BYTES);
+
+        drop(filter);
+        let stats_after = dev.vram.stats();
+        assert_eq!(stats_after.live_allocations, 0);
+        assert_eq!(stats_after.used_bytes, 0);
+    }
+
+    #[test]
+    fn indirect_light_filter_falls_back_to_host_memory_when_device_local_is_in_oom_cooldown() {
+        let Ok(dev) = VulkanDevice::new() else {
+            return;
+        };
+        // Trip OOM cooldown on all DEVICE_LOCAL memory types so cells/points/dummies must spill
+        // cleanly to HOST_VISIBLE memory with zero retry stalls and zero OOM failures.
+        for i in 0..dev.memory_properties.memory_type_count {
+            if dev.memory_properties.memory_types[i as usize]
+                .property_flags
+                .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            {
+                dev.vram.set_oom_cooldown_for_test(i, Duration::from_secs(5));
+            }
+        }
+        let t0 = Instant::now();
+        let filter = IndirectLightFilter::new(dev.clone())
+            .expect("IndirectLightFilter::new must succeed via HOST_VISIBLE fallback during DEVICE_LOCAL OOM");
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "HOST_VISIBLE fallback during OOM cooldown must not stall, took {:?}",
+            t0.elapsed()
+        );
+        assert_eq!(dev.vram.stats().live_allocations, 4);
+        // Because all 4 allocations spilled to HOST_VISIBLE (non-DEVICE_LOCAL), DEVICE_LOCAL free bytes stay 0.
+        assert_eq!(dev.device_local_vram_free_bytes(), 0);
+
+        drop(filter);
+        assert_eq!(dev.vram.stats().live_allocations, 0);
+        assert_eq!(dev.vram.stats().used_bytes, 0);
+    }
 }

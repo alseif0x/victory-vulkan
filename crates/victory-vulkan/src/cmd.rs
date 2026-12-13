@@ -139,6 +139,18 @@ impl TimelineWait {
     }
 }
 
+const MAX_TRACKED_VB_SLOTS: usize = 32;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BoundVertexBuffer {
+    buffer: vk::Buffer,
+    offset: u64,
+    /// `Some(stride)` when bound via `vkCmdBindVertexBuffers2` with an explicit dynamic stride;
+    /// `None` when bound via `vkCmdBindVertexBuffers` or after binding a pipeline without
+    /// `VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE`.
+    stride: Option<u64>,
+}
+
 struct CommandSlot {
     cmd: vk::CommandBuffer,
     last_timeline_value: u64,
@@ -277,6 +289,17 @@ impl CommandRing {
             last_graphics_desc_layout: vk::PipelineLayout::null(),
             last_compute_embedded_layout: vk::PipelineLayout::null(),
             last_graphics_embedded_layout: vk::PipelineLayout::null(),
+            bound_vbs: [None; MAX_TRACKED_VB_SLOTS],
+            bound_vb_stride_mask: 0,
+            bound_ib: None,
+            #[cfg(test)]
+            desc_offset_emits: 0,
+            #[cfg(test)]
+            embedded_sampler_emits: 0,
+            #[cfg(test)]
+            vb_bind_emits: 0,
+            #[cfg(test)]
+            ib_bind_emits: 0,
         })
     }
 
@@ -469,6 +492,17 @@ pub struct CommandRecorder<'a> {
     last_graphics_desc_layout: vk::PipelineLayout,
     last_compute_embedded_layout: vk::PipelineLayout,
     last_graphics_embedded_layout: vk::PipelineLayout,
+    bound_vbs: [Option<BoundVertexBuffer>; MAX_TRACKED_VB_SLOTS],
+    bound_vb_stride_mask: u32,
+    bound_ib: Option<(vk::Buffer, u64, vk::IndexType)>,
+    #[cfg(test)]
+    pub(crate) desc_offset_emits: u32,
+    #[cfg(test)]
+    pub(crate) embedded_sampler_emits: u32,
+    #[cfg(test)]
+    pub(crate) vb_bind_emits: u32,
+    #[cfg(test)]
+    pub(crate) ib_bind_emits: u32,
 }
 
 impl<'a> CommandRecorder<'a> {
@@ -482,8 +516,21 @@ impl<'a> CommandRecorder<'a> {
         &self.ring.dev
     }
 
-    /// Invalidates cached pipeline and descriptor-offset state after an external
-    /// pass binds its own raw pipelines or legacy descriptor sets on `self.raw()`.
+    #[inline]
+    fn invalidate_vb_strides(&mut self) {
+        let mut mask = self.bound_vb_stride_mask;
+        while mask != 0 {
+            let slot = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if let Some(vb) = self.bound_vbs[slot].as_mut() {
+                vb.stride = None;
+            }
+        }
+        self.bound_vb_stride_mask = 0;
+    }
+
+    /// Invalidates cached pipeline, descriptor-offset, and VB/IB state after an external
+    /// pass binds its own raw pipelines, vertex/index buffers, or legacy descriptor sets on `self.raw()`.
     pub fn invalidate_external_bindings(&mut self) {
         self.bound_res_addr = 0;
         self.bound_samp_addr = 0;
@@ -493,6 +540,9 @@ impl<'a> CommandRecorder<'a> {
         self.last_graphics_desc_layout = vk::PipelineLayout::null();
         self.last_compute_embedded_layout = vk::PipelineLayout::null();
         self.last_graphics_embedded_layout = vk::PipelineLayout::null();
+        self.bound_vbs = [None; MAX_TRACKED_VB_SLOTS];
+        self.bound_vb_stride_mask = 0;
+        self.bound_ib = None;
     }
 
     /// Invalidates cached compute descriptor-buffer layout state after pushing
@@ -515,6 +565,9 @@ impl<'a> CommandRecorder<'a> {
                     return;
                 }
                 self.last_graphics_pso = pipeline;
+                // Raw graphics pipeline may not enable VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE;
+                // preserve buffer/offset cache but conservatively clear cached dynamic strides.
+                self.invalidate_vb_strides();
             }
             _ => {}
         }
@@ -531,7 +584,22 @@ impl<'a> CommandRecorder<'a> {
     }
 
     pub fn bind_graphics_pipeline(&mut self, pso: &VulkanPipeline) {
-        self.bind_pipeline(vk::PipelineBindPoint::GRAPHICS, pso.pipeline);
+        if self.last_graphics_pso == pso.pipeline {
+            return;
+        }
+        self.last_graphics_pso = pso.pipeline;
+        if pso.is_mesh || !pso.has_dynamic_vertex_stride {
+            // Binding a graphics pipeline without VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE
+            // may disturb dynamic vertex stride state; keep buffer/offset intact and clear strides.
+            self.invalidate_vb_strides();
+        }
+        unsafe {
+            self.ring.dev.device.cmd_bind_pipeline(
+                self.cmd,
+                vk::PipelineBindPoint::GRAPHICS,
+                pso.pipeline,
+            );
+        }
     }
 
     /// Binds Set 0 (`ResourceDescriptorHeap`) via `VK_EXT_descriptor_buffer`.
@@ -640,6 +708,10 @@ impl<'a> CommandRecorder<'a> {
             }
             *cached = layout;
             *embedded = vk::PipelineLayout::null();
+            #[cfg(test)]
+            {
+                self.desc_offset_emits += 1;
+            }
         }
         Ok(())
     }
@@ -670,6 +742,10 @@ impl<'a> CommandRecorder<'a> {
         };
         unsafe {
             ext_db.cmd_bind_descriptor_buffer_embedded_samplers(self.cmd, bind_point, layout, set);
+        }
+        #[cfg(test)]
+        {
+            self.embedded_sampler_emits += 1;
         }
         Ok(())
     }
@@ -737,21 +813,29 @@ impl<'a> CommandRecorder<'a> {
         if self.in_render_pass {
             self.end_rendering();
         }
-        let vk_colors: Vec<vk::RenderingAttachmentInfo<'_>> = colors
-            .iter()
-            .map(|c| {
-                vk::RenderingAttachmentInfo::default()
-                    .image_view(c.view)
-                    .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                    .load_op(c.load_op)
-                    .store_op(c.store_op)
-                    .clear_value(vk::ClearValue {
-                        color: vk::ClearColorValue {
-                            float32: c.clear_color,
-                        },
-                    })
-            })
-            .collect();
+        let make_color = |c: &ColorAttachment| {
+            vk::RenderingAttachmentInfo::default()
+                .image_view(c.view)
+                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .load_op(c.load_op)
+                .store_op(c.store_op)
+                .clear_value(vk::ClearValue {
+                    color: vk::ClearColorValue {
+                        float32: c.clear_color,
+                    },
+                })
+        };
+        let mut stack_colors = [vk::RenderingAttachmentInfo::default(); 8];
+        let heap_colors: Vec<vk::RenderingAttachmentInfo<'_>>;
+        let vk_colors: &[vk::RenderingAttachmentInfo<'_>] = if colors.len() <= stack_colors.len() {
+            for (dst, src) in stack_colors.iter_mut().zip(colors.iter()) {
+                *dst = make_color(src);
+            }
+            &stack_colors[..colors.len()]
+        } else {
+            heap_colors = colors.iter().map(make_color).collect();
+            &heap_colors
+        };
 
         let depth_info = depth.map(|d| {
             let layout = if d.read_only {
@@ -922,13 +1006,80 @@ impl<'a> CommandRecorder<'a> {
         buffers: &[vk::Buffer],
         offsets: &[u64],
     ) {
-        if !buffers.is_empty() {
-            unsafe {
-                self.ring
-                    .dev
-                    .device
-                    .cmd_bind_vertex_buffers(self.cmd, first_binding, buffers, offsets);
+        if buffers.is_empty() {
+            return;
+        }
+        let n = buffers.len();
+        if offsets.len() == n {
+            let mut lo = 0usize;
+            while lo < n {
+                let slot = (first_binding as usize).saturating_add(lo);
+                if slot < MAX_TRACKED_VB_SLOTS
+                    && self.bound_vbs[slot]
+                        .is_some_and(|b| b.buffer == buffers[lo] && b.offset == offsets[lo])
+                {
+                    lo += 1;
+                } else {
+                    break;
+                }
             }
+            if lo == n {
+                return;
+            }
+            let mut hi = n;
+            while hi > lo {
+                let idx = hi - 1;
+                let slot = (first_binding as usize).saturating_add(idx);
+                if slot < MAX_TRACKED_VB_SLOTS
+                    && self.bound_vbs[slot]
+                        .is_some_and(|b| b.buffer == buffers[idx] && b.offset == offsets[idx])
+                {
+                    hi -= 1;
+                } else {
+                    break;
+                }
+            }
+            for idx in lo..hi {
+                let slot = (first_binding as usize).saturating_add(idx);
+                if slot < MAX_TRACKED_VB_SLOTS {
+                    self.bound_vbs[slot] = Some(BoundVertexBuffer {
+                        buffer: buffers[idx],
+                        offset: offsets[idx],
+                        stride: None,
+                    });
+                    self.bound_vb_stride_mask &= !(1u32 << slot);
+                }
+            }
+            unsafe {
+                self.ring.dev.device.cmd_bind_vertex_buffers(
+                    self.cmd,
+                    first_binding + lo as u32,
+                    &buffers[lo..hi],
+                    &offsets[lo..hi],
+                );
+            }
+            #[cfg(test)]
+            {
+                self.vb_bind_emits += 1;
+            }
+            return;
+        }
+        for idx in 0..n {
+            let slot = (first_binding as usize).saturating_add(idx);
+            if slot < MAX_TRACKED_VB_SLOTS {
+                self.bound_vbs[slot] = None;
+                self.bound_vb_stride_mask &= !(1u32 << slot);
+            }
+        }
+        unsafe {
+            self.ring
+                .dev
+                .device
+                .cmd_bind_vertex_buffers(self.cmd, first_binding, buffers, offsets);
+        }
+        #[cfg(test)]
+        {
+            self.vb_bind_emits += 1;
         }
     }
 
@@ -939,17 +1090,94 @@ impl<'a> CommandRecorder<'a> {
         offsets: &[u64],
         strides: &[u64],
     ) {
-        if !buffers.is_empty() {
+        if buffers.is_empty() {
+            return;
+        }
+        let n = buffers.len();
+        if offsets.len() == n && strides.len() == n {
+            let mut lo = 0usize;
+            while lo < n {
+                let slot = (first_binding as usize).saturating_add(lo);
+                if slot < MAX_TRACKED_VB_SLOTS
+                    && self.bound_vbs[slot]
+                        == Some(BoundVertexBuffer {
+                            buffer: buffers[lo],
+                            offset: offsets[lo],
+                            stride: Some(strides[lo]),
+                        })
+                {
+                    lo += 1;
+                } else {
+                    break;
+                }
+            }
+            if lo == n {
+                return;
+            }
+            let mut hi = n;
+            while hi > lo {
+                let idx = hi - 1;
+                let slot = (first_binding as usize).saturating_add(idx);
+                if slot < MAX_TRACKED_VB_SLOTS
+                    && self.bound_vbs[slot]
+                        == Some(BoundVertexBuffer {
+                            buffer: buffers[idx],
+                            offset: offsets[idx],
+                            stride: Some(strides[idx]),
+                        })
+                {
+                    hi -= 1;
+                } else {
+                    break;
+                }
+            }
+            for idx in lo..hi {
+                let slot = (first_binding as usize).saturating_add(idx);
+                if slot < MAX_TRACKED_VB_SLOTS {
+                    self.bound_vbs[slot] = Some(BoundVertexBuffer {
+                        buffer: buffers[idx],
+                        offset: offsets[idx],
+                        stride: Some(strides[idx]),
+                    });
+                    self.bound_vb_stride_mask |= 1u32 << slot;
+                }
+            }
             unsafe {
                 self.ring.dev.device.cmd_bind_vertex_buffers2(
                     self.cmd,
-                    first_binding,
-                    buffers,
-                    offsets,
+                    first_binding + lo as u32,
+                    &buffers[lo..hi],
+                    &offsets[lo..hi],
                     None,
-                    Some(strides),
+                    Some(&strides[lo..hi]),
                 );
             }
+            #[cfg(test)]
+            {
+                self.vb_bind_emits += 1;
+            }
+            return;
+        }
+        for idx in 0..n {
+            let slot = (first_binding as usize).saturating_add(idx);
+            if slot < MAX_TRACKED_VB_SLOTS {
+                self.bound_vbs[slot] = None;
+                self.bound_vb_stride_mask &= !(1u32 << slot);
+            }
+        }
+        unsafe {
+            self.ring.dev.device.cmd_bind_vertex_buffers2(
+                self.cmd,
+                first_binding,
+                buffers,
+                offsets,
+                None,
+                Some(strides),
+            );
+        }
+        #[cfg(test)]
+        {
+            self.vb_bind_emits += 1;
         }
     }
 
@@ -959,11 +1187,20 @@ impl<'a> CommandRecorder<'a> {
         offset: u64,
         index_type: vk::IndexType,
     ) {
+        let key = (buffer, offset, index_type);
+        if self.bound_ib == Some(key) {
+            return;
+        }
+        self.bound_ib = Some(key);
         unsafe {
             self.ring
                 .dev
                 .device
                 .cmd_bind_index_buffer(self.cmd, buffer, offset, index_type);
+        }
+        #[cfg(test)]
+        {
+            self.ib_bind_emits += 1;
         }
     }
 
@@ -2199,6 +2436,139 @@ mod tests {
                 dev.device.destroy_buffer(buf, None);
                 dev.device.free_memory(mem, None);
             }
+        }
+    }
+
+    #[test]
+    fn command_recorder_vb_ib_dedup_and_zero_alloc_rendering() {
+        let Ok(dev) = VulkanDevice::new() else {
+            return;
+        };
+        let mut ring = CommandRing::with_slots(dev.clone(), 2).expect("CommandRing");
+
+        let make_buf = || -> (vk::Buffer, vk::DeviceMemory) {
+            let info = vk::BufferCreateInfo::default()
+                .size(4096)
+                .usage(vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::INDEX_BUFFER)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE);
+            let buf = unsafe { dev.device.create_buffer(&info, None).unwrap() };
+            let req = unsafe { dev.device.get_buffer_memory_requirements(buf) };
+            let mem_type = dev
+                .find_host_visible_coherent_memory_type(req.memory_type_bits)
+                .unwrap();
+            let alloc = vk::MemoryAllocateInfo::default()
+                .allocation_size(req.size)
+                .memory_type_index(mem_type);
+            let mem = unsafe { dev.device.allocate_memory(&alloc, None).unwrap() };
+            unsafe { dev.device.bind_buffer_memory(buf, mem, 0).unwrap() };
+            (buf, mem)
+        };
+        let (b1, m1) = make_buf();
+        let (b2, m2) = make_buf();
+
+        let rt0 = VulkanTexture::new_2d(
+            dev.clone(),
+            32,
+            32,
+            vk::Format::R8G8B8A8_UNORM,
+            vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
+        )
+        .expect("rt0");
+        let rt1 = VulkanTexture::new_2d(
+            dev.clone(),
+            32,
+            32,
+            vk::Format::R8G8B8A8_UNORM,
+            vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
+        )
+        .expect("rt1");
+
+        let sub = vk::ImageSubresourceRange::default()
+            .aspect_mask(vk::ImageAspectFlags::COLOR)
+            .level_count(1)
+            .layer_count(1);
+        let area = vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 0 },
+            extent: vk::Extent2D {
+                width: 32,
+                height: 32,
+            },
+        };
+
+        {
+            let mut rec = ring.begin().expect("begin 1");
+            for img in [rt0.image, rt1.image] {
+                rec.image_barrier(
+                    img,
+                    sub,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    vk::PipelineStageFlags2::TOP_OF_PIPE,
+                    vk::AccessFlags2::NONE,
+                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                );
+            }
+            // Stack-backed multi-MRT begin_rendering (<= 8 attachments -> 0 heap alloc).
+            rec.begin_rendering(
+                area,
+                &[
+                    ColorAttachment::clear(rt0.view, [0.1, 0.2, 0.3, 1.0]),
+                    ColorAttachment::clear(rt1.view, [0.4, 0.5, 0.6, 1.0]),
+                ],
+                None,
+            );
+
+            // VB dedup with strides.
+            rec.bind_vertex_buffers_with_strides(0, &[b1], &[0], &[32]);
+            rec.bind_vertex_buffers_with_strides(0, &[b1], &[0], &[32]);
+            assert_eq!(rec.vb_bind_emits, 1, "identical VB+stride must dedup");
+
+            rec.bind_vertex_buffers_with_strides(0, &[b1], &[0], &[64]);
+            rec.bind_vertex_buffers_with_strides(0, &[b1], &[0], &[64]);
+            assert_eq!(rec.vb_bind_emits, 2, "stride change must re-emit once");
+
+            rec.bind_vertex_buffers_with_strides(0, &[b1, b2], &[0, 16], &[64, 16]);
+            rec.bind_vertex_buffers_with_strides(0, &[b1, b2], &[0, 16], &[64, 16]);
+            assert_eq!(rec.vb_bind_emits, 3, "multi-slot VB+stride must dedup");
+
+            // IB dedup.
+            rec.bind_index_buffer(b1, 0, vk::IndexType::UINT16);
+            rec.bind_index_buffer(b1, 0, vk::IndexType::UINT16);
+            assert_eq!(rec.ib_bind_emits, 1, "identical IB must dedup");
+
+            rec.bind_index_buffer(b1, 0, vk::IndexType::UINT32);
+            rec.bind_index_buffer(b1, 0, vk::IndexType::UINT32);
+            assert_eq!(rec.ib_bind_emits, 2, "index_type change must re-emit once");
+
+            // invalidate_external_bindings must reset both VB and IB dedup state.
+            rec.invalidate_external_bindings();
+            rec.bind_vertex_buffers_with_strides(0, &[b1], &[0], &[64]);
+            rec.bind_index_buffer(b1, 0, vk::IndexType::UINT32);
+            assert_eq!(rec.vb_bind_emits, 4);
+            assert_eq!(rec.ib_bind_emits, 3);
+
+            rec.end_rendering();
+            rec.submit_and_wait().expect("submit 1");
+        }
+
+        // Fresh CommandRing::begin() must also start with clean VB/IB dedup state.
+        {
+            let mut rec = ring.begin().expect("begin 2");
+            rec.bind_vertex_buffers_with_strides(0, &[b1], &[0], &[64]);
+            rec.bind_index_buffer(b1, 0, vk::IndexType::UINT32);
+            assert_eq!(rec.vb_bind_emits, 1);
+            assert_eq!(rec.ib_bind_emits, 1);
+            rec.submit_and_wait().expect("submit 2");
+        }
+
+        drop(rt1);
+        drop(rt0);
+        unsafe {
+            dev.device.destroy_buffer(b1, None);
+            dev.device.free_memory(m1, None);
+            dev.device.destroy_buffer(b2, None);
+            dev.device.free_memory(m2, None);
         }
     }
 }

@@ -100,7 +100,9 @@ fn m7_vram_suballocator_5000_live_textures_and_reuse() {
                 64,
                 64,
                 vk::Format::R8G8B8A8_UNORM,
-                vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+                vk::ImageUsageFlags::SAMPLED
+                    | vk::ImageUsageFlags::COLOR_ATTACHMENT
+                    | vk::ImageUsageFlags::TRANSFER_DST,
             )
             .expect("re-alloc VulkanTexture failed"),
         );
