@@ -52,11 +52,23 @@ pub(crate) struct Job {
     staging: Arc<Staging>,
     copy: Arc<HostTexture>,
     asked: std::time::Instant,
+    /// Set once `BYTES` has been decremented in `finish_inner` (or `Drop` if a job
+    /// is abandoned before GPU completion), ensuring exact single release.
+    bytes_released: std::sync::atomic::AtomicBool,
     /// What to do when it has run; `None`: it has.
     then: Mutex<Option<Vec<Box<dyn FnOnce() + Send>>>>,
 }
 
 impl Job {
+    fn release_bytes(&self) {
+        if !self
+            .bytes_released
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            BYTES.fetch_sub(self.staging.read as u64, Relaxed);
+        }
+    }
+
     /// Calls `f` when the copy has run: now if it has.
     pub(crate) fn then(&self, f: impl FnOnce() + Send + 'static) {
         let mut then = self.then.lock().unwrap_or_else(|e| e.into_inner());
@@ -67,6 +79,12 @@ impl Job {
                 f();
             }
         }
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.release_bytes();
     }
 }
 
@@ -155,14 +173,15 @@ pub(crate) fn in_flight() -> usize {
 static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 /// Takes the upload of `resource`'s levels from `first` on, `there` of whose
-/// bytes are mapped (`u64::MAX`: not known). `shows_other` is true for mip
-/// promotions under Vulkan bypass where an existing coarse view remains visible
-/// until the finer upload lands. `None`: the list's.
-pub(crate) fn take(resource: This, first: u32, there: u64, shows_other: bool) -> Option<Taken> {
-    if on() { claim(resource, first, there, shows_other) } else { None }
+/// bytes are mapped (`u64::MAX`: not known). `allow_existing` is true under
+/// Vulkan bypass for mip promotions (`shows_other`) and already-shown
+/// `heap_textures` re-uploads where an existing `VulkanTexture` remains visible
+/// until the new upload lands. `None`: the list's.
+pub(crate) fn take(resource: This, first: u32, there: u64, allow_existing: bool) -> Option<Taken> {
+    if on() { claim(resource, first, there, allow_existing) } else { None }
 }
 
-fn claim(resource: This, first: u32, there: u64, shows_other: bool) -> Option<Taken> {
+fn claim(resource: This, first: u32, there: u64, allow_existing: bool) -> Option<Taken> {
     workers()?;
     let turned_down = || {
         STATS[4].fetch_add(1, Relaxed);
@@ -186,7 +205,7 @@ fn claim(resource: This, first: u32, there: u64, shows_other: bool) -> Option<Ta
         || (!vk_bypass && copy.state.load(Relaxed) != 0)
         || (!vk_bypass && copy.grown.load(Relaxed))
         || copy.tiled.is_some()
-        || (!(vk_bypass && shows_other) && copy.holds.lock().unwrap_or_else(|e| e.into_inner()).is_some())
+        || (!(vk_bypass && allow_existing) && copy.holds.lock().unwrap_or_else(|e| e.into_inner()).is_some())
         || (!vk_bypass && !crate::pool::fresh(&copy.texture))
         || super::host_wrote(resource as usize)
         || crate::resource::is_aliased(resource)
@@ -196,7 +215,7 @@ fn claim(resource: This, first: u32, there: u64, shows_other: bool) -> Option<Ta
     let prev_state = if vk_bypass {
         let mut cur = copy.ahead.load(std::sync::atomic::Ordering::Acquire);
         let mut acquired = false;
-        while cur == NONE || cur == DONE || (shows_other && cur == LISTED) {
+        while cur == NONE || cur == DONE || (allow_existing && cur == LISTED) {
             match copy.ahead.compare_exchange(
                 cur,
                 PENDING,
@@ -249,14 +268,15 @@ fn claim(resource: This, first: u32, there: u64, shows_other: bool) -> Option<Ta
     if super::no_wait() && super::fill_unlocked() {
         staging.expected.store(if there == u64::MAX { super::mapped_bytes(staging.memory, staging.read) } else { there }, Relaxed);
     }
+    BYTES.fetch_add(staging.read as u64, Relaxed);
     let job = Arc::new(Job {
         resource: resource as usize,
         staging,
         copy,
         asked: std::time::Instant::now(),
+        bytes_released: std::sync::atomic::AtomicBool::new(false),
         then: Mutex::new(Some(Vec::new())),
     });
-    BYTES.fetch_add(job.staging.read as u64, Relaxed);
     {
         let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
         way.push((job.copy.serial, job.clone()));
@@ -402,6 +422,11 @@ impl Worker {
                         if !(super::prelude_recheck() && super::is_host_written(job.resource)) {
                             job.staging.upload_to_vulkan(job.resource);
                         }
+                        // Release the CPU detiled staging buffer immediately after copying
+                        // into Vulkan `TexStagingChunk`, while keeping `BYTES` charged until
+                        // GPU upload completion in `finish_inner` so `MOST = 128 MiB` bounds
+                        // in-flight Vulkan staging chunks and prevents `shared` spikes.
+                        job.staging.release_cpu_buf_if_exclusive();
                     }
                     next_idx = jobs.len();
                     if jobs.len() >= VK_COALESCE_MAX_JOBS
@@ -553,7 +578,7 @@ fn finish_inner(jobs: Vec<Arc<Job>>, defer_flip: bool) {
         job.staging.dirty.store(false, Relaxed);
         job.staging.note_held();
         job.copy.ahead.store(DONE, std::sync::atomic::Ordering::Release);
-        BYTES.fetch_sub(job.staging.read as u64, Relaxed);
+        job.release_bytes();
     }
     for job in &jobs {
         let us = job.asked.elapsed().as_micros() as u64;

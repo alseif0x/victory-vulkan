@@ -5218,17 +5218,92 @@ impl HostHeap {
 
     /// A raw CPU copy can change the guest address before a draw needs the
     /// physical descriptor. Re-read the current record under the slot lock.
+    #[allow(dead_code)]
     pub(super) fn copied_view_address(&self, index: u32, handle: u64) {
         let _held = self.made.lock(index);
         let mut record = [[0; 4]; 3];
         let (key, address) = if crate::host::read_into(handle as *const u8, record.as_flattened_mut())
             && let [VIEW_TAG, i, generation] = record.map(u32::from_le_bytes)
         {
-            let address = super::with_view_at(i, generation, view_address).flatten().unwrap_or(0);
+            let address = super::fast_view_address(i, generation)
+                .unwrap_or_else(|| super::with_view_at(i, generation, view_address).flatten().unwrap_or(0));
             (u64::from(generation) << 32 | u64::from(i), address)
         } else {
             (0, 0)
         };
+        if let Some(quick) = self.quick.get(index as usize)
+            && quick.load(Ordering::Acquire) != key
+        {
+            quick.store(0, Ordering::Release);
+        }
+        self.write_view_address(index, address);
+    }
+
+    /// Fast path for [`Self::copied_view_address`] used by `sync_heaps` when `(w0, w1, w2)`
+    /// are already loaded in registers from `records`: avoids `host::read_into` (and
+    /// `xmem::soft_read`), resolves `CONSTANT`/`PLACED` addresses lock-free via
+    /// `fast_view_address`, and skips `self.made.lock(index)` when `addr == 0 &&
+    /// !self.addressed.contains(index) && (quick == 0 || quick == key)`.
+    /// On the slow path, re-reads `[u32; 3]` from `handle` AFTER acquiring `self.made.lock(index)`
+    /// so a concurrent title write + `host.mirror(index, handle, true)` can never be
+    /// overwritten with stale `address` or have its `quick` tag zeroed.
+    pub(super) fn copied_view_address_known(
+        &self,
+        index: u32,
+        handle: u64,
+        direct_safe: bool,
+        w0: u32,
+        w1: u32,
+        w2: u32,
+    ) {
+        let (mut key, mut address) = if w0 == VIEW_TAG {
+            let address = super::fast_view_address(w1, w2)
+                .unwrap_or_else(|| super::with_view_at(w1, w2, view_address).flatten().unwrap_or(0));
+            (u64::from(w2) << 32 | u64::from(w1), address)
+        } else {
+            (0, 0)
+        };
+        if address == 0
+            && !self.addressed.contains(index)
+            && self
+                .quick
+                .get(index as usize)
+                .is_none_or(|q| {
+                    let cur = q.load(Ordering::Acquire);
+                    cur == 0 || cur == key
+                })
+        {
+            return;
+        }
+        let _held = self.made.lock(index);
+        let mut record = [[0u8; 4]; 3];
+        let read_ok = (direct_safe
+            && crate::safecopy::on()
+            && unsafe {
+                // SAFETY: `record` is 12 writable stack bytes; `safecopy::copy`
+                // catches any unmapped/inaccessible page fault on `handle`, and
+                // falls back to `host::read_into` on `false` (e.g. concurrent
+                // soft view or lazy page materialization).
+                crate::safecopy::copy(
+                    record.as_flattened_mut().as_mut_ptr(),
+                    handle as *const u8,
+                    12,
+                )
+            })
+            || crate::host::read_into(handle as *const u8, record.as_flattened_mut());
+        if !read_ok {
+            return;
+        }
+        let live = record.map(u32::from_le_bytes);
+        if live != [w0, w1, w2] {
+            (key, address) = if let [VIEW_TAG, i, generation] = live {
+                let addr = super::fast_view_address(i, generation)
+                    .unwrap_or_else(|| super::with_view_at(i, generation, view_address).flatten().unwrap_or(0));
+                (u64::from(generation) << 32 | u64::from(i), addr)
+            } else {
+                (0, 0)
+            };
+        }
         if let Some(quick) = self.quick.get(index as usize)
             && quick.load(Ordering::Acquire) != key
         {
@@ -6205,10 +6280,20 @@ impl HostHeap {
             self.made.set(index, if later { 0 } else { key });
             let sampler_in_view = !self.sampler && sampler_in_views(&view, "a title slot mirrored");
             if vk_bypass_buf_views() {
+                let mut used_cbv_ring = false;
                 let has_kept = if later || sampler_in_view {
                     if !self.sampler {
                         clear_vk_slot_for(index, self.raw_twin_slot(index), Some(&view));
                     }
+                    false
+                } else if let View::Constant(address, size) = view {
+                    used_cbv_ring = crate::vulkan_bridge::on_constant_view_ex(
+                        index,
+                        self.raw_twin_slot(index),
+                        index >= self.count,
+                        address,
+                        size,
+                    );
                     false
                 } else {
                     crate::vulkan_bridge::on_descriptor_view_ex(
@@ -6220,8 +6305,13 @@ impl HostHeap {
                     );
                     vk_bypass_view_kept_opt(&view).unwrap_or(false)
                 };
+                if used_cbv_ring {
+                    // `cbv_ring` slices recycle across frames: never cache `made`/`quick` so
+                    // the next draw refreshes the slot if it ever falls back to the ring.
+                    self.made.set(index, 0);
+                }
                 self.vk_kept_set(index, has_kept);
-                self.quick_is(index, if later { 0 } else { key });
+                self.quick_is(index, if later || used_cbv_ring { 0 } else { key });
                 drop(held);
                 self.unmake_stale(index, stale);
             } else {

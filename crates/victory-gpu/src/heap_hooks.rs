@@ -680,7 +680,7 @@ pub(crate) fn reguard(start: u64, take: impl Fn(usize, usize) -> Vec<(usize, usi
         return;
     }
     let (first, last) = (base / BLOCK, (base + len).div_ceil(BLOCK));
-    if (first..last).all(|block| crate::watch::guards_any(block * BLOCK, 1)) {
+    if crate::watch::settled_guarded_all(first, last) {
         return;
     }
     let open = crate::watch::unguarded(first, last);
@@ -697,9 +697,10 @@ pub(crate) fn reguard(start: u64, take: impl Fn(usize, usize) -> Vec<(usize, usi
             note(at, end - at, RECORD);
         }
     }
-    // If any block stayed unguarded (e.g. resting or guarded asynchronously via
-    // `VICTORY_GUARD_LATER=1`), re-check on the next round until all are guarded.
-    if !(first..last).all(|block| crate::watch::guards_any(block * BLOCK, 1)) {
+    // If any block stayed unguarded or unsettled (e.g. resting, concurrent
+    // `open_unlocked`, or guarded asynchronously via `VICTORY_GUARD_LATER=1`),
+    // re-check on the next round until all are settled and guarded.
+    if !crate::watch::settled_guarded_all(first, last) {
         ANY_UNGUARDED.store(true, Release);
     }
 }
@@ -726,17 +727,16 @@ pub(crate) fn take(start: u64) -> Option<Vec<(u32, u32)>> {
         }
         blocks += 1;
         let first = block * SLOTS_A_BLOCK;
-        for (i, slot) in t.slots[first..(first + SLOTS_A_BLOCK).min(t.count)]
-            .iter()
-            .enumerate()
-        {
-            if slot.load(Relaxed) == 0 {
-                continue;
+        let slice = &t.slots[first..(first + SLOTS_A_BLOCK).min(t.count)];
+        let len = slice.len();
+        let mut take_slot = |i: usize| {
+            let state = slice[i].swap(0, AcqRel);
+            if state == 0 {
+                return;
             }
-            let state = slot.swap(0, AcqRel);
             seen[usize::from(state.min(3))] += 1;
             if state != RECORD {
-                continue;
+                return;
             }
             let index = (first + i) as u32;
             match runs.last_mut() {
@@ -747,6 +747,36 @@ pub(crate) fn take(start: u64) -> Option<Vec<(u32, u32)>> {
                 }
                 _ => runs.push((index, 1)),
             }
+        };
+        // Word-scan (`u64` / 8-slot skip) across aligned 8-byte chunks of `t.slots`
+        // so sparse dirty blocks skip 8 clean slots per load.
+        let mut i = 0usize;
+        let base_ptr = slice.as_ptr();
+        while i < len && !(base_ptr as usize + i).is_multiple_of(8) {
+            if slice[i].load(Relaxed) != 0 {
+                take_slot(i);
+            }
+            i += 1;
+        }
+        while i + 8 <= len {
+            // SAFETY: `base_ptr + i` is 8-byte aligned and points to 8 leaked `'static`
+            // `AtomicU8` bytes; `AtomicU64::load(Relaxed)` is data-race-free on x86_64.
+            let word = unsafe { &*(base_ptr.add(i).cast::<AtomicU64>()) }.load(Relaxed);
+            if word != 0 {
+                let mut w = word.to_le();
+                while w != 0 {
+                    let lane = (w.trailing_zeros() / 8) as usize;
+                    w &= !(0xFFu64 << (lane * 8));
+                    take_slot(i + lane);
+                }
+            }
+            i += 8;
+        }
+        while i < len {
+            if slice[i].load(Relaxed) != 0 {
+                take_slot(i);
+            }
+            i += 1;
         }
     }
     for (count, n) in [

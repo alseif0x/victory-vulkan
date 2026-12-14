@@ -1504,8 +1504,8 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         return Some(known);
     }
     let mut guards_asked = false;
-    // (View memory read-only by our hand: the kernel would refuse.)
-    let refused = guarded && light() && PROTECTED.any(first, last);
+    // (View memory read-only by our hand: the kernel would refuse regardless of `guarded`.)
+    let refused = light() && PROTECTED.any(first, last);
     let pages = match if refused { None } else { kernel_written(first, last) } {
         Some(pages) => pages,
         None => {
@@ -1546,6 +1546,113 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     // Noted: what the guards made clean of it is known by its bits from
     // now on. (The range is still held: no other asking of any of it came
     // between.)
+    if guards_asked && light() {
+        publish(&pages.iter().map(|p| p.0).collect::<Vec<_>>());
+    }
+    Some(answer)
+}
+
+/// Zero-allocation variant of [`writes`] that answers only whether any page of
+/// `[start, end)` has a journal write strictly newer than `since` (`(now, any_written)`).
+/// Avoids allocating `Vec<(usize, u64)>` and short-circuits lock-free when `guarded` and
+/// `published(start, end)` with `since >= WRITTEN_MAX_W`.
+pub(crate) fn any_write_after(
+    start: usize,
+    end: usize,
+    since: u64,
+    guarded: bool,
+) -> Option<(u64, bool)> {
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    if guarded && published(start, end) {
+        #[cfg(feature = "diagnostics")]
+        {
+            tally(2, 1);
+            crate::faultbook::note(crate::faultbook::What::Known, first, last, 0);
+        }
+        if since > 0 && since >= WRITTEN_MAX_W.load(std::sync::atomic::Ordering::Acquire) {
+            return Some((since, false));
+        }
+        let j = journal();
+        let dirty = j.written.any_since(first, last, since);
+        let now = if since > 0 && !dirty {
+            let max_w = WRITTEN_MAX_W.load(std::sync::atomic::Ordering::Acquire);
+            max_w.max(since)
+        } else {
+            next_asking()
+        };
+        return Some((now, dirty));
+    }
+    if guarded && soft().is_none() {
+        materialize(start, end.saturating_sub(start));
+    }
+    let ahead = |j: &Journal| {
+        ahead_holds(&j.ahead, first, last)
+            .then(|| (j.ahead_asked, j.written.any_since(first, last, since)))
+    };
+    if let Some(known) = ahead(&journal()) {
+        return Some(known);
+    }
+    if owned(first, last) {
+        let j = journal();
+        let dirty = j.written.any_since(first, last, since);
+        let now = if since > 0 && !dirty {
+            let max_w = WRITTEN_MAX_W.load(std::sync::atomic::Ordering::Acquire);
+            max_w.max(since)
+        } else {
+            next_asking()
+        };
+        return Some((now, dirty));
+    }
+    let _range = Asking::hold(first, last);
+    if let Some(known) = ahead(&journal()) {
+        return Some(known);
+    }
+    let mut guards_asked = false;
+    let refused = light() && PROTECTED.any(first, last);
+    let pages = match if refused { None } else { kernel_written(first, last) } {
+        Some(pages) => pages,
+        None => {
+            guards_asked = true;
+            if !guarded {
+                return None;
+            }
+            #[cfg(feature = "diagnostics")]
+            let guarding = std::time::Instant::now();
+            let written = guard(first * PAGE, last * PAGE)
+                .map(|pages| pages.into_iter().map(|p| (p, WHOLE)).collect::<Vec<_>>());
+            #[cfg(feature = "diagnostics")]
+            {
+                use crate::copystat::{C, add};
+                let us = guarding.elapsed().as_micros() as u64;
+                add(C::GuardUs, us);
+                if written.is_some() {
+                    add(C::Watches, 1);
+                    add(C::WatchUs, us);
+                    slow(us);
+                }
+            }
+            written?
+        }
+    };
+    if pages.is_empty() {
+        let j = journal();
+        let dirty = j.written.any_since(first, last, since);
+        let now = if since > 0 && !dirty {
+            let max_w = WRITTEN_MAX_W.load(std::sync::atomic::Ordering::Acquire);
+            max_w.max(since)
+        } else {
+            next_asking()
+        };
+        return Some((now, dirty));
+    }
+    let answer = {
+        let mut j = journal_mut();
+        let now = next_asking();
+        for &(page, parts) in &pages {
+            j.note(page, parts, now);
+        }
+        (now, j.written.any_since(first, last, since))
+    };
     if guards_asked && light() {
         publish(&pages.iter().map(|p| p.0).collect::<Vec<_>>());
     }
@@ -2000,9 +2107,9 @@ pub(crate) fn kernel_writes_batch_4k(
     if kw_calls > 0 {
         VK_BATCH_STATS[4].fetch_add(kw_calls, std::sync::atomic::Ordering::Relaxed);
     }
-    let now = next_asking();
     if !all_written.is_empty() {
         let mut j = journal_mut();
+        let now = next_asking();
         for &(page, parts) in &all_written {
             j.note(page, parts, now);
         }
@@ -2024,6 +2131,7 @@ pub(crate) fn kernel_writes_batch_4k(
         }
     } else {
         let j = journal();
+        let now = next_asking();
         for &idx in &to_ask {
             if ok_mask[idx] {
                 let (_, start, end, since) = regions[idx];
@@ -2761,8 +2869,10 @@ fn open_unlocked(block: usize) -> bool {
     BESIDE.set(block);
     for &other in &others {
         PUBLISHED.clear(other);
+        crate::heap_hooks::note_unguarded_block(other);
     }
     PUBLISHED.clear(block);
+    crate::heap_hooks::note_unguarded_block(block);
     put_count(block).store(0, Relaxed);
     let at = std::time::Instant::now();
     let mut old = 0;
@@ -2793,6 +2903,18 @@ fn open_unlocked(block: usize) -> bool {
         let mut opened = OPENED.lock().unwrap_or_else(|e| e.into_inner());
         opened.push(Opened { block, at, others, hot: hot(), took });
         TO_SETTLE.store(opened.len(), SeqCst);
+        if done {
+            // Re-mark AFTER `TO_SETTLE` is visible (lock-free atomic!) so a
+            // concurrent `heap_hooks::reguard()` that cleared `ANY_UNGUARDED`
+            // while `block` was still `OPENING` cannot leave `ANY_UNGUARDED`
+            // false for an unsettled shader-heap fault.
+            crate::heap_hooks::note_unguarded_block(block);
+            if let Some(last) = opened.last() {
+                for &other in &last.others {
+                    crate::heap_hooks::note_unguarded_block(other);
+                }
+            }
+        }
     }
     #[cfg(feature = "diagnostics")]
     {
@@ -2850,6 +2972,7 @@ fn settle(g: &mut Guards) {
         for &other in &others {
             g.clean.remove(other);
             PUBLISHED.clear(other);
+            crate::heap_hooks::note_unguarded_block(other);
         }
         if g.protected.remove(block) {
             g.clean.remove(block);
@@ -2899,6 +3022,13 @@ pub(crate) enum Beside {
 #[inline]
 pub(crate) fn guards_any(at: usize, len: usize) -> bool {
     PROTECTED.any(at / BLOCK, (at.saturating_add(len) - 1) / BLOCK + 1)
+}
+
+/// Whether every block of `[first, last)` is read-only by our hand AND has no
+/// unsettled lock-free fault (`OPENING`) or alias write (`TOLD`) pending.
+#[inline]
+pub(crate) fn settled_guarded_all(first: usize, last: usize) -> bool {
+    PROTECTED.all(first, last) && !OPENING.any(first, last) && !TOLD.any(first, last)
 }
 
 /// The title's bytes for a guarded block, put in by `put` at our own view of

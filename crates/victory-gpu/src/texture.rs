@@ -45,12 +45,17 @@ pub(crate) struct Staging {
     /// Cached CPU staging buffer used under pure-Vulkan `bypass_d3d12()`,
     /// avoiding D3D12 upload-heap allocation and slow uncached WC reads.
     /// Stored as `MaybeUninit<u8>` so `leave == true` (`detile_covers`) skips
-    /// redundant zero-fill without undefined behavior.
-    _cpu_buf: Option<Box<[std::mem::MaybeUninit<u8>]>>,
+    /// redundant zero-fill without undefined behavior. Wrapped in a `Mutex` so
+    /// `texture::ahead` can drop it immediately after `upload_to_vulkan` copies
+    /// into `TexStagingChunk` when this `Staging` is exclusively owned.
+    _cpu_buf: Mutex<Option<Box<[std::mem::MaybeUninit<u8>]>>>,
+    /// Remaining staging bytes still counted in `STAGED[1]` (atomically swapped to
+    /// 0 either on early CPU-buf release or in `Drop`).
+    bytes_accounted: std::sync::atomic::AtomicU64,
     /// Its bytes.
     #[cfg(feature = "diagnostics")]
     size: u64,
-    data: *mut u8,
+    data: std::sync::atomic::AtomicPtr<u8>,
     footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
     rows: Vec<u32>,
     layout: victory_formats::texture::Layout,
@@ -223,6 +228,12 @@ struct Last {
     /// first checks, and after the hash found a change the guard had not
     /// seen ([`hot_textures`]). 0: not checked under the guard yet.
     hot_until: u64,
+    /// First frame this guarded texture was checked under the guard (for clamping
+    /// the initial hot window to 16 frames once published and non-aliased).
+    first_frame: u64,
+    /// Whether a blind change (missed by page guards) was ever observed on this
+    /// texture; keeps `HASH_EVERY=8` / `HOT_FRAMES=64` when true.
+    blind_changed: bool,
     /// The frame a guarded texture was last read and digested whole in, as
     /// the guard's check read it before the read ([`look_once`]). Noted
     /// only where all of it was read: not for a partly mapped texture, a
@@ -847,7 +858,10 @@ impl Drop for Staging {
     fn drop(&mut self) {
         use std::sync::atomic::Ordering::Relaxed;
         STAGED[0].fetch_sub(1, Relaxed);
-        STAGED[1].fetch_sub(self.bytes, Relaxed);
+        let remaining = self.bytes_accounted.swap(0, Relaxed);
+        if remaining != 0 {
+            STAGED[1].fetch_sub(remaining, Relaxed);
+        }
         if let Some(gpu) = &self.gpu
             && gpu.pooled != 0
         {
@@ -1558,7 +1572,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         list.defer_texture(staging);
         // Then what the list's copy puts in the host copy is known (and detiled into
         // `noted.data`, so upload to Vulkan right here at submission time).
-        list.defer_host(move || {
+        list.defer_host_after_textures(move || {
             noted.note_held();
             if !(prelude_recheck() && is_host_written(vk_res)) {
                 noted.upload_to_vulkan(vk_res);
@@ -1567,7 +1581,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         return;
     };
     list.defer_texture(staging.clone());
-    list.defer_host(move || {
+    list.defer_host_after_textures(move || {
         let waiting = on_demand.uploaded(staging.detiled.load(Relaxed), staging.memory as u64);
         staging.waiting.store(if waiting { crate::host::moment().max(1) } else { 0 }, Relaxed);
         // A texture picked by index has no staging buffer after this
@@ -2372,8 +2386,9 @@ impl Staging {
     /// Skips unheld levels when `self.on_demand` is active so unstreamed zero-filled
     /// mips never overwrite or unmask `min_uploaded_mip` in Vulkan.
     pub(super) fn upload_to_vulkan(&self, resource: usize) -> bool {
-        use std::sync::atomic::Ordering::Relaxed;
-        if !crate::vulkan_bridge::is_native_vulkan() || self.data.is_null() || self.gpu.is_some() {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
+        let data = self.data.load(Acquire);
+        if !crate::vulkan_bridge::is_native_vulkan() || data.is_null() || self.gpu.is_some() {
             return true;
         }
         let held = if self.on_demand {
@@ -2412,6 +2427,10 @@ impl Staging {
             }
         }
         self.zero_if_unwritten();
+        let data = self.data.load(Acquire);
+        if data.is_null() {
+            return true;
+        }
         let mut subs: Vec<crate::vulkan_bridge::VkSubresourceUpload> =
             Vec::with_capacity(self.footprints.len());
         for (i, (fp, &rows)) in self.footprints.iter().zip(self.rows.iter()).enumerate() {
@@ -2434,13 +2453,85 @@ impl Staging {
         let all_ok = if subs.is_empty() {
             true
         } else {
-            crate::vulkan_bridge::on_texture_uploaded_batch(resource, self.data, &subs, self.mips)
+            crate::vulkan_bridge::on_texture_uploaded_batch(resource, data, &subs, self.mips)
         };
         if !all_ok {
             self.uploaded.store(false, Relaxed);
             self.dirty.store(true, Relaxed);
         }
         all_ok
+    }
+
+    /// Drops the Vulkan CPU staging buffer immediately after `upload_to_vulkan()` has
+    /// copied all subresources into `TexStagingChunk` when this `Staging` is exclusively
+    /// owned by an `ahead` job (keeping only metadata/hash for `finish_inner`).
+    ///
+    /// Callers (`draw.rs`) unstage the `STAGING` map entry and drop their local handle
+    /// BEFORE `ahead::send(job)`, so this never touches `STAGING` and observes
+    /// `Arc::strong_count(self) == 1` with zero race against `staged()` / `staged_memory()`.
+    pub(super) fn release_cpu_buf_if_exclusive(self: &Arc<Self>) {
+        use std::sync::atomic::Ordering::{Relaxed, Release};
+        if self.buffer.is_some() || !self.once.load(Relaxed) {
+            return;
+        }
+        if Arc::strong_count(self) != 1 || !self.once.load(Relaxed) {
+            return;
+        }
+        self.data.store(std::ptr::null_mut(), Release);
+        let dropped = self._cpu_buf.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if dropped.is_some() {
+            let accounted = self.bytes_accounted.swap(0, Relaxed);
+            if accounted != 0 {
+                STAGED[1].fetch_sub(accounted, Relaxed);
+            }
+        }
+    }
+
+    /// Returns `Some((start, end))` when this texture is a non-`once` non-guarded
+    /// non-published range eligible for `watch::ask_ahead` coalescing in `Batch::refresh_textures`.
+    pub(crate) fn ask_ahead_range(&self) -> Option<(usize, usize)> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.once.load(Relaxed) || self.read == 0 {
+            return None;
+        }
+        let start = self.memory as usize;
+        let end = start.saturating_add(self.read);
+        if crate::watch::guarded(start, end) || crate::watch::published(start, end) {
+            return None;
+        }
+        Some((start, end))
+    }
+
+    /// Fast non-blocking check for whether `refresh()` is likely a trivial no-op so
+    /// `Batch::refresh_textures()` can skip waking `wide_each_scoped` worker threads when
+    /// fewer than 2 textures need real work.
+    pub(crate) fn fast_clean(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.exact.load(Relaxed) {
+            return false;
+        }
+        let Ok(last) = self.last.try_lock() else {
+            return false;
+        };
+        if self.once.load(Relaxed) && last.hash.is_some() {
+            return true;
+        }
+        let start = self.memory as usize;
+        let end = start.saturating_add(self.read);
+        if last.asked != 0
+            && crate::watch::published(start, end)
+            && last.asked >= crate::watch::written_max_w()
+            && last.hot_until != 0
+        {
+            let frame = crate::frame::current();
+            if look_once() && looked_already(last.looked, frame) {
+                return true;
+            }
+            if frame >= last.hot_until && !frame.wrapping_add(turn_phase(start)).is_multiple_of(8) {
+                return true;
+            }
+        }
+        false
     }
 
     /// The host copy holds what the staging buffer was filled from
@@ -2604,8 +2695,13 @@ impl Staging {
         if alone && !exact && last.hash.is_some() {
             return 0;
         }
-        if !alone && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, false)) {
-            if !exact && last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked) {
+        if !alone
+            && !crate::watch::guarded(start, start + size)
+            && !crate::watch::published(start, start + size)
+            && let Some((now, any_written)) =
+                waited(1, || crate::watch::any_write_after(start, start + size, last.asked, false))
+        {
+            if !exact && last.asked != 0 && !any_written {
                 return 0;
             }
             last.asked = now;
@@ -2626,7 +2722,8 @@ impl Staging {
         // is noted, a mapping is announced by the runtime. While neither
         // happened the texture is as it was. What the guard cannot see (a
         // write to the same pages through another view) is still found by
-        // the hash, which is taken every eighth frame only, by the
+        // the hash, which is taken every eighth frame (or every 64th frame
+        // for published, non-aliased, never-blind-changed textures), by the
         // texture's address, so the textures take turns.
         // `VICTORY_TEXTURE_GUARD=0` hashes at every check, as before.
         static GUARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2643,20 +2740,23 @@ impl Staging {
         let mut seen = false;
         if !alone
             && *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
-            && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, true))
+            && let Some((now, any_written)) =
+                waited(1, || crate::watch::any_write_after(start, start + size, last.asked, true))
         {
             const HASH_EVERY: u64 = 8;
-            let unwritten = last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked);
+            let unwritten = last.asked != 0 && !any_written;
             last.asked = now;
             let frame = crate::frame::current();
-            let turn = frame
-                .wrapping_add(turn_phase(start))
-                .is_multiple_of(HASH_EVERY);
+            let phase = turn_phase(start);
+            if last.first_frame == 0 {
+                last.first_frame = frame;
+            }
             // A texture starts hot: one written that way from its first
             // frames on changes before the hash has ever caught it.
             if last.hot_until == 0 {
                 last.hot_until = frame + HOT_FRAMES;
             }
+            let turn = frame.wrapping_add(phase).is_multiple_of(HASH_EVERY);
             let hot = hot_textures() && frame < last.hot_until;
             if !exact && unwritten && !turn && !hot {
                 return 0;
@@ -2680,6 +2780,7 @@ impl Staging {
         // A change the guard did not see: hashed at every check for a while.
         let found_blind = |last: &mut Last| {
             if blind && hot_textures() {
+                last.blind_changed = true;
                 last.hot_until = crate::frame::current() + HOT_FRAMES;
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexHot, 1);
@@ -2739,7 +2840,18 @@ impl Staging {
         } else {
             waited(2, || crate::watch::title_memory_reading_of(self.memory as usize, size))
         };
-        if !committed(self.memory, size) {
+        let soft_empty = crate::watch::soft_runs(start, size).is_empty();
+        // Use in-memory `all_there` (`inplace::shown_bytes`) before kernel `committed()`
+        // (`K32QueryWorkingSetEx`) whenever no soft views overlap; `_mapped` is held.
+        let is_committed = if soft_empty {
+            if crate::watch::soft().is_none() {
+                crate::watch::materialize(start, size);
+            }
+            all_there(self.memory, size)
+        } else {
+            committed(self.memory, size)
+        };
+        if !is_committed {
             // Partly mapped: a streamed texture with only some mips' pages
             // there, the usual state while it streams in. Read through the
             // copy, which stands unmapped pages (zeros), and upload what
@@ -2784,7 +2896,7 @@ impl Staging {
         // alone, `VICTORY_SOFT_VIEWS`, has no memory to read in place: its
         // bytes come from the pages, through the copy. `_mapped` is held: no
         // view becomes one of those before the read in place below is done.)
-        if through_copy() || !crate::watch::soft_runs(start, size).is_empty() {
+        if through_copy() || !soft_empty {
             return with_title(self.memory, size, |tiled| {
                 let hash = digest(tiled);
                 note_looked(last, looked, blind_look, size);
@@ -2990,14 +3102,18 @@ impl Staging {
             mode.fetch_add(size as u64, Relaxed);
         }
         if let Some(gpu) = &self.gpu {
+            let data = self.data.load(std::sync::atomic::Ordering::Acquire);
+            if data.is_null() {
+                return;
+            }
             // The card's way: the bytes as they are, and which levels are
             // the title's; the prelude's shader does the rest.
             // SAFETY: the staging buffer's mapping holds `gpu.raw.bytes`
             // (the layout's size, then the mask and the tables), written
             // only here, under `last`'s lock.
             unsafe {
-                std::ptr::copy_nonoverlapping(tiled.as_ptr(), self.data, size);
-                crate::gpudetile::write_mask(&gpu.raw, self.data, held);
+                std::ptr::copy_nonoverlapping(tiled.as_ptr(), data, size);
+                crate::gpudetile::write_mask(&gpu.raw, data, held);
             }
             crate::gpudetile::STATS[2].fetch_add(size as u64, Relaxed);
             crate::gpudetile::STATS[3].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
@@ -3029,6 +3145,10 @@ impl Staging {
         DETILED[1].fetch_add(size as u64, Relaxed);
         DETILED[2].fetch_add(1, Relaxed);
         let _timed = DetileTimed(started);
+        let data = self.data.load(std::sync::atomic::Ordering::Acquire);
+        if data.is_null() {
+            return;
+        }
         // (Never set without `VICTORY_STAGING_NO_ZERO`.)
         let unzeroed = self.unzeroed.load(std::sync::atomic::Ordering::Relaxed);
         let mut failed = false;
@@ -3043,7 +3163,7 @@ impl Staging {
                 .min(self.bytes.saturating_sub(footprint.Offset) as usize);
             // SAFETY: the subresource's part of the mapped staging buffer.
             let linear = unsafe {
-                std::slice::from_raw_parts_mut(self.data.add(footprint.Offset as usize), len)
+                std::slice::from_raw_parts_mut(data.add(footprint.Offset as usize), len)
             };
             if mip < 32 && held & (1 << mip) == 0 {
                 // Not the title's: zeros, not what lies in that memory.
@@ -3102,9 +3222,12 @@ impl Staging {
         }
         let _last = self.last.lock().unwrap_or_else(|e| e.into_inner());
         if self.unzeroed.swap(false, Relaxed) {
-            // SAFETY: the staging buffer's own bytes of its mapping, written
-            // only under `last`'s lock, which is held.
-            unsafe { std::ptr::write_bytes(self.data, 0, self.bytes as usize) };
+            let data = self.data.load(std::sync::atomic::Ordering::Acquire);
+            if !data.is_null() {
+                // SAFETY: the staging buffer's own bytes of its mapping, written
+                // only under `last`'s lock, which is held.
+                unsafe { std::ptr::write_bytes(data, 0, self.bytes as usize) };
+            }
             STAGING_ZEROS[1].fetch_add(1, Relaxed);
         }
     }
@@ -3789,10 +3912,11 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         buffer,
         base,
         _piece: piece,
-        _cpu_buf: cpu_buf,
+        _cpu_buf: Mutex::new(cpu_buf),
+        bytes_accounted: std::sync::atomic::AtomicU64::new(upload_bytes),
         #[cfg(feature = "diagnostics")]
         size: upload_bytes,
-        data,
+        data: std::sync::atomic::AtomicPtr::new(data),
         footprints,
         rows,
         layout,

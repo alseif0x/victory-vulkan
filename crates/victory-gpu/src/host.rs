@@ -4423,6 +4423,14 @@ struct Deferred {
     between_uavs: Vec<(ID3D12Resource, u64)>,
     /// Device-local scratch buffers already in `COMMON`, recycled on drop.
     retired_uavs: Vec<(ID3D12Resource, u64)>,
+    /// True if any `Step::Run` without an explicit destination range was deferred.
+    run_touches_heap_any: bool,
+    /// Explicit `(dst, len)` ranges of `Step::Run` (`CopyMemoryToMemoryX`) steps so
+    /// `submit_vulkan_bypass` only flags `prep_touched_heap` when `in_shader_heap(dst, len)`.
+    run_dsts: Vec<(usize, usize)>,
+    /// Indices into `copies` of `Step::Host` steps that read `Staging` after `Step::Texture`
+    /// and therefore require flushing `batch.due` before running.
+    host_needs_textures: Vec<usize>,
 }
 
 impl Deferred {
@@ -4480,6 +4488,9 @@ impl Deferred {
         self.detiles.clear();
         self.placed_written.clear();
         self.placed_cbv = None;
+        self.run_touches_heap_any = false;
+        self.run_dsts.clear();
+        self.host_needs_textures.clear();
     }
 
     /// Brings `[address, address + len)` of `shadow`'s host copy up to date
@@ -9264,7 +9275,7 @@ impl Host {
     /// guest copies/callbacks, native Vulkan command execution, and `WriteBufferImmediate`
     /// guest memory writes — skipping all D3D12 shadow refreshes, CPU snapshots,
     /// card hash-compare passes, copy-backs, and `ID3D12CommandQueue::ExecuteCommandLists`.
-    fn submit_vulkan_bypass(&self, runs: &[&HostList]) {
+    fn submit_vulkan_bypass(&self, runs: &[&HostList], parts: &[usize]) {
         if coming_at_submit() {
             for list in runs {
                 list.take_coming();
@@ -9277,7 +9288,8 @@ impl Host {
         let has_vk_cmds = ids.iter().any(|&id| crate::vulkan_bridge::has_recorded_cmds(id));
         // Skip waking/stalling `victory-heap-sync` on empty upload-only lists (35–40×/frame)
         // OR when zero hooked/waited/unhooked heap slots are dirty (`sync_heaps_needed()`);
-        // when real work is present, honor `heap_marks` so we reuse already-requested rounds.
+        // when real work is present, honor `heap_marks` only if `mark` is still ahead of
+        // `sync_done()` so a stale mark can never skip syncing dirty shader heaps.
         let heaps_synced = if has_vk_cmds && crate::descriptor::sync_heaps_needed() {
             let mark = crate::heap_marks::needed();
             if mark != 0 {
@@ -9295,8 +9307,8 @@ impl Host {
         let gpu_only_buf_copy = *GPU_ONLY_BUF_COPY
             .get_or_init(|| std::env::var_os("VICTORY_VK_GPU_ONLY_BUF_COPY").is_some_and(|v| v == "1"));
         // Batch `Step::Texture` and `prelude_uploads` across consecutive lists in `runs`
-        // (flushing only on `Copy`/`Run`/`Host`/`Placed` ordering boundaries) so all
-        // remaining synchronous texture refreshes run in ONE parallel `batch.refresh_textures()`.
+        // (flushing only on `Copy`/`Run`/`Placed` or texture-dependent `Step::Host` boundaries)
+        // so all remaining synchronous texture refreshes run in ONE parallel `batch.refresh_textures()`.
         let mut pending_prelude: Vec<usize> = Vec::new();
         let flush_textures_and_preludes = |batch: &mut Batch,
                                            pending_prelude: &mut Vec<usize>,
@@ -9318,28 +9330,37 @@ impl Host {
             }
         };
         for (list_idx, list) in runs.iter().enumerate() {
-            // Check whether this list contains any ordering boundary (`Copy`/`Run`/`Host`/`Placed`)
-            // while holding no other `deferred()` lock: if so, flush prior lists' textures and
-            // `prelude_uploads` up front so `pending_prelude` is empty before we hold `list.deferred()`
-            // (preventing self-deadlock if the title submits the same list twice in one call).
+            // Check whether this list contains any ordering boundary (`Copy`/`Run`/`Placed` or
+            // a texture-dependent `Step::Host`) while holding no other `deferred()` lock: if so,
+            // flush prior lists' textures and `prelude_uploads` up front so `pending_prelude` is
+            // empty before we hold `list.deferred()` (preventing self-deadlock if the title
+            // submits the same list twice in one call).
             let has_boundary = !pending_prelude.is_empty() && {
-                list.deferred().copies.iter().any(|step| match step {
-                    &Step::Copy(dst, _, len) => {
-                        !gpu_only_buf_copy || crate::descriptor::in_shader_heap(dst, len)
-                    }
-                    Step::Run(..) | Step::Host(..) => true,
-                    Step::Placed(p) => {
-                        !gpu_only_buf_copy || crate::descriptor::in_shader_heap(p.dst, p.len)
-                    }
-                    _ => false,
-                })
+                let deferred = list.deferred();
+                !deferred.host_needs_textures.is_empty()
+                    || deferred.copies.iter().any(|step| match step {
+                        &Step::Copy(dst, _, len) => {
+                            !gpu_only_buf_copy || crate::descriptor::in_shader_heap(dst, len)
+                        }
+                        Step::Run(..) => true,
+                        Step::Placed(p) => {
+                            !gpu_only_buf_copy || crate::descriptor::in_shader_heap(p.dst, p.len)
+                        }
+                        _ => false,
+                    })
             };
             if has_boundary {
                 flush_textures_and_preludes(&mut batch, &mut pending_prelude, &mut tx_us, &mut up_us);
             }
             let cp_t0 = Instant::now();
             let flushed_before = tx_us + up_us;
-            for step in &list.deferred().copies {
+            let deferred = list.deferred();
+            let run_touches_heap = deferred.run_touches_heap_any
+                || deferred
+                    .run_dsts
+                    .iter()
+                    .any(|&(d, l)| crate::descriptor::in_shader_heap(d, l));
+            for (step_idx, step) in deferred.copies.iter().enumerate() {
                 match step {
                     &Step::Copy(dst, src, len) => {
                         let in_heap = crate::descriptor::in_shader_heap(dst, len);
@@ -9360,17 +9381,30 @@ impl Host {
                         copy_mapped(dst as *mut u8, src as *const u8, len, true);
                         crate::watch::wrote(dst, len);
                     }
-                    Step::Run(work) | Step::Host(work, _) => {
+                    Step::Run(work) => {
                         if !batch.due.is_empty() {
                             let t0 = Instant::now();
                             batch.refresh_textures();
                             tx_us += t0.elapsed().as_micros() as u64;
                         }
-                        if matches!(step, Step::Run(_)) {
+                        if run_touches_heap {
                             prep_touched_heap = true;
                             if crate::heap_marks::on() {
                                 crate::heap_marks::prep_wrote();
                             }
+                        }
+                        work();
+                    }
+                    Step::Host(work, _) => {
+                        // Only flush `batch.due` before `Step::Host` steps that consume refreshed
+                        // `Staging` buffers (e.g. non-prelude / bake texture uploads), avoiding
+                        // batch fragmentation on `FLIPS` / `expand_rects` / `host_write_listed`.
+                        if !batch.due.is_empty()
+                            && deferred.host_needs_textures.contains(&step_idx)
+                        {
+                            let t0 = Instant::now();
+                            batch.refresh_textures();
+                            tx_us += t0.elapsed().as_micros() as u64;
                         }
                         work();
                     }
@@ -9411,6 +9445,7 @@ impl Host {
                     | Step::GpuWrite(..) => {}
                 }
             }
+            drop(deferred);
             let elapsed_cp = cp_t0.elapsed().as_micros() as u64;
             let flushed_during = (tx_us + up_us).saturating_sub(flushed_before);
             copies_us += elapsed_cp.saturating_sub(flushed_during);
@@ -9425,7 +9460,7 @@ impl Host {
             if prep_touched_heap {
                 // Prep steps (`Copy`/`Placed` into shader heap or `Step::Run`) ran
                 // after `heaps_synced` was begun; run a serialized post-prep round
-                // synchronously before `make_waiting()` and `on_lists_submitted`.
+                // synchronously before `make_waiting()` and `on_lists_submitted_parts`.
                 drop(crate::descriptor::begin_sync_heaps());
             }
             let hs = heaps_began.elapsed().as_micros() as u64;
@@ -9470,7 +9505,7 @@ impl Host {
             hs_us,
             mw_us,
         );
-        crate::vulkan_bridge::on_lists_submitted(&ids);
+        crate::vulkan_bridge::on_lists_submitted_parts(&ids, parts);
         let mut deferred_writes = Vec::new();
         for list in runs {
             deferred_writes.extend_from_slice(&list.deferred().writes);
@@ -9500,7 +9535,7 @@ impl Host {
         // Behind what the title's queues were given before it.
         crate::queue::before_sync();
         if self.vk_bypass_submit() {
-            self.submit_vulkan_bypass(runs);
+            self.submit_vulkan_bypass(runs, &[]);
             return;
         }
         let _ = self.submit(runs, &[], false, false);
@@ -9512,7 +9547,7 @@ impl Host {
     /// GPU work and waits for the upload list's fence before returning.
     pub(crate) fn execute_sync_internal(&self, list: &HostList) {
         if self.vk_bypass_submit() {
-            self.submit_vulkan_bypass(&[list]);
+            self.submit_vulkan_bypass(&[list], &[]);
             // Explicit sync/bake lists may carry upload-only texture copies whose results
             // must be flushed immediately even with `VICTORY_VK_COALESCE_UP_FLUSHES=1`.
             let _ = crate::vulkan_bridge::flush_pending_uploads_async();
@@ -9563,7 +9598,7 @@ impl Host {
         }
         if self.vk_bypass_submit() {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
-            self.submit_vulkan_bypass(&runs);
+            self.submit_vulkan_bypass(&runs, parts);
             crate::list::recycle_deferred(lists, order);
             return;
         }
@@ -10559,7 +10594,7 @@ impl Host {
         // textures for this submission are up to date before Vulkan executes the batch.
         if crate::vulkan_bridge::is_active() {
             let ids: Vec<usize> = runs.iter().map(|r| r.vk_id()).collect();
-            crate::vulkan_bridge::on_lists_submitted(&ids);
+            crate::vulkan_bridge::on_lists_submitted_parts(&ids, &parts);
         }
         if late {
             *submitted += 1;
@@ -12993,9 +13028,23 @@ impl HostList {
 
     /// Runs `work` when the list is submitted, in order with its copies.
     /// `work` may write title memory (refreshes after it copy again).
+    #[allow(dead_code)]
     pub(crate) fn defer(&self, work: impl Fn() + Send + 'static) {
         let mut deferred = self.deferred();
         deferred.copies.push(Step::Run(Box::new(work)));
+        deferred.run_touches_heap_any = true;
+        deferred.title_written();
+        drop(deferred);
+        self.changed_something();
+    }
+
+    /// Like [`HostList::defer`], recording the exact `(dst, len)` destination of
+    /// `CopyMemoryToMemoryX` so `submit_vulkan_bypass` only triggers a post-prep
+    /// heap sync when `in_shader_heap(dst, len)`.
+    pub(crate) fn defer_copy_memory(&self, dst: usize, len: usize, work: impl Fn() + Send + 'static) {
+        let mut deferred = self.deferred();
+        deferred.copies.push(Step::Run(Box::new(work)));
+        deferred.run_dsts.push((dst, len));
         deferred.title_written();
         drop(deferred);
         self.changed_something();
@@ -13004,6 +13053,15 @@ impl HostList {
     /// As [`HostList::defer`], for work that writes only host memory.
     pub(crate) fn defer_host(&self, work: impl Fn() + Send + 'static) {
         self.deferred().copies.push(Step::Host(Box::new(work), (0, 0)));
+    }
+
+    /// As [`HostList::defer_host`], marking this step as consuming refreshed `Staging`
+    /// buffers so `submit_vulkan_bypass` flushes `batch.due` before running it.
+    pub(crate) fn defer_host_after_textures(&self, work: impl Fn() + Send + 'static) {
+        let mut deferred = self.deferred();
+        let idx = deferred.copies.len();
+        deferred.copies.push(Step::Host(Box::new(work), (0, 0)));
+        deferred.host_needs_textures.push(idx);
     }
 
     /// As [`HostList::defer_host`], for work that reads `len` bytes of title
@@ -14649,8 +14707,35 @@ impl Batch {
 
     /// The textures due are brought up to date.
     fn refresh_textures(&mut self) {
-        if self.due.len() < 2 || !wide_textures() {
+        if self.due.is_empty() {
+            return;
+        }
+        // Coalesce remaining non-guarded `!once` texture ranges into one write-watch query
+        // so `Staging::refresh_locked` avoids per-texture `GetWriteWatch` syscalls.
+        let mut asked_ahead = false;
+        if self.due.len() >= 2 {
+            let ask_ranges: Vec<(usize, usize)> = self
+                .due
+                .iter()
+                .filter_map(|staging| staging.ask_ahead_range())
+                .collect();
+            if ask_ranges.len() >= 2 {
+                crate::watch::ask_ahead(&ask_ranges);
+                asked_ahead = true;
+            }
+        }
+        // Skip waking `wide_each_scoped` worker threads when `< 2` textures fail a fast
+        // clean check (typical steady-state submits where tabled textures are unchanged).
+        let need_work = if self.due.len() >= 2 && wide_textures() {
+            self.due.iter().filter(|staging| !staging.fast_clean()).take(2).count()
+        } else {
+            0
+        };
+        if need_work < 2 || !wide_textures() {
             self.due.drain(..).for_each(|staging| staging.refresh());
+            if asked_ahead {
+                crate::watch::ask_ahead_done();
+            }
             return;
         }
         let _textures = crate::timeline::span("textures brought up to date");
@@ -14663,6 +14748,9 @@ impl Batch {
             }
         });
         self.due.clear();
+        if asked_ahead {
+            crate::watch::ask_ahead_done();
+        }
         let summed = PREPARING[2].load(Ordering::Relaxed).saturating_sub(before);
         PREPARING[2].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
     }

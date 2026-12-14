@@ -201,6 +201,83 @@ std::arch::global_asm!(
     "vzeroupper",
     "xor eax, eax",
     "ret",
+    ".globl victory_safe_diff",
+    ".globl victory_safe_diff_at",
+    ".globl victory_safe_diff_after",
+    ".globl victory_safe_diff_failed",
+    // rcx guest src, rdx immutable was, r8 writable now_out, r9 len.
+    // Fused 64B/iter AVX2 diff: reads guest `src` and compares against `was`
+    // without touching `now_out` while equal. On first differing 64B block
+    // (or tail byte), writes the already-loaded guest bytes to `now_out` and
+    // copies the rest of `[first_diff_off..len)` into `now_out`.
+    // Returns:
+    //   -1 (usize::MAX) => faulted reading `src`
+    //   len             => 100% identical (0 bytes written to `now_out`)
+    //   0 <= off < len  => first diff at `off`; `now_out[off..len]` holds guest bytes.
+    // Leaf function touching ONLY volatile registers (rax, r10, r11, ymm0..ymm3).
+    "victory_safe_diff:",
+    "xor r10d, r10d",
+    "cmp r9, 64",
+    "jb 5f",
+    "lea r11, [r9 - 64]",
+    "victory_safe_diff_at:",
+    "1:",
+    "vmovdqu ymm0, ymmword ptr [rcx + r10]",
+    "vmovdqu ymm1, ymmword ptr [rcx + r10 + 32]",
+    "vpcmpeqb ymm2, ymm0, ymmword ptr [rdx + r10]",
+    "vpcmpeqb ymm3, ymm1, ymmword ptr [rdx + r10 + 32]",
+    "vpand ymm2, ymm2, ymm3",
+    "vpmovmskb eax, ymm2",
+    "cmp eax, -1",
+    "jne 2f",
+    "add r10, 64",
+    "cmp r10, r11",
+    "jbe 1b",
+    "5:",
+    "cmp r10, r9",
+    "jae 7f",
+    "movzx eax, byte ptr [rcx + r10]",
+    "cmp al, byte ptr [rdx + r10]",
+    "jne 6f",
+    "inc r10",
+    "jmp 5b",
+    "6:",
+    "mov byte ptr [r8 + r10], al",
+    "mov rax, r10",
+    "inc r10",
+    "jmp 4f",
+    "2:",
+    "mov rax, r10",
+    "vmovdqu ymmword ptr [r8 + r10], ymm0",
+    "vmovdqu ymmword ptr [r8 + r10 + 32], ymm1",
+    "add r10, 64",
+    "cmp r10, r11",
+    "ja 4f",
+    "3:",
+    "vmovdqu ymm0, ymmword ptr [rcx + r10]",
+    "vmovdqu ymm1, ymmword ptr [rcx + r10 + 32]",
+    "vmovdqu ymmword ptr [r8 + r10], ymm0",
+    "vmovdqu ymmword ptr [r8 + r10 + 32], ymm1",
+    "add r10, 64",
+    "cmp r10, r11",
+    "jbe 3b",
+    "4:",
+    "cmp r10, r9",
+    "jae 8f",
+    "movzx r11d, byte ptr [rcx + r10]",
+    "mov byte ptr [r8 + r10], r11b",
+    "inc r10",
+    "jmp 4b",
+    "victory_safe_diff_after:",
+    "7:",
+    "mov rax, r9",
+    "8:",
+    "vzeroupper",
+    "ret",
+    "victory_safe_diff_failed:",
+    "vzeroupper",
+    "mov rax, -1",
+    "ret",
 );
 
 unsafe extern "system" {
@@ -220,6 +297,10 @@ unsafe extern "system" {
     fn victory_safe_changed_at();
     fn victory_safe_changed_after();
     fn victory_safe_changed_failed();
+    fn victory_safe_diff(src: *const u8, was: *const u8, now_out: *mut u8, len: usize) -> usize;
+    fn victory_safe_diff_at();
+    fn victory_safe_diff_after();
+    fn victory_safe_diff_failed();
 }
 
 /// The records of 32 bytes at `title` (`records` of them) that differ from
@@ -474,6 +555,60 @@ pub(crate) unsafe fn copy_title(dst: *mut u8, src: *const u8, len: usize) -> boo
     true
 }
 
+/// Fault-safe AVX2 64B/iter fused diff between guest pointer `src` and immutable
+/// `was` (`was.len() == now_out.len()`, typically 64 KiB):
+/// - `None` => faulted, soft view present, `VICTORY_SAFE_COPY=0`, length mismatch, or unsupported
+///   (caller falls back to `read_guest_page_bytes`).
+/// - `Some(None)` => 100% unchanged; zero bytes written to `now_out`.
+/// - `Some(Some(first_diff_off))` => first difference found at `first_diff_off` (64B-aligned on
+///   the AVX2 path); `[0..first_diff_off]` matches `was`, and `now_out[first_diff_off..was.len()]`
+///   holds the exact fault-safely copied guest bytes from `src + first_diff_off`.
+///
+/// # Safety
+/// `was` and `now_out` must be valid host slices of equal length; `src` is guest memory
+/// (faults reading `src` exit cleanly via `watch::on_write`). Caller must hold no locks that
+/// would deadlock with the VEH handler.
+pub(crate) unsafe fn diff_against(
+    src: *const u8,
+    was: &[u8],
+    now_out: &mut [u8],
+) -> Option<Option<usize>> {
+    if was.len() != now_out.len() || !on() {
+        return None;
+    }
+    if was.is_empty() {
+        return Some(None);
+    }
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        static HAS_AVX2: OnceLock<bool> = OnceLock::new();
+        if !*HAS_AVX2.get_or_init(|| std::arch::is_x86_feature_detected!("avx2")) {
+            return None;
+        }
+        if let Some(soft) = crate::watch::soft()
+            && soft_reads()
+            && !(soft.runs)(src as usize, was.len()).is_empty()
+        {
+            return None;
+        }
+        // SAFETY: `was` and `now_out` have identical length; any fault reading `src`
+        // exits cleanly through `victory_safe_diff_failed` via `failing_exit`.
+        let res = unsafe { victory_safe_diff(src, was.as_ptr(), now_out.as_mut_ptr(), was.len()) };
+        if res == usize::MAX {
+            None
+        } else if res == was.len() {
+            Some(None)
+        } else {
+            Some(Some(res))
+        }
+    }
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    {
+        let _ = (src, was, now_out);
+        None
+    }
+}
+
 /// For the fault handler: where a fault at instruction `at` is to go on, if
 /// it is [`copy`]'s.
 pub(crate) fn failing_exit(at: usize) -> Option<usize> {
@@ -488,6 +623,10 @@ pub(crate) fn failing_exit(at: usize) -> Option<usize> {
     let (from, to) = (victory_safe_changed_at as *const () as usize, victory_safe_changed_after as *const () as usize);
     if (from..to).contains(&at) {
         return Some(victory_safe_changed_failed as *const () as usize);
+    }
+    let (from, to) = (victory_safe_diff_at as *const () as usize, victory_safe_diff_after as *const () as usize);
+    if (from..to).contains(&at) {
+        return Some(victory_safe_diff_failed as *const () as usize);
     }
     let (from, to) = (victory_safe_merge_at as *const () as usize, victory_safe_merge_after as *const () as usize);
     (from..to).contains(&at).then_some(victory_safe_merge_failed as *const () as usize)
@@ -913,5 +1052,70 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[test]
+    fn diff_against_finds_exact_diff_and_handles_faults() {
+        assert!(on());
+        let guest = Pages::new(1 << 16);
+        guest.fill();
+        // SAFETY: inside `guest`.
+        let src_bytes = unsafe { std::slice::from_raw_parts(guest.0, guest.1) }.to_vec();
+        let mut now_out = vec![0xEEu8; guest.1];
+
+        // 1. Unchanged 64 KiB page -> Some(None) with 0 writes to `now_out`.
+        assert_eq!(unsafe { diff_against(guest.0, &src_bytes, &mut now_out) }, Some(None));
+        assert!(now_out.iter().all(|&b| b == 0xEE));
+
+        // 2. Changed at offset 0, mid-page, and end-of-page.
+        for &diff_pos in &[0usize, 1, 31, 32, 63, 64, 4095, 4096, 32_777, 65_471, 65_472, 65_535] {
+            let mut was = src_bytes.clone();
+            was[diff_pos] ^= 0x5A;
+            now_out.fill(0xEE);
+            let res = unsafe { diff_against(guest.0, &was, &mut now_out) };
+            let Some(Some(first_off)) = res else {
+                panic!("expected Some(Some(_)) at diff_pos={diff_pos}, got {res:?}");
+            };
+            assert!(first_off <= diff_pos, "first_off={first_off} > diff_pos={diff_pos}");
+            assert_eq!(first_off, (diff_pos / 64) * 64);
+            assert_eq!(was[..first_off], src_bytes[..first_off]);
+            assert_eq!(now_out[first_off..], src_bytes[first_off..]);
+            assert!(now_out[..first_off].iter().all(|&b| b == 0xEE));
+        }
+
+        // 3. Non-multiple-of-64 lengths including tail diffs.
+        for &len in &[0usize, 1, 7, 31, 32, 63, 64, 65, 100, 4097] {
+            let was = src_bytes[..len].to_vec();
+            let mut out = vec![0xCCu8; len];
+            assert_eq!(unsafe { diff_against(guest.0, &was, &mut out) }, Some(None));
+            assert!(out.iter().all(|&b| b == 0xCC));
+            if len > 0 {
+                let mut was2 = was.clone();
+                let pos = len - 1;
+                was2[pos] ^= 0x33;
+                out.fill(0xCC);
+                let res = unsafe { diff_against(guest.0, &was2, &mut out) };
+                let Some(Some(first_off)) = res else {
+                    panic!("expected diff for len={len} pos={pos}, got {res:?}");
+                };
+                assert!(first_off <= pos);
+                assert_eq!(was2[..first_off], src_bytes[..first_off]);
+                assert_eq!(out[first_off..], src_bytes[first_off..len]);
+                assert!(out[..first_off].iter().all(|&b| b == 0xCC));
+            }
+        }
+
+        // 4. Length mismatch -> None.
+        let mut short_out = vec![0u8; 64];
+        assert_eq!(unsafe { diff_against(guest.0, &src_bytes, &mut short_out) }, None);
+
+        // 5. Faults on PAGE_NOACCESS / decommitted page (both compare loop and copy loop) -> None.
+        let mut old = 0u32;
+        unsafe { VirtualProtect(guest.0.add(8192).cast(), 4096, PAGE_NOACCESS, &mut old) };
+        assert_eq!(unsafe { diff_against(guest.0, &src_bytes, &mut now_out) }, None);
+        let mut was_early_diff = src_bytes.clone();
+        was_early_diff[0] ^= 0xFF;
+        assert_eq!(unsafe { diff_against(guest.0, &was_early_diff, &mut now_out) }, None);
+        unsafe { VirtualProtect(guest.0.add(8192).cast(), 4096, PAGE_READWRITE, &mut old) };
     }
 }

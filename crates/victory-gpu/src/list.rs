@@ -1114,8 +1114,11 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
         if count > 0 {
             with_state(this, |_, state| state.synced());
-            if crate::vulkan_bridge::is_active() && legacy_barriers_need_vk(barriers) {
-                crate::vulkan_bridge::record_barrier(list.vk_id());
+            if crate::vulkan_bridge::is_active() {
+                let (buf, tex_uav) = legacy_barriers_need_vk(barriers);
+                if buf || tex_uav {
+                    crate::vulkan_bridge::record_barrier_ex(list.vk_id(), buf, tex_uav);
+                }
             }
         }
         if crate::vulkan_bridge::bypass_d3d12() {
@@ -2487,7 +2490,7 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
             with_state(this, |_, state| state.copied());
             return;
         }
-        list.defer(move || {
+        list.defer_copy_memory(dst as usize, len, move || {
             if crate::texture::committed(src as *const u8, len)
                 && crate::texture::committed(dst as *const u8, len)
             {
@@ -3732,12 +3735,16 @@ pub(crate) fn pack_barrier_groups(count: u32, groups: *const u8) -> PackedGroups
 }
 
 /// Fast zero-allocation classifier for legacy D3D12 `ResourceBarrier` slices on the
-/// Vulkan backend: skips split-barrier begins, read-only buffer transitions, and pure
-/// texture layout transitions that Vulkan already tracks and barriers per-image.
+/// Vulkan backend: returns `(buf, tex_uav)` where `buf` indicates buffer/compute ordering
+/// and `tex_uav` indicates a texture UAV/COMMON/global/aliasing barrier that may require
+/// texture UAV <-> SRV image transitions. Skips split-barrier begins, read-only buffer
+/// transitions, and pure non-UAV texture layout transitions tracked per-image by Vulkan.
 #[cfg(windows)]
-fn legacy_barriers_need_vk(barriers: &[Barrier]) -> bool {
+fn legacy_barriers_need_vk(barriers: &[Barrier]) -> (bool, bool) {
     const BEGIN_ONLY: u32 = 1;
     const TEX_UAV_STATE: u32 = 0x8;
+    let mut buf = false;
+    let mut tex_uav = false;
     for b in barriers {
         match b.kind {
             0 => {
@@ -3748,30 +3755,61 @@ fn legacy_barriers_need_vk(barriers: &[Barrier]) -> bool {
                 let after = b.last as u32;
                 if !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some() {
                     if buffer_transition_needs_uav(before, after) {
-                        return true;
+                        buf = true;
                     }
-                } else if ((before | after) & TEX_UAV_STATE) != 0 {
-                    return true;
+                } else if before == 0 || after == 0 || ((before | after) & TEX_UAV_STATE) != 0 {
+                    tex_uav = true;
                 }
             }
-            1 | 2 => return true,
-            _ => return true,
+            1 => return (true, true),
+            2 => {
+                if !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some() {
+                    buf = true;
+                } else {
+                    return (true, true);
+                }
+            }
+            _ => return (true, true),
+        }
+        if buf && tex_uav {
+            return (true, true);
         }
     }
-    false
+    (buf, tex_uav)
+}
+
+/// Whether a `D3D12_BARRIER_LAYOUT` value is `COMMON`, `UNORDERED_ACCESS`, or
+/// `UNDEFINED` (across universal / direct / compute / video queues).
+#[inline]
+fn layout_is_uav_or_common(layout: u32) -> bool {
+    matches!(
+        layout,
+        0          // D3D12_BARRIER_LAYOUT_COMMON / PRESENT
+        | 3        // D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS
+        | 18       // D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON
+        | 20       // D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS
+        | 24       // D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COMMON
+        | 26       // D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS
+        | 30       // D3D12_BARRIER_LAYOUT_VIDEO_QUEUE_COMMON
+        | u32::MAX // D3D12_BARRIER_LAYOUT_UNDEFINED
+    )
 }
 
 /// Fast zero-allocation classifier for enhanced `Barrier()` groups on the Vulkan backend:
-/// returns `true` only when a global, buffer write/`COMMON`, or texture UAV/`COMMON`
-/// barrier requires Vulkan ordering beyond tracked per-image layout transitions.
-fn enhanced_groups_need_vk_barrier(count: u32, groups: *const u8) -> bool {
+/// returns `(buf, tex_uav)` where pure buffer barriers set `(true, false)`, texture
+/// UAV/`COMMON`/layout-transition/split barriers set `tex_uav = true`, and
+/// global/unknown/null barriers conservatively set `(true, true)`.
+fn enhanced_groups_need_vk_barrier(count: u32, groups: *const u8) -> (bool, bool) {
     const TEX_UAV_ACCESS: u32 = 0x10;
+    const NO_ACCESS: u32 = 0x8000_0000;
     if count == 0 {
-        return false;
+        return (false, false);
     }
     if groups.is_null() || count > 256 {
-        return true;
+        return (true, true);
     }
+    let mut buf = false;
+    let mut tex_uav = false;
     let group_ptr = groups.cast::<TitleBarrierGroup>();
     for g in 0..count as usize {
         // SAFETY: title passed `count` barrier groups (`count <= 256`, non-null).
@@ -3780,7 +3818,7 @@ fn enhanced_groups_need_vk_barrier(count: u32, groups: *const u8) -> bool {
             continue;
         }
         if group.ptr.is_null() || group.num > 4096 {
-            return true;
+            return (true, true);
         }
         match group.kind {
             0 => {
@@ -3789,7 +3827,7 @@ fn enhanced_groups_need_vk_barrier(count: u32, groups: *const u8) -> bool {
                     // SAFETY: title passed `group.num` global barriers (`<= 4096`, non-null).
                     let b = unsafe { p.add(i).read_unaligned() };
                     if global_barrier_needs_host(b.sync_before, b.sync_after, b.access_before, b.access_after) {
-                        return true;
+                        return (true, true);
                     }
                 }
             }
@@ -3798,13 +3836,25 @@ fn enhanced_groups_need_vk_barrier(count: u32, groups: *const u8) -> bool {
                 for i in 0..group.num as usize {
                     // SAFETY: title passed `group.num` texture barriers (`<= 4096`, non-null).
                     let b = unsafe { p.add(i).read_unaligned() };
-                    if b.sync_before != 0
-                        && b.sync_after != 0
-                        && (((b.access_before | b.access_after) & TEX_UAV_ACCESS) != 0
-                            || b.access_before == 0
-                            || b.access_after == 0)
-                    {
-                        return true;
+                    // Do NOT require `sync_before != 0 && sync_after != 0`: split and
+                    // layout-only enhanced barriers (`SYNC_NONE = 0` on either side)
+                    // still transition GI/UAV textures between `GENERAL` and SRV!
+                    let needs_tex_uav = b.layout_before != b.layout_after
+                        || layout_is_uav_or_common(b.layout_before)
+                        || layout_is_uav_or_common(b.layout_after)
+                        || ((b.access_before | b.access_after) & TEX_UAV_ACCESS) != 0
+                        || b.access_before == 0
+                        || b.access_after == 0
+                        || b.access_before == NO_ACCESS
+                        || b.access_after == NO_ACCESS;
+                    if needs_tex_uav {
+                        if b.resource.is_null() {
+                            return (true, true);
+                        }
+                        tex_uav = true;
+                        if buf {
+                            return (true, true);
+                        }
                     }
                 }
             }
@@ -3814,14 +3864,20 @@ fn enhanced_groups_need_vk_barrier(count: u32, groups: *const u8) -> bool {
                     // SAFETY: title passed `group.num` buffer barriers (`<= 4096`, non-null).
                     let b = unsafe { p.add(i).read_unaligned() };
                     if buffer_barrier_needs_host(b.sync_before, b.sync_after, b.access_before, b.access_after) {
-                        return true;
+                        if b.resource.is_null() {
+                            return (true, true);
+                        }
+                        buf = true;
+                        if tex_uav {
+                            return (true, true);
+                        }
                     }
                 }
             }
-            _ => return true,
+            _ => return (true, true),
         }
     }
-    false
+    (buf, tex_uav)
 }
 
 /// Replays compact narrowed enhanced barriers on `this`.
@@ -4048,10 +4104,11 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     if count > 0 {
         if crate::vulkan_bridge::bypass_d3d12() {
             with_state(this, |_, state| state.synced());
-            if enhanced_groups_need_vk_barrier(count, groups)
+            let (buf, tex_uav) = enhanced_groups_need_vk_barrier(count, groups);
+            if (buf || tex_uav)
                 && let Some(list) = host_list(this)
             {
-                crate::vulkan_bridge::record_barrier(list.vk_id());
+                crate::vulkan_bridge::record_barrier_ex(list.vk_id(), buf, tex_uav);
             }
             return;
         }
@@ -4081,8 +4138,11 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
             if !crate::host::place::narrow_groups() && !group_waits(writes) {
                 return;
             }
-            if crate::vulkan_bridge::is_active() && enhanced_groups_need_vk_barrier(count, groups) {
-                crate::vulkan_bridge::record_barrier(list.vk_id());
+            if crate::vulkan_bridge::is_active() {
+                let (buf, tex_uav) = enhanced_groups_need_vk_barrier(count, groups);
+                if buf || tex_uav {
+                    crate::vulkan_bridge::record_barrier_ex(list.vk_id(), buf, tex_uav);
+                }
             }
             title_wait(this, true);
             if wait_needed(this) {
@@ -4891,6 +4951,214 @@ mod tests {
         // Split sync flag is stripped; unknown bits fall back to SYNC_ALL (1).
         assert_eq!(safe_sync(0x80 | 0x8000_0000), 0x80);
         assert_eq!(safe_sync(0x0001_0000), 1);
+
+        // Vulkan barrier kind split: pure buffer barriers must return `(true, false)`,
+        // texture UAV/COMMON barriers set `tex_uav = true`, and mixed/global/null barriers
+        // conservatively return `(true, true)`.
+        let buf_group = TitleBarrierGroup {
+            kind: 2,
+            num: 1,
+            ptr: (&raw const buf_uav).cast(),
+        };
+        assert_eq!(enhanced_groups_need_vk_barrier(1, (&raw const buf_group).cast()), (true, false));
+
+        let tex_uav_b = TitleTextureBarrier {
+            sync_before: 0x80,
+            sync_after: 0x20,
+            access_before: 0x10,
+            access_after: 0x40,
+            layout_before: 0,
+            layout_after: 0,
+            resource: fake_res,
+            subresources: [0; 6],
+            flags: 0,
+        };
+        let tex_group = TitleBarrierGroup {
+            kind: 1,
+            num: 1,
+            ptr: (&raw const tex_uav_b).cast(),
+        };
+        assert_eq!(enhanced_groups_need_vk_barrier(1, (&raw const tex_group).cast()), (false, true));
+
+        let mixed = [buf_group, tex_group];
+        assert_eq!(enhanced_groups_need_vk_barrier(2, mixed.as_ptr().cast()), (true, true));
+
+        let buf_null = TitleBufferBarrier { resource: std::ptr::null(), ..buf_uav };
+        let null_group = TitleBarrierGroup {
+            kind: 2,
+            num: 1,
+            ptr: (&raw const buf_null).cast(),
+        };
+        assert_eq!(enhanced_groups_need_vk_barrier(1, (&raw const null_group).cast()), (true, true));
+
+        let glob = TitleGlobalBarrier {
+            sync_before: 0x80,
+            sync_after: 0x20,
+            access_before: 0x10,
+            access_after: 0x40,
+        };
+        let glob_group = TitleBarrierGroup {
+            kind: 0,
+            num: 1,
+            ptr: (&raw const glob).cast(),
+        };
+        assert_eq!(enhanced_groups_need_vk_barrier(1, (&raw const glob_group).cast()), (true, true));
+
+        let ro_buf = TitleBufferBarrier {
+            access_before: 0x40,
+            access_after: 0x40,
+            ..buf_uav
+        };
+        let ro_group = TitleBarrierGroup {
+            kind: 2,
+            num: 1,
+            ptr: (&raw const ro_buf).cast(),
+        };
+        assert_eq!(enhanced_groups_need_vk_barrier(1, (&raw const ro_group).cast()), (false, false));
+
+        // Enhanced texture barrier with NO_ACCESS (0x8000_0000) must set `tex_uav = true`,
+        // and null texture resource must conservatively return `(true, true)`.
+        let tex_no_access_before = TitleTextureBarrier {
+            access_before: 0x8000_0000,
+            access_after: 0x40,
+            ..tex_uav_b
+        };
+        let tex_nab_group = TitleBarrierGroup {
+            kind: 1,
+            num: 1,
+            ptr: (&raw const tex_no_access_before).cast(),
+        };
+        assert_eq!(enhanced_groups_need_vk_barrier(1, (&raw const tex_nab_group).cast()), (false, true));
+
+        let tex_no_access_after = TitleTextureBarrier {
+            access_before: 0x40,
+            access_after: 0x8000_0000,
+            ..tex_uav_b
+        };
+        let tex_naa_group = TitleBarrierGroup {
+            kind: 1,
+            num: 1,
+            ptr: (&raw const tex_no_access_after).cast(),
+        };
+        assert_eq!(enhanced_groups_need_vk_barrier(1, (&raw const tex_naa_group).cast()), (false, true));
+
+        let tex_null_res = TitleTextureBarrier {
+            resource: std::ptr::null(),
+            ..tex_no_access_before
+        };
+        let tex_null_group = TitleBarrierGroup {
+            kind: 1,
+            num: 1,
+            ptr: (&raw const tex_null_res).cast(),
+        };
+        assert_eq!(enhanced_groups_need_vk_barrier(1, (&raw const tex_null_group).cast()), (true, true));
+
+        // Split enhanced texture barriers (`sync_before == 0` or `sync_after == 0`) with
+        // layout transitions or UAV/COMMON layouts MUST still set `tex_uav = true`.
+        let tex_split_layout = TitleTextureBarrier {
+            sync_before: 0,
+            sync_after: 0x80,
+            access_before: 0x80, // SHADER_RESOURCE
+            access_after: 0x80,  // SHADER_RESOURCE
+            layout_before: 3,    // UNORDERED_ACCESS
+            layout_after: 6,     // SHADER_RESOURCE
+            resource: fake_res,
+            subresources: [0; 6],
+            flags: 0,
+        };
+        let tex_split_layout_group = TitleBarrierGroup {
+            kind: 1,
+            num: 1,
+            ptr: (&raw const tex_split_layout).cast(),
+        };
+        assert_eq!(
+            enhanced_groups_need_vk_barrier(1, (&raw const tex_split_layout_group).cast()),
+            (false, true)
+        );
+
+        let tex_split_after_zero = TitleTextureBarrier {
+            sync_before: 0x80,
+            sync_after: 0,
+            access_before: 0x80,
+            access_after: 0x80,
+            layout_before: 2, // RENDER_TARGET
+            layout_after: 6,  // SHADER_RESOURCE
+            ..tex_split_layout
+        };
+        let tex_split_after_group = TitleBarrierGroup {
+            kind: 1,
+            num: 1,
+            ptr: (&raw const tex_split_after_zero).cast(),
+        };
+        assert_eq!(
+            enhanced_groups_need_vk_barrier(1, (&raw const tex_split_after_group).cast()),
+            (false, true)
+        );
+
+        // Queue-specific UAV / COMMON layouts with `sync_before == 0` still set `tex_uav = true`.
+        for layout in [0u32, 3, 18, 20, 24, 26, u32::MAX] {
+            let tex_layout = TitleTextureBarrier {
+                sync_before: 0,
+                sync_after: 0x80,
+                access_before: 0x80,
+                access_after: 0x80,
+                layout_before: layout,
+                layout_after: layout,
+                resource: fake_res,
+                subresources: [0; 6],
+                flags: 0,
+            };
+            let grp = TitleBarrierGroup {
+                kind: 1,
+                num: 1,
+                ptr: (&raw const tex_layout).cast(),
+            };
+            assert_eq!(
+                enhanced_groups_need_vk_barrier(1, (&raw const grp).cast()),
+                (false, true),
+                "layout {layout} should require tex_uav"
+            );
+        }
+
+        // Pure same-layout read-only SRV texture barrier returns `(false, false)`.
+        let tex_ro_srv = TitleTextureBarrier {
+            sync_before: 0x80,
+            sync_after: 0x20,
+            access_before: 0x80, // SHADER_RESOURCE
+            access_after: 0x80,  // SHADER_RESOURCE
+            layout_before: 6,    // SHADER_RESOURCE
+            layout_after: 6,     // SHADER_RESOURCE
+            resource: fake_res,
+            subresources: [0; 6],
+            flags: 0,
+        };
+        let tex_ro_srv_group = TitleBarrierGroup {
+            kind: 1,
+            num: 1,
+            ptr: (&raw const tex_ro_srv).cast(),
+        };
+        assert_eq!(
+            enhanced_groups_need_vk_barrier(1, (&raw const tex_ro_srv_group).cast()),
+            (false, false)
+        );
+
+        // Legacy texture barriers: COMMON (0) transitions must set `tex_uav = true`,
+        // while pure non-UAV SRV transitions return `(false, false)`.
+        #[cfg(windows)]
+        {
+            let mk_legacy = |before: u32, after: u32, flags: u32| Barrier {
+                kind: 0,
+                flags,
+                first: std::ptr::null(),
+                second: (u64::from(before) << 32),
+                last: u64::from(after),
+            };
+            assert_eq!(legacy_barriers_need_vk(&[mk_legacy(0, 0x80, 0)]), (false, true));
+            assert_eq!(legacy_barriers_need_vk(&[mk_legacy(0x80, 0, 0)]), (false, true));
+            assert_eq!(legacy_barriers_need_vk(&[mk_legacy(0x8, 0x80, 0)]), (false, true));
+            assert_eq!(legacy_barriers_need_vk(&[mk_legacy(0x40, 0x80, 0)]), (false, false));
+            assert_eq!(legacy_barriers_need_vk(&[mk_legacy(0, 0x8, 1)]), (false, false));
+        }
     }
 
     #[test]
