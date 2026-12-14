@@ -1785,7 +1785,14 @@ pub fn sanitize_divergent_barriers(words: &[u32]) -> (Vec<u32>, usize) {
     const OP_CONSTANT_TRUE: u32 = 41;
     const OP_CONSTANT_FALSE: u32 = 42;
     const OP_CONSTANT: u32 = 43;
+    const OP_CONSTANT_COMPOSITE: u32 = 44;
+    const OP_CONSTANT_SAMPLER: u32 = 45;
     const OP_CONSTANT_NULL: u32 = 46;
+    const OP_SPEC_CONSTANT_TRUE: u32 = 48;
+    const OP_SPEC_CONSTANT_FALSE: u32 = 49;
+    const OP_SPEC_CONSTANT: u32 = 50;
+    const OP_SPEC_CONSTANT_COMPOSITE: u32 = 51;
+    const OP_SPEC_CONSTANT_OP: u32 = 52;
     const OP_FUNCTION: u32 = 54;
     const OP_FUNCTION_PARAM: u32 = 55;
     const OP_FUNCTION_END: u32 = 56;
@@ -1798,6 +1805,7 @@ pub fn sanitize_divergent_barriers(words: &[u32]) -> (Vec<u32>, usize) {
     const OP_ACCESS_CHAIN: u32 = 65;
     const OP_IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
     const OP_PTR_ACCESS_CHAIN: u32 = 67;
+    const OP_ARRAY_LENGTH: u32 = 68;
     const OP_IN_BOUNDS_PTR_ACCESS_CHAIN: u32 = 70;
     const OP_DECORATE: u32 = 71;
     const OP_VECTOR_SHUFFLE: u32 = 79;
@@ -1805,6 +1813,18 @@ pub fn sanitize_divergent_barriers(words: &[u32]) -> (Vec<u32>, usize) {
     const OP_COMPOSITE_EXTRACT: u32 = 81;
     const OP_COMPOSITE_INSERT: u32 = 82;
     const OP_COPY_OBJECT: u32 = 83;
+    const OP_IMAGE_SAMPLE_IMPLICIT_LOD: u32 = 87;
+    const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u32 = 88;
+    const OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD: u32 = 89;
+    const OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD: u32 = 90;
+    const OP_IMAGE_SAMPLE_PROJ_IMPLICIT_LOD: u32 = 91;
+    const OP_IMAGE_SAMPLE_PROJ_EXPLICIT_LOD: u32 = 92;
+    const OP_IMAGE_SAMPLE_PROJ_DREF_IMPLICIT_LOD: u32 = 93;
+    const OP_IMAGE_SAMPLE_PROJ_DREF_EXPLICIT_LOD: u32 = 94;
+    const OP_IMAGE_FETCH: u32 = 95;
+    const OP_IMAGE_GATHER: u32 = 96;
+    const OP_IMAGE_DREF_GATHER: u32 = 97;
+    const OP_IMAGE_READ: u32 = 98;
     const OP_IMAGE_WRITE: u32 = 99;
     const OP_CONVERT_PTR_TO_U: u32 = 117;
     const OP_CONVERT_U_TO_PTR: u32 = 120;
@@ -1835,9 +1855,22 @@ pub fn sanitize_divergent_barriers(words: &[u32]) -> (Vec<u32>, usize) {
     const OP_UNREACHABLE: u32 = 255;
     const OP_LIFETIME_START: u32 = 256;
     const OP_LIFETIME_STOP: u32 = 257;
+    const OP_IMAGE_SPARSE_SAMPLE_IMPLICIT_LOD: u32 = 305;
+    const OP_IMAGE_SPARSE_SAMPLE_EXPLICIT_LOD: u32 = 306;
+    const OP_IMAGE_SPARSE_SAMPLE_DREF_IMPLICIT_LOD: u32 = 307;
+    const OP_IMAGE_SPARSE_SAMPLE_DREF_EXPLICIT_LOD: u32 = 308;
+    const OP_IMAGE_SPARSE_SAMPLE_PROJ_IMPLICIT_LOD: u32 = 309;
+    const OP_IMAGE_SPARSE_SAMPLE_PROJ_EXPLICIT_LOD: u32 = 310;
+    const OP_IMAGE_SPARSE_SAMPLE_PROJ_DREF_IMPLICIT_LOD: u32 = 311;
+    const OP_IMAGE_SPARSE_SAMPLE_PROJ_DREF_EXPLICIT_LOD: u32 = 312;
+    const OP_IMAGE_SPARSE_FETCH: u32 = 313;
+    const OP_IMAGE_SPARSE_GATHER: u32 = 314;
+    const OP_IMAGE_SPARSE_DREF_GATHER: u32 = 315;
     const OP_NO_LINE: u32 = 317;
     const OP_ATOMIC_FLAG_TEST_AND_SET: u32 = 318;
     const OP_ATOMIC_FLAG_CLEAR: u32 = 319;
+    const OP_IMAGE_SPARSE_READ: u32 = 320;
+    const OP_CONSTANT_PIPE_STORAGE: u32 = 323;
     const OP_GROUP_NON_UNIFORM_ALL: u32 = 334;
     const OP_GROUP_NON_UNIFORM_BROADCAST_FIRST: u32 = 338;
     const OP_GROUP_NON_UNIFORM_IADD: u32 = 349;
@@ -1845,6 +1878,9 @@ pub fn sanitize_divergent_barriers(words: &[u32]) -> (Vec<u32>, usize) {
     const OP_PTR_NOT_EQUAL: u32 = 402;
     const OP_PTR_DIFF: u32 = 403;
     const OP_TERMINATE_INVOCATION: u32 = 4416;
+    const OP_UNTYPED_VARIABLE_KHR: u32 = 4418;
+    const OP_UNTYPED_ARRAY_LENGTH_KHR: u32 = 4425;
+    const OP_EXT_INST_WITH_FORWARD_REFS_KHR: u32 = 4433;
     const OP_TRACE_RAY_KHR: u32 = 4445;
     const OP_EXECUTE_CALLABLE_KHR: u32 = 4446;
     const OP_IGNORE_INTERSECTION_KHR: u32 = 4448;
@@ -1853,6 +1889,9 @@ pub fn sanitize_divergent_barriers(words: &[u32]) -> (Vec<u32>, usize) {
     const OP_RAY_QUERY_TERM_KHR: u32 = 4474;
     const OP_RAY_QUERY_GEN_IS_KHR: u32 = 4475;
     const OP_RAY_QUERY_CONFIRM_KHR: u32 = 4476;
+    const OP_CONSTANT_DATA_KHR: u32 = 5147;
+    const OP_SPEC_CONSTANT_DATA_KHR: u32 = 5148;
+    const OP_IMAGE_SAMPLE_FOOTPRINT_NV: u32 = 5283;
     const OP_EMIT_MESH_TASKS_EXT: u32 = 5294;
     const OP_SET_MESH_OUTPUTS_EXT: u32 = 5295;
     const OP_DEMOTE_TO_HELPER: u32 = 5380;
@@ -2199,7 +2238,7 @@ pub fn sanitize_divergent_barriers(words: &[u32]) -> (Vec<u32>, usize) {
 
             // Standard instructions that may carry literal bitmask/index operands and never
             // dereference PhysicalStorageBuffer pointers.
-            0 | 8 | OP_NO_LINE | OP_VECTOR_SHUFFLE | 86..=108 | 305..=314 | 5281..=5284
+            0 | 8 | OP_NO_LINE | OP_VECTOR_SHUFFLE | 86..=108 | 305..=316 | 320 | 5281..=5284
             | OP_CONTROL_BARRIER | OP_MEMORY_BARRIER | OP_LOOP_MERGE | OP_SELECTION_MERGE
             | OP_LABEL | OP_BRANCH | OP_BRANCH_COND | OP_SWITCH | OP_RETURN | OP_RETURN_VALUE
             | OP_UNREACHABLE | OP_LIFETIME_START | OP_LIFETIME_STOP | 333..=375
@@ -2261,6 +2300,129 @@ pub fn sanitize_divergent_barriers(words: &[u32]) -> (Vec<u32>, usize) {
             }
             _ if is_mutating_value_atomic(op) && wc >= 4 => check_ptr(inst[3]),
             _ => false,
+        }
+    }
+
+    /// Returns true if any **SSA `<id>` operand** of result-producing instruction `inst`
+    /// is contained in `div_ids`, excluding every literal bitmask, enum word, constant
+    /// payload, and member/component index defined by the SPIR-V specification.
+    ///
+    /// Critical: treating a literal word (such as `OpImageRead`'s `ImageOperands` mask
+    /// `0x600 = 1536`) as an SSA `<id>` causes false divergence whenever `%1536` happens
+    /// to be a thread-divergent value elsewhere in the function!
+    #[inline]
+    fn any_operand_id_div(op: u32, inst: &[u32], div_ids: &HashSet<u32>) -> bool {
+        let wc = inst.len();
+        let has_div = |slice: &[u32]| slice.iter().any(|id| div_ids.contains(id));
+        match op {
+            // Constants, SpecConstants, and OpUndef are workgroup-uniform and may carry
+            // raw literal words/opcodes in inst[3..].
+            OP_UNDEF
+            | OP_CONSTANT_TRUE
+            | OP_CONSTANT_FALSE
+            | OP_CONSTANT
+            | OP_CONSTANT_COMPOSITE
+            | OP_CONSTANT_SAMPLER
+            | OP_CONSTANT_NULL
+            | OP_SPEC_CONSTANT_TRUE
+            | OP_SPEC_CONSTANT_FALSE
+            | OP_SPEC_CONSTANT
+            | OP_SPEC_CONSTANT_COMPOSITE
+            | OP_SPEC_CONSTANT_OP
+            | OP_CONSTANT_PIPE_STORAGE
+            | OP_CONSTANT_DATA_KHR
+            | OP_SPEC_CONSTANT_DATA_KHR => false,
+
+            // OpVariable: inst[3] is literal StorageClass; optional inst[4] is Initializer <id>.
+            OP_VARIABLE => wc > 4 && div_ids.contains(&inst[4]),
+            // OpUntypedVariableKHR: inst[3] StorageClass, inst[4] opt DataType, inst[5] opt Initializer.
+            OP_UNTYPED_VARIABLE_KHR => wc > 5 && div_ids.contains(&inst[5]),
+
+            // OpExtInst / OpExtInstWithForwardRefsKHR: inst[3] Set <id>, inst[4] literal opcode,
+            // inst[5..] operand <id>s. Must never fall through when wc == 5.
+            OP_EXT_INST | OP_EXT_INST_WITH_FORWARD_REFS_KHR => wc > 5 && has_div(&inst[5..]),
+
+            // OpLoad: inst[3] Pointer <id>; inst[4..] optional MemoryAccess mask + literal alignment/scope.
+            OP_LOAD => wc > 3 && div_ids.contains(&inst[3]),
+
+            // OpArrayLength: inst[3] Structure <id>, inst[4] literal member index.
+            OP_ARRAY_LENGTH => wc > 3 && div_ids.contains(&inst[3]),
+            // OpUntypedArrayLengthKHR: inst[3] Type <id>, inst[4] Pointer <id>, inst[5] literal member index.
+            OP_UNTYPED_ARRAY_LENGTH_KHR => wc > 4 && div_ids.contains(&inst[4]),
+
+            // OpCompositeExtract: inst[3] Composite <id>, inst[4..] literal indices.
+            OP_COMPOSITE_EXTRACT => wc > 3 && div_ids.contains(&inst[3]),
+
+            // OpCompositeInsert / OpVectorShuffle: inst[3..5] <id>s, inst[5..] literal indices.
+            OP_COMPOSITE_INSERT | OP_VECTOR_SHUFFLE => wc > 3 && has_div(&inst[3..wc.min(5)]),
+
+            // Image sample/fetch/read ops with literal ImageOperands bitmask at inst[5]:
+            //   inst[3] = SampledImage/Image <id>, inst[4] = Coordinate <id>,
+            //   inst[5] = literal ImageOperands bitmask (SKIP),
+            //   inst[6..] = ImageOperands payload words (per SPIR-V unified1 grammar, every
+            //               ImageOperands payload — Bias, Lod, Grad, ConstOffset, Offset,
+            //               ConstOffsets, Sample, MinLod, MakeTexelAvailable/Visible Scope,
+            //               Offsets — is an <id> with zero literal payloads).
+            OP_IMAGE_SAMPLE_IMPLICIT_LOD
+            | OP_IMAGE_SAMPLE_EXPLICIT_LOD
+            | OP_IMAGE_SAMPLE_PROJ_IMPLICIT_LOD
+            | OP_IMAGE_SAMPLE_PROJ_EXPLICIT_LOD
+            | OP_IMAGE_FETCH
+            | OP_IMAGE_READ
+            | OP_IMAGE_SPARSE_SAMPLE_IMPLICIT_LOD
+            | OP_IMAGE_SPARSE_SAMPLE_EXPLICIT_LOD
+            | OP_IMAGE_SPARSE_SAMPLE_PROJ_IMPLICIT_LOD
+            | OP_IMAGE_SPARSE_SAMPLE_PROJ_EXPLICIT_LOD
+            | OP_IMAGE_SPARSE_FETCH
+            | OP_IMAGE_SPARSE_READ => {
+                (wc > 3 && has_div(&inst[3..wc.min(5)]))
+                    || (wc > 6 && has_div(&inst[6..]))
+            }
+
+            // Image Dref/Gather ops with literal ImageOperands bitmask at inst[6]:
+            //   inst[3] = SampledImage <id>, inst[4] = Coordinate <id>,
+            //   inst[5] = Dref or Component <id>,
+            //   inst[6] = literal ImageOperands bitmask (SKIP),
+            //   inst[7..] = ImageOperands payload <id>s.
+            OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD
+            | OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD
+            | OP_IMAGE_SAMPLE_PROJ_DREF_IMPLICIT_LOD
+            | OP_IMAGE_SAMPLE_PROJ_DREF_EXPLICIT_LOD
+            | OP_IMAGE_GATHER
+            | OP_IMAGE_DREF_GATHER
+            | OP_IMAGE_SPARSE_SAMPLE_DREF_IMPLICIT_LOD
+            | OP_IMAGE_SPARSE_SAMPLE_DREF_EXPLICIT_LOD
+            | OP_IMAGE_SPARSE_SAMPLE_PROJ_DREF_IMPLICIT_LOD
+            | OP_IMAGE_SPARSE_SAMPLE_PROJ_DREF_EXPLICIT_LOD
+            | OP_IMAGE_SPARSE_GATHER
+            | OP_IMAGE_SPARSE_DREF_GATHER => {
+                (wc > 3 && has_div(&inst[3..wc.min(6)]))
+                    || (wc > 7 && has_div(&inst[7..]))
+            }
+
+            // OpImageSampleFootprintNV: inst[3..7] <id>s, inst[7] literal ImageOperands, inst[8..] <id>s.
+            OP_IMAGE_SAMPLE_FOOTPRINT_NV => {
+                (wc > 3 && has_div(&inst[3..wc.min(7)]))
+                    || (wc > 8 && has_div(&inst[8..]))
+            }
+
+            // OpGroup* (264..=271, 5000..=5007, 6401..=6408):
+            //   inst[3] = Execution Scope <id>, inst[4] = literal GroupOperation (SKIP), inst[5..] = <id>s.
+            264..=271 | 5000..=5007 | 6401..=6408 => {
+                (wc > 3 && div_ids.contains(&inst[3])) || (wc > 5 && has_div(&inst[5..]))
+            }
+
+            // OpSDot / OpUDot / OpSUDot: inst[3..5] vectors, optional inst[5] literal PackedVectorFormat.
+            4450..=4452 => wc > 3 && has_div(&inst[3..wc.min(5)]),
+            // OpSDotAccSat / OpUDotAccSat / OpSUDotAccSat: inst[3..6] operands, optional inst[6] literal PackedVectorFormat.
+            4453..=4455 => wc > 3 && has_div(&inst[3..wc.min(6)]),
+
+            // Cooperative matrix/vector & raw access chain ops with trailing literal operands / MemoryAccess.
+            4457 | 4459 | 5359 => wc > 3 && has_div(&inst[3..wc.min(6)]),
+            5302 => wc > 3 && has_div(&inst[3..wc.min(5)]),
+            5398 => wc > 3 && has_div(&inst[3..wc.min(7)]),
+
+            _ => wc > 3 && has_div(&inst[3..]),
         }
     }
 
@@ -3097,6 +3259,9 @@ pub fn sanitize_divergent_barriers(words: &[u32]) -> (Vec<u32>, usize) {
                                 && (bar_div[bi]
                                     || div_ids.contains(&inst[1])
                                     || div_ids.contains(&inst[2])
+                                    || (op == OP_COPY_MEMORY_SIZED
+                                        && wc >= 4
+                                        && div_ids.contains(&inst[3]))
                                     || (matches!(op, OP_COPY_MEMORY | OP_COPY_MEMORY_SIZED)
                                         && block_preds.contains_key(&bi)
                                         && is_psb_ptr(inst[2], &id_type, &ptr_type_sc)))
@@ -3166,16 +3331,7 @@ pub fn sanitize_divergent_barriers(words: &[u32]) -> (Vec<u32>, usize) {
                             // become divergent via OpPhi(loaded, null).
                             true
                         } else {
-                            // Slice only actual SSA ID operands (exclude literal opcodes/indices).
-                            let op_ids: &[u32] = match op {
-                                OP_EXT_INST if wc > 5 => &inst[5..],
-                                OP_COMPOSITE_EXTRACT if wc > 3 => &inst[3..4],
-                                OP_COMPOSITE_INSERT | OP_VECTOR_SHUFFLE if wc > 4 => &inst[3..5],
-                                OP_LOAD if wc > 3 => &inst[3..4],
-                                _ if wc > 3 => &inst[3..],
-                                _ => &[],
-                            };
-                            op_ids.iter().any(|id| div_ids.contains(id))
+                            any_operand_id_div(op, inst, &div_ids)
                         };
                         if becomes_div {
                             div_ids.insert(res);
@@ -5273,6 +5429,11 @@ mod barrier_tests {
                 "00da5696502c51c1a28b80c2d91fa21a66edf3a219fd8b67c5b1bfcbcabaf1f3.spv",
                 6usize,
             ),
+            (
+                "0aa7934094794dbf (CS_FormulaOperation)",
+                "fde514fe06ee9cd33acdf49a4d995cd73fce1615df144a13c26327e8c813d459.spv",
+                1usize,
+            ),
         ];
         for (label, filename, expected_barriers) in targets {
             let path = cache_dir.join(filename);
@@ -5719,6 +5880,234 @@ mod barrier_tests {
         let (out2, downgraded2) = sanitize_divergent_barriers(&out);
         assert_eq!(downgraded2, 0);
         assert_eq!(out2, out);
+    }
+
+    #[test]
+    fn sanitize_ignores_image_read_literal_operands_mask_collision() {
+        // Complete valid SPIR-V 1.6 compute shader (LocalSize 1024x1x1) where:
+        // - SSA ID %1536 is thread-divergent (loaded from LocalInvocationId.x).
+        // - A workgroup-uniform OpImageRead carries literal ImageOperands = 0x600 (1536)
+        //   (`MakeTexelVisible | NonPrivateTexel`) at inst[5] with uniform Scope %uint_2.
+        // - A uniform loop conditioned on the loaded texel executes OpControlBarrier.
+        // sanitize_divergent_barriers MUST NOT match literal inst[5] == 1536 against div_ids,
+        // so the OpControlBarrier MUST be preserved untouched (0 downgrades).
+        let words: Vec<u32> = vec![
+            0x0723_0203, 0x0001_0600, 0, 1600, 0,
+            (2 << 16) | 17, 1,       // OpCapability Shader
+            (2 << 16) | 17, 47,      // OpCapability ImageBuffer
+            (2 << 16) | 17, 55,      // OpCapability StorageImageReadWithoutFormat
+            (2 << 16) | 17, 5345,    // OpCapability VulkanMemoryModel
+            (3 << 16) | 14, 0, 3,    // OpMemoryModel Logical Vulkan
+            (7 << 16) | 15, 5, 1, 0x6E69_616D, 0, 10, 11, // OpEntryPoint GLCompute %1 "main" %10 %11
+            (6 << 16) | 16, 1, 17, 1024, 1, 1, // LocalSize 1024 1 1
+            (4 << 16) | 71, 10, 11, 27, // %10 BuiltIn LocalInvocationId
+            (4 << 16) | 71, 11, 34, 0,  // %11 DescriptorSet 0
+            (4 << 16) | 71, 11, 33, 0,  // %11 Binding 0
+            (2 << 16) | 19, 2,          // %2 = void
+            (3 << 16) | 33, 3, 2,       // %3 = fn() -> void
+            (2 << 16) | 20, 4,          // %4 = bool
+            (4 << 16) | 21, 5, 32, 0,   // %5 = u32
+            (4 << 16) | 23, 6, 5, 3,    // %6 = v3uint
+            (4 << 16) | 23, 7, 5, 4,    // %7 = v4uint
+            (4 << 16) | 32, 8, 1, 6,    // %8 = ptr Input v3uint
+            (4 << 16) | 32, 9, 1, 5,    // %9 = ptr Input u32
+            // %12 = OpTypeImage %5(u32) Buffer(5) 0 0 0 2(Storage) Unknown(0)
+            (9 << 16) | 25, 12, 5, 5, 0, 0, 0, 2, 0,
+            (4 << 16) | 32, 13, 0, 12,  // %13 = ptr UniformConstant %12
+            (4 << 16) | 43, 5, 16, 0,   // %16 = u32 0
+            (4 << 16) | 43, 5, 17, 1,   // %17 = u32 1
+            (4 << 16) | 43, 5, 18, 2,   // %18 = u32 2 (Scope Workgroup)
+            (4 << 16) | 43, 5, 19, 264, // %19 = u32 264 (AcquireRelease | WorkgroupMemory)
+            (4 << 16) | 59, 8, 10, 1,   // %10 = OpVariable Input LocalInvocationId
+            (4 << 16) | 59, 13, 11, 0,  // %11 = OpVariable UniformConstant StorageImage
+            (5 << 16) | 54, 2, 1, 0, 3, // OpFunction
+            // Block %50 (entry): load divergent lid.x into SSA ID %1536, then read uniform header
+            (2 << 16) | 248, 50,
+            (5 << 16) | 65, 9, 51, 10, 16,           // %51 = &lid.x
+            (4 << 16) | 61, 5, 1536, 51,             // %1536 = lid.x [DIVERGENT!]
+            (4 << 16) | 61, 12, 52, 11,              // %52 = OpLoad image
+            // %53 = OpImageRead %v4uint %52 %16(0) 0x600(1536: MakeTexelVisible|NonPrivateTexel) %18(Workgroup)
+            (7 << 16) | 98, 7, 53, 52, 16, 0x600, 18,
+            (5 << 16) | 81, 5, 54, 53, 0,            // %54 = %53.x (uniform round count)
+            (2 << 16) | 249, 60,                     // OpBranch %60
+            // Block %60 (loop header): for (i = 0; i < %54; ++i)
+            (2 << 16) | 248, 60,
+            (7 << 16) | 245, 5, 61, 16, 50, 64, 62,  // %61 = phi(0 from %50, %64 from %62)
+            (5 << 16) | 176, 4, 63, 61, 54,          // %63 = (i < rounds)
+            (4 << 16) | 246, 70, 62, 0,              // OpLoopMerge %70 %62 None
+            (4 << 16) | 250, 63, 62, 70,             // OpBranchConditional %63 %62 %70
+            // Block %62 (loop body + continue): OpControlBarrier
+            (2 << 16) | 248, 62,
+            (4 << 16) | 224, 18, 18, 19,             // OpControlBarrier (MUST BE PRESERVED!)
+            (5 << 16) | 128, 5, 64, 61, 17,          // %64 = i + 1
+            (2 << 16) | 249, 60,                     // OpBranch %60
+            // Block %70 (exit)
+            (2 << 16) | 248, 70,
+            (1 << 16) | 253,                         // OpReturn
+            (1 << 16) | 56,                          // OpFunctionEnd
+        ];
+
+        #[cfg(unix)]
+        run_spirv_val(&words, "image_read literal 0x600 input");
+
+        let (out, downgraded) = sanitize_divergent_barriers(&words);
+        assert_eq!(
+            downgraded, 0,
+            "OpImageRead literal ImageOperands 0x600 (1536) must not collide with divergent %1536"
+        );
+        assert_eq!(count_opcode(&out, 224), 1);
+        assert_eq!(count_opcode(&out, 225), 0);
+        assert_eq!(out, words);
+
+        #[cfg(unix)]
+        run_spirv_val(&out, "image_read literal 0x600 sanitized");
+    }
+
+    #[test]
+    fn sanitize_ignores_image_gather_literal_operands_mask_collision() {
+        // Compute shader (LocalSize 1024x1x1) where SSA ID %1536 is thread-divergent and
+        // a uniform OpImageGather (op=96) carries literal ImageOperands = 0x600 (1536) at
+        // inst[6] (after SampledImage inst[3], Coord inst[4], Component inst[5]).
+        // sanitize_divergent_barriers MUST skip literal inst[6] and preserve OpControlBarrier.
+        let words: Vec<u32> = vec![
+            0x0723_0203, 0x0001_0600, 0, 1600, 0,
+            (2 << 16) | 17, 1,       // OpCapability Shader
+            (2 << 16) | 17, 5345,    // OpCapability VulkanMemoryModel
+            (3 << 16) | 14, 0, 3,    // OpMemoryModel Logical Vulkan
+            (7 << 16) | 15, 5, 1, 0x6E69_616D, 0, 10, 11,
+            (6 << 16) | 16, 1, 17, 1024, 1, 1, // LocalSize 1024 1 1
+            (4 << 16) | 71, 10, 11, 27, // %10 BuiltIn LocalInvocationId
+            (4 << 16) | 71, 11, 34, 0,  // %11 DescriptorSet 0
+            (4 << 16) | 71, 11, 33, 0,  // %11 Binding 0
+            (2 << 16) | 19, 2,          // %2 = void
+            (3 << 16) | 33, 3, 2,       // %3 = fn() -> void
+            (2 << 16) | 20, 4,          // %4 = bool
+            (4 << 16) | 21, 5, 32, 0,   // %5 = u32
+            (3 << 16) | 22, 6, 32,      // %6 = f32
+            (4 << 16) | 23, 7, 5, 3,    // %7 = v3uint
+            (4 << 16) | 23, 8, 6, 2,    // %8 = v2float
+            (4 << 16) | 23, 9, 6, 4,    // %9 = v4float
+            (4 << 16) | 32, 14, 1, 7,   // %14 = ptr Input v3uint
+            (4 << 16) | 32, 15, 1, 5,   // %15 = ptr Input u32
+            // %20 = OpTypeImage %6(f32) 2D(1) 0 0 0 1(Sampled) Unknown(0)
+            (9 << 16) | 25, 20, 6, 1, 0, 0, 0, 1, 0,
+            (3 << 16) | 27, 21, 20,     // %21 = OpTypeSampledImage %20
+            (4 << 16) | 32, 22, 0, 21,  // %22 = ptr UniformConstant %21
+            (4 << 16) | 43, 5, 16, 0,   // %16 = u32 0
+            (4 << 16) | 43, 5, 17, 1,   // %17 = u32 1
+            (4 << 16) | 43, 5, 18, 2,   // %18 = u32 2 (Scope Workgroup)
+            (4 << 16) | 43, 5, 19, 264, // %19 = u32 264
+            (3 << 16) | 46, 8, 23,      // %23 = null v2float (0.0, 0.0)
+            (4 << 16) | 43, 6, 24, 0,   // %24 = f32 0.0
+            (4 << 16) | 59, 14, 10, 1,  // %10 = LocalInvocationId
+            (4 << 16) | 59, 22, 11, 0,  // %11 = SampledImage
+            (5 << 16) | 54, 2, 1, 0, 3, // OpFunction
+            // Block %50 (entry): load divergent lid.x into %1536, uniform OpImageGather with 0x600 at inst[6]
+            (2 << 16) | 248, 50,
+            (5 << 16) | 65, 15, 51, 10, 16,                // %51 = &lid.x
+            (4 << 16) | 61, 5, 1536, 51,                   // %1536 = lid.x [DIVERGENT!]
+            (4 << 16) | 61, 21, 52, 11,                    // %52 = OpLoad sampled image
+            // %53 = OpImageGather %v4float %52 %23 %16(comp 0) 0x600(1536) %18(Workgroup)
+            (8 << 16) | 96, 9, 53, 52, 23, 16, 0x600, 18,
+            (5 << 16) | 81, 6, 54, 53, 0,                  // %54 = %53.x
+            (5 << 16) | 184, 4, 55, 54, 24,                // %55 = OpFOrdGreaterThan %54 0.0 (uniform!)
+            (3 << 16) | 247, 70, 0,                        // OpSelectionMerge %70 None
+            (4 << 16) | 250, 55, 60, 61,                   // OpBranchConditional %55 %60 %61
+            // Block %60 (then): barrier
+            (2 << 16) | 248, 60,
+            (4 << 16) | 224, 18, 18, 19,                   // OpControlBarrier (MUST BE PRESERVED!)
+            (2 << 16) | 249, 70,
+            // Block %61 (else): non-return branch to merge so it cannot be early-return neutralized
+            (2 << 16) | 248, 61,
+            (2 << 16) | 249, 70,
+            // Block %70 (merge)
+            (2 << 16) | 248, 70,
+            (1 << 16) | 253,
+            (1 << 16) | 56,
+        ];
+
+        let (out, downgraded) = sanitize_divergent_barriers(&words);
+        assert_eq!(
+            downgraded, 0,
+            "OpImageGather literal ImageOperands 0x600 (1536) at inst[6] must not collide with divergent %1536"
+        );
+        assert_eq!(count_opcode(&out, 224), 1);
+        assert_eq!(count_opcode(&out, 225), 0);
+        assert_eq!(out, words);
+    }
+
+    #[test]
+    fn sanitize_detects_divergent_image_read_coordinate() {
+        // Same OpImageRead shader as above, except inst[4] (Coordinate) is the genuinely
+        // thread-divergent SSA ID %1536 (LocalInvocationId.x). sanitize_divergent_barriers
+        // MUST still taint the OpImageRead result and downgrade the loop OpControlBarrier
+        // to OpMemoryBarrier.
+        let words: Vec<u32> = vec![
+            0x0723_0203, 0x0001_0600, 0, 1600, 0,
+            (2 << 16) | 17, 1,       // OpCapability Shader
+            (2 << 16) | 17, 47,      // OpCapability ImageBuffer
+            (2 << 16) | 17, 55,      // OpCapability StorageImageReadWithoutFormat
+            (2 << 16) | 17, 5345,    // OpCapability VulkanMemoryModel
+            (3 << 16) | 14, 0, 3,    // OpMemoryModel Logical Vulkan
+            (7 << 16) | 15, 5, 1, 0x6E69_616D, 0, 10, 11,
+            (6 << 16) | 16, 1, 17, 1024, 1, 1, // LocalSize 1024 1 1
+            (4 << 16) | 71, 10, 11, 27, // %10 BuiltIn LocalInvocationId
+            (4 << 16) | 71, 11, 34, 0,  // %11 DescriptorSet 0
+            (4 << 16) | 71, 11, 33, 0,  // %11 Binding 0
+            (2 << 16) | 19, 2,          // %2 = void
+            (3 << 16) | 33, 3, 2,       // %3 = fn() -> void
+            (2 << 16) | 20, 4,          // %4 = bool
+            (4 << 16) | 21, 5, 32, 0,   // %5 = u32
+            (4 << 16) | 23, 6, 5, 3,    // %6 = v3uint
+            (4 << 16) | 23, 7, 5, 4,    // %7 = v4uint
+            (4 << 16) | 32, 8, 1, 6,    // %8 = ptr Input v3uint
+            (4 << 16) | 32, 9, 1, 5,    // %9 = ptr Input u32
+            (9 << 16) | 25, 12, 5, 5, 0, 0, 0, 2, 0,
+            (4 << 16) | 32, 13, 0, 12,  // %13 = ptr UniformConstant %12
+            (4 << 16) | 43, 5, 16, 0,   // %16 = u32 0
+            (4 << 16) | 43, 5, 17, 1,   // %17 = u32 1
+            (4 << 16) | 43, 5, 18, 2,   // %18 = u32 2 (Scope Workgroup)
+            (4 << 16) | 43, 5, 19, 264, // %19 = u32 264
+            (4 << 16) | 59, 8, 10, 1,   // %10 = LocalInvocationId
+            (4 << 16) | 59, 13, 11, 0,  // %11 = StorageImage
+            (5 << 16) | 54, 2, 1, 0, 3, // OpFunction
+            (2 << 16) | 248, 50,
+            (5 << 16) | 65, 9, 51, 10, 16,             // %51 = &lid.x
+            (4 << 16) | 61, 5, 1536, 51,               // %1536 = lid.x [DIVERGENT!]
+            (4 << 16) | 61, 12, 52, 11,                // %52 = OpLoad image
+            // %53 = OpImageRead %v4uint %52 %1536(DIVERGENT coord!) 0x600 %18(Workgroup)
+            (7 << 16) | 98, 7, 53, 52, 1536, 0x600, 18,
+            (5 << 16) | 81, 5, 54, 53, 0,              // %54 = %53.x (DIVERGENT!)
+            (2 << 16) | 249, 60,
+            // Block %60 (loop header with divergent trip count)
+            (2 << 16) | 248, 60,
+            (7 << 16) | 245, 5, 61, 16, 50, 64, 62,
+            (5 << 16) | 176, 4, 63, 61, 54,            // %63 = (i < divergent_rounds)
+            (4 << 16) | 246, 70, 62, 0,
+            (4 << 16) | 250, 63, 62, 70,
+            // Block %62 (loop body): OpControlBarrier MUST be downgraded
+            (2 << 16) | 248, 62,
+            (4 << 16) | 224, 18, 18, 19,
+            (5 << 16) | 128, 5, 64, 61, 17,
+            (2 << 16) | 249, 60,
+            (2 << 16) | 248, 70,
+            (1 << 16) | 253,
+            (1 << 16) | 56,
+        ];
+
+        #[cfg(unix)]
+        run_spirv_val(&words, "image_read divergent coord input");
+
+        let (out, downgraded) = sanitize_divergent_barriers(&words);
+        assert_eq!(
+            downgraded, 1,
+            "OpImageRead with genuinely divergent coordinate inst[4] must still downgrade divergent loop barrier"
+        );
+        assert_eq!(count_opcode(&out, 224), 0);
+        assert_eq!(count_opcode(&out, 225), 1);
+
+        #[cfg(unix)]
+        run_spirv_val(&out, "image_read divergent coord sanitized");
     }
 
     #[cfg(feature = "dxil-spirv")]
