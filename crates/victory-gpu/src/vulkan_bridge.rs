@@ -18828,7 +18828,7 @@ mod imp {
         let caps = victory_vulkan::default_compile_caps();
 
         let mut h = blake3::Hasher::new();
-        h.update(b"victory-vk-pso-spv-v2\0");
+        h.update(b"victory-vk-pso-spv-v3\0");
         if env_flags[2] != 0 {
             h.update(b"sg32\0");
         }

@@ -5573,6 +5573,7 @@ impl HostHeap {
         if self.sampler {
             self.null_sampler(index);
         } else {
+            crate::vulkan_bridge::on_descriptor_cleared(index, self.raw_twin_slot(index));
             null_view(self.at(index));
             self.put(index);
             self.write_stride(index, 0);
