@@ -6,8 +6,10 @@
 //! page instead of faulting: some 35,000 calls a frame, each of which locks
 //! the pages it copies, 39 ms of kernel time on the submitting thread alone.
 //!
-//! [`copy`] is one `rep movsb`, or for lengths of 32 to 1024 bytes an AVX2
-//! loop. A fault in it is taken by the handler of [`crate::watch`]
+//! [`copy`] uses a 128-byte unrolled AVX2 loop (with 32-byte and scalar tails,
+//! no upper length ceiling so 4 KiB–64 KiB `wsync` reads stay on AVX2) for
+//! lengths >= 32 when AVX2 is available, and `rep movsq`/`rep movsb` otherwise.
+//! A fault in it is taken by the handler of [`crate::watch`]
 //! (`on_write`, the first in the process), which opens a block we guard
 //! ourselves and lets the copy go on, and otherwise sends it to its failing
 //! exit. `VICTORY_SAFE_COPY=0`: through the kernel, as before.
@@ -19,44 +21,25 @@ std::arch::global_asm!(
     ".globl victory_safe_copy_at",
     ".globl victory_safe_copy_after",
     ".globl victory_safe_copy_failed",
+    ".globl victory_safe_copy_avx2",
+    ".globl victory_safe_copy_avx2_at",
+    ".globl victory_safe_copy_avx2_after",
+    ".globl victory_safe_copy_avx2_failed",
     // rcx destination, rdx source, r8 bytes; eax: whether all were copied.
-    // A leaf that leaves the stack alone (the two registers it must give
-    // back are kept in volatile ones), so a stack walk through it works.
-    // Lengths 32..=1024 go through an AVX2 loop of 32-byte blocks and one
-    // block at the end that overlaps the one before it (so the last 32 bytes
-    // can be stored twice, with the same bytes; the caller's ranges do not
-    // overlap each other). That is faster than the start-up of `rep movsb`
-    // on such lengths. Shorter and longer ones, and so every write of the
-    // title's of fewer than 32 bytes, take `rep movsb`. The AVX path leaves
-    // rsi and rdi alone, so the failing exit restores them as it does for
-    // either path. Both paths lie between the labels of the fault range.
+    // Scalar leaf routine (`rep movsq` + `rep movsb`) that leaves the stack
+    // alone (saving rsi/rdi in volatile r10/r11) so stack walks work cleanly.
+    // Used for lengths < 32 bytes or on hosts without AVX2.
     "victory_safe_copy:",
     "mov r10, rsi",
     "mov r11, rdi",
-    "cmp r8, 32",
-    "jb 1f",
-    "cmp r8, 1024",
-    "ja 1f",
-    "lea r9, [r8 - 32]",
-    "xor eax, eax",
-    "victory_safe_copy_at:",
-    "2:",
-    "cmp rax, r9",
-    "jae 3f",
-    "vmovdqu ymm0, ymmword ptr [rdx + rax]",
-    "vmovdqu ymmword ptr [rcx + rax], ymm0",
-    "add rax, 32",
-    "jmp 2b",
-    "3:",
-    "vmovdqu ymm0, ymmword ptr [rdx + r9]",
-    "vmovdqu ymmword ptr [rcx + r9], ymm0",
-    "vzeroupper",
-    "mov eax, 1",
-    "ret",
-    "1:",
     "mov rdi, rcx",
     "mov rsi, rdx",
     "mov rcx, r8",
+    "shr rcx, 3",
+    "victory_safe_copy_at:",
+    "rep movsq",
+    "mov rcx, r8",
+    "and rcx, 7",
     "rep movsb",
     "victory_safe_copy_after:",
     "mov eax, 1",
@@ -64,6 +47,66 @@ std::arch::global_asm!(
     "mov rdi, r11",
     "ret",
     "victory_safe_copy_failed:",
+    "xor eax, eax",
+    "mov rsi, r10",
+    "mov rdi, r11",
+    "ret",
+    // 128-byte unrolled AVX2 leaf routine (4x ymm0..ymm3) with 32-byte loop
+    // and scalar `rep movsq`/`rep movsb` tail; no upper length ceiling so
+    // 4 KiB-64 KiB `wsync` reads use AVX2 end-to-end. Preserves rsi/rdi in
+    // volatile r10/r11 without touching rsp.
+    ".p2align 4",
+    "victory_safe_copy_avx2:",
+    "mov r10, rsi",
+    "mov r11, rdi",
+    "mov r9, r8",
+    "shr r9, 7",
+    "jz 3f",
+    "victory_safe_copy_avx2_at:",
+    "4:",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymm1, ymmword ptr [rdx + 32]",
+    "vmovdqu ymm2, ymmword ptr [rdx + 64]",
+    "vmovdqu ymm3, ymmword ptr [rdx + 96]",
+    "vmovdqu ymmword ptr [rcx], ymm0",
+    "vmovdqu ymmword ptr [rcx + 32], ymm1",
+    "vmovdqu ymmword ptr [rcx + 64], ymm2",
+    "vmovdqu ymmword ptr [rcx + 96], ymm3",
+    "add rdx, 128",
+    "add rcx, 128",
+    "dec r9",
+    "jnz 4b",
+    "3:",
+    "mov r9, r8",
+    "and r9, 127",
+    "shr r9, 5",
+    "jz 5f",
+    "1:",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymmword ptr [rcx], ymm0",
+    "add rdx, 32",
+    "add rcx, 32",
+    "dec r9",
+    "jnz 1b",
+    "5:",
+    "vzeroupper",
+    "and r8, 31",
+    "jz 2f",
+    "mov rdi, rcx",
+    "mov rsi, rdx",
+    "mov rcx, r8",
+    "shr rcx, 3",
+    "rep movsq",
+    "mov rcx, r8",
+    "and rcx, 7",
+    "rep movsb",
+    "victory_safe_copy_avx2_after:",
+    "2:",
+    "mov eax, 1",
+    "mov rsi, r10",
+    "mov rdi, r11",
+    "ret",
+    "victory_safe_copy_avx2_failed:",
     "vzeroupper",
     "xor eax, eax",
     "mov rsi, r10",
@@ -285,6 +328,10 @@ unsafe extern "system" {
     fn victory_safe_copy_at();
     fn victory_safe_copy_after();
     fn victory_safe_copy_failed();
+    fn victory_safe_copy_avx2(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    fn victory_safe_copy_avx2_at();
+    fn victory_safe_copy_avx2_after();
+    fn victory_safe_copy_avx2_failed();
     fn victory_safe_put(dst: *mut u8, was: *const u8, now: *const u8, blocks: usize) -> u32;
     fn victory_safe_put_at();
     fn victory_safe_put_after();
@@ -507,9 +554,23 @@ pub(crate) fn on() -> bool {
 /// Of the two ranges, what is not title memory must be valid, and no Rust
 /// reference may cover the destination. [`on`] must have been asked.
 pub(crate) unsafe fn copy(dst: *mut u8, src: *const u8, len: usize) -> bool {
+    static HAS_AVX2: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let avx2 = match HAS_AVX2.load(std::sync::atomic::Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => {
+            let has = std::arch::is_x86_feature_detected!("avx2");
+            HAS_AVX2.store(if has { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+            has
+        }
+    };
     // SAFETY: a fault on either side leaves through the failing exit
     // ([`failing_exit`]); the rest is the caller's.
-    unsafe { victory_safe_copy(dst, src, len) != 0 }
+    if avx2 && len >= 32 {
+        unsafe { victory_safe_copy_avx2(dst, src, len) != 0 }
+    } else {
+        unsafe { victory_safe_copy(dst, src, len) != 0 }
+    }
 }
 
 /// `VICTORY_VK_SOFT_READS` (on unless `0`): [`copy_title`] reads views the runtime keeps in
@@ -616,6 +677,10 @@ pub(crate) fn failing_exit(at: usize) -> Option<usize> {
     if (from..to).contains(&at) {
         return Some(victory_safe_copy_failed as *const () as usize);
     }
+    let (from, to) = (victory_safe_copy_avx2_at as *const () as usize, victory_safe_copy_avx2_after as *const () as usize);
+    if (from..to).contains(&at) {
+        return Some(victory_safe_copy_avx2_failed as *const () as usize);
+    }
     let (from, to) = (victory_safe_put_at as *const () as usize, victory_safe_put_after as *const () as usize);
     if (from..to).contains(&at) {
         return Some(victory_safe_put_failed as *const () as usize);
@@ -667,10 +732,10 @@ mod tests {
     #[test]
     fn copies_every_length_and_alignment() {
         assert!(on());
-        let (a, b) = (Pages::new(1 << 16), Pages::new(1 << 16));
+        let (a, b) = (Pages::new(1 << 17), Pages::new(1 << 17));
         a.fill();
         let lens = [
-            0usize, 1, 3, 4, 8, 31, 32, 33, 63, 64, 255, 1023, 1024, 1025, 4095, 4096, 4097, 60_000,
+            0usize, 1, 3, 4, 8, 31, 32, 33, 63, 64, 127, 128, 129, 159, 160, 161, 255, 1023, 1024, 1025, 4095, 4096, 4097, 60_000, 65_536,
         ];
         for len in lens {
             for (da, sa) in [(0usize, 0usize), (1, 0), (0, 3), (5, 2)] {
@@ -1021,21 +1086,23 @@ mod tests {
             assert!(!copy(std::ptr::without_provenance_mut(0x10), a.0, 4));
             assert!(!copy(b.0, std::ptr::without_provenance(usize::MAX - 7), 4));
             VirtualProtect(b.0.add(4096).cast(), 4096, PAGE_READWRITE, &mut old);
-            // The same on the AVX2 path (lengths 32..=1024): a source that
-            // ends inside its block, one that is missing only for the
-            // overlapping last block, and a destination read-only likewise.
+            // The same on the AVX2 path (32B and 128B unrolled loops, no upper ceiling):
+            // a source that ends inside its block, crosses into a missing page mid-128B
+            // loop or tail, and a destination read-only likewise.
             VirtualProtect(a.0.add(4096).cast(), 4096, PAGE_NOACCESS, &mut old);
             assert!(copy(b.0, a.0.add(4096 - 64), 64));
             assert!(!copy(b.0, a.0.add(4096 - 16), 64));
             assert!(!copy(b.0, a.0.add(4096 - 32), 33));
             assert!(!copy(b.0, a.0.add(4096 - 1000), 1025 - 1));
             assert!(copy(b.0, a.0.add(4096 - 1024), 1024));
+            assert!(!copy(b.0, a.0, 4097));
             VirtualProtect(a.0.add(4096).cast(), 4096, PAGE_READWRITE, &mut old);
             VirtualProtect(b.0.add(4096).cast(), 4096, PAGE_READONLY, &mut old);
             assert!(copy(b.0.add(4096 - 64), a.0, 64));
             assert!(!copy(b.0.add(4096 - 16), a.0, 64));
             assert!(!copy(b.0.add(4096 - 32), a.0, 33));
             assert!(!copy(b.0.add(4096 - 500), a.0, 1000));
+            assert!(!copy(b.0, a.0, 4097));
             VirtualProtect(b.0.add(4096).cast(), 4096, PAGE_READWRITE, &mut old);
             assert!(copy(b.0, a.0, 100));
         }

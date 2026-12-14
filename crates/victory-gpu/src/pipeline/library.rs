@@ -1122,6 +1122,46 @@ pub(crate) fn save(now: bool) {
     if read_only() {
         return;
     }
+    // Under pure-Vulkan bypass (`VICTORY_VK_BYPASS_D3D12=1`), `library()` skips
+    // loading the D3D12 `host-pipelines.bin` blob, but `pipeline::make` still
+    // uses `early-pipelines.txt` and `slow-pipelines.txt` for Vulkan PSO warm
+    // startup and prioritization. Persist those lightweight text lists here.
+    if crate::vulkan_bridge::bypass_d3d12() {
+        let Some(dir) = DIR.get() else { return };
+        {
+            const VK_LIST_SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+            let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+            if !now && last.is_some_and(|t| t.elapsed() < VK_LIST_SAVE_EVERY) {
+                return;
+            }
+            if !USED_CHANGED.swap(false, Ordering::Relaxed) {
+                return;
+            }
+            *last = Some(std::time::Instant::now());
+        }
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            USED_CHANGED.store(true, Ordering::Relaxed);
+            tracing::warn!(error = %e, "vulkan pipeline early/slow lists not saved");
+            return;
+        }
+        let used: Vec<String> = used().iter().flatten().cloned().collect();
+        let slow: Vec<String> = slow_ones().iter().flatten().map(|(key, ms)| format!("{key} {ms}")).collect();
+        let written = write_atomically(&dir.join(SLOW_FILE), slow.join("\n").as_bytes())
+            .and_then(|()| write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes()));
+        match written {
+            Ok(()) => tracing::info!(
+                early = used.len(),
+                slow = slow.len(),
+                started_early = EARLY.load(Ordering::Relaxed),
+                "vulkan bypass pipeline early/slow lists saved"
+            ),
+            Err(e) => {
+                USED_CHANGED.store(true, Ordering::Relaxed);
+                tracing::warn!(error = %e, "vulkan pipeline early/slow lists not saved");
+            }
+        }
+        return;
+    }
     let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());

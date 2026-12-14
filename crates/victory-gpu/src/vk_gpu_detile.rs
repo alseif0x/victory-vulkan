@@ -1,15 +1,18 @@
-//! Phase I3: 100% Zero-Copy Vulkan 1.3 GPU Texture Detiling (`HostImportRegion` BDA ->
-//! Compute SPIR-V -> `DEVICE_LOCAL` linear scratch buffer -> `vkCmdCopyBufferToImage`).
+//! Phase I3 / Batch 3B: Race-Free Vulkan 1.3 GPU Texture Detiling (Bounded 16 MiB
+//! Snapshot-Staging Pool -> Compute SPIR-V -> `DEVICE_LOCAL` linear scratch buffer ->
+//! `vkCmdCopyBufferToImage`).
 //!
-//! Eliminates CPU LUT detiling and staging `memcpy` for eligible large (>= 64x64) 2D
-//! textures whose guest VA already resides in a zero-copy `HostImportRegion` BDA.
+//! Eliminates CPU LUT detiling for eligible large (>= 64x64) 2D textures while
+//! synchronously snapshotting tiled guest slices into a bounded 2 x 8 MiB `HOST_COHERENT`
+//! BDA staging pool (`DetileStagingPool`) so the game's streaming workers can never race
+//! against deferred Vulkan compute dispatches.
 //!
-//! Toggle: `VICTORY_VK_GPU_DETILE` (default `1` = enabled; `0` = force CPU LUT detile).
-//! Small (< 64x64), 3D, MSAA, or non-BDA (`mapped_shadow`) textures automatically fall
-//! back to the existing CPU LUT detile path.
+//! Toggle: `VICTORY_VK_GPU_DETILE` (opt-in `"1"` / `"true"`; default `false` for A/B
+//! testing). Small (< 64x64), 3D, MSAA, oversized (> 8 MiB/subresource or > 16 MiB total),
+//! or staging-overflow textures automatically fall back to the 4-thread MT CPU LUT detiler.
 
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use victory_formats::texture::{Dimension, Layout, Swizzle};
 
@@ -17,9 +20,21 @@ use victory_formats::texture::{Dimension, Layout, Swizzle};
 /// and validated with `spirv-val --target-env vulkan1.3`.
 pub const VK_GPU_DETILE_SPV: &[u8] = include_bytes!("detile/vk_gpu_detile.spv");
 
-/// Minimum width & height in texels for zero-copy GPU detiling (small textures stay
+/// Minimum width & height in texels for GPU detiling (small textures stay
 /// fast on CPU LUT without compute dispatch overhead).
 pub const MIN_GPU_DETILE_DIM: u32 = 64;
+
+/// Size of each bounded snapshot-staging arena (8 MiB, matching VODKA `SCRATCH_BYTES`).
+pub const STAGING_ARENA_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Maximum number of snapshot-staging arenas (2 x 8 MiB = 16 MiB hard cap: zero
+/// unbounded allocation, zero command-recording stalls; overflow cleanly falls back
+/// to the MT CPU detiler).
+pub const STAGING_ARENAS: usize = 2;
+
+/// Alignment of every sub-allocation inside a [`StagingArena`] (256 bytes, satisfying
+/// Vulkan BDA / storage buffer alignment and cache-line boundaries).
+pub const STAGING_ALIGN: u64 = 256;
 
 /// Returns whether `VICTORY_VK_GPU_DETILE` is enabled (opt-in `"1"`; default `false`
 /// while live `HostImportRegion` streaming snapshot isolation is hardened).
@@ -206,6 +221,310 @@ pub fn build_subresource_dispatch(
     Some((pc, groups))
 }
 
+/// Returns `(slice_mip_offset, byte_len)` for one 2D subresource (`mip`, `slice`) inside
+/// `layout`'s tiled guest memory.
+///
+/// - Standard tiled mips and `LINEAR` mips occupy
+///   `[slice * slice_size + m.offset .. + m.pitch * m.rows * element_bytes)`.
+/// - Tail mips (`m.tail.is_some()`) share the slice's single tail macro-tile block
+///   `[slice * slice_size .. + layout.alignment)` (`m.offset == 0`).
+#[inline]
+pub fn subresource_tiled_range(layout: &Layout, mip: u32, slice: u32) -> Option<(u64, u64)> {
+    if !is_eligible_layout(layout) || slice >= layout.slices {
+        return None;
+    }
+    let m = layout.mips.get(mip as usize)?;
+    if m.width == 0 || m.height == 0 {
+        return None;
+    }
+    let slice_mip_offset = u64::from(slice)
+        .checked_mul(layout.slice_size)?
+        .checked_add(m.offset)?;
+    let byte_len = if m.tail.is_some() {
+        layout.alignment
+    } else {
+        u64::from(m.pitch)
+            .checked_mul(u64::from(m.rows))?
+            .checked_mul(u64::from(layout.desc.element_bytes))?
+    };
+    if byte_len == 0 || slice_mip_offset.checked_add(byte_len)? > layout.size {
+        return None;
+    }
+    Some((slice_mip_offset, byte_len))
+}
+
+/// Returns `true` if `layout`'s subresources can fit inside [`StagingPool`] (each
+/// subresource `<= STAGING_ARENA_BYTES` and total unique tiled bytes across slices
+/// `<= STAGING_ARENA_BYTES * STAGING_ARENAS`).
+pub fn can_fit_in_staging_pool(layout: &Layout) -> bool {
+    if !is_eligible_layout(layout) {
+        return false;
+    }
+    let total_cap = STAGING_ARENA_BYTES.saturating_mul(STAGING_ARENAS as u64);
+    let mut unique_slice_bytes = 0u64;
+    let mut counted_tail = false;
+    for mip in 0..layout.mips.len() as u32 {
+        let Some((_, bytes)) = subresource_tiled_range(layout, mip, 0) else {
+            return false;
+        };
+        let Some(aligned) = bytes.checked_next_multiple_of(STAGING_ALIGN) else {
+            return false;
+        };
+        if aligned > STAGING_ARENA_BYTES {
+            return false;
+        }
+        if layout.mips[mip as usize].tail.is_some() {
+            if !counted_tail {
+                counted_tail = true;
+                unique_slice_bytes = unique_slice_bytes.saturating_add(aligned);
+            }
+        } else {
+            unique_slice_bytes = unique_slice_bytes.saturating_add(aligned);
+        }
+    }
+    let total_bytes = unique_slice_bytes.saturating_mul(u64::from(layout.slices));
+    total_bytes > 0 && total_bytes <= total_cap
+}
+
+/// Builds the 96-byte push constants and dispatch counts for one 2D subresource (`mip`,
+/// `slice`) whose tiled source bytes `[slice_mip_offset .. + byte_len)` were snapshotted
+/// into a staging arena at `staged_src_bda`:
+/// - `pc.src_bda = staged_src_bda`
+/// - `pc.slice_mip_offset = 0` (the snapshot begins at `slice_mip_offset`)
+/// - `pc.src_limit = staged_bytes`
+/// - `pc.slice_z = slice` (preserved for XOR pipe/bank slice parity!)
+#[allow(clippy::too_many_arguments)]
+pub fn build_staged_subresource_dispatch(
+    layout: &Layout,
+    mip: u32,
+    slice: u32,
+    staged_src_bda: u64,
+    staged_bytes: u32,
+    dst_bda: u64,
+    pat_bda: u64,
+    dst_row_pitch: u32,
+) -> Option<(GpuDetilePushConstants, [u32; 3])> {
+    let (_, expected_bytes) = subresource_tiled_range(layout, mip, slice)?;
+    if u64::from(staged_bytes) < expected_bytes {
+        return None;
+    }
+    let (mut pc, groups) = build_subresource_dispatch(
+        layout,
+        mip,
+        slice,
+        staged_src_bda,
+        staged_bytes,
+        dst_bda,
+        pat_bda,
+        dst_row_pitch,
+    )?;
+    pc.slice_mip_offset = 0;
+    Some((pc, groups))
+}
+
+// ---------------------------------------------------------------------------
+// Bounded 16 MiB Snapshot-Staging Pool (VODKA `ScratchPool` Pattern)
+// ---------------------------------------------------------------------------
+
+/// Backing buffer for one [`StagingArena`]: a persistently mapped `HOST_VISIBLE |
+/// HOST_COHERENT` allocation with a GPU Buffer Device Address (`bda`).
+pub trait StagingBacking: Send + Sync {
+    fn bda(&self) -> u64;
+    fn mapped_ptr(&self) -> *mut u8;
+    fn capacity(&self) -> u64;
+}
+
+/// One 8 MiB snapshot-staging arena reused only after every command buffer holding an
+/// `Arc<StagingArena<B>>` finishes (`Arc::strong_count == 1`).
+pub struct StagingArena<B: StagingBacking> {
+    backing: B,
+    used: AtomicU64,
+}
+
+// SAFETY: `backing` is `Send + Sync`; disjoint subranges are handed out under
+// `StagingPool`'s `Mutex`, and `used` resets to `0` strictly when `Arc::strong_count == 1`.
+unsafe impl<B: StagingBacking> Send for StagingArena<B> {}
+unsafe impl<B: StagingBacking> Sync for StagingArena<B> {}
+
+impl<B: StagingBacking> StagingArena<B> {
+    #[inline]
+    pub fn bda(&self) -> u64 {
+        self.backing.bda()
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> u64 {
+        self.backing.capacity()
+    }
+
+    #[inline]
+    pub fn used(&self) -> u64 {
+        self.used.load(Ordering::Relaxed)
+    }
+}
+
+struct StagingPoolState<B: StagingBacking> {
+    arenas: Vec<Arc<StagingArena<B>>>,
+    in_flight: Vec<(u64, Arc<StagingArena<B>>)>,
+    creating: bool,
+}
+
+/// Bounded 2 x 8 MiB (16 MiB max) snapshot-staging pool safe across concurrent texture
+/// upload threads. Drops its `Mutex` before Vulkan buffer allocation (`creating` guard)
+/// and before returning the mapped slice for `safecopy`.
+pub struct StagingPool<B: StagingBacking> {
+    state: Mutex<StagingPoolState<B>>,
+    has_in_flight: AtomicBool,
+}
+
+impl<B: StagingBacking> Default for StagingPool<B> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<B: StagingBacking> StagingPool<B> {
+    pub const fn new() -> Self {
+        Self {
+            state: Mutex::new(StagingPoolState {
+                arenas: Vec::new(),
+                in_flight: Vec::new(),
+                creating: false,
+            }),
+            has_in_flight: AtomicBool::new(false),
+        }
+    }
+
+    fn recycle_locked(&self, state: &mut StagingPoolState<B>, done_seq: u64) {
+        if done_seq == 0 || state.in_flight.is_empty() {
+            return;
+        }
+        state.in_flight.retain(|(seq, _)| *seq > done_seq);
+        if state.in_flight.is_empty() {
+            self.has_in_flight.store(false, Ordering::Release);
+        }
+    }
+
+    /// Drops retired GPU in-flight arena holds whose timeline sequence `<= done_seq`.
+    /// Fast-paths without locking when nothing is in flight.
+    pub fn recycle(&self, done_seq: u64) {
+        if done_seq == 0 || !self.has_in_flight.load(Ordering::Acquire) {
+            return;
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.recycle_locked(&mut state, done_seq);
+    }
+
+    /// Pins `arenas` until GPU timeline sequence `seq` completes (dropping them right
+    /// away if `seq <= done_seq`, e.g. after a synchronous `submit_and_wait`).
+    pub fn track_submitted(&self, seq: u64, arenas: Vec<Arc<StagingArena<B>>>, done_seq: u64) {
+        if arenas.is_empty() && !self.has_in_flight.load(Ordering::Acquire) {
+            return;
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.recycle_locked(&mut state, done_seq);
+        if seq <= done_seq {
+            // Submission already finished on the GPU: dropping `arenas` here restores
+            // `Arc::strong_count == 1` immediately when no other batch still holds them.
+            return;
+        }
+        if !arenas.is_empty() {
+            for arena in arenas {
+                state.in_flight.push((seq, arena));
+            }
+            self.has_in_flight.store(true, Ordering::Release);
+        }
+    }
+
+    /// Reserves `bytes` (256-byte aligned) inside one of the bounded `STAGING_ARENAS`
+    /// (`STAGING_ARENA_BYTES` each).
+    ///
+    /// - Resets `used` to `0` when `Arc::strong_count(arena) == 1`.
+    /// - Releases the mutex before calling `make(STAGING_ARENA_BYTES)`.
+    /// - Returns `None` cleanly if `bytes == 0`, `bytes > STAGING_ARENA_BYTES`, both
+    ///   arenas are full, or another thread is currently creating a new arena.
+    pub fn reserve_with(
+        &self,
+        bytes: u64,
+        done_seq: u64,
+        make: impl FnOnce(u64) -> Option<B>,
+    ) -> Option<(u64, *mut u8, Arc<StagingArena<B>>)> {
+        if bytes == 0 || bytes > STAGING_ARENA_BYTES {
+            return None;
+        }
+        let len = bytes.checked_next_multiple_of(STAGING_ALIGN)?;
+        if len == 0 || len > STAGING_ARENA_BYTES {
+            return None;
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.recycle_locked(&mut state, done_seq);
+        for arena in &state.arenas {
+            // The pool is the sole owner once every worker/submission holding it has
+            // retired. Only this lock can hand out a new reservation from an idle arena.
+            let at = if Arc::strong_count(arena) == 1 {
+                std::sync::atomic::fence(Ordering::Acquire);
+                0
+            } else {
+                arena.used.load(Ordering::Relaxed)
+            };
+            let cap = arena.backing.capacity().min(STAGING_ARENA_BYTES);
+            if at.checked_add(len).is_some_and(|end| end <= cap) {
+                arena.used.store(at + len, Ordering::Relaxed);
+                let bda = arena.backing.bda() + at;
+                // SAFETY: `at + len <= cap <= backing.capacity()` and this subrange is
+                // disjoint from every other live reservation in `arena`.
+                let dst_ptr = unsafe { arena.backing.mapped_ptr().add(at as usize) };
+                return Some((bda, dst_ptr, Arc::clone(arena)));
+            }
+        }
+        if state.creating || state.arenas.len() >= STAGING_ARENAS {
+            return None;
+        }
+        state.creating = true;
+        drop(state);
+
+        // Panic-safe guard so `creating` can never get stuck `true` if `make` fails or unwinds.
+        struct CreatingReset<'a, B: StagingBacking>(&'a Mutex<StagingPoolState<B>>);
+        impl<B: StagingBacking> Drop for CreatingReset<'_, B> {
+            fn drop(&mut self) {
+                let mut st = self.0.lock().unwrap_or_else(|e| e.into_inner());
+                st.creating = false;
+            }
+        }
+        let reset_guard = CreatingReset(&self.state);
+        let backing = make(STAGING_ARENA_BYTES)?;
+        if backing.capacity() < len {
+            return None;
+        }
+        let bda = backing.bda();
+        let dst_ptr = backing.mapped_ptr();
+        let arena = Arc::new(StagingArena {
+            backing,
+            used: AtomicU64::new(len),
+        });
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.creating = false;
+        std::mem::forget(reset_guard);
+        let out = Arc::clone(&arena);
+        state.arenas.push(arena);
+        Some((bda, dst_ptr, out))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arena_count(&self) -> usize {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).arenas.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn in_flight_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .in_flight
+            .len()
+    }
+}
+
 /// Exact CPU mirror of `tiled_byte_offset(x, y)` in `detile/vk_gpu_detile.comp`,
 /// used by unit tests to verify 100% bit-exact address equivalence against
 /// `victory_formats::texture::Layout::offset`.
@@ -327,12 +646,188 @@ pub fn note_fallback() {
 
 #[cfg(all(windows, feature = "vulkan"))]
 mod vk_impl {
-    use std::collections::{HashMap, VecDeque};
+    use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
     use victory_vulkan::{VulkanDevice, vk};
 
     use super::*;
+
+    /// Persistently-mapped `HOST_VISIBLE | HOST_COHERENT | SHADER_DEVICE_ADDRESS` buffer
+    /// backing one 8 MiB [`DetileStagingArena`].
+    pub struct MappedBdaBuffer {
+        dev: Arc<VulkanDevice>,
+        pub buffer: vk::Buffer,
+        memory: vk::DeviceMemory,
+        pub mapped: *mut u8,
+        pub bda: u64,
+        pub capacity: u64,
+    }
+
+    // SAFETY: persistently mapped HOST_COHERENT buffer whose disjoint sub-allocations
+    // are synchronized by `StagingPool`'s `Mutex` and GPU timeline semaphore retirement.
+    unsafe impl Send for MappedBdaBuffer {}
+    unsafe impl Sync for MappedBdaBuffer {}
+
+    impl Drop for MappedBdaBuffer {
+        fn drop(&mut self) {
+            victory_vulkan::addresses::gone(self.bda);
+            unsafe {
+                if !self.mapped.is_null() {
+                    self.dev.device.unmap_memory(self.memory);
+                }
+                self.dev.device.destroy_buffer(self.buffer, None);
+                self.dev.device.free_memory(self.memory, None);
+            }
+        }
+    }
+
+    impl StagingBacking for MappedBdaBuffer {
+        #[inline]
+        fn bda(&self) -> u64 {
+            self.bda
+        }
+
+        #[inline]
+        fn mapped_ptr(&self) -> *mut u8 {
+            self.mapped
+        }
+
+        #[inline]
+        fn capacity(&self) -> u64 {
+            self.capacity
+        }
+    }
+
+    impl MappedBdaBuffer {
+        fn alloc(dev: Arc<VulkanDevice>, capacity: u64) -> Option<Self> {
+            let buf_info = vk::BufferCreateInfo::default()
+                .size(capacity)
+                .usage(
+                    vk::BufferUsageFlags::STORAGE_BUFFER
+                        | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+                )
+                .sharing_mode(vk::SharingMode::EXCLUSIVE);
+            let buffer = unsafe { dev.device.create_buffer(&buf_info, None) }.ok()?;
+            let req = unsafe { dev.device.get_buffer_memory_requirements(buffer) };
+            let Some(mem_type) = dev
+                .find_host_visible_cached_coherent_memory_type(req.memory_type_bits)
+                .or_else(|| {
+                    (0..dev.memory_properties.memory_type_count).find(|&i| {
+                        let f = dev.memory_properties.memory_types[i as usize].property_flags;
+                        (req.memory_type_bits & (1u32 << i)) != 0
+                            && f.contains(vk::MemoryPropertyFlags::HOST_VISIBLE)
+                            && f.contains(vk::MemoryPropertyFlags::HOST_COHERENT)
+                    })
+                })
+            else {
+                unsafe { dev.device.destroy_buffer(buffer, None) };
+                return None;
+            };
+            let mut flags_info = vk::MemoryAllocateFlagsInfo::default()
+                .flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+            let alloc_info = vk::MemoryAllocateInfo::default()
+                .allocation_size(req.size)
+                .memory_type_index(mem_type)
+                .push_next(&mut flags_info);
+            let memory = match unsafe { dev.device.allocate_memory(&alloc_info, None) } {
+                Ok(m) => m,
+                Err(_) => {
+                    unsafe { dev.device.destroy_buffer(buffer, None) };
+                    return None;
+                }
+            };
+            if unsafe { dev.device.bind_buffer_memory(buffer, memory, 0) }.is_err() {
+                unsafe {
+                    dev.device.destroy_buffer(buffer, None);
+                    dev.device.free_memory(memory, None);
+                }
+                return None;
+            }
+            let mapped = match unsafe {
+                dev.device
+                    .map_memory(memory, 0, capacity, vk::MemoryMapFlags::empty())
+            } {
+                Ok(p) => p.cast::<u8>(),
+                Err(_) => {
+                    unsafe {
+                        dev.device.destroy_buffer(buffer, None);
+                        dev.device.free_memory(memory, None);
+                    }
+                    return None;
+                }
+            };
+            let bda_info = vk::BufferDeviceAddressInfo::default().buffer(buffer);
+            let bda = unsafe { dev.device.get_buffer_device_address(&bda_info) };
+            if bda == 0 || (bda & 3) != 0 {
+                unsafe {
+                    dev.device.unmap_memory(memory);
+                    dev.device.destroy_buffer(buffer, None);
+                    dev.device.free_memory(memory, None);
+                }
+                return None;
+            }
+            victory_vulkan::addresses::note(bda, capacity, "detile staging");
+            Some(Self {
+                dev,
+                buffer,
+                memory,
+                mapped,
+                bda,
+                capacity,
+            })
+        }
+    }
+
+    /// One 8 MiB persistently mapped `HOST_VISIBLE | HOST_COHERENT | BDA` staging arena
+    /// pinned until every command buffer referencing it completes on the GPU.
+    pub type DetileStagingArena = StagingArena<MappedBdaBuffer>;
+
+    /// Bounded 2 x 8 MiB (16 MiB cap) Vulkan snapshot-staging pool for race-free GPU detiling.
+    pub struct DetileStagingPool {
+        dev: Arc<VulkanDevice>,
+        pool: StagingPool<MappedBdaBuffer>,
+    }
+
+    impl DetileStagingPool {
+        pub fn new(dev: Arc<VulkanDevice>) -> Self {
+            Self {
+                dev,
+                pool: StagingPool::new(),
+            }
+        }
+
+        /// Reserves `bytes` (256-byte aligned) inside a bounded 8 MiB staging arena without
+        /// holding the pool mutex during Vulkan buffer allocation or host `safecopy`.
+        #[allow(dead_code)]
+        pub fn reserve(&self, bytes: u64) -> Option<(u64, *mut u8, Arc<DetileStagingArena>)> {
+            self.reserve_at(bytes, 0)
+        }
+
+        /// Like [`Self::reserve`], first retiring any in-flight arena holds with `seq <= done_seq`.
+        pub fn reserve_at(
+            &self,
+            bytes: u64,
+            done_seq: u64,
+        ) -> Option<(u64, *mut u8, Arc<DetileStagingArena>)> {
+            self.pool.reserve_with(bytes, done_seq, |cap| {
+                MappedBdaBuffer::alloc(Arc::clone(&self.dev), cap)
+            })
+        }
+
+        pub fn track_submitted(
+            &self,
+            seq: u64,
+            arenas: Vec<Arc<DetileStagingArena>>,
+            done_seq: u64,
+        ) {
+            self.pool.track_submitted(seq, arenas, done_seq);
+        }
+
+        pub fn recycle(&self, done_seq: u64) {
+            self.pool.recycle(done_seq);
+        }
+    }
 
     /// `DEVICE_LOCAL` linear scratch buffer chunk (`STORAGE_BUFFER | TRANSFER_SRC | BDA`)
     /// recycled strictly after GPU timeline semaphore completion.
@@ -409,7 +904,7 @@ mod vk_impl {
         active: Option<Arc<DetileScratchChunk>>,
         cursor: usize,
         free: Vec<Arc<DetileScratchChunk>>,
-        in_flight: VecDeque<(u64, Arc<DetileScratchChunk>)>,
+        in_flight: Vec<(u64, Arc<DetileScratchChunk>)>,
     }
 
     impl DetileScratchPool {
@@ -422,22 +917,26 @@ mod vk_impl {
                 active: None,
                 cursor: 0,
                 free: Vec::new(),
-                in_flight: VecDeque::new(),
+                in_flight: Vec::new(),
             }
         }
 
         fn recycle(&mut self, done_seq: u64) {
-            while let Some((seq, _)) = self.in_flight.front() {
-                if *seq > done_seq {
-                    break;
-                }
-                if let Some((_, chunk)) = self.in_flight.pop_front() {
+            if done_seq == 0 || self.in_flight.is_empty() {
+                return;
+            }
+            let mut idx = 0usize;
+            while idx < self.in_flight.len() {
+                if self.in_flight[idx].0 <= done_seq {
+                    let (_, chunk) = self.in_flight.swap_remove(idx);
                     if Arc::strong_count(&chunk) == 1
                         && chunk.capacity <= Self::CHUNK_BYTES
                         && self.free.len() < Self::MAX_FREE_CHUNKS
                     {
                         self.free.push(chunk);
                     }
+                } else {
+                    idx += 1;
                 }
             }
         }
@@ -488,9 +987,24 @@ mod vk_impl {
             Some((out, 0, bda))
         }
 
-        fn track_submitted(&mut self, seq: u64, chunks: Vec<Arc<DetileScratchChunk>>) {
-            for c in chunks {
-                self.in_flight.push_back((seq, c));
+        fn track_submitted(
+            &mut self,
+            seq: u64,
+            chunks: Vec<Arc<DetileScratchChunk>>,
+            done_seq: u64,
+        ) {
+            self.recycle(done_seq);
+            for chunk in chunks {
+                if seq <= done_seq {
+                    if Arc::strong_count(&chunk) == 1
+                        && chunk.capacity <= Self::CHUNK_BYTES
+                        && self.free.len() < Self::MAX_FREE_CHUNKS
+                    {
+                        self.free.push(chunk);
+                    }
+                } else {
+                    self.in_flight.push((seq, chunk));
+                }
             }
         }
     }
@@ -616,9 +1130,12 @@ mod vk_impl {
     }
 
     /// One prepared GPU detile dispatch targeting a single mip/layer of a `VkImage`.
+    /// Holds both the source snapshot [`DetileStagingArena`] and destination
+    /// `DEVICE_LOCAL` [`DetileScratchChunk`] alive until the GPU fence completes.
     pub struct PreparedDetileSubresource {
         pub pc: GpuDetilePushConstants,
         pub groups: [u32; 3],
+        pub staging: Arc<DetileStagingArena>,
         pub scratch: Arc<DetileScratchChunk>,
         pub scratch_offset: u64,
         pub row_texels: u32,
@@ -629,14 +1146,32 @@ mod vk_impl {
         pub dst_bytes: usize,
     }
 
-    /// Vulkan 1.3 zero-copy compute detiler (0 descriptor sets, 96-byte push constants,
-    /// BDA source + `DEVICE_LOCAL` linear scratch ring).
+    /// Buffers referenced by recorded GPU detile dispatches in one command buffer
+    /// submission, retained until that submission's exact timeline semaphore value signals.
+    #[derive(Default)]
+    pub struct DetileBatchRetain {
+        pub scratch_chunks: Vec<Arc<DetileScratchChunk>>,
+        pub staging_arenas: Vec<Arc<DetileStagingArena>>,
+    }
+
+    impl DetileBatchRetain {
+        #[inline]
+        pub fn is_empty(&self) -> bool {
+            self.scratch_chunks.is_empty() && self.staging_arenas.is_empty()
+        }
+    }
+
+    /// Vulkan 1.3 snapshot-staged compute detiler (0 descriptor sets, 96-byte push
+    /// constants, bounded 2 x 8 MiB `HOST_COHERENT` snapshot staging pool + `DEVICE_LOCAL`
+    /// linear scratch ring).
     pub struct VkGpuDetiler {
         dev: Arc<VulkanDevice>,
         pipeline_layout: vk::PipelineLayout,
         pipeline: vk::Pipeline,
         patterns: Mutex<PatternTablePool>,
+        staging: DetileStagingPool,
         scratch: Mutex<DetileScratchPool>,
+        scratch_has_in_flight: AtomicBool,
     }
 
     // SAFETY: Vulkan pipeline/layout handles are immutable; mutable pools are Mutex-guarded.
@@ -694,17 +1229,22 @@ mod vk_impl {
                 unsafe { dev.device.destroy_pipeline_layout(pipeline_layout, None) };
                 return None;
             };
+            let staging = DetileStagingPool::new(Arc::clone(&dev));
             tracing::info!(
                 spv_bytes = VK_GPU_DETILE_SPV.len(),
                 min_dim = MIN_GPU_DETILE_DIM,
-                "[victory-vulkan] initialized zero-copy GPU texture detiler (VICTORY_VK_GPU_DETILE=1)"
+                staging_arenas = STAGING_ARENAS,
+                staging_arena_mb = STAGING_ARENA_BYTES >> 20,
+                "[victory-vulkan] initialized snapshot-staged GPU texture detiler (VICTORY_VK_GPU_DETILE=1)"
             );
             Some(Self {
                 dev,
                 pipeline_layout,
                 pipeline,
                 patterns: Mutex::new(patterns),
+                staging,
                 scratch: Mutex::new(DetileScratchPool::new()),
+                scratch_has_in_flight: AtomicBool::new(false),
             })
         }
 
@@ -713,23 +1253,60 @@ mod vk_impl {
             self.patterns.lock().ok()?.intern(packed)
         }
 
+        /// Reserves `bytes` (256-byte aligned) in the bounded 16 MiB snapshot-staging pool,
+        /// retiring completed submissions `<= done_seq` first.
+        pub fn reserve_staging(
+            &self,
+            bytes: u64,
+            done_seq: u64,
+        ) -> Option<(u64, *mut u8, Arc<DetileStagingArena>)> {
+            self.staging.reserve_at(bytes, done_seq)
+        }
+
         pub fn alloc_scratch(
             &self,
             bytes: usize,
             done_seq: u64,
         ) -> Option<(Arc<DetileScratchChunk>, u64, u64)> {
-            self.scratch
-                .lock()
-                .ok()?
-                .reserve(&self.dev, bytes, done_seq)
+            let mut pool = self.scratch.lock().ok()?;
+            let res = pool.reserve(&self.dev, bytes, done_seq);
+            if pool.in_flight.is_empty() {
+                self.scratch_has_in_flight.store(false, Ordering::Release);
+            }
+            res
         }
 
-        pub fn track_submitted(&self, seq: u64, chunks: Vec<Arc<DetileScratchChunk>>) {
-            if chunks.is_empty() {
+        /// Retains all scratch chunks and staging arenas recorded in submission `seq`
+        /// until the GPU timeline semaphore reaches `seq` (retiring completed entries
+        /// `<= done_seq` immediately).
+        pub fn track_submitted(&self, seq: u64, retain: DetileBatchRetain, done_seq: u64) {
+            self.staging
+                .track_submitted(seq, retain.staging_arenas, done_seq);
+            if !retain.scratch_chunks.is_empty()
+                || self.scratch_has_in_flight.load(Ordering::Acquire)
+            {
+                if let Ok(mut pool) = self.scratch.lock() {
+                    pool.track_submitted(seq, retain.scratch_chunks, done_seq);
+                    self.scratch_has_in_flight
+                        .store(!pool.in_flight.is_empty(), Ordering::Release);
+                }
+            }
+        }
+
+        /// Retires completed in-flight staging arenas and scratch chunks `<= done_seq`.
+        /// Lock-free when no GPU detile submissions are in flight.
+        pub fn recycle(&self, done_seq: u64) {
+            if done_seq == 0 {
                 return;
             }
-            if let Ok(mut pool) = self.scratch.lock() {
-                pool.track_submitted(seq, chunks);
+            self.staging.recycle(done_seq);
+            if self.scratch_has_in_flight.load(Ordering::Acquire)
+                && let Ok(mut pool) = self.scratch.lock()
+            {
+                pool.recycle(done_seq);
+                if pool.in_flight.is_empty() {
+                    self.scratch_has_in_flight.store(false, Ordering::Release);
+                }
             }
         }
 
@@ -739,7 +1316,7 @@ mod vk_impl {
             &self,
             cmd: vk::CommandBuffer,
             subs: &[&PreparedDetileSubresource],
-            used_chunks: &mut Vec<Arc<DetileScratchChunk>>,
+            retain: &mut DetileBatchRetain,
             tex_count: u64,
         ) {
             if subs.is_empty() {
@@ -769,8 +1346,19 @@ mod vk_impl {
                         sub.groups[2],
                     );
                 }
-                if !used_chunks.iter().any(|c| c.buffer == sub.scratch.buffer) {
-                    used_chunks.push(Arc::clone(&sub.scratch));
+                if !retain
+                    .scratch_chunks
+                    .iter()
+                    .any(|c| c.buffer == sub.scratch.buffer)
+                {
+                    retain.scratch_chunks.push(Arc::clone(&sub.scratch));
+                }
+                if !retain
+                    .staging_arenas
+                    .iter()
+                    .any(|a| Arc::ptr_eq(a, &sub.staging))
+                {
+                    retain.staging_arenas.push(Arc::clone(&sub.staging));
                 }
                 total_bytes += sub.dst_bytes as u64;
             }
@@ -790,7 +1378,10 @@ mod vk_impl {
 }
 
 #[cfg(all(windows, feature = "vulkan"))]
-pub use vk_impl::{DetileScratchChunk, PreparedDetileSubresource, VkGpuDetiler};
+pub use vk_impl::{
+    DetileBatchRetain, DetileScratchChunk, DetileStagingArena, DetileStagingPool,
+    PreparedDetileSubresource, VkGpuDetiler,
+};
 
 // ---------------------------------------------------------------------------
 // Comprehensive Unit Tests (Bit-Exact Address & Detile Equivalence vs victory-formats)
@@ -1017,5 +1608,366 @@ mod tests {
                 }
             }
         }
+    }
+
+    struct MockBacking {
+        bda: u64,
+        ptr: *mut u8,
+        cap: usize,
+    }
+
+    // SAFETY: MockBacking owns its heap allocation exclusively; disjoint slices are written
+    // via `StagingPool::reserve_with`.
+    unsafe impl Send for MockBacking {}
+    unsafe impl Sync for MockBacking {}
+
+    impl Drop for MockBacking {
+        fn drop(&mut self) {
+            // SAFETY: allocated by `Vec::with_capacity(cap)` -> `into_boxed_slice` -> `Box::into_raw`.
+            unsafe {
+                let slice = std::ptr::slice_from_raw_parts_mut(self.ptr, self.cap);
+                drop(Box::from_raw(slice));
+            }
+        }
+    }
+
+    impl StagingBacking for MockBacking {
+        fn bda(&self) -> u64 {
+            self.bda
+        }
+
+        fn mapped_ptr(&self) -> *mut u8 {
+            self.ptr
+        }
+
+        fn capacity(&self) -> u64 {
+            self.cap as u64
+        }
+    }
+
+    fn make_mock_arena(next_id: &AtomicU64, cap: u64) -> Option<MockBacking> {
+        let id = next_id.fetch_add(1, Ordering::Relaxed);
+        let boxed = vec![0u8; cap as usize].into_boxed_slice();
+        let ptr = Box::into_raw(boxed).cast::<u8>();
+        Some(MockBacking {
+            bda: 0x1000_0000_0000 + id * 0x0100_0000,
+            ptr,
+            cap: cap as usize,
+        })
+    }
+
+    #[test]
+    fn staging_pool_reservation_and_256b_alignment() {
+        let pool = StagingPool::<MockBacking>::new();
+        let next_id = AtomicU64::new(0);
+        let mk = |cap| make_mock_arena(&next_id, cap);
+
+        // Zero and > 8 MiB requests cleanly return `None` without allocating an arena.
+        assert!(pool.reserve_with(0, 0, mk).is_none());
+        assert!(pool.reserve_with(STAGING_ARENA_BYTES + 1, 0, mk).is_none());
+        assert!(pool.reserve_with(u64::MAX, 0, mk).is_none());
+        assert_eq!(pool.arena_count(), 0);
+
+        // Unaligned sizes are rounded up to 256-byte boundaries and yield disjoint ranges.
+        let (bda0, ptr0, a0) = pool.reserve_with(1, 0, mk).expect("1B");
+        assert_eq!(bda0 % STAGING_ALIGN, 0);
+        assert_eq!(a0.used(), 256);
+
+        let (bda1, ptr1, a1) = pool.reserve_with(255, 0, mk).expect("255B");
+        assert!(Arc::ptr_eq(&a0, &a1));
+        assert_eq!(bda1 - bda0, 256);
+        assert_eq!(unsafe { ptr1.offset_from(ptr0) }, 256);
+        assert_eq!(a0.used(), 512);
+
+        let (bda2, ptr2, a2) = pool.reserve_with(257, 0, mk).expect("257B");
+        assert!(Arc::ptr_eq(&a0, &a2));
+        assert_eq!(bda2 - bda1, 256);
+        assert_eq!(unsafe { ptr2.offset_from(ptr1) }, 256);
+        assert_eq!(a0.used(), 1024);
+
+        let (bda3, _ptr3, a3) = pool.reserve_with(4096, 0, mk).expect("4096B");
+        assert!(Arc::ptr_eq(&a0, &a3));
+        assert_eq!(bda3 - bda2, 512);
+        assert_eq!(a0.used(), 5120);
+        assert_eq!(pool.arena_count(), 1);
+
+        // Exact 8 MiB reservation fits cleanly in a fresh arena (Arena 1).
+        let (bda_full, _ptr_full, a_full) =
+            pool.reserve_with(STAGING_ARENA_BYTES, 0, mk).expect("8 MiB exact");
+        assert!(!Arc::ptr_eq(&a0, &a_full));
+        assert_eq!(bda_full, a_full.bda());
+        assert_eq!(a_full.used(), STAGING_ARENA_BYTES);
+        assert_eq!(pool.arena_count(), 2);
+
+        drop((a0, a1, a2, a3, a_full));
+    }
+
+    #[test]
+    fn staging_pool_two_arena_overflow_and_strong_count_reuse() {
+        let pool = StagingPool::<MockBacking>::new();
+        let next_id = AtomicU64::new(0);
+        let mk = |cap| make_mock_arena(&next_id, cap);
+        let half = STAGING_ARENA_BYTES / 2; // 4 MiB
+
+        // Fill Arena 0 with two 4 MiB reservations.
+        let (b0, _, hold0_a) = pool.reserve_with(half, 0, mk).unwrap();
+        let (b1, _, hold0_b) = pool.reserve_with(half, 0, mk).unwrap();
+        assert!(Arc::ptr_eq(&hold0_a, &hold0_b));
+        assert_eq!(b0, hold0_a.bda());
+        assert_eq!(b1, hold0_a.bda() + half);
+        assert_eq!(pool.arena_count(), 1);
+
+        // Next 4 MiB spills into Arena 1 (total 2 arenas).
+        let (b2, _, hold1_a) = pool.reserve_with(half, 0, mk).unwrap();
+        assert!(!Arc::ptr_eq(&hold0_a, &hold1_a));
+        assert_eq!(b2, hold1_a.bda());
+        assert_eq!(pool.arena_count(), 2);
+
+        // 5 MiB cannot fit in remaining 4 MiB of Arena 1 and cap is 2 arenas -> None (CPU fallback).
+        assert!(pool.reserve_with(half + 256, 0, mk).is_none());
+        assert_eq!(pool.arena_count(), 2);
+
+        // Fill the remaining 4 MiB of Arena 1 -> both arenas now 100% full.
+        let (b3, _, hold1_b) = pool.reserve_with(half, 0, mk).unwrap();
+        assert!(Arc::ptr_eq(&hold1_a, &hold1_b));
+        assert_eq!(b3, hold1_a.bda() + half);
+
+        // Any further request cleanly returns `None` without allocating a 3rd arena.
+        assert!(pool.reserve_with(256, 0, mk).is_none());
+        assert_eq!(pool.arena_count(), 2);
+
+        // Dropping only one of two holds on Arena 0 leaves strong_count == 2 -> still full!
+        drop(hold0_a);
+        assert!(pool.reserve_with(256, 0, mk).is_none());
+
+        // Dropping the last external hold on Arena 0 restores strong_count == 1 -> resets offset to 0!
+        let arena0_bda = hold0_b.bda();
+        drop(hold0_b);
+        let (reused_bda, _, hold0_reused) = pool.reserve_with(STAGING_ARENA_BYTES, 0, mk).unwrap();
+        assert_eq!(reused_bda, arena0_bda, "idle arena must reset to offset 0");
+        assert_eq!(hold0_reused.used(), STAGING_ARENA_BYTES);
+        assert_eq!(pool.arena_count(), 2);
+        assert_eq!(next_id.load(Ordering::Relaxed), 2, "must never allocate > 2 arenas");
+
+        drop((hold1_a, hold1_b, hold0_reused));
+    }
+
+    #[test]
+    fn staging_pool_in_flight_seq_retirement_and_sync_reuse() {
+        let pool = StagingPool::<MockBacking>::new();
+        let next_id = AtomicU64::new(0);
+        let mk = |cap| make_mock_arena(&next_id, cap);
+
+        // Reserve both full 8 MiB arenas and submit them at seq 10 and seq 20.
+        let (bda0, _, a0) = pool.reserve_with(STAGING_ARENA_BYTES, 0, mk).unwrap();
+        let (bda1, _, a1) = pool.reserve_with(STAGING_ARENA_BYTES, 0, mk).unwrap();
+        pool.track_submitted(10, vec![a0], 0);
+        pool.track_submitted(20, vec![a1], 0);
+        assert_eq!(pool.in_flight_count(), 2);
+
+        // While done_seq < 10, both arenas stay pinned -> overflow returns None.
+        assert!(pool.reserve_with(256, 9, mk).is_none());
+
+        // Once GPU reaches seq 10, Arena 0 retires automatically inside `reserve_with`!
+        let (reused_bda0, _, a0_again) = pool.reserve_with(4096, 10, mk).unwrap();
+        assert_eq!(reused_bda0, bda0);
+        assert_eq!(pool.in_flight_count(), 1);
+
+        // Synchronous submit (`seq <= done_seq`) releases immediately without pinning.
+        pool.track_submitted(15, vec![a0_again], 15);
+        assert_eq!(pool.in_flight_count(), 1);
+        let (sync_reused, _, a0_sync) = pool.reserve_with(STAGING_ARENA_BYTES, 15, mk).unwrap();
+        assert_eq!(sync_reused, bda0);
+
+        // Explicit `recycle(20)` frees Arena 1 too.
+        pool.recycle(20);
+        assert_eq!(pool.in_flight_count(), 0);
+        let (reused_bda1, _, a1_again) = pool.reserve_with(STAGING_ARENA_BYTES, 20, mk).unwrap();
+        assert_eq!(reused_bda1, bda1);
+
+        drop((a0_sync, a1_again));
+    }
+
+    #[test]
+    fn staging_pool_concurrent_threads_disjoint_and_nonblocking_create() {
+        use std::sync::Barrier;
+
+        let pool = Arc::new(StagingPool::<MockBacking>::new());
+        let next_id = Arc::new(AtomicU64::new(0));
+
+        // 1. Verify non-blocking `creating` guard: while thread A is inside `make`,
+        //    thread B returns `None` immediately without stalling or exceeding the cap.
+        let enter_make = Arc::new(Barrier::new(2));
+        let release_make = Arc::new(Barrier::new(2));
+        let p_a = Arc::clone(&pool);
+        let id_a = Arc::clone(&next_id);
+        let enter_a = Arc::clone(&enter_make);
+        let release_a = Arc::clone(&release_make);
+        let t_a = std::thread::spawn(move || {
+            p_a.reserve_with(4096, 0, |cap| {
+                enter_a.wait();
+                release_a.wait();
+                make_mock_arena(&id_a, cap)
+            })
+            .map(|(bda, _ptr, arena)| (bda, arena))
+        });
+        enter_make.wait();
+        assert!(
+            pool.reserve_with(4096, 0, |cap| make_mock_arena(&next_id, cap))
+                .is_none(),
+            "concurrent reservation while `creating == true` must return None without blocking"
+        );
+        release_make.wait();
+        let (_, first_hold) = t_a.join().unwrap().expect("creator must succeed");
+        drop(first_hold);
+
+        // 2. Concurrent multi-thread reservation stress test: 8 threads hammer the pool,
+        //    write unique thread patterns into their reserved slices, verify no corruption,
+        //    and assert total arenas never exceed `STAGING_ARENAS` (2).
+        std::thread::scope(|s| {
+            for tid in 0..8u8 {
+                let pool = Arc::clone(&pool);
+                let next_id = Arc::clone(&next_id);
+                s.spawn(move || {
+                    for iter in 0..128u32 {
+                        let req = 256 + ((iter as u64 * 173 + u64::from(tid) * 53) % 65_536);
+                        if let Some((bda, ptr, arena)) =
+                            pool.reserve_with(req, 0, |cap| make_mock_arena(&next_id, cap))
+                        {
+                            assert_eq!(bda % STAGING_ALIGN, 0);
+                            let pat = tid.wrapping_mul(31).wrapping_add(iter as u8);
+                            // SAFETY: `ptr` owns `req` exclusive bytes while `arena` is held.
+                            unsafe {
+                                std::ptr::write_bytes(ptr, pat, req as usize);
+                                let slice = std::slice::from_raw_parts(ptr, req as usize);
+                                assert!(
+                                    slice.iter().all(|&b| b == pat),
+                                    "overlapping reservation detected on thread {tid} iter {iter}"
+                                );
+                            }
+                            drop(arena);
+                        }
+                    }
+                });
+            }
+        });
+        assert!(pool.arena_count() <= STAGING_ARENAS);
+        assert!(next_id.load(Ordering::Relaxed) <= STAGING_ARENAS as u64);
+    }
+
+    #[test]
+    fn staged_subresource_offset_math_bit_exact_all_swizzles_mips_tails_and_arrays() {
+        // Verify that copying ONLY `[slice_mip_offset .. slice_mip_offset + byte_len)`
+        // from `subresource_tiled_range` into an isolated staging buffer and dispatching
+        // `build_staged_subresource_dispatch` (`slice_mip_offset = 0`, `src_limit = byte_len`,
+        // `slice_z = slice`) produces bit-exact matches vs `Layout::detile` across ALL
+        // swizzles, BPP sizes, pipe configs, standard mips, mip tails, and 2D arrays/cubemaps!
+        let cases = [
+            (Swizzle::SW_64KB_R_X, PipeConfig::Pipes32Packers8, 192, 132, 2, 7, 16, 4), // BC7 array + tail
+            (Swizzle::SW_64KB_R_X, PipeConfig::Pipes8Packers4, 128, 128, 6, 7, 16, 4),  // BC7 cubemap + tail
+            (Swizzle::SW_64KB_R_X, PipeConfig::Pipes8Packers4, 128, 96, 2, 6, 8, 4),    // BC1 array + tail
+            (Swizzle::SW_64KB_S_X, PipeConfig::Pipes32Packers8, 96, 80, 2, 6, 4, 1),    // RGBA8 _S_X + tail
+            (Swizzle::SW_64KB_D_X, PipeConfig::Pipes32Packers8, 70, 66, 2, 6, 2, 1),    // R16 odd + tail
+            (Swizzle::SW_64KB_Z_X, PipeConfig::Pipes8Packers4, 73, 65, 2, 6, 1, 1),     // R8 odd + tail
+            (Swizzle::SW_4KB_S_X, PipeConfig::Pipes32Packers8, 96, 72, 2, 5, 8, 1),     // 4KB XOR + tail
+            (Swizzle::SW_64KB_S, PipeConfig::Pipes32Packers8, 128, 128, 2, 7, 16, 4),   // BC7 _S + tail
+            (Swizzle::SW_256B_D, PipeConfig::Pipes32Packers8, 80, 64, 2, 4, 4, 1),      // 256B no tail
+            (Swizzle::LINEAR, PipeConfig::Pipes32Packers8, 77, 65, 2, 4, 1, 1),         // LINEAR array
+        ];
+        for (sw, pipe, w, h, layers, mips, elem_bytes, block) in cases {
+            let mut layout =
+                Layout::new(&desc_2d(w, h, layers, mips, elem_bytes, block, sw)).unwrap();
+            layout.configure_xor(pipe);
+            let packed = layout
+                .gpu_detile_pattern()
+                .map(|p| pack_pattern(&p))
+                .unwrap_or([[0; 2]; 16]);
+            let pat_bda = if sw == Swizzle::LINEAR { 0 } else { 0x2000_0000 };
+
+            let mut tiled = vec![0u8; layout.size as usize];
+            for (i, b) in tiled.iter_mut().enumerate() {
+                *b = ((i.wrapping_mul(2654435761) >> 16) ^ i) as u8;
+            }
+
+            for slice in 0..layout.slices {
+                for mip in 0..layout.mips.len() as u32 {
+                    let (src_off, src_len) = subresource_tiled_range(&layout, mip, slice)
+                        .expect("subresource_tiled_range");
+                    assert!(
+                        src_off + src_len <= layout.size,
+                        "range exceeds layout.size for {sw:?} slice={slice} mip={mip}"
+                    );
+                    // Copy ONLY the isolated subresource slice (simulating `safecopy` into
+                    // `DetileStagingArena` — zero bytes from before `src_off` or after!).
+                    let staged = &tiled[src_off as usize..(src_off + src_len) as usize];
+
+                    let m = &layout.mips[mip as usize];
+                    let pitch = linear_row_pitch(m.width, elem_bytes).unwrap() as usize;
+                    let total = pitch * m.height as usize;
+
+                    let mut ref_lin = vec![0u8; total];
+                    layout
+                        .detile(&tiled, mip, slice, &mut ref_lin, pitch, total)
+                        .unwrap();
+
+                    let (pc, _) = build_staged_subresource_dispatch(
+                        &layout,
+                        mip,
+                        slice,
+                        0x5000_0000,
+                        src_len as u32,
+                        0x3000_0000,
+                        pat_bda,
+                        pitch as u32,
+                    )
+                    .expect("staged dispatch");
+                    assert_eq!(pc.slice_mip_offset, 0);
+                    assert_eq!(pc.src_limit, src_len as u32);
+                    assert_eq!(pc.slice_z, slice);
+
+                    let mut gpu_lin = vec![0u8; total];
+                    sim_shader_detile(&pc, &packed, staged, &mut gpu_lin);
+
+                    let row_bytes = (m.width * elem_bytes) as usize;
+                    for y in 0..m.height as usize {
+                        let lo = y * pitch;
+                        let hi = lo + row_bytes;
+                        assert_eq!(
+                            &gpu_lin[lo..hi],
+                            &ref_lin[lo..hi],
+                            "staged detile mismatch for {sw:?} pipe={pipe:?} {w}x{h} bpp={elem_bytes} slice={slice} mip={mip} tail={:?} row={y}",
+                            m.tail
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn can_fit_in_staging_pool_caps_oversized_textures() {
+        // 2048x2048 BC7 full mip chain: mip 0 = 4 MiB <= 8 MiB, total ~5.33 MiB <= 16 MiB -> fits.
+        let mut ok_2k =
+            Layout::new(&desc_2d(2048, 2048, 1, 12, 16, 4, Swizzle::SW_64KB_R_X)).unwrap();
+        ok_2k.configure_xor(PipeConfig::Pipes32Packers8);
+        assert!(can_fit_in_staging_pool(&ok_2k));
+
+        // 1024x1024 BC7 6-slice cubemap: mip 0 = 1 MiB, total ~8 MiB <= 16 MiB -> fits.
+        let mut ok_cube =
+            Layout::new(&desc_2d(1024, 1024, 6, 11, 16, 4, Swizzle::SW_64KB_R_X)).unwrap();
+        ok_cube.configure_xor(PipeConfig::Pipes32Packers8);
+        assert!(can_fit_in_staging_pool(&ok_cube));
+
+        // 4096x4096 BC7: mip 0 = 16 MiB > 8 MiB arena -> rejects cleanly for CPU fallback.
+        let mut too_big_mip =
+            Layout::new(&desc_2d(4096, 4096, 1, 13, 16, 4, Swizzle::SW_64KB_R_X)).unwrap();
+        too_big_mip.configure_xor(PipeConfig::Pipes32Packers8);
+        assert!(!can_fit_in_staging_pool(&too_big_mip));
+
+        // 2048x2048 BC7 4-slice array: ~21.3 MiB > 16 MiB total cap -> rejects cleanly.
+        let mut too_big_array =
+            Layout::new(&desc_2d(2048, 2048, 4, 12, 16, 4, Swizzle::SW_64KB_R_X)).unwrap();
+        too_big_array.configure_xor(PipeConfig::Pipes32Packers8);
+        assert!(!can_fit_in_staging_pool(&too_big_array));
     }
 }

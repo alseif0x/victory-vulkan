@@ -4425,9 +4425,10 @@ struct Deferred {
     retired_uavs: Vec<(ID3D12Resource, u64)>,
     /// True if any `Step::Run` without an explicit destination range was deferred.
     run_touches_heap_any: bool,
-    /// Explicit `(dst, len)` ranges of `Step::Run` (`CopyMemoryToMemoryX`) steps so
-    /// `submit_vulkan_bypass` only flags `prep_touched_heap` when `in_shader_heap(dst, len)`.
-    run_dsts: Vec<(usize, usize)>,
+    /// Explicit `(step_idx, dst, len)` entries of `Step::Run` (`CopyMemoryToMemoryX`) steps so
+    /// `submit_vulkan_bypass` and `run_deferred` match each step individually (never skipping or
+    /// notifying unrelated `Step::Run` steps in mixed lists).
+    run_dsts: Vec<(usize, usize, usize)>,
     /// Indices into `copies` of `Step::Host` steps that read `Staging` after `Step::Texture`
     /// and therefore require flushing `batch.due` before running.
     host_needs_textures: Vec<usize>,
@@ -9359,12 +9360,20 @@ impl Host {
                 || deferred
                     .run_dsts
                     .iter()
-                    .any(|&(d, l)| crate::descriptor::in_shader_heap(d, l));
+                    .any(|&(_, d, l)| crate::descriptor::in_shader_heap(d, l));
             for (step_idx, step) in deferred.copies.iter().enumerate() {
                 match step {
                     &Step::Copy(dst, src, len) => {
                         let in_heap = crate::descriptor::in_shader_heap(dst, len);
-                        if gpu_only_buf_copy && !in_heap {
+                        // When Class-2 `HeapFeed` owns the 174 MiB graphics heap in VRAM,
+                        // `VkCmd::CopyBuffer` executes copies touching `HeapFeed` directly on
+                        // the GPU in exact command order (skipping CPU `copy_mapped` so stale
+                        // GPU-written `HeapFeed` RAM is never copied onto `dst`).
+                        if !in_heap
+                            && (gpu_only_buf_copy
+                                || crate::vk_vram_residency::heapfeed_overlaps(dst, len)
+                                || crate::vk_vram_residency::heapfeed_overlaps(src, len))
+                        {
                             continue;
                         }
                         if !batch.due.is_empty() {
@@ -9380,20 +9389,39 @@ impl Host {
                         }
                         copy_mapped(dst as *mut u8, src as *const u8, len, true);
                         crate::watch::wrote(dst, len);
+                        crate::vk_vram_residency::heapfeed_layer_wrote(dst, len);
                     }
                     Step::Run(work) => {
+                        let run_dst = deferred
+                            .run_dsts
+                            .iter()
+                            .find(|&&(idx, _, _)| idx == step_idx)
+                            .map(|&(_, d, l)| (d, l));
+                        if let Some((d, l)) = run_dst
+                            && !crate::descriptor::in_shader_heap(d, l)
+                            && crate::vk_vram_residency::heapfeed_overlaps(d, l)
+                        {
+                            continue;
+                        }
                         if !batch.due.is_empty() {
                             let t0 = Instant::now();
                             batch.refresh_textures();
                             tx_us += t0.elapsed().as_micros() as u64;
                         }
-                        if run_touches_heap {
+                        let touches_heap = match run_dst {
+                            Some((d, l)) => crate::descriptor::in_shader_heap(d, l),
+                            None => run_touches_heap,
+                        };
+                        if touches_heap {
                             prep_touched_heap = true;
                             if crate::heap_marks::on() {
                                 crate::heap_marks::prep_wrote();
                             }
                         }
                         work();
+                        if let Some((d, l)) = run_dst {
+                            crate::vk_vram_residency::heapfeed_layer_wrote(d, l);
+                        }
                     }
                     Step::Host(work, _) => {
                         // Only flush `batch.due` before `Step::Host` steps that consume refreshed
@@ -9423,7 +9451,11 @@ impl Host {
                     }
                     Step::Placed(p) => {
                         let in_heap = crate::descriptor::in_shader_heap(p.dst, p.len);
-                        if gpu_only_buf_copy && !in_heap {
+                        if !in_heap
+                            && (gpu_only_buf_copy
+                                || crate::vk_vram_residency::heapfeed_overlaps(p.dst, p.len)
+                                || crate::vk_vram_residency::heapfeed_overlaps(p.src, p.len))
+                        {
                             continue;
                         }
                         if !batch.due.is_empty() {
@@ -9438,6 +9470,7 @@ impl Host {
                             }
                         }
                         let _ = p.prepare(true, false);
+                        crate::vk_vram_residency::heapfeed_layer_wrote(p.dst, p.len);
                     }
                     Step::Fill(..)
                     | Step::Refresh(..)
@@ -13038,13 +13071,14 @@ impl HostList {
         self.changed_something();
     }
 
-    /// Like [`HostList::defer`], recording the exact `(dst, len)` destination of
-    /// `CopyMemoryToMemoryX` so `submit_vulkan_bypass` only triggers a post-prep
-    /// heap sync when `in_shader_heap(dst, len)`.
+    /// Like [`HostList::defer`], recording the exact `(step_idx, dst, len)` of
+    /// `CopyMemoryToMemoryX` so `submit_vulkan_bypass` and `run_deferred` handle
+    /// each `Step::Run` individually.
     pub(crate) fn defer_copy_memory(&self, dst: usize, len: usize, work: impl Fn() + Send + 'static) {
         let mut deferred = self.deferred();
+        let step_idx = deferred.copies.len();
         deferred.copies.push(Step::Run(Box::new(work)));
-        deferred.run_dsts.push((dst, len));
+        deferred.run_dsts.push((step_idx, dst, len));
         deferred.title_written();
         drop(deferred);
         self.changed_something();
@@ -13163,7 +13197,8 @@ impl HostList {
         let (mut us, mut bytes) = (std::time::Duration::ZERO, 0u64);
         #[cfg(feature = "diagnostics")]
         let (mut copies, mut refreshes, mut refreshed) = (0u64, 0u64, 0u64);
-        for (i, step) in self.deferred().copies.iter().enumerate() {
+        let deferred = self.deferred();
+        for (i, step) in deferred.copies.iter().enumerate() {
             kinds[step.kind() as usize] += 1;
             if matches!(step, Step::Copy(..) | Step::Fill(..)) && taken(i) {
                 continue;
@@ -13189,6 +13224,7 @@ impl HostList {
                     copy_mapped(dst as *mut u8, src as *const u8, len, true);
                     // With the submission's one asking: the journal learns it.
                     crate::watch::wrote(dst, len);
+                    crate::vk_vram_residency::heapfeed_layer_wrote(dst, len);
                     batch.kept_checked();
                     // What the card holds there may be another value although
                     // ours did not change.
@@ -13247,6 +13283,7 @@ impl HostList {
                         _ => {}
                     }
                     if free {
+                        crate::vk_vram_residency::heapfeed_layer_wrote(p.dst, p.len);
                         batch.kept_checked();
                     }
                     (started, p.len)
@@ -13287,6 +13324,11 @@ impl HostList {
                     // It wrote title memory, where is not known here: the
                     // submission's one asking ends, later refreshes ask anew.
                     if matches!(step, Step::Run(_)) {
+                        if let Some(&(_, d, l)) =
+                            deferred.run_dsts.iter().find(|&&(idx, _, _)| idx == i)
+                        {
+                            crate::vk_vram_residency::heapfeed_layer_wrote(d, l);
+                        }
                         crate::watch::ask_once_end();
                     }
                     #[cfg(feature = "diagnostics")]

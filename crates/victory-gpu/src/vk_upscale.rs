@@ -26,8 +26,13 @@
 //!      `VkImage` handles (color, depth, motion vectors, exposure, reactive mask,
 //!      transparency mask, output).
 //!    - `VICTORY_VK_UPSCALE=nis`: built-in single-pass Vulkan compute 5-tap
-//!      Catmull-Rom spatial upscaler + Contrast-Adaptive Sharpening (`vk_upscale_cas.spv`)
-//!      operating on the render viewport `[0..render_size]` into `output`.
+//!      Catmull-Rom spatial upscaler + HDR-safe Perceptual Reinhard RCAS / SDR CAS
+//!      (`vk_upscale_cas.spv`) operating on the render viewport `[0..render_size]`
+//!      into `output`.
+//!
+//! 3. **Auto Texture Mip-Bias (`mip_bias`)**:
+//!    Automatic negative texture LOD bias when upscaling is active
+//!    (`VICTORY_MIP_BIAS` / `LARP_MIP_BIAS`), returning `0.0` at native 1.0x.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -35,6 +40,7 @@ use std::ffi::c_void;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// Default post-present NIS sharpening strength when custom render scale or
 /// custom output resolution is active and `VICTORY_VK_SHARPEN` is unset.
@@ -413,6 +419,528 @@ pub fn ffx_is_vk_context(handle: usize) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Auto Texture Mip-Bias (`VICTORY_MIP_BIAS` / `LARP_MIP_BIAS`)
+// ---------------------------------------------------------------------------
+
+pub mod mip_bias {
+    //! Automatic texture LOD bias adjustment when upscaling is active.
+    //!
+    //! Ported from VODKA v0.7.1 `mip_bias.rs` for native Vulkan samplers.
+    //! Controlled by `VICTORY_MIP_BIAS` (takes precedence) and `LARP_MIP_BIAS`:
+    //! - Unset / empty / `auto`: `(render_scale.log2() - 1.0).clamp(-3.0, 0.0)`
+    //!   when `render_scale < 0.999` (NVIDIA DLSS Programming Guide 3.5 formula;
+    //!   `-1.585` at 720p->1080p, `-2.0` at 50%), and strictly `0.0` at native
+    //!   1.0x resolution (zero impact on native rendering).
+    //! - `auto-soft`: `render_scale.log2().clamp(-3.0, 0.0)` when
+    //!   `render_scale < 0.999`, else `0.0` (AMD FSR / Intel XeSS softer bound).
+    //! - `off` / `false` / `0`: disabled (`0.0` delta, samplers untouched).
+    //! - Explicit finite float (e.g. `-1.0`, `-1.5`): fixed offset clamped to
+    //!   `[-15.0, 15.0]` (within NVIDIA `maxSamplerLodBias = 15.0` and Vulkan/D3D12 limits).
+
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
+    /// Primary environment variable name (takes precedence over [`LEGACY_ENV`]).
+    pub const ENV_VAR: &str = "VICTORY_MIP_BIAS";
+    /// Legacy VODKA-compatible environment variable fallback.
+    pub const LEGACY_ENV: &str = "LARP_MIP_BIAS";
+
+    /// Minimum sampler mip LOD bias (`-15.0`, safely within NVIDIA `maxSamplerLodBias = 15.0`).
+    pub const MIP_LOD_BIAS_MIN: f32 = -15.0;
+    /// Maximum sampler mip LOD bias (`15.0`, safely within NVIDIA `maxSamplerLodBias = 15.0`).
+    pub const MIP_LOD_BIAS_MAX: f32 = 15.0;
+
+    /// Clamping range for automatic negative mip bias (`[-3.0, 0.0]`).
+    pub const AUTO_BIAS_MIN: f32 = -3.0;
+    pub const AUTO_BIAS_MAX: f32 = 0.0;
+
+    /// Scale threshold below which upscaling is considered active (`< 0.999`).
+    /// At native 1.0x (`>= 0.999`), auto mip bias strictly returns `0.0`.
+    pub const NATIVE_SCALE_THRESHOLD: f32 = 0.999;
+
+    /// Configured mip-bias policy.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub enum Mode {
+        Off,
+        Auto,
+        AutoSoft,
+        Offset(f32),
+    }
+
+    static MODE: OnceLock<Mode> = OnceLock::new();
+    /// Active `render_width / display_width` ratio as `f32::to_bits` (`0` = unset).
+    static RENDER_RATIO_BITS: AtomicU32 = AtomicU32::new(0);
+    /// Precomputed bias delta as `f32::to_bits` for lock-free single-load reads.
+    static BIAS_DELTA_BITS: AtomicU32 = AtomicU32::new(0);
+
+    /// Parses a single mip-bias value (`off`, `0`, `auto`, `auto-soft`, or finite float).
+    /// Unreadable or non-finite values fall back to [`Mode::Off`].
+    pub fn parse_value(raw: &str) -> Mode {
+        let s = raw.trim();
+        if s.is_empty() {
+            return Mode::Auto;
+        }
+        if s.eq_ignore_ascii_case("off")
+            || s.eq_ignore_ascii_case("false")
+            || s.eq_ignore_ascii_case("none")
+            || s.eq_ignore_ascii_case("disabled")
+        {
+            return Mode::Off;
+        }
+        if s.eq_ignore_ascii_case("auto")
+            || s.eq_ignore_ascii_case("on")
+            || s.eq_ignore_ascii_case("true")
+        {
+            return Mode::Auto;
+        }
+        if s.eq_ignore_ascii_case("auto-soft") || s.eq_ignore_ascii_case("soft") {
+            return Mode::AutoSoft;
+        }
+        match s.parse::<f32>() {
+            Ok(v) if v.is_finite() => {
+                if v == 0.0 {
+                    Mode::Off
+                } else {
+                    Mode::Offset(v.clamp(MIP_LOD_BIAS_MIN, MIP_LOD_BIAS_MAX))
+                }
+            }
+            _ => Mode::Off,
+        }
+    }
+
+    /// Parses `(VICTORY_MIP_BIAS, LARP_MIP_BIAS)` with `VICTORY_MIP_BIAS` taking
+    /// precedence. When both are unset or empty, defaults to [`Mode::Auto`].
+    pub fn parse_env(victory_raw: Option<&str>, larp_raw: Option<&str>) -> Mode {
+        if let Some(v) = victory_raw.map(str::trim).filter(|s| !s.is_empty()) {
+            return parse_value(v);
+        }
+        if let Some(v) = larp_raw.map(str::trim).filter(|s| !s.is_empty()) {
+            return parse_value(v);
+        }
+        Mode::Auto
+    }
+
+    /// Computes the mip LOD bias delta for `(mode, scale)`. Always finite.
+    /// Strictly returns `0.0` at native scale (`scale >= 0.999`) or when `scale` is `None`.
+    pub fn compute_offset(mode: Mode, scale: Option<f32>) -> f32 {
+        match mode {
+            Mode::Off => 0.0,
+            Mode::Auto => match scale {
+                Some(r) if r.is_finite() && r > 0.0 && r < NATIVE_SCALE_THRESHOLD => {
+                    (r.log2() - 1.0).clamp(AUTO_BIAS_MIN, AUTO_BIAS_MAX)
+                }
+                _ => 0.0,
+            },
+            Mode::AutoSoft => match scale {
+                Some(r) if r.is_finite() && r > 0.0 && r < NATIVE_SCALE_THRESHOLD => {
+                    r.log2().clamp(AUTO_BIAS_MIN, AUTO_BIAS_MAX)
+                }
+                _ => 0.0,
+            },
+            Mode::Offset(v) => {
+                if v.is_finite() {
+                    v.clamp(MIP_LOD_BIAS_MIN, MIP_LOD_BIAS_MAX)
+                } else {
+                    0.0
+                }
+            }
+        }
+    }
+
+    /// Parses a single render-scale env value (finite float > 0, optional `%`,
+    /// or common preset name) into a render-to-display width ratio.
+    pub fn parse_render_scale_value(raw: &str) -> Option<f32> {
+        let s = raw.trim();
+        if s.is_empty() {
+            return None;
+        }
+        if s.eq_ignore_ascii_case("native") || s.eq_ignore_ascii_case("dlaa") {
+            return Some(1.0);
+        }
+        if s.eq_ignore_ascii_case("quality") {
+            return Some(2.0 / 3.0);
+        }
+        if s.eq_ignore_ascii_case("balanced") {
+            return Some(0.58);
+        }
+        if s.eq_ignore_ascii_case("performance") {
+            return Some(0.5);
+        }
+        if s.eq_ignore_ascii_case("ultra-performance")
+            || s.eq_ignore_ascii_case("ultra_performance")
+        {
+            return Some(1.0 / 3.0);
+        }
+        if let Some(pct) = s.strip_suffix('%') {
+            return pct
+                .trim()
+                .parse::<f32>()
+                .ok()
+                .map(|v| v / 100.0)
+                .filter(|r| r.is_finite() && *r > 0.0);
+        }
+        s.parse::<f32>()
+            .ok()
+            .filter(|r| r.is_finite() && *r > 0.0)
+    }
+
+    /// Parses `(VICTORY_RENDER_SCALE, LARP_RENDER_SCALE)` with `VICTORY_RENDER_SCALE`
+    /// taking precedence.
+    pub fn parse_render_scale_env(
+        victory_raw: Option<&str>,
+        larp_raw: Option<&str>,
+    ) -> Option<f32> {
+        if let Some(v) = victory_raw.map(str::trim).filter(|s| !s.is_empty()) {
+            return parse_render_scale_value(v);
+        }
+        if let Some(v) = larp_raw.map(str::trim).filter(|s| !s.is_empty()) {
+            return parse_render_scale_value(v);
+        }
+        None
+    }
+
+    /// Returns the active [`Mode`] parsed from `VICTORY_MIP_BIAS` / `LARP_MIP_BIAS`.
+    /// On first initialization, also seeds `RENDER_RATIO_BITS` from
+    /// `VICTORY_RENDER_SCALE` / `LARP_RENDER_SCALE` (if still unset) so boot-time
+    /// samplers and default passthrough mode receive automatic mip-bias without
+    /// waiting for Frame 1's `ffx_dispatch`. Native `>= 0.999` or unset still
+    /// strictly yields `0.0`.
+    pub fn mode() -> Mode {
+        *MODE.get_or_init(|| {
+            let v = std::env::var(ENV_VAR).ok();
+            let l = std::env::var(LEGACY_ENV).ok();
+            let m = parse_env(v.as_deref(), l.as_deref());
+            let rs_v = std::env::var("VICTORY_RENDER_SCALE").ok();
+            let rs_l = std::env::var("LARP_RENDER_SCALE").ok();
+            if let Some(seeded) = parse_render_scale_env(rs_v.as_deref(), rs_l.as_deref()) {
+                let _ = RENDER_RATIO_BITS.compare_exchange(
+                    0,
+                    seeded.to_bits(),
+                    Relaxed,
+                    Relaxed,
+                );
+            }
+            let ratio = render_scale();
+            let delta = compute_offset(m, ratio);
+            BIAS_DELTA_BITS.store(delta.to_bits(), Relaxed);
+            if v.is_some() || l.is_some() || delta != 0.0 {
+                tracing::info!(
+                    mode = ?m,
+                    scale = ?ratio,
+                    delta,
+                    "[victory-vulkan] texture mip-bias policy initialized (VICTORY_MIP_BIAS)"
+                );
+            }
+            m
+        })
+    }
+
+    /// Returns the last reported render-to-display scale ratio (`None` if unset).
+    #[inline]
+    pub fn render_scale() -> Option<f32> {
+        let bits = RENDER_RATIO_BITS.load(Relaxed);
+        (bits != 0).then(|| f32::from_bits(bits))
+    }
+
+    /// Updates the active render-to-display scale (`render_width / upscale_width`)
+    /// used by `auto` and `auto-soft`. Pass `None` or `Some(1.0)` when upscaling
+    /// is inactive or at native resolution.
+    pub fn set_scale(scale: Option<f32>) {
+        let bits = scale
+            .filter(|r| r.is_finite() && *r > 0.0)
+            .map_or(0, f32::to_bits);
+        RENDER_RATIO_BITS.store(bits, Relaxed);
+        let delta = compute_offset(mode(), render_scale());
+        BIAS_DELTA_BITS.store(delta.to_bits(), Relaxed);
+    }
+
+    /// Seeds the render-to-display scale only if still unset (`0`), returning
+    /// `true` if seeded. Ensures `mode()` (and any `VICTORY_RENDER_SCALE` /
+    /// `LARP_RENDER_SCALE` boot seed) runs first.
+    pub fn seed_scale_if_unset(scale: Option<f32>) -> bool {
+        let _ = mode();
+        let Some(r) = scale.filter(|r| r.is_finite() && *r > 0.0) else {
+            return false;
+        };
+        if RENDER_RATIO_BITS
+            .compare_exchange(0, r.to_bits(), Relaxed, Relaxed)
+            .is_ok()
+        {
+            let delta = compute_offset(mode(), render_scale());
+            BIAS_DELTA_BITS.store(delta.to_bits(), Relaxed);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Lock-free read of the current texture mip LOD bias delta (`0.0` at native scale).
+    #[inline]
+    pub fn bias_delta() -> f32 {
+        let _ = mode();
+        f32::from_bits(BIAS_DELTA_BITS.load(Relaxed))
+    }
+
+    /// Applies an explicit `delta` to `original_bias`, returning `original_bias`
+    /// untouched when `delta == 0.0` and clamping to `[-15.0, 15.0]` otherwise.
+    #[inline]
+    pub fn adjust_sampler_bias_with_delta(original_bias: f32, delta: f32) -> f32 {
+        if delta == 0.0 || !delta.is_finite() {
+            return original_bias;
+        }
+        let base = if original_bias.is_finite() {
+            original_bias
+        } else {
+            0.0
+        };
+        (base + delta).clamp(MIP_LOD_BIAS_MIN, MIP_LOD_BIAS_MAX)
+    }
+
+    /// Applies the active [`bias_delta`] to a sampler's `original_bias`.
+    /// Returns `original_bias` unchanged when `bias_delta() == 0.0` (native 1.0x
+    /// or disabled), else `(original_bias + delta).clamp(-15.0, 15.0)`.
+    #[inline]
+    pub fn adjust_sampler_bias(original_bias: f32) -> f32 {
+        adjust_sampler_bias_with_delta(original_bias, bias_delta())
+    }
+
+    /// Returns whether a sampler with the given filter/LOD properties is eligible
+    /// for automatic mip-bias adjustment (matches VODKA v0.7.1 `mip_bias::apply`:
+    /// leaves comparison samplers, min/max reduction samplers, flat-LOD samplers,
+    /// and pure point-filtered samplers untouched).
+    #[inline]
+    pub fn should_adjust_sampler(
+        is_comparison: bool,
+        is_min_max_reduction: bool,
+        is_point_only: bool,
+        min_lod: f32,
+        max_lod: f32,
+    ) -> bool {
+        !is_comparison
+            && !is_min_max_reduction
+            && !is_point_only
+            && min_lod.is_finite()
+            && max_lod.is_finite()
+            && min_lod < max_lod
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FSR 3.1 Discontinuity Reset Tracking & Parameter Sanitization
+// ---------------------------------------------------------------------------
+
+/// Maximum valid `frame_time_delta` (ms) before forcing an FSR history reset.
+pub const FSR_MAX_VALID_FRAME_TIME_MS: f32 = 500.0;
+/// Maximum wall-clock gap (ms) between FSR dispatches before forcing a reset.
+pub const FSR_MAX_DISPATCH_GAP_MS: u64 = 350;
+/// Maximum present-frame advance before treating intervening frames as skipped
+/// (`delta > 2` triggers a discontinuity reset on menu/loading transitions).
+pub const FSR_MAX_SKIPPED_FRAMES: u64 = 2;
+/// Nominal 60 FPS fallback frame time delta (ms) when title passes invalid delta.
+pub const FSR_DEFAULT_FRAME_TIME_MS: f32 = 16.6667;
+/// Default vertical FOV (60 degrees in radians) if title passes invalid FOV.
+pub const FSR_DEFAULT_FOV_Y: f32 = std::f32::consts::FRAC_PI_3;
+
+static PRESENT_FRAME_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Returns the monotonic Vulkan present-frame counter used to detect skipped
+/// frames across menus, loading screens, or pauses.
+#[inline]
+pub fn current_present_frame() -> u64 {
+    PRESENT_FRAME_COUNTER.load(Relaxed)
+}
+
+/// Reason why [`FsrHistoryTracker::evaluate_reset`] requested a temporal reset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FsrResetReason {
+    None,
+    TitleRequested,
+    FirstFrame,
+    PendingGap,
+    DimensionChanged,
+    InvalidFrameTime,
+    FrameGap,
+    TimeGap,
+}
+
+/// Per-context temporal discontinuity and missed-frame tracker for FSR 3.1 Vulkan.
+///
+/// Mirrors VODKA v0.7.1 `fsr::Upscaler` (`pending_reset` is only consumed by a
+/// successful dispatch so a missed or failed frame guarantees the next valid
+/// dispatch resets temporal history) and catches dimension changes, invalid
+/// `frame_time_delta`, skipped present frames (`> 2`), and wall-clock pauses
+/// (`> 350 ms`).
+#[derive(Clone, Debug, Default)]
+pub struct FsrHistoryTracker {
+    pub last_render_size: Option<[u32; 2]>,
+    pub last_upscale_size: Option<[u32; 2]>,
+    pub last_dispatch_frame: Option<u64>,
+    pub last_dispatch_time: Option<Instant>,
+    pub pending_reset: bool,
+    pub dispatch_count: u64,
+    pub forced_resets: u64,
+}
+
+impl FsrHistoryTracker {
+    /// Evaluates whether the upcoming FSR dispatch must force `reset = true`.
+    pub fn evaluate_reset(
+        &self,
+        title_reset: bool,
+        render_size: [u32; 2],
+        upscale_size: [u32; 2],
+        frame_time_delta_ms: f32,
+        current_frame: Option<u64>,
+        now: Instant,
+    ) -> (bool, FsrResetReason) {
+        if title_reset {
+            return (true, FsrResetReason::TitleRequested);
+        }
+        if self.pending_reset {
+            return (true, FsrResetReason::PendingGap);
+        }
+        if self.dispatch_count == 0 {
+            return (true, FsrResetReason::FirstFrame);
+        }
+        if self.last_render_size != Some(render_size)
+            || self.last_upscale_size != Some(upscale_size)
+        {
+            return (true, FsrResetReason::DimensionChanged);
+        }
+        if !frame_time_delta_ms.is_finite()
+            || frame_time_delta_ms <= 0.0
+            || frame_time_delta_ms > FSR_MAX_VALID_FRAME_TIME_MS
+        {
+            return (true, FsrResetReason::InvalidFrameTime);
+        }
+        if let (Some(prev), Some(curr)) = (self.last_dispatch_frame, current_frame)
+            && (curr < prev || curr.saturating_sub(prev) > FSR_MAX_SKIPPED_FRAMES)
+        {
+            return (true, FsrResetReason::FrameGap);
+        }
+        if let Some(prev_t) = self.last_dispatch_time
+            && now.saturating_duration_since(prev_t) > Duration::from_millis(FSR_MAX_DISPATCH_GAP_MS)
+        {
+            return (true, FsrResetReason::TimeGap);
+        }
+        (false, FsrResetReason::None)
+    }
+
+    /// Commits a successful FSR dispatch, consuming any pending reset gap.
+    pub fn record_success(
+        &mut self,
+        render_size: [u32; 2],
+        upscale_size: [u32; 2],
+        current_frame: Option<u64>,
+        now: Instant,
+        forced_reset: bool,
+    ) {
+        self.last_render_size = Some(render_size);
+        self.last_upscale_size = Some(upscale_size);
+        self.last_dispatch_frame = current_frame;
+        self.last_dispatch_time = Some(now);
+        self.pending_reset = false;
+        self.dispatch_count += 1;
+        if forced_reset {
+            self.forced_resets += 1;
+        }
+    }
+
+    /// Marks a skipped or failed FSR dispatch so the next successful dispatch
+    /// is guaranteed to reset temporal history.
+    pub fn record_missed(&mut self) {
+        self.pending_reset = true;
+    }
+}
+
+/// Sanitized floating-point parameters passed to AMD FidelityFX FSR 3.1 Vulkan
+/// so NaN/Inf or out-of-domain camera/frame inputs can never corrupt history.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SanitizedFsrParams {
+    pub jitter: [f32; 2],
+    pub motion_scale: [f32; 2],
+    pub enable_sharpening: bool,
+    pub sharpness: f32,
+    pub frame_time_delta: f32,
+    pub pre_exposure: f32,
+    pub camera_near: f32,
+    pub camera_far: f32,
+    pub camera_fov_y: f32,
+    pub view_space_to_meters: f32,
+}
+
+#[inline]
+fn sanitize_finite(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() { v } else { fallback }
+}
+
+#[inline]
+fn sanitize_positive(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() && v > 0.0 { v } else { fallback }
+}
+
+/// Sanitizes all floating-point fields of a [`VkUpscaleDispatch`] against NaN,
+/// Inf, and invalid non-positive values before passing to FSR 3.1 Vulkan DLL.
+pub fn sanitize_fsr_dispatch(
+    d: &VkUpscaleDispatch,
+    fallback_sharpness: f32,
+) -> SanitizedFsrParams {
+    let title_sharp = if d.enable_sharpening && d.sharpness.is_finite() && d.sharpness > 0.0 {
+        d.sharpness.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let fb_sharp = if fallback_sharpness.is_finite() && fallback_sharpness > 0.0 {
+        fallback_sharpness.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let sharpness = if title_sharp > 0.0 { title_sharp } else { fb_sharp };
+    let frame_time_delta = if d.frame_time_delta.is_finite()
+        && d.frame_time_delta > 0.0
+        && d.frame_time_delta <= FSR_MAX_VALID_FRAME_TIME_MS
+    {
+        d.frame_time_delta
+    } else {
+        FSR_DEFAULT_FRAME_TIME_MS
+    };
+    let camera_fov_y = if d.camera_fov_y.is_finite()
+        && d.camera_fov_y > 0.0
+        && d.camera_fov_y < std::f32::consts::PI
+    {
+        d.camera_fov_y.clamp(1e-3, std::f32::consts::PI - 1e-3)
+    } else {
+        FSR_DEFAULT_FOV_Y
+    };
+    let mut camera_near = sanitize_positive(d.camera_near, 0.1);
+    let mut camera_far = sanitize_positive(d.camera_far, 1000.0);
+    if (camera_far - camera_near).abs() <= 1e-6 {
+        camera_far = if camera_near < 500.0 { 1000.0 } else { 0.1 };
+        if (camera_far - camera_near).abs() <= 1e-6 {
+            camera_near = 0.1;
+            camera_far = 1000.0;
+        }
+    }
+    SanitizedFsrParams {
+        jitter: [
+            sanitize_finite(d.jitter[0], 0.0),
+            sanitize_finite(d.jitter[1], 0.0),
+        ],
+        motion_scale: [
+            sanitize_finite(d.motion_scale[0], 0.0),
+            sanitize_finite(d.motion_scale[1], 0.0),
+        ],
+        enable_sharpening: sharpness > 0.0,
+        sharpness,
+        frame_time_delta,
+        pre_exposure: sanitize_positive(d.pre_exposure, 1.0),
+        camera_near,
+        camera_far,
+        camera_fov_y,
+        view_space_to_meters: sanitize_positive(d.view_space_to_meters, 1.0),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // FidelityFX Jitter Math (SDK-exact formulas for standalone Vulkan contexts)
 // ---------------------------------------------------------------------------
 
@@ -484,6 +1012,7 @@ struct FfxQueryGpuMemory {
 
 struct VkFfxContextEntry {
     desc: VkFfxCreateDesc,
+    history: FsrHistoryTracker,
     #[cfg(all(windows, feature = "vulkan"))]
     fsr_vk_ctx: Option<fsr_vk::FsrVkContext>,
 }
@@ -534,11 +1063,20 @@ pub fn ffx_create_context(desc: VkFfxCreateDesc) -> Option<usize> {
     #[cfg(not(all(windows, feature = "vulkan")))]
     let backend_name = "stub";
 
+    // Seed mip_bias early on context creation (before Frame 1's ffx_dispatch)
+    // when no render scale was configured via env yet; native 1.0 still yields 0.0.
+    if desc.max_render[0] > 0 && desc.max_output[0] > 0 {
+        let _ = mip_bias::seed_scale_if_unset(Some(
+            desc.max_render[0] as f32 / desc.max_output[0] as f32,
+        ));
+    }
+
     with_contexts(|m| {
         m.insert(
             handle,
             VkFfxContextEntry {
                 desc,
+                history: FsrHistoryTracker::default(),
                 #[cfg(all(windows, feature = "vulkan"))]
                 fsr_vk_ctx,
             },
@@ -561,7 +1099,11 @@ pub fn ffx_destroy_context(handle: usize) -> bool {
     if !ffx_is_vk_context(handle) {
         return false;
     }
-    with_contexts(|m| m.remove(&handle).is_some())
+    let (removed, empty) = with_contexts(|m| (m.remove(&handle).is_some(), m.is_empty()));
+    if removed && empty {
+        mip_bias::set_scale(None);
+    }
+    removed
 }
 
 /// Handles `ffxConfigure` for a Vulkan upscaler context.
@@ -656,8 +1198,21 @@ pub fn ffx_context_desc(handle: usize) -> Option<VkFfxCreateDesc> {
 
 /// Queues a Vulkan upscaling dispatch onto `list_id`'s Vulkan command list.
 pub fn ffx_dispatch(list_id: usize, dispatch: VkUpscaleDispatch) -> bool {
-    if !ffx_is_vk_context(dispatch.context_handle) || list_id == 0 {
+    if !ffx_is_vk_context(dispatch.context_handle) {
         return false;
+    }
+    if list_id == 0 {
+        with_contexts(|m| {
+            if let Some(entry) = m.get_mut(&dispatch.context_handle) {
+                entry.history.record_missed();
+            }
+        });
+        return false;
+    }
+    if dispatch.render_size[0] > 0 && dispatch.upscale_size[0] > 0 {
+        mip_bias::set_scale(Some(
+            dispatch.render_size[0] as f32 / dispatch.upscale_size[0] as f32,
+        ));
     }
     #[cfg(all(windows, feature = "vulkan"))]
     {
@@ -1219,6 +1774,10 @@ mod vk_impl {
         rec: &mut CommandRecorder<'_>,
         base_tex: Option<&VulkanTexture>,
     ) -> Option<vk::ImageView> {
+        // Advance monotonic present-frame counter unconditionally (~1 ns) so
+        // FSR discontinuity tracking can detect skipped frames across menus
+        // and loading transitions even when post-present NIS is disabled.
+        PRESENT_FRAME_COUNTER.fetch_add(1, Relaxed);
         let strength = sharpen_strength();
         if strength <= 0.0 || GIVEN_UP.load(Relaxed) {
             return None;
@@ -1235,7 +1794,7 @@ mod vk_impl {
     /// Executes a queued `VkCmd::Upscale` inside the active Vulkan command list.
     /// Attempts AMD FidelityFX FSR 3.1 Vulkan first (when the context has a live
     /// FSR Vulkan runtime handle), then falls back cleanly to our built-in Vulkan
-    /// compute 5-tap Catmull-Rom + CAS pass.
+    /// compute 5-tap Catmull-Rom + HDR-safe Perceptual Reinhard RCAS / SDR CAS pass.
     pub(crate) fn execute_upscale(
         dev: &Arc<VulkanDevice>,
         upscaler_mu: &Mutex<Option<VkUpscaler>>,
@@ -1245,15 +1804,52 @@ mod vk_impl {
     ) -> bool {
         // 1. Try optional native AMD FidelityFX FSR 3.1 Vulkan DLL dispatch.
         let fsr_ran = with_contexts(|m| {
-            m.get_mut(&dispatch.context_handle)
-                .and_then(|e| e.fsr_vk_ctx.as_mut())
-                .is_some_and(|ctx| ctx.dispatch(rec, dispatch, texs))
+            let Some(entry) = m.get_mut(&dispatch.context_handle) else {
+                return false;
+            };
+            let Some(ctx) = entry.fsr_vk_ctx.as_mut() else {
+                return false;
+            };
+            let now = Instant::now();
+            let frame = Some(current_present_frame());
+            let (effective_reset, reason) = entry.history.evaluate_reset(
+                dispatch.reset,
+                dispatch.render_size,
+                dispatch.upscale_size,
+                dispatch.frame_time_delta,
+                frame,
+                now,
+            );
+            let sanitized = sanitize_fsr_dispatch(dispatch, sharpen_strength());
+            let ok = ctx.dispatch(rec, dispatch, &sanitized, effective_reset, texs);
+            if ok {
+                let forced = effective_reset && !dispatch.reset;
+                entry.history.record_success(
+                    dispatch.render_size,
+                    dispatch.upscale_size,
+                    frame,
+                    now,
+                    forced,
+                );
+                if forced && entry.history.forced_resets <= 8 {
+                    tracing::info!(
+                        reason = ?reason,
+                        render = ?dispatch.render_size,
+                        upscale = ?dispatch.upscale_size,
+                        frame_time_delta = dispatch.frame_time_delta,
+                        "[victory-vulkan] FSR 3.1 Vulkan forced temporal history reset"
+                    );
+                }
+            } else {
+                entry.history.record_missed();
+            }
+            ok
         });
         if fsr_ran {
             return true;
         }
 
-        // 2. Built-in Vulkan compute spatial upscale + CAS sharpen pass.
+        // 2. Built-in Vulkan compute spatial upscale + HDR Reinhard RCAS / SDR CAS pass.
         let (Some(src), Some(dst)) = (texs[0].as_deref(), texs[6].as_deref()) else {
             return false;
         };
@@ -1262,8 +1858,11 @@ mod vk_impl {
         }
         let hdr = (dispatch.create_flags & FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE) != 0
             || is_linear_hdr_format(dst.format);
-        let sharp = if dispatch.enable_sharpening && dispatch.sharpness > 0.0 {
-            dispatch.sharpness
+        let sharp = if dispatch.enable_sharpening
+            && dispatch.sharpness.is_finite()
+            && dispatch.sharpness > 0.0
+        {
+            dispatch.sharpness.clamp(0.0, 1.0)
         } else {
             sharpen_strength()
         };
@@ -1625,6 +2224,8 @@ mod fsr_vk {
             &mut self,
             rec: &mut CommandRecorder<'_>,
             d: &VkUpscaleDispatch,
+            sanitized: &SanitizedFsrParams,
+            effective_reset: bool,
             texs: &[Option<Arc<VulkanTexture>>; 7],
         ) -> bool {
             let Ok(api) = api() else {
@@ -1644,11 +2245,6 @@ mod fsr_vk {
                     resources[i] = vk_resource(t, state);
                 }
             }
-            let sharp = if d.enable_sharpening && d.sharpness > 0.0 {
-                d.sharpness
-            } else {
-                sharpen_strength()
-            };
             let mut desc = FfxDispatchUpscaleDesc {
                 header: FfxHeader {
                     kind: FFX_DISPATCH_UPSCALE,
@@ -1656,19 +2252,19 @@ mod fsr_vk {
                 },
                 command_list: victory_vulkan::vk::Handle::as_raw(rec.raw()) as *mut c_void,
                 resources,
-                jitter: d.jitter,
-                motion_scale: d.motion_scale,
+                jitter: sanitized.jitter,
+                motion_scale: sanitized.motion_scale,
                 render_size: d.render_size,
                 upscale_size: d.upscale_size,
-                enable_sharpening: u8::from(sharp > 0.0),
-                sharpness: sharp,
-                frame_time_delta: d.frame_time_delta,
-                pre_exposure: d.pre_exposure,
-                reset: u8::from(d.reset),
-                camera_near: d.camera_near,
-                camera_far: d.camera_far,
-                camera_fov_y: d.camera_fov_y,
-                view_space_to_meters: d.view_space_to_meters,
+                enable_sharpening: u8::from(sanitized.enable_sharpening),
+                sharpness: sanitized.sharpness,
+                frame_time_delta: sanitized.frame_time_delta,
+                pre_exposure: sanitized.pre_exposure,
+                reset: u8::from(effective_reset),
+                camera_near: sanitized.camera_near,
+                camera_far: sanitized.camera_far,
+                camera_fov_y: sanitized.camera_fov_y,
+                view_space_to_meters: sanitized.view_space_to_meters,
                 flags: d.dispatch_flags,
             };
             let code = unsafe { (api.dispatch)(&mut self.handle, &mut desc.header) };
@@ -1848,6 +2444,7 @@ mod tests {
                         max_render: [1706, 960],
                         max_output: [2560, 1440],
                     },
+                    history: FsrHistoryTracker::default(),
                     #[cfg(all(windows, feature = "vulkan"))]
                     fsr_vk_ctx: None,
                 },
@@ -1908,5 +2505,381 @@ mod tests {
         assert_eq!(fsr_vk::vk_format_to_ffx_surface_format(vk::Format::R16G16_SFLOAT), 18);
         assert_eq!(fsr_vk::vk_format_to_ffx_surface_format(vk::Format::D32_SFLOAT), 28);
         assert_eq!(fsr_vk::vk_format_to_ffx_surface_format(vk::Format::UNDEFINED), 0);
+    }
+
+    #[test]
+    fn vk_upscale_cas_spv_magic_alignment_and_version() {
+        assert!(VK_UPSCALE_CAS_SPV.len() >= 20);
+        assert_eq!(VK_UPSCALE_CAS_SPV.len() % 4, 0);
+        let words = spv_bytes_to_words(VK_UPSCALE_CAS_SPV);
+        assert_eq!(words[0], 0x0723_0203, "SPIR-V magic mismatch");
+        // Compiled with --target-env vulkan1.3 (SPIR-V 1.6 = 0x00010600).
+        assert!(
+            words[1] >= 0x0001_0600,
+            "expected SPIR-V 1.6+, got {:#x}",
+            words[1]
+        );
+        assert!(words[3] > 0, "SPIR-V ID bound must be non-zero");
+    }
+
+    #[test]
+    fn mip_bias_env_parsing_and_precedence() {
+        use mip_bias::{MIP_LOD_BIAS_MAX, MIP_LOD_BIAS_MIN, Mode, parse_env};
+
+        // Unset or empty defaults to Auto.
+        assert_eq!(parse_env(None, None), Mode::Auto);
+        assert_eq!(parse_env(Some(""), Some("  ")), Mode::Auto);
+
+        // VICTORY_MIP_BIAS takes precedence over LARP_MIP_BIAS.
+        assert_eq!(parse_env(Some("off"), Some("-1.0")), Mode::Off);
+        assert_eq!(parse_env(Some("0"), Some("-1.5")), Mode::Off);
+        assert_eq!(parse_env(Some("0.0"), Some("auto")), Mode::Off);
+        assert_eq!(parse_env(Some("-0.75"), Some("-1.5")), Mode::Offset(-0.75));
+        assert_eq!(parse_env(Some("auto-soft"), Some("off")), Mode::AutoSoft);
+
+        // Falls back to LARP_MIP_BIAS when VICTORY_MIP_BIAS is unset/empty.
+        assert_eq!(parse_env(None, Some("-1.25")), Mode::Offset(-1.25));
+        assert_eq!(parse_env(Some("  "), Some("off")), Mode::Off);
+        assert_eq!(parse_env(None, Some("AUTO")), Mode::Auto);
+        assert_eq!(parse_env(None, Some("auto-soft")), Mode::AutoSoft);
+
+        // Clamping & invalid inputs.
+        assert_eq!(parse_env(Some("-99.0"), None), Mode::Offset(MIP_LOD_BIAS_MIN));
+        assert_eq!(parse_env(Some("99.0"), None), Mode::Offset(MIP_LOD_BIAS_MAX));
+        assert_eq!(parse_env(Some("NaN"), None), Mode::Off);
+        assert_eq!(parse_env(Some("inf"), None), Mode::Off);
+        assert_eq!(parse_env(Some("nonsense"), None), Mode::Off);
+    }
+
+    #[test]
+    fn mip_bias_formulas_native_zero_and_scaled_curves() {
+        use mip_bias::{Mode, compute_offset};
+
+        // Native 1.0x and >= 0.999 strictly return 0.0 (zero impact on native 1080p).
+        for native in [None, Some(1.0), Some(0.999), Some(0.9995), Some(1.5), Some(0.0), Some(-1.0), Some(f32::NAN), Some(f32::INFINITY)] {
+            assert_eq!(compute_offset(Mode::Auto, native), 0.0, "Auto({native:?})");
+            assert_eq!(compute_offset(Mode::AutoSoft, native), 0.0, "AutoSoft({native:?})");
+        }
+
+        // Scaled Quality (0.67 / 2/3) and Performance (0.5).
+        let q67 = compute_offset(Mode::Auto, Some(0.67));
+        let expected_q67 = (0.67f32.log2() - 1.0).clamp(-3.0, 0.0);
+        assert!((q67 - expected_q67).abs() < 1e-6);
+        assert!((q67 - (-1.5778)).abs() < 1e-3);
+
+        let q_720_1080 = compute_offset(Mode::Auto, Some(1280.0 / 1920.0));
+        assert!((q_720_1080 - (-1.585)).abs() < 1e-3);
+
+        let perf_half = compute_offset(Mode::Auto, Some(0.5));
+        assert!((perf_half - (-2.0)).abs() < 1e-6);
+
+        let perf_half_soft = compute_offset(Mode::AutoSoft, Some(0.5));
+        assert!((perf_half_soft - (-1.0)).abs() < 1e-6);
+
+        // Extreme downscale clamps safely to -3.0.
+        assert_eq!(compute_offset(Mode::Auto, Some(0.1)), -3.0);
+
+        // Off and explicit Offset modes.
+        assert_eq!(compute_offset(Mode::Off, Some(0.5)), 0.0);
+        assert_eq!(compute_offset(Mode::Offset(-1.0), None), -1.0);
+        assert_eq!(compute_offset(Mode::Offset(-1.0), Some(1.0)), -1.0);
+        assert_eq!(compute_offset(Mode::Offset(f32::NAN), None), 0.0);
+    }
+
+    static MIP_BIAS_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn mip_bias_render_scale_boot_seeding_env_and_seed_if_unset() {
+        use mip_bias::{
+            Mode, bias_delta, compute_offset, mode, parse_render_scale_env, render_scale,
+            seed_scale_if_unset, set_scale,
+        };
+
+        // Env parsing: VICTORY_RENDER_SCALE takes precedence over LARP_RENDER_SCALE.
+        assert_eq!(parse_render_scale_env(None, None), None);
+        assert_eq!(parse_render_scale_env(Some(""), Some("  ")), None);
+        assert_eq!(parse_render_scale_env(Some("0.67"), Some("0.5")), Some(0.67));
+        assert_eq!(parse_render_scale_env(None, Some("0.5")), Some(0.5));
+        assert_eq!(parse_render_scale_env(Some("1"), None), Some(1.0));
+        assert_eq!(parse_render_scale_env(Some("67%"), None), Some(0.67));
+        assert_eq!(parse_render_scale_env(Some("performance"), None), Some(0.5));
+        assert_eq!(parse_render_scale_env(Some("native"), None), Some(1.0));
+        assert_eq!(parse_render_scale_env(Some("0"), None), None);
+        assert_eq!(parse_render_scale_env(Some("-0.5"), None), None);
+        assert_eq!(parse_render_scale_env(Some("NaN"), None), None);
+
+        // Seeded native 1.0x still strictly yields 0.0 delta.
+        assert_eq!(compute_offset(Mode::Auto, parse_render_scale_env(Some("1"), None)), 0.0);
+        // Seeded 0.67 yields expected negative bias in passthrough & before Frame 1.
+        let seeded_67 = compute_offset(Mode::Auto, parse_render_scale_env(Some("0.67"), None));
+        assert!((seeded_67 - (-1.5778)).abs() < 1e-3);
+
+        // Live compare_exchange seeding path (boot-time / ffx_create_context).
+        let _guard = MIP_BIAS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if mode() == Mode::Auto {
+            set_scale(None);
+            assert_eq!(render_scale(), None);
+            assert_eq!(bias_delta(), 0.0);
+
+            // First seed (e.g. Series S 1280x720 -> 1920x1080) takes effect immediately.
+            assert!(seed_scale_if_unset(Some(1280.0 / 1920.0)));
+            assert!((bias_delta() - (-1.585)).abs() < 1e-3);
+
+            // Second seed does NOT clobber an already-populated scale.
+            assert!(!seed_scale_if_unset(Some(0.5)));
+            assert!((bias_delta() - (-1.585)).abs() < 1e-3);
+
+            // Native 1.0 seed keeps bias_delta strictly 0.0.
+            set_scale(None);
+            assert!(seed_scale_if_unset(Some(1.0)));
+            assert_eq!(render_scale(), Some(1.0));
+            assert_eq!(bias_delta(), 0.0);
+
+            set_scale(None);
+        }
+    }
+
+    #[test]
+    fn mip_bias_adjust_sampler_bias_clamping_and_live_atomic() {
+        use mip_bias::{
+            MIP_LOD_BIAS_MAX, MIP_LOD_BIAS_MIN, Mode, adjust_sampler_bias,
+            adjust_sampler_bias_with_delta, bias_delta, mode, render_scale, set_scale,
+            should_adjust_sampler,
+        };
+
+        assert_eq!(MIP_LOD_BIAS_MIN, -15.0);
+        assert_eq!(MIP_LOD_BIAS_MAX, 15.0);
+
+        // Zero delta returns original bias untouched (including negative/positive/zero).
+        assert_eq!(adjust_sampler_bias_with_delta(-0.5, 0.0), -0.5);
+        assert_eq!(adjust_sampler_bias_with_delta(0.0, 0.0), 0.0);
+        assert_eq!(adjust_sampler_bias_with_delta(2.25, 0.0), 2.25);
+
+        // Non-zero delta sums and clamps to NVIDIA-safe [-15.0, 15.0] sampler limits.
+        assert_eq!(adjust_sampler_bias_with_delta(-0.5, -1.5), -2.0);
+        assert_eq!(adjust_sampler_bias_with_delta(-10.0, -10.0), MIP_LOD_BIAS_MIN);
+        assert_eq!(adjust_sampler_bias_with_delta(12.0, 10.0), MIP_LOD_BIAS_MAX);
+        assert_eq!(adjust_sampler_bias_with_delta(f32::NAN, -1.0), -1.0);
+
+        // Sampler filter eligibility mirrors VODKA v0.7.1 rules.
+        assert!(should_adjust_sampler(false, false, false, 0.0, 1000.0));
+        assert!(!should_adjust_sampler(true, false, false, 0.0, 1000.0));
+        assert!(!should_adjust_sampler(false, true, false, 0.0, 1000.0));
+        assert!(!should_adjust_sampler(false, false, true, 0.0, 1000.0));
+        assert!(!should_adjust_sampler(false, false, false, 3.0, 3.0));
+
+        // Exercise lock-free atomic set_scale / bias_delta / adjust_sampler_bias path.
+        let _guard = MIP_BIAS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if mode() == Mode::Auto {
+            set_scale(Some(1.0));
+            assert_eq!(render_scale(), Some(1.0));
+            assert_eq!(bias_delta(), 0.0);
+            assert_eq!(adjust_sampler_bias(-0.25), -0.25);
+
+            set_scale(Some(0.5));
+            assert_eq!(render_scale(), Some(0.5));
+            assert!((bias_delta() - (-2.0)).abs() < 1e-6);
+            assert!((adjust_sampler_bias(-0.25) - (-2.25)).abs() < 1e-6);
+
+            // Invalid scales clear ratio back to None -> 0.0.
+            set_scale(Some(f32::NAN));
+            assert_eq!(render_scale(), None);
+            assert_eq!(bias_delta(), 0.0);
+
+            set_scale(None);
+            assert_eq!(bias_delta(), 0.0);
+        }
+    }
+
+    #[test]
+    fn fsr_history_tracker_detects_discontinuities_and_missed_frames() {
+        let mut t = FsrHistoryTracker::default();
+        let t0 = Instant::now();
+        let r = [1280, 720];
+        let u = [1920, 1080];
+
+        // 1. First frame always resets.
+        assert_eq!(
+            t.evaluate_reset(false, r, u, 16.67, Some(10), t0),
+            (true, FsrResetReason::FirstFrame)
+        );
+        t.record_success(r, u, Some(10), t0, true);
+        assert_eq!(t.dispatch_count, 1);
+        assert_eq!(t.forced_resets, 1);
+
+        // 2. Normal consecutive frame does NOT reset.
+        let t1 = t0 + Duration::from_millis(16);
+        assert_eq!(
+            t.evaluate_reset(false, r, u, 16.67, Some(11), t1),
+            (false, FsrResetReason::None)
+        );
+        t.record_success(r, u, Some(11), t1, false);
+
+        // 3. Render dimension change forces reset.
+        let t2 = t1 + Duration::from_millis(16);
+        assert_eq!(
+            t.evaluate_reset(false, [960, 540], u, 16.67, Some(12), t2),
+            (true, FsrResetReason::DimensionChanged)
+        );
+        // Upscale dimension change also forces reset.
+        assert_eq!(
+            t.evaluate_reset(false, r, [2560, 1440], 16.67, Some(12), t2),
+            (true, FsrResetReason::DimensionChanged)
+        );
+
+        // 4. Invalid frame_time_delta (NaN, Inf, <=0, >500ms) forces reset.
+        for bad_dt in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -5.0, 500.1, 1200.0] {
+            assert_eq!(
+                t.evaluate_reset(false, r, u, bad_dt, Some(12), t2),
+                (true, FsrResetReason::InvalidFrameTime),
+                "bad_dt={bad_dt}"
+            );
+        }
+        // Boundary 500.0ms is still valid.
+        assert_eq!(
+            t.evaluate_reset(false, r, u, 500.0, Some(12), t2),
+            (false, FsrResetReason::None)
+        );
+
+        // 5. Skipped frames (> 2) force FrameGap reset; <= 2 does not.
+        assert_eq!(
+            t.evaluate_reset(false, r, u, 16.67, Some(13), t2),
+            (false, FsrResetReason::None)
+        );
+        assert_eq!(
+            t.evaluate_reset(false, r, u, 16.67, Some(14), t2),
+            (true, FsrResetReason::FrameGap)
+        );
+        // Counter regression also forces FrameGap.
+        assert_eq!(
+            t.evaluate_reset(false, r, u, 16.67, Some(5), t2),
+            (true, FsrResetReason::FrameGap)
+        );
+
+        // 6. Wall-clock pause (> 350ms) forces TimeGap reset.
+        let t_ok = t1 + Duration::from_millis(350);
+        assert_eq!(
+            t.evaluate_reset(false, r, u, 16.67, Some(12), t_ok),
+            (false, FsrResetReason::None)
+        );
+        let t_pause = t1 + Duration::from_millis(351);
+        assert_eq!(
+            t.evaluate_reset(false, r, u, 16.67, Some(12), t_pause),
+            (true, FsrResetReason::TimeGap)
+        );
+
+        // 7. Missed/failed dispatch sets pending_reset; only a successful dispatch clears it
+        //    (including retrying a failed title-requested reset, matching VODKA fsr.rs).
+        assert_eq!(
+            t.evaluate_reset(true, r, u, 16.67, Some(12), t2),
+            (true, FsrResetReason::TitleRequested)
+        );
+        t.record_missed();
+        assert!(t.pending_reset);
+        assert_eq!(
+            t.evaluate_reset(false, r, u, 16.67, Some(12), t2),
+            (true, FsrResetReason::PendingGap)
+        );
+        // Another miss keeps pending_reset armed.
+        t.record_missed();
+        assert_eq!(
+            t.evaluate_reset(false, r, u, 16.67, Some(12), t2),
+            (true, FsrResetReason::PendingGap)
+        );
+        // Successful dispatch clears pending_reset.
+        t.record_success(r, u, Some(12), t2, true);
+        assert!(!t.pending_reset);
+        assert_eq!(
+            t.evaluate_reset(false, r, u, 16.67, Some(13), t2 + Duration::from_millis(16)),
+            (false, FsrResetReason::None)
+        );
+    }
+
+    #[test]
+    fn fsr_dispatch_sanitization_neutralizes_nan_inf_and_invalid_domain() {
+        let dirty = VkUpscaleDispatch {
+            context_handle: VK_CTX_TAG | 99,
+            resources: [(0, 0); 7],
+            jitter: [f32::NAN, f32::NEG_INFINITY],
+            motion_scale: [f32::INFINITY, -720.0],
+            render_size: [1280, 720],
+            upscale_size: [1920, 1080],
+            enable_sharpening: true,
+            sharpness: f32::NAN,
+            frame_time_delta: f32::NAN,
+            pre_exposure: -0.5,
+            reset: false,
+            camera_near: 0.0,
+            camera_far: f32::INFINITY,
+            camera_fov_y: 4.0, // >= PI
+            view_space_to_meters: f32::NAN,
+            create_flags: FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE,
+            dispatch_flags: 0,
+        };
+        let s = sanitize_fsr_dispatch(&dirty, 0.35);
+        assert_eq!(s.jitter, [0.0, 0.0]);
+        assert_eq!(s.motion_scale, [0.0, -720.0]);
+        assert!(s.enable_sharpening);
+        assert_eq!(s.sharpness, 0.35);
+        assert_eq!(s.frame_time_delta, FSR_DEFAULT_FRAME_TIME_MS);
+        assert_eq!(s.pre_exposure, 1.0);
+        assert_eq!(s.camera_near, 0.1);
+        assert_eq!(s.camera_far, 1000.0);
+        assert_eq!(s.camera_fov_y, FSR_DEFAULT_FOV_Y);
+        assert_eq!(s.view_space_to_meters, 1.0);
+
+        // Valid finite values (including negative motion_scale and reversed-Z) pass through unchanged.
+        let clean = VkUpscaleDispatch {
+            jitter: [-0.25, 0.1667],
+            motion_scale: [-1280.0, -720.0],
+            enable_sharpening: true,
+            sharpness: 0.6,
+            frame_time_delta: 16.67,
+            pre_exposure: 2.5,
+            camera_near: 10000.0,
+            camera_far: 0.05,
+            camera_fov_y: 0.85,
+            view_space_to_meters: 1.0,
+            ..dirty
+        };
+        let c = sanitize_fsr_dispatch(&clean, 0.35);
+        assert_eq!(c.jitter, [-0.25, 0.1667]);
+        assert_eq!(c.motion_scale, [-1280.0, -720.0]);
+        assert_eq!(c.sharpness, 0.6);
+        assert_eq!(c.frame_time_delta, 16.67);
+        assert_eq!(c.pre_exposure, 2.5);
+        assert_eq!(c.camera_near, 10000.0);
+        assert_eq!(c.camera_far, 0.05);
+        assert_eq!(c.camera_fov_y, 0.85);
+        assert_eq!(c.view_space_to_meters, 1.0);
+
+        // Guard against degenerate camera_near == camera_far after fallback sanitization.
+        let collide_far = VkUpscaleDispatch {
+            camera_near: 1000.0,
+            camera_far: f32::NAN,
+            ..clean.clone()
+        };
+        let cf = sanitize_fsr_dispatch(&collide_far, 0.0);
+        assert!((cf.camera_far - cf.camera_near).abs() > 1.0);
+        assert_eq!(cf.camera_near, 1000.0);
+        assert_eq!(cf.camera_far, 0.1);
+
+        let collide_near = VkUpscaleDispatch {
+            camera_near: f32::NAN,
+            camera_far: 0.1,
+            ..clean.clone()
+        };
+        let cn = sanitize_fsr_dispatch(&collide_near, 0.0);
+        assert!((cn.camera_far - cn.camera_near).abs() > 1.0);
+        assert_eq!(cn.camera_near, 0.1);
+        assert_eq!(cn.camera_far, 1000.0);
+
+        let equal_planes = VkUpscaleDispatch {
+            camera_near: 50.0,
+            camera_far: 50.0,
+            ..clean
+        };
+        let eqp = sanitize_fsr_dispatch(&equal_planes, 0.0);
+        assert!((eqp.camera_far - eqp.camera_near).abs() > 1.0);
     }
 }

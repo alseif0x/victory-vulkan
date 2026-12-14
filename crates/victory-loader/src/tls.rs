@@ -148,15 +148,21 @@ fn thunks(block: *mut u8, index: u32) -> Result<usize> {
 /// One writable page within `rel32` reach of `[base, base + size)`. Leaked:
 /// title code calls into it for the life of the process.
 pub(crate) fn near(base: usize, size: usize) -> Result<*mut u8> {
+    near_block(base, size, 4096)
+}
+
+/// `len` writable, zeroed bytes within `rel32` reach of `[base, base +
+/// size)`, leaked like [`near`]'s page.
+pub(crate) fn near_block(base: usize, size: usize, len: usize) -> Result<*mut u8> {
     const GRANULE: usize = 0x1_0000;
     // The search spans 1 GiB each side, so every call site stays in reach.
     if size >= 1 << 30 {
-        bail!("image too large for TLS thunks within rel32 reach");
+        bail!("image too large for thunks within rel32 reach");
     }
     let above = (base + size).next_multiple_of(GRANULE);
     for k in 0..(1usize << 14) {
         for hint in [
-            base.checked_sub((k + 1) * GRANULE),
+            base.checked_sub(len.next_multiple_of(GRANULE) + k * GRANULE),
             Some(above + k * GRANULE),
         ] {
             let Some(hint) = hint else { continue };
@@ -164,7 +170,7 @@ pub(crate) fn near(base: usize, size: usize) -> Result<*mut u8> {
             let p = unsafe {
                 VirtualAlloc(
                     hint as *const c_void,
-                    4096,
+                    len,
                     MEM_COMMIT | MEM_RESERVE,
                     PAGE_READWRITE,
                 )
@@ -174,7 +180,7 @@ pub(crate) fn near(base: usize, size: usize) -> Result<*mut u8> {
             }
         }
     }
-    bail!("no free page near the image for TLS thunks")
+    bail!("no free page near the image for thunks")
 }
 
 #[cfg(test)]

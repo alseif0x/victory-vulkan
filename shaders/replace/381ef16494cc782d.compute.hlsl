@@ -166,15 +166,17 @@ uint rt_triangle(uint copy, uint geometry, uint primitive)
         return RT_NONE;
     return copy + 4u * (geometries + 2u) + 36u * (first.x + primitive);
 }
-// Adds the active lanes where `lanes` holds to counter `i`, once a wave.
+// Diagnostic builds add the active lanes where `lanes` holds to counter `i`, once a wave.
 void rt_count(uint i, bool lanes)
 {
+#ifdef LARP_RT_COUNTS
     uint n = WaveActiveCountBits(lanes);
     if (WaveIsFirstLane() && n != 0u)
     {
         uint was;
         rt_counts.InterlockedAdd(RT_COUNTS_AT + 4u * i, n, was);
     }
+#endif
 }
 cbuffer _63_65 : register(b0, space0)
 {
@@ -1003,7 +1005,7 @@ void comp_main()
                                             if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
                                             {
                                                 RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
-                                                RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq;
+                                                RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                                 rq.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, _975, rq_ray);
                                                 while (rq.Proceed())
                                                 {
@@ -2860,7 +2862,7 @@ void comp_main()
                                                 if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
                                                 {
                                                     RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
-                                                    RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq;
+                                                    RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                                     rq.TraceRayInline(scene1, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, _975, rq_ray);
                                                     while (rq.Proceed())
                                                     {
@@ -3763,7 +3765,7 @@ void comp_main()
                                                             if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
                                                             {
                                                                 RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
-                                                                RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq;
+                                                                RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                                                 rq.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, _975, rq_ray);
                                                                 while (rq.Proceed())
                                                                 {
@@ -5600,7 +5602,7 @@ void comp_main()
                                             if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
                                             {
                                                 RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
-                                                RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq;
+                                                RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                                 rq.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, _975, rq_ray);
                                                 while (rq.Proceed())
                                                 {
@@ -7378,7 +7380,7 @@ void comp_main()
                                                 if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
                                                 {
                                                     RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
-                                                    RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq;
+                                                    RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                                     rq.TraceRayInline(scene1, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, _975, rq_ray);
                                                     while (rq.Proceed())
                                                     {
@@ -8207,7 +8209,7 @@ void comp_main()
                                                             if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
                                                             {
                                                                 RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
-                                                                RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq;
+                                                                RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                                                 rq.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, _975, rq_ray);
                                                                 while (rq.Proceed())
                                                                 {
@@ -11090,7 +11092,7 @@ void comp_main()
                                                 if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
                                                 {
                                                     RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
-                                                    RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> rq;
+                                                    RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                                     rq.TraceRayInline(scene2, RAY_FLAG_FORCE_NON_OPAQUE, 255u, rq_ray);
                                                     while (rq.Proceed())
                                                     {
@@ -11837,95 +11839,57 @@ void comp_main()
         _37679 = 65535u;
     }
     uint _37684 = min((((_172 + 320u) >> 5u) << 2u), 2147483584u);
-    uint _37688;
-    uint _37685 = 0u;
-    uint _37687 = 1u;
-    bool _37689;
-    for (;;)
+    // Each pass retires the first pending lane's bin, including the no-bin sentinel.
+    // A 32-lane wave therefore needs at most 32 passes.
+    bool pending_bin = true;
+    do
     {
-        _37689 = 0u != _37687;
-        if (_37689)
+        if (pending_bin)
         {
-            uint _37690 = WaveReadLaneFirst(_37679);
-            bool _37691 = 65535u != _37679;
-            bool _37692 = _37690 == _37679;
-            if (!(_37691 ? (!_37692) : true))
+            uint first_bin = WaveReadLaneFirst(_37679);
+            bool matches = first_bin == _37679;
+            if (first_bin != 65535u)
             {
-                bool _37695 = _37691 && _37692;
-                uint _37697 = WaveActiveSum(uint(_37695));
-                if (firstbitlow(WaveActiveBallot(_37695).x) == countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)))
+                uint matching_lanes = WaveActiveBallot(matches).x;
+                if (firstbitlow(matching_lanes) == WaveGetLaneIndex())
                 {
-                    uint _37709 = _37690 * 4u;
+                    uint _37709 = first_bin * 4u;
                     uint _37714 = asuint(asfloat(table_lists.Load<uint>((_37684 >> 2u) * 4 + 0)));
                     uint _37722 = asuint(asfloat(view_shifts.Load<uint>((min((min(_37714, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
                     uint _37723 = _37709 + _37722;
                     uint _37731;
-                    heap_RWByteAddressBuffer(min(_37714, NULL_SLOT)).InterlockedAdd((min(((_37723 < _37722) ? _37709 : _37723), 2147483584u) >> 2u) * 4 + 0, _37697, _37731);
+                    heap_RWByteAddressBuffer(min(_37714, NULL_SLOT)).InterlockedAdd((min(((_37723 < _37722) ? _37709 : _37723), 2147483584u) >> 2u) * 4 + 0, countbits(matching_lanes), _37731);
                 }
             }
-            _37688 = 1u ^ uint(_37692);
+            pending_bin = !matches;
         }
-        else
-        {
-            _37688 = 0u;
-        }
-        uint _37686 = _37685 + 1u;
-        if ((countbits(WaveActiveBallot(0u != _37688).x) != 0u) && (_37686 < 4096u))
-        {
-            _37685 = _37686;
-            _37687 = _37688;
-            continue;
-        }
-        else
-        {
-            break;
-        }
-    }
+    } while (WaveActiveAnyTrue(pending_bin));
     uint _37745 = min((((_172 + 448u) >> 5u) << 2u), 2147483584u);
-    uint _37749;
-    uint _37746 = 0u;
-    uint _37748 = 1u;
-    bool _37750;
-    for (;;)
+    // Each pass retires the first pending lane's bin, including the no-bin sentinel.
+    // A 32-lane wave therefore needs at most 32 passes.
+    bool pending_second_bin = true;
+    do
     {
-        _37750 = 0u != _37748;
-        if (_37750)
+        if (pending_second_bin)
         {
-            uint _37751 = WaveReadLaneFirst(_37678);
-            bool _37752 = 65535u != _37678;
-            bool _37753 = _37751 == _37678;
-            if (!(_37752 ? (!_37753) : true))
+            uint first_bin = WaveReadLaneFirst(_37678);
+            bool matches = first_bin == _37678;
+            if (first_bin != 65535u)
             {
-                bool _37756 = _37752 && _37753;
-                uint _37758 = WaveActiveSum(uint(_37756));
-                if (firstbitlow(WaveActiveBallot(_37756).x) == countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)))
+                uint matching_lanes = WaveActiveBallot(matches).x;
+                if (firstbitlow(matching_lanes) == WaveGetLaneIndex())
                 {
-                    uint _37770 = _37751 * 4u;
+                    uint _37770 = first_bin * 4u;
                     uint _37775 = asuint(asfloat(table_lists.Load<uint>((_37745 >> 2u) * 4 + 0)));
                     uint _37783 = asuint(asfloat(view_shifts.Load<uint>((min((min(_37775, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
                     uint _37784 = _37770 + _37783;
                     uint _37792;
-                    heap_RWByteAddressBuffer(min(_37775, NULL_SLOT)).InterlockedAdd((min(((_37784 < _37783) ? _37770 : _37784), 2147483584u) >> 2u) * 4 + 0, _37758, _37792);
+                    heap_RWByteAddressBuffer(min(_37775, NULL_SLOT)).InterlockedAdd((min(((_37784 < _37783) ? _37770 : _37784), 2147483584u) >> 2u) * 4 + 0, countbits(matching_lanes), _37792);
                 }
             }
-            _37749 = 1u ^ uint(_37753);
+            pending_second_bin = !matches;
         }
-        else
-        {
-            _37749 = 0u;
-        }
-        uint _37747 = _37746 + 1u;
-        if ((countbits(WaveActiveBallot(0u != _37749).x) != 0u) && (_37747 < 4096u))
-        {
-            _37746 = _37747;
-            _37748 = _37749;
-            continue;
-        }
-        else
-        {
-            break;
-        }
-    }
+    } while (WaveActiveAnyTrue(pending_second_bin));
 }
 
 [WaveSize(32)]

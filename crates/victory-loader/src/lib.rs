@@ -23,7 +23,6 @@
 
 #[cfg(windows)]
 pub mod callhook;
-#[cfg(windows)]
 mod console_insn;
 #[cfg(windows)]
 mod crash;
@@ -53,6 +52,8 @@ pub mod write_sites;
 #[cfg(windows)]
 mod windows;
 
+#[cfg(windows)]
+pub use console_insn::clzero_thunk_stats;
 #[cfg(windows)]
 pub use crash::{
     locate, log_crash, log_crashes_to, name_image, note_title_output, report_crashes,

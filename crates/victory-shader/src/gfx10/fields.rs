@@ -614,7 +614,9 @@ impl Instruction {
                     }
                 }
                 let vdst = w0 & 0xFF;
-                v.dst = Some(if compare {
+                v.dst = Some(if name.starts_with("v_cmpx") {
+                    scalar(EXEC, lanes)
+                } else if compare {
                     scalar(vdst as u8, lanes)
                 } else {
                     valu_dst(name, vdst, dst_n)
@@ -849,6 +851,13 @@ fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
         (4, 2),
     ];
     let (coords, grads) = DIMS[usize::from(dim & 7)];
+    // LOD queries use spatial coordinates only. Drop the array slice
+    // before packing a16 pairs or deciding how many NSA registers to read.
+    let coords = if name == "image_get_lod" && matches!(dim, 4 | 5) {
+        coords - 1
+    } else {
+        coords
+    };
     match name {
         "image_bvh_intersect_ray" => return if a16 { 8 } else { 11 },
         "image_bvh64_intersect_ray" => return if a16 { 9 } else { 12 },
@@ -875,5 +884,63 @@ fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
         whole + 2 * derivs.div_ceil(2) + packed.div_ceil(2)
     } else {
         whole + 2 * derivs + packed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gfx10::decode;
+
+    #[test]
+    fn vop3_v_cmpx_writes_exec_not_vdst() {
+        // VOP3 v_cmpx_eq_u32 (opcode 0x0d2): encode non-zero vdst = 5 in bits [7:0]
+        // to prove hardware ignores vdst and always writes EXEC (126).
+        let w0 = (0x35 << 26) | (0x0d2 << 16) | 5;
+        let w1 = 256u32 | (257u32 << 9); // src0 = v0, src1 = v1
+        let words = [w0, w1, 0xBF81_0000]; // s_endpgm
+        let bytes: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let inst = &decode(&bytes).expect("decode v_cmpx_eq_u32")[0];
+        assert_eq!(inst.name(), Some("v_cmpx_eq_u32"));
+        for (wave64, lanes) in [(false, 1), (true, 2)] {
+            let Fields::Valu(v) = inst.fields(wave64) else {
+                panic!("expected VALU fields");
+            };
+            assert_eq!(
+                v.dst,
+                Some(Operand::Scalar {
+                    code: EXEC,
+                    dwords: lanes,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn image_get_lod_array_dims_drop_slice_coord() {
+        // dim 4 (1D_ARRAY): 1 spatial coord; dim 5 (2D_ARRAY): 2 spatial coords
+        // (1 packed dword when a16=1). Ending at v255 must not read v256.
+        for (dim, a16, expected_dwords) in [(4u32, false, 1u8), (5, false, 2), (4, true, 1), (5, true, 1)] {
+            let first = 256u16 - u16::from(expected_dwords);
+            let w0 = (0x3c << 26) | (0x60 << 18) | (1 << 8) | (dim << 3);
+            let w1 = (u32::from(a16) << 30) | (3 << 21) | (4 << 16) | u32::from(first);
+            let bytes: Vec<u8> = [w0, w1, 0xBF81_0000]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect();
+            let inst = &decode(&bytes).expect("decode image_get_lod")[0];
+            assert_eq!(inst.name(), Some("image_get_lod"));
+            let Fields::Image { addr, .. } = inst.fields(false) else {
+                panic!("expected Image fields");
+            };
+            assert_eq!(
+                addr,
+                vec![Operand::Vector {
+                    reg: first,
+                    dwords: expected_dwords,
+                }],
+                "dim={dim} a16={a16}"
+            );
+        }
     }
 }

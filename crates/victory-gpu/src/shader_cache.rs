@@ -224,6 +224,9 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::constants_raw() {
             bytes.extend_from_slice(b"VICTORY_PORT_CBV=1");
         }
+        // Opt-in DXIL loop shaping (`LARP_LOOP_SHAPE*`, off by default):
+        // no-op when unset so default cache keys stay unchanged.
+        victory_shader::emit::loop_shape_fingerprint(&mut bytes);
         bytes
     });
     let mut hash = blake3::Hasher::new();

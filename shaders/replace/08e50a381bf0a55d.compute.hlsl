@@ -124,15 +124,17 @@ uint rt_triangle(uint copy, uint geometry, uint primitive)
         return RT_NONE;
     return copy + 4u * (geometries + 2u) + 36u * (first.x + primitive);
 }
-// Adds the active lanes where `lanes` holds to counter `i`, once a wave.
+// Diagnostic builds add the active lanes where `lanes` holds to counter `i`, once a wave.
 void rt_count(uint i, bool lanes)
 {
+#ifdef LARP_RT_COUNTS
     uint n = WaveActiveCountBits(lanes);
     if (WaveIsFirstLane() && n != 0u)
     {
         uint was;
         rt_counts.InterlockedAdd(RT_COUNTS_AT + 4u * i, n, was);
     }
+#endif
 }
 cbuffer _63_65 : register(b0, space0)
 {
@@ -778,7 +780,7 @@ void comp_main()
                                         if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
                                         {
                                             RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
-                                            RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq;
+                                            RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                             rq.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, _800, rq_ray);
                                             while (rq.Proceed())
                                             {
@@ -2484,7 +2486,7 @@ void comp_main()
                                         if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
                                         {
                                             RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
-                                            RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq;
+                                            RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                             rq.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, _800, rq_ray);
                                             while (rq.Proceed())
                                             {
@@ -5264,7 +5266,7 @@ void comp_main()
                                             if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
                                             {
                                                 RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
-                                                RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> rq;
+                                                RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                                 rq.TraceRayInline(scene1, RAY_FLAG_FORCE_NON_OPAQUE, 255u, rq_ray);
                                                 while (rq.Proceed())
                                                 {
@@ -6035,95 +6037,57 @@ void comp_main()
         _18490 = 65535u;
     }
     uint _18494 = min((((_169 + 352u) >> 5u) << 2u), 2147483584u);
-    uint _18498;
-    uint _18495 = 0u;
-    uint _18497 = 1u;
-    bool _18499;
-    for (;;)
+    // Each pass retires the first pending lane's bin, including the no-bin sentinel.
+    // A 32-lane wave therefore needs at most 32 passes.
+    bool pending_bin = true;
+    do
     {
-        _18499 = 0u != _18497;
-        if (_18499)
+        if (pending_bin)
         {
-            uint _18500 = WaveReadLaneFirst(_18490);
-            bool _18501 = 65535u != _18490;
-            bool _18502 = _18500 == _18490;
-            if (!(_18501 ? (!_18502) : true))
+            uint first_bin = WaveReadLaneFirst(_18490);
+            bool matches = first_bin == _18490;
+            if (first_bin != 65535u)
             {
-                bool _18505 = _18501 && _18502;
-                uint _18507 = WaveActiveSum(uint(_18505));
-                if (firstbitlow(WaveActiveBallot(_18505).x) == countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)))
+                uint matching_lanes = WaveActiveBallot(matches).x;
+                if (firstbitlow(matching_lanes) == WaveGetLaneIndex())
                 {
-                    uint _18519 = _18500 * 4u;
+                    uint _18519 = first_bin * 4u;
                     uint _18524 = asuint(asfloat(table_lists.Load<uint>((_18494 >> 2u) * 4 + 0)));
                     uint _18532 = asuint(asfloat(view_shifts.Load<uint>((min((min(_18524, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
                     uint _18533 = _18519 + _18532;
                     uint _18541;
-                    heap_RWByteAddressBuffer(min(_18524, NULL_SLOT)).InterlockedAdd((min(((_18533 < _18532) ? _18519 : _18533), 2147483584u) >> 2u) * 4 + 0, _18507, _18541);
+                    heap_RWByteAddressBuffer(min(_18524, NULL_SLOT)).InterlockedAdd((min(((_18533 < _18532) ? _18519 : _18533), 2147483584u) >> 2u) * 4 + 0, countbits(matching_lanes), _18541);
                 }
             }
-            _18498 = 1u ^ uint(_18502);
+            pending_bin = !matches;
         }
-        else
-        {
-            _18498 = 0u;
-        }
-        uint _18496 = _18495 + 1u;
-        if ((countbits(WaveActiveBallot(0u != _18498).x) != 0u) && (_18496 < 4096u))
-        {
-            _18495 = _18496;
-            _18497 = _18498;
-            continue;
-        }
-        else
-        {
-            break;
-        }
-    }
+    } while (WaveActiveAnyTrue(pending_bin));
     uint _18555 = min((((_169 + 480u) >> 5u) << 2u), 2147483584u);
-    uint _18559;
-    uint _18556 = 0u;
-    uint _18558 = 1u;
-    bool _18560;
-    for (;;)
+    // Each pass retires the first pending lane's bin, including the no-bin sentinel.
+    // A 32-lane wave therefore needs at most 32 passes.
+    bool pending_second_bin = true;
+    do
     {
-        _18560 = 0u != _18558;
-        if (_18560)
+        if (pending_second_bin)
         {
-            uint _18561 = WaveReadLaneFirst(_18489);
-            bool _18562 = 65535u != _18489;
-            bool _18563 = _18561 == _18489;
-            if (!(_18562 ? (!_18563) : true))
+            uint first_bin = WaveReadLaneFirst(_18489);
+            bool matches = first_bin == _18489;
+            if (first_bin != 65535u)
             {
-                bool _18566 = _18562 && _18563;
-                uint _18568 = WaveActiveSum(uint(_18566));
-                if (firstbitlow(WaveActiveBallot(_18566).x) == countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)))
+                uint matching_lanes = WaveActiveBallot(matches).x;
+                if (firstbitlow(matching_lanes) == WaveGetLaneIndex())
                 {
-                    uint _18580 = _18561 * 4u;
+                    uint _18580 = first_bin * 4u;
                     uint _18585 = asuint(asfloat(table_lists.Load<uint>((_18555 >> 2u) * 4 + 0)));
                     uint _18593 = asuint(asfloat(view_shifts.Load<uint>((min((min(_18585, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
                     uint _18594 = _18580 + _18593;
                     uint _18602;
-                    heap_RWByteAddressBuffer(min(_18585, NULL_SLOT)).InterlockedAdd((min(((_18594 < _18593) ? _18580 : _18594), 2147483584u) >> 2u) * 4 + 0, _18568, _18602);
+                    heap_RWByteAddressBuffer(min(_18585, NULL_SLOT)).InterlockedAdd((min(((_18594 < _18593) ? _18580 : _18594), 2147483584u) >> 2u) * 4 + 0, countbits(matching_lanes), _18602);
                 }
             }
-            _18559 = 1u ^ uint(_18563);
+            pending_second_bin = !matches;
         }
-        else
-        {
-            _18559 = 0u;
-        }
-        uint _18557 = _18556 + 1u;
-        if ((countbits(WaveActiveBallot(0u != _18559).x) != 0u) && (_18557 < 4096u))
-        {
-            _18556 = _18557;
-            _18558 = _18559;
-            continue;
-        }
-        else
-        {
-            break;
-        }
-    }
+    } while (WaveActiveAnyTrue(pending_second_bin));
 }
 
 [WaveSize(32)]

@@ -371,6 +371,76 @@ fn scene_input(shaders: &[Arc<Shader>]) -> bool {
 /// The compute program that builds the heads' blend-shape map ([`scene_input`]).
 const HEAD_BLEND_SHAPE_MAP: &str = "61e54e90adccaf6a";
 
+/// Whether GPU culling-chain pipelines (depth pyramid / HiZ, cull-arg resets,
+/// meshlet/prop/tree/grass batch cullers, visibility & cull mask passes) are
+/// started early and prioritized on screen workers so culling dispatches never
+/// drop behind cold shaders (ported from VODKA v0.7.1 `cullfirst.rs`).
+/// On by default; disable with `VICTORY_CULL_FIRST=0` or `LARP_CULL_FIRST=0`.
+fn cull_first_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("VICTORY_CULL_FIRST")
+            .ok()
+            .or_else(|| std::env::var("LARP_CULL_FIRST").ok());
+        let on = !matches!(
+            raw.as_deref().map(str::trim),
+            Some("0" | "off" | "false" | "OFF" | "FALSE")
+        );
+        tracing::info!(
+            on,
+            "culling: depth-pyramid and batch-cull pipelines prioritize early compilation (VICTORY_CULL_FIRST)"
+        );
+        on
+    })
+}
+
+/// Program name embedded in a shader container (`group:Name_hash`, before `_Wrapped`).
+fn cull_program_name(container: &[u8]) -> Option<&str> {
+    const END: &[u8] = b"_Wrapped";
+    let at = container.windows(END.len()).position(|w| w == END)?;
+    let start = container[..at]
+        .iter()
+        .rposition(|&b| !(b.is_ascii_alphanumeric() || b == b'_' || b == b':'))
+        .map_or(0, |i| i + 1);
+    (at - start >= 4)
+        .then(|| std::str::from_utf8(&container[start..at]).ok())
+        .flatten()
+}
+
+/// Program name without its `group:` prefix and `_8hex` suffix.
+fn cull_bare(name: &str) -> &str {
+    let name = name.rsplit(':').next().unwrap_or(name);
+    match name.rsplit_once('_') {
+        Some((head, tail)) if tail.len() == 8 && tail.bytes().all(|b| b.is_ascii_hexdigit()) => head,
+        _ => name,
+    }
+}
+
+/// Whether `name` belongs to the frame's depth-pyramid / batch-culling chain.
+fn cull_in_chain(name: &str) -> bool {
+    let n = cull_bare(name);
+    let has = |s: &str| n.contains(s);
+    has("DepthPyramid")
+        || has("DownsampleMinDepth")
+        || has("HiZ")
+        || has("Hiz")
+        || has("BatchCull")
+        || has("CullMeshlets")
+        || has("CulledMeshlet")
+        || has("BatchCSCull")
+        || has("BatchNoCull")
+        || has("CullMaskPass")
+        || n == "CS_Visibility"
+}
+
+fn cull_of_container(stage: &str, container: &[u8]) -> bool {
+    matches!(stage, "compute" | "pixel") && cull_program_name(container).is_some_and(cull_in_chain)
+}
+
+fn is_cull_chain(shaders: &[Arc<Shader>]) -> bool {
+    shaders.iter().any(|s| cull_of_container(s.stage, &s.container))
+}
+
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
 // elements point into its own names) is only read after creation.
 unsafe impl Send for Pending {}
@@ -394,9 +464,11 @@ impl Pending {
         }
         key.update(graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
         let scene_input = scene_input(&shaders);
+        let cull = cull_first_on() && is_cull_chain(&shaders);
         let screen = (graphics.as_ref().is_some_and(|g| g.screen_pass())
             && shaders.iter().all(|s| s.stage != "mesh"))
-            || scene_input;
+            || scene_input
+            || cull;
         let character = character_wait() && graphics.as_ref().is_some_and(|g| g.skinned());
         if character {
             let n = CHARACTERS.fetch_add(1, Ordering::Relaxed) + 1;
@@ -3319,5 +3391,36 @@ mod tests {
             assert_eq!(skip_wait(false, since(queue.resolves_front_ms(), 1000), None, budget), Some(Skip::Behind));
             assert_eq!(skip_wait(false, since(queue.front_ms(), 1000), None, budget), None);
         }
+    }
+
+    #[test]
+    fn cull_chain_names_are_detected_from_containers() {
+        assert_eq!(
+            cull_program_name(b"\0\x01billboard_nobump:CS_RaytracingResolve_a56bfb9c_Wrapped\0"),
+            Some("billboard_nobump:CS_RaytracingResolve_a56bfb9c")
+        );
+        assert_eq!(cull_program_name(b"nothing here"), None);
+        for n in [
+            "g:CS_InitDepthPyramid3x3_0123abcd",
+            "CS_DepthPyramid4",
+            "PS_DownsampleMinDepth",
+            "CS_InitBatchCullDispatchArgs",
+            "CS_BatchCullInitArgs",
+            "CS_InitTotalCulledMeshlets",
+            "CS_ClearCulledMeshletOffsets",
+            "CS_AllocBatchCSCullOutput",
+            "x:CS_BatchCullMeshlets_Prev_deadbeef",
+            "CS_Tree_BatchCull",
+            "CS_Visibility",
+            "CS_CullMaskPass",
+        ] {
+            assert!(cull_in_chain(n), "{n}");
+        }
+        for n in ["CS_LodBlend", "CS_RaytracingResolve", "PS_Visibility2", "CS_Tonemap_0123abcd"] {
+            assert!(!cull_in_chain(n), "{n}");
+        }
+        assert!(cull_of_container("compute", b"a:CS_Tree_BatchCull_0123abcd_Wrapped"));
+        assert!(cull_of_container("pixel", b"a:PS_DownsampleMinDepth_0123abcd_Wrapped"));
+        assert!(!cull_of_container("vertex", b"a:CS_Tree_BatchCull_0123abcd_Wrapped"));
     }
 }

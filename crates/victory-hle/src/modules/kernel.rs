@@ -398,6 +398,53 @@ pub extern "C" fn _invalid_parameter_noinfo_noreturn() -> ! {
     host::abort()
 }
 
+/// Logs where the host C runtime's `abort` was called from: an exit with
+/// code 3 that the title's own hooks above never see, from inside a host
+/// DLL the title passes through to (its C++ runtime terminating on an
+/// exception nothing catches, a library's own fatal check) or from ours.
+/// Under Proton the title vanished this way during its first load with
+/// nothing in any log. The handler returns, and the abort goes on.
+#[cfg(windows)]
+pub fn report_host_aborts() {
+    use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    INSTALLED.call_once(|| {
+        unsafe extern "C" {
+            fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+        }
+        extern "C" fn on_abort(_: i32) {
+            let mut frames = [std::ptr::null_mut(); 40];
+            // SAFETY: fills at most `frames.len()` return addresses.
+            let n = unsafe {
+                RtlCaptureStackBackTrace(
+                    0,
+                    frames.len() as u32,
+                    frames.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                )
+            };
+            let stack: Vec<_> = frames[..usize::from(n)]
+                .iter()
+                .map(|&f| victory_loader::locate(f as usize))
+                .collect();
+            let thread = std::thread::current();
+            victory_loader::log_crash(&format!(
+                "host abort (the process exits with code 3) on thread {:?} ({}): {}",
+                thread.id(),
+                thread.name().unwrap_or("unnamed"),
+                stack.join(" < ")
+            ));
+        }
+        const SIGABRT: i32 = 22;
+        // SAFETY: the C runtime's `signal` with a handler of the right type.
+        unsafe { signal(SIGABRT, on_abort) };
+    });
+}
+
+/// No-op on non-Windows hosts; see the Windows implementation.
+#[cfg(not(windows))]
+pub fn report_host_aborts() {}
+
 /// The title's unhandled-exception filter. Ours stands in front of it and
 /// reports the crash first; the title still gets its own back.
 static TITLE_FILTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -1194,6 +1241,8 @@ pub extern "system" fn SetThreadGroupAffinity(
 }
 
 pub(crate) fn module() -> HleModule {
+    #[cfg(windows)]
+    report_host_aborts();
     HleModule {
         name: "kernel",
         dlls: &[

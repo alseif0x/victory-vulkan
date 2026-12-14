@@ -96,7 +96,9 @@ pub(crate) fn wave_why() -> bool {
     env_once!("VICTORY_WAVE_WHY").is_some()
 }
 
+mod alike;
 mod bitcode;
+pub(crate) mod by_hash;
 #[cfg(test)]
 mod census_tests;
 mod container;
@@ -119,9 +121,12 @@ mod lds;
 #[cfg(test)]
 mod lds_loop_tests;
 mod lower;
+mod made;
 #[cfg(all(test, windows))]
 mod native_tests;
 mod own_bits;
+#[cfg(test)]
+mod pairs_tests;
 #[cfg(all(test, windows))]
 mod permlane_tests;
 mod rect;
@@ -514,6 +519,12 @@ pub fn switches() -> impl Iterator<Item = &'static str> {
     SWITCHES.split(',').filter(|n| !n.is_empty())
 }
 
+/// Appends opt-in loop-shaping (`LARP_LOOP_SHAPE*`) state to `out` when enabled;
+/// no-op when unset so default cache keys stay unchanged.
+pub fn loop_shape_fingerprint(out: &mut Vec<u8>) {
+    bitcode::loops::fingerprint(out);
+}
+
 /// Everything a translation depends on besides the container: the
 /// translator's own source (hashed at build time), the value of every
 /// `VICTORY_*` switch it reads, the host facts the device hands it (widest
@@ -541,6 +552,7 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.extend_from_slice(&loop_limit().to_le_bytes());
     out.push(group_sync());
     out.extend_from_slice(&shader_opt().to_le_bytes());
+    loop_shape_fingerprint(&mut out);
     out
 }
 
@@ -878,25 +890,92 @@ pub fn defrag_lds_sites() -> (u32, u32) {
 /// wave together ([`loops_wave`]) is tried once more without them, as before that step: the
 /// underwater picture's program (`926c46bab3b86bd6`) translated before it and no longer did, so
 /// its dispatch was dropped and diving showed a field of white flares (#539, #570).
-/// Programs whose stripped forms (`ir::without_early_outs`, `ir::without_skips`) keep each
-/// `s_cbranch_execz` they leave out as a mark and keep a wave with no lane left there from
-/// running scalar loads/loops behind it (`ir::gone_on`, `lower::Lower::gone`).
-///
-/// Keyed strictly by full-container BLAKE3 prefix hash so unrelated shaders are 100% untouched.
-const STRIPPED_GONE: &[u64] = &[
-    0x369cbe906ea72764, // CS_Visibility (wave-wide branches; 5 s_cbranch_execz branches left out)
-];
-
-fn stripped_container_hash(c: &Container) -> u64 {
-    if c.raw.is_empty() {
-        return 0;
-    }
-    let h = blake3::hash(c.raw);
-    u64::from_be_bytes(h.as_bytes()[..8].try_into().expect("8 bytes"))
+pub(crate) fn is_stripped_gone(c: &Container) -> bool {
+    by_hash::stripped_gone(c)
 }
 
-pub(crate) fn is_stripped_gone(c: &Container) -> bool {
-    STRIPPED_GONE.contains(&stripped_container_hash(c))
+/// Keep the pairing decisions attached to their form through widening and retries.
+/// They need not be serialized or carried across translations on a worker.
+struct Form {
+    shader: HostShader,
+    loop_barriers: bool,
+    split_lds_atomics: bool,
+}
+
+impl Form {
+    fn resolved(shader: HostShader) -> Self {
+        Self {
+            shader,
+            loop_barriers: false,
+            split_lds_atomics: false,
+        }
+    }
+}
+
+pub(super) fn one_console_wave(native: &NativeProgram) -> bool {
+    native.wave64
+        && matches!(
+            native.io,
+            crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64
+        )
+}
+
+/// Adapted from LarpCity #6131 and #6509. Never use a known unsafe split form on a
+/// 32-lane host. Preserve the existing fallback on a 64-lane host trying its 32-lane retry.
+#[cfg(test)]
+fn paired_or_refused(
+    chosen: Result<HostShader, ShaderError>,
+    paired: Option<Result<(HostShader, Option<u32>), ShaderError>>,
+    hash: u64,
+    host_wave32: bool,
+) -> Result<HostShader, ShaderError> {
+    paired_or_refused_for(
+        chosen,
+        paired,
+        hash,
+        host_wave32,
+        "a group barrier in a loop each lane leaves on its own",
+    )
+}
+
+fn paired_or_refused_for(
+    chosen: Result<HostShader, ShaderError>,
+    paired: Option<Result<(HostShader, Option<u32>), ShaderError>>,
+    hash: u64,
+    host_wave32: bool,
+    hazard: &str,
+) -> Result<HostShader, ShaderError> {
+    let why = match paired {
+        None => return chosen,
+        Some(Ok((shader, wave))) if wave != Some(64) => return Ok(shader),
+        Some(_) if !host_wave32 => return chosen,
+        Some(Ok(_)) => "the paired form asks for 64-lane waves".to_owned(),
+        Some(Err(ShaderError::Unsupported { what, .. })) => what.to_owned(),
+        Some(Err(e)) => e.to_string(),
+    };
+    Err(ShaderError::Unsupported {
+        offset: 0,
+        what: kept_text(format!(
+            "program {hash:016x}: {hazard}, in a group of one \
+             console wave run as two 32-lane host waves; lane pairs refused: {why}"
+        )),
+    })
+}
+
+/// `text` as the `&'static str` a [`ShaderError`] holds: each distinct text is allocated once
+/// and kept for the life of the process (one per program [`paired_or_refused_for`] refuses).
+fn kept_text(text: String) -> &'static str {
+    static KEPT: std::sync::Mutex<std::collections::BTreeSet<&'static str>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let mut kept = KEPT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(&known) = kept.get(text.as_str()) {
+        return known;
+    }
+    let new: &'static str = Box::leak(text.into_boxed_str());
+    kept.insert(new);
+    new
 }
 
 pub fn emit(
@@ -908,22 +987,44 @@ pub fn emit(
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
     ir::with_gone(is_stripped_gone(c), || {
+        // Per-hash rules, hash, and lowering flags scoped to this container.
+        let _rules = by_hash::enter(by_hash::rules(c));
+        let hash = by_hash::hash(c);
+        let _hash = by_hash::enter_hash(hash);
+        let _lowering = by_hash::enter_lowering(by_hash::lowering(c));
         let first = emit_with_loop_retry(c, native, p, st, io, res);
-        if matches!(&first, Err(ShaderError::Unsupported { what, .. }) if *what == NO_WAVE32_LOWERING)
+        let chosen = if matches!(&first, Err(ShaderError::Unsupported { what, .. }) if *what == NO_WAVE32_LOWERING)
             && native.stage == HwStage::Cs
             && native.wave64
             && lower::host_max_wave() == 32
             && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64)
             && known_write_only_kernel(c.digest)
             && env_once!("VICTORY_LDS_WRITE_ONLY_OK").is_none()
-            && let Ok(shader) = lds::with_known_write_only_retry(|| emit_with_loop_retry(c, native, p, st, io, res))
+            && let Ok(form) = lds::with_known_write_only_retry(|| emit_with_loop_retry(c, native, p, st, io, res))
         {
             if wave_why() {
                 eprintln!("WAVE64-RETRY known write-only LDS kernel: wave Some(32)");
             }
-            return Ok(shader);
-        }
-        first
+            Ok(form)
+        } else {
+            first
+        }?;
+        // Only the winning attempt matters: switch single-console-wave programs with
+        // a divergent-loop barrier or multiple returning LDS counter atomics to lane pairs.
+        let need_pairs = chosen.loop_barriers || chosen.split_lds_atomics;
+        let paired = need_pairs.then(|| lane_pairs(c, native, p));
+        let hazard = if chosen.loop_barriers {
+            "a group barrier in a loop each lane leaves on its own"
+        } else {
+            "multiple returning LDS counter atomics"
+        };
+        paired_or_refused_for(
+            Ok(chosen.shader),
+            paired,
+            hash,
+            lower::host_max_wave() == 32,
+            hazard,
+        )
     })
 }
 
@@ -950,7 +1051,7 @@ fn emit_with_loop_retry(
     st: &structure::Structured,
     io: &io::Io,
     res: &resource::Resources,
-) -> Result<HostShader, ShaderError> {
+) -> Result<Form, ShaderError> {
     let first = emit_once(c, native, p, st, io, res);
     if !matches!(first, Err(ShaderError::Unsupported { .. })) || !loops_wave(native) {
         return first;
@@ -959,11 +1060,11 @@ fn emit_with_loop_retry(
     let again = emit_once(c, native, p, st, io, res);
     LOOPS_OFF.with(|off| off.set(false));
     match again {
-        Ok(shader) => {
+        Ok(form) => {
             if wave_why() {
                 eprintln!("WAVE-LOOPS left out: the program translates without them");
             }
-            Ok(shader)
+            Ok(form)
         }
         Err(_) => first,
     }
@@ -982,11 +1083,11 @@ fn emit_once(
     st: &structure::Structured,
     io: &io::Io,
     res: &resource::Resources,
-) -> Result<HostShader, ShaderError> {
+) -> Result<Form, ShaderError> {
     let strict = emit_strict(c, native, p, st, io, res);
     // A wave64 program left at 64 lanes on a 32-lane host is dropped: try it once more with
     // the LDS write-only shortcut, the rule before #43 ([`lds::with_last_resort`]).
-    let refused = |r: &Result<HostShader, ShaderError>| {
+    let refused = |r: &Result<Form, ShaderError>| {
         matches!(r, Err(ShaderError::Unsupported { what, .. }) if *what == "no wave32 lowering for this wave64 program")
             && lower::host_max_wave() == 32
     };
@@ -1000,7 +1101,7 @@ fn emit_once(
     };
     if refused(&strict) && lower::last_resort_wanted() {
         return match lds::with_last_resort(|| emit_strict(c, native, p, st, io, res)) {
-            Ok(shader) => Ok(shader),
+            Ok(form) => Ok(form),
             Err(_) => strict,
         };
     }
@@ -1039,7 +1140,7 @@ fn emit_strict(
     st: &structure::Structured,
     io: &io::Io,
     res: &resource::Resources,
-) -> Result<HostShader, ShaderError> {
+) -> Result<Form, ShaderError> {
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
     let original = emit_program(c, native, p, st, io, res);
@@ -1062,7 +1163,7 @@ fn emit_strict(
             // (the digest names the program in `scene_kernel` below)
             eprintln!("WAVE64-SHADER digest={:02x?}", c.digest);
         }
-        let report = |what: &str, r: &Result<(HostShader, Option<u32>), ShaderError>| {
+        let report = |what: &str, r: &Result<(Form, Option<u32>), ShaderError>| {
             if why {
                 match r {
                     Ok((_, wave)) => eprintln!("WAVE64-RETRY {what}: wave {wave:?}"),
@@ -1070,7 +1171,30 @@ fn emit_strict(
                 }
             }
         };
-        let done = |r: &Result<(HostShader, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if *wave != Some(64));
+        let done = |r: &Result<(Form, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if *wave != Some(64));
+        // A program named in [`by_hash`]: as the console runs it, two console lanes to a
+        // host thread ([`lane_pairs`]).
+        if by_hash::rule(c) == Some(by_hash::Rule::LanePairs) {
+            let paired = lane_pairs(c, native, p);
+            match &paired {
+                Ok((_, wave)) if *wave != Some(64) => {
+                    if why {
+                        eprintln!("WAVE64-RETRY lane pairs: wave {wave:?}");
+                    }
+                    return paired.map(|(shader, _)| Form::resolved(shader));
+                }
+                Ok((_, wave)) => {
+                    if why {
+                        eprintln!("WAVE64-RETRY lane pairs: wave {wave:?}");
+                    }
+                }
+                Err(e) => {
+                    if why {
+                        eprintln!("WAVE64-RETRY lane pairs: {e}");
+                    }
+                }
+            }
+        }
         // Two console lanes per host lane (`crate::fold`), exact wherever the rewrite
         // covers the program (`VICTORY_WAVE_FOLDED=0`: not).
         if crate::fold::enabled() && fold_named(c) {
@@ -1080,13 +1204,33 @@ fn emit_strict(
                     if why {
                         eprintln!("WAVE64-RETRY folded: wave Some(32)");
                     }
-                    return Ok(shader);
+                    return Ok(Form::resolved(shader));
                 }
                 Err(e) => {
                     if why {
                         eprintln!("WAVE64-RETRY folded: {e}");
                     }
                 }
+            }
+        }
+        // A program named in [`by_hash`]: as the console runs it. No skip is left out (a
+        // lane the console keeps out of a region stays out of it), the per-lane branches
+        // around its cross-lane code are the whole wave's ([`widen_form`]), and the two host
+        // waves exchange there.
+        if by_hash::rule(c) == Some(by_hash::Rule::WaveWide) {
+            let again = widen_form(c, native, p, why, WidenMode::All, false);
+            report("wave-wide (by hash)", &again);
+            if done(&again) {
+                return again.map(|(form, _)| form);
+            }
+        }
+        // Same as `Rule::WaveWide`, with first-lane reads of values made of scalars evaluated
+        // per thread without a host-wave exchange ([`lower::with_made`]).
+        if by_hash::rule(c) == Some(by_hash::Rule::WaveWideMade) {
+            let again = lower::with_made(|| widen_form(c, native, p, why, WidenMode::All, false));
+            report("wave-wide made (by hash)", &again);
+            if done(&again) {
+                return again.map(|(form, _)| form);
             }
         }
         // Each host wave as a wave of its own (`lower::with_local_waves`),
@@ -1264,9 +1408,9 @@ fn emit_strict(
                             WidenMode::SafeSingleWave
                         };
                         let again = if defrag {
-                            lower::with_half_meets(|| widen(c, native, base, why, mode, wide_on))
+                            lower::with_half_meets(|| widen_form(c, native, base, why, mode, wide_on))
                         } else {
-                            widen(c, native, base, why, mode, wide_on)
+                            widen_form(c, native, base, why, mode, wide_on)
                         };
                         report("wave-wide branches", &again);
                         if done(&again) {
@@ -1380,7 +1524,7 @@ fn emit_strict(
                 Some(p),
             ];
             if let Some(base) = bases.into_iter().flatten().next() {
-                let again = widen(c, native, base, why, WidenMode::All, true);
+                let again = widen_form(c, native, base, why, WidenMode::All, true);
                 report("wave-wide branches, halves meeting on their own", &again);
                 if done(&again) {
                     return again.map(|(shader, _)| shader);
@@ -1405,7 +1549,7 @@ fn emit_strict(
         }
     }
     // SCC of a mask operation joined with a scalar test behind a per-lane skip (the 32-lane
-    // trace programs): right once the wave takes that skip together ([`widen`]; the
+    // trace programs): right once the wave takes that skip together ([`widen_form`]; the
     // lowering has named the skipped blocks).
     let original = match original {
         Err(ShaderError::Unsupported { what, .. })
@@ -1413,7 +1557,7 @@ fn emit_strict(
                 && what == lower::LANE_MASK
                 && env_once!("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0") =>
         {
-            let again = widen(c, native, p, wave_why(), WidenMode::All, false);
+            let again = widen_form(c, native, p, wave_why(), WidenMode::All, false);
             match again {
                 Ok(_) => again,
                 Err(_) => emit_program(c, native, p, st, io, res),
@@ -1421,14 +1565,14 @@ fn emit_strict(
         }
         other => other,
     };
-    let supported = |(shader, wave): (HostShader, Option<u32>)| {
+    let supported = |(form, wave): (Form, Option<u32>)| {
         if too_wide(wave) {
             Err(ShaderError::Unsupported {
                 offset: 0,
                 what: NO_WAVE32_LOWERING,
             })
         } else {
-            Ok(shader)
+            Ok(form)
         }
     };
     let original = original.and_then(supported);
@@ -1832,14 +1976,14 @@ fn folded(c: &Container, native: &NativeProgram, why: bool) -> Result<HostShader
 /// waves, those decide differently and a group barrier inside such a branch would wait for
 /// threads that never come: the host waves of each console wave meet on their own there
 /// ([`lower::with_pair_meetings`]; whole console waves only), when `groups` allows it.
-fn widen(
+fn widen_form(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,
     why: bool,
     mode: WidenMode,
     groups: bool,
-) -> Result<(HostShader, Option<u32>), ShaderError> {
+) -> Result<(Form, Option<u32>), ShaderError> {
     const NOT: ShaderError = ShaderError::Unsupported {
         offset: 0,
         what: "wave-wide branches in a thread group of several console waves",
@@ -1890,6 +2034,19 @@ fn widen(
                 if lower::needs_every_lane(what) || *what == lower::LANE_MASK && !needs.is_empty())
             || matches!(&r, Ok((_, Some(64)))) && !needs.is_empty();
         if !stuck {
+            // The console-wave form ([`lower::with_made`]) gives every thread the console
+            // wave's scalars only if none written where some lanes run is read where the
+            // others run too (a thread that skipped the writer would hold another value):
+            // refused otherwise.
+            if lower::made_on() && r.is_ok() {
+                let escapes = lower::scalar_escapes(p, &st);
+                if escapes.is_none_or(|e| !e.is_empty()) {
+                    return Err(ShaderError::Unsupported {
+                        offset: 0,
+                        what: "a scalar written where some lanes run, read where the others run",
+                    });
+                }
+            }
             if why {
                 let order = ir::reverse_postorder(&p.blocks);
                 let mut rpo = vec![0usize; p.blocks.len()];
@@ -1910,7 +2067,7 @@ fn widen(
             }
             return r;
         }
-        let around = || lower::branches_around(&st, &needs);
+        let around = || lower::branches_around_of(p, &st, &res, &needs);
         let more: Vec<usize> = if pairs { lower::with_pair_meetings(around) } else { around() }
             .unwrap_or_default()
             .into_iter()
@@ -1953,6 +2110,52 @@ fn widen(
         }
         wide.extend(more);
     }
+}
+
+#[cfg(all(test, windows))]
+fn widen(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    why: bool,
+    mode: WidenMode,
+    groups: bool,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
+    widen_form(c, native, p, why, mode, groups).map(|(form, wave)| (form.shader, wave))
+}
+
+/// A console wave64 compute program for a host of 32-lane waves, exact and without a group
+/// barrier in its body: the program as the console runs it, each host thread running two
+/// console lanes.
+///
+/// Every branch on a lane mask is taken by the whole wave ([`structure::structure_wide`]
+/// with all of them), so the lanes of a wave stay together from the first instruction to the
+/// last as on the console, EXEC is a guard on each vector instruction, and a scalar register
+/// holds the wave's one value. Lowered as for a host of 64-lane waves, that is the console's
+/// program lane for lane. [`lower::with_lane_pairs`] then gives each host thread lanes `n` and
+/// `n + 32` of a console wave: a host wave of 32 holds all 64, and a ballot, a reduction, a
+/// first-lane read is the console wave's without anything crossing between host waves.
+///
+/// For a thread group of whole console waves that uses no group memory (the console waves of
+/// a group then share nothing; each is a host wave of the group's `threads / 2` host
+/// threads). A single console wave may also use group memory, since both lanes
+/// of each pair access it in console instruction order within one host wave.
+fn lane_pairs(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
+    let per_lane = structure::structure(p)?;
+    let wide: crate::structure::Set<usize> = (0..p.blocks.len())
+        .filter(|&b| per_lane.wave_any.get(b).copied().flatten().is_some())
+        .collect();
+    let st = structure::structure_wide(p, &wide)?;
+    let io = io::raise(p, native)?;
+    let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
+    lower::take_needs();
+    let r = lower::with_lane_pairs(|| emit_program_plain(c, native, p, &st, &io, &res));
+    lower::take_needs();
+    r.map(|(form, wave)| (form.shader, wave))
 }
 
 /// Whether a translation asks for wider waves than the host's: 64 lanes on a host of
@@ -2005,7 +2208,7 @@ fn emit_program(
     st: &structure::Structured,
     io: &io::Io,
     res: &resource::Resources,
-) -> Result<(HostShader, Option<u32>), ShaderError> {
+) -> Result<(Form, Option<u32>), ShaderError> {
     let first = emit_program_plain(c, native, p, st, io, res);
     let Ok((_, Some(wave))) = &first else {
         return first;
@@ -2024,12 +2227,12 @@ fn emit_program(
     });
     let why = wave_why();
     match again {
-        Ok((shader, Some(w))) if w <= *wave && !too_wide(Some(w)) => {
+        Ok((form, Some(w))) if w <= *wave && !too_wide(Some(w)) => {
             if why {
                 eprintln!("WAVE-LOOPS {} loop branches taken by each host wave together", loops.len());
             }
             lower::take_needs();
-            Ok((shader, Some(w)))
+            Ok((form, Some(w)))
         }
         other => {
             if why {
@@ -2052,7 +2255,7 @@ fn emit_program_plain(
     st: &structure::Structured,
     io: &io::Io,
     res: &resource::Resources,
-) -> Result<(HostShader, Option<u32>), ShaderError> {
+) -> Result<(Form, Option<u32>), ShaderError> {
     let sig = |fourcc| -> Result<Vec<container::SigElement>, ShaderError> {
         match c.part(fourcc) {
             Some(part) => signature(part.data),
@@ -2124,16 +2327,18 @@ fn emit_program_plain(
         }
         _ => EarlyDepth::NotAsked,
     };
-    let l = lower::lower(&lower::Parts {
-        native,
-        p,
-        st,
-        io,
-        res,
-        inputs,
-        outputs,
-        prims,
-        mesh_stride,
+    let l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || {
+        lower::lower(&lower::Parts {
+            native,
+            p,
+            st,
+            io,
+            res,
+            inputs,
+            outputs,
+            prims,
+            mesh_stride,
+        })
     })?;
     let counted = match early {
         EarlyDepth::NotAsked => None,
@@ -2171,7 +2376,14 @@ fn emit_program_plain(
         // tracing cores, or why they are emulated.
         ray_tracing: l.ray_tracing,
     };
-    Ok((shader, wave_size))
+    Ok((
+        Form {
+            shader,
+            loop_barriers: l.loop_barriers,
+            split_lds_atomics: l.split_lds_atomics,
+        },
+        wave_size,
+    ))
 }
 
 /// The title's vertex output interpolation lives in PSV0. A float packed

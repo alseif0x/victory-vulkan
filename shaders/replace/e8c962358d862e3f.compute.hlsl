@@ -623,7 +623,7 @@ void comp_main()
                     float rq1_t = 20.0f;
                     if (!any(isnan(rq1_origin)) && !any(isnan(rq1_direction)))
                     {
-                        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_NON_OPAQUE> rq1;
+                        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq1;
                         RayDesc rq1_ray = { rq1_origin, 0.0f, rq1_direction, 20.0f };
                         rq1.TraceRayInline(scene_c, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_NON_OPAQUE, 0x10u, rq1_ray);
                         while (rq1.Proceed())
@@ -782,14 +782,15 @@ void comp_main()
                         // the query (below); _7137 (v32, the t max) the committed t, else its value at E.
                         float3 rq2_origin = float3(_3971, _3968, _3965);
                         float3 rq2_direction = float3(_716, _625, _628);
-                        float rq2_tmin = _3933;
+                        // Clamp the ray start to +0 but keep NaN for the ordered interval test.
+                        float rq2_tmin = (_3933 > 0.0f || isnan(_3933)) ? _3933 : 0.0f;
                         float rq2_tmax = 4096.0f - _3933;
                         bool rq2_hit = false;
                         float rq2_t = 0.0f;
                         if ((rq2_tmin < rq2_tmax) && !any(isnan(rq2_origin)) && !any(isnan(rq2_direction)))
                         {
                             uint rq2_count = 0u;
-                            RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq2;
+                            RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq2;
                             RayDesc rq2_ray = { rq2_origin, rq2_tmin, rq2_direction, rq2_tmax };
                             rq2.TraceRayInline(scene_p, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, rq2_ray);
                             while (rq2.Proceed())
@@ -929,14 +930,14 @@ void comp_main()
                                 // value at E.
                                 float3 rq3_origin = float3(_3971, _3968, _3965);
                                 float3 rq3_direction = float3(_716, _625, _628);
-                                float rq3_tmin = _3972;
+                                float rq3_tmin = (_3972 > 0.0f || isnan(_3972)) ? _3972 : 0.0f;
                                 float rq3_tmax = asfloat(_7388);
                                 bool rq3_hit = false;
                                 float rq3_t = 0.0f;
                                 if ((rq3_tmin < rq3_tmax) && !any(isnan(rq3_origin)) && !any(isnan(rq3_direction)))
                                 {
                                     uint rq3_count = 0u;
-                                    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq3;
+                                    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq3;
                                     RayDesc rq3_ray = { rq3_origin, rq3_tmin, rq3_direction, rq3_tmax };
                                     rq3.TraceRayInline(scene_q, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, rq3_ray);
                                     while (rq3.Proceed())
@@ -1391,14 +1392,14 @@ void comp_main()
                                         // else its value at E.
                                         float3 rq4_origin = float3(_11148, _11146, _11144);
                                         float3 rq4_direction = float3(_716, _625, _628);
-                                        float rq4_tmin = _11117;
+                                        float rq4_tmin = (_11117 > 0.0f || isnan(_11117)) ? _11117 : 0.0f;
                                         float rq4_tmax = 4096.0f - _11117;
                                         bool rq4_hit = false;
                                         float rq4_t = 0.0f;
                                         if ((rq4_tmin < rq4_tmax) && !any(isnan(rq4_origin)) && !any(isnan(rq4_direction)))
                                         {
                                             uint rq4_count = 0u;
-                                            RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq4;
+                                            RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq4;
                                             RayDesc rq4_ray = { rq4_origin, rq4_tmin, rq4_direction, rq4_tmax };
                                             rq4.TraceRayInline(scene_p, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, rq4_ray);
                                             while (rq4.Proceed())
@@ -1538,14 +1539,14 @@ void comp_main()
                                                 // position's t after X.
                                                 float3 rq5_origin = float3(_11148, _11146, _11144);
                                                 float3 rq5_direction = float3(_716, _625, _628);
-                                                float rq5_tmin = _11149;
+                                                float rq5_tmin = (_11149 > 0.0f || isnan(_11149)) ? _11149 : 0.0f;
                                                 float rq5_tmax = asfloat(_14545);
                                                 bool rq5_hit = false;
                                                 float rq5_t = 0.0f;
                                                 if ((rq5_tmin < rq5_tmax) && !any(isnan(rq5_origin)) && !any(isnan(rq5_direction)))
                                                 {
                                                     uint rq5_count = 0u;
-                                                    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq5;
+                                                    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq5;
                                                     RayDesc rq5_ray = { rq5_origin, rq5_tmin, rq5_direction, rq5_tmax };
                                                     rq5.TraceRayInline(scene_q, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, rq5_ray);
                                                     while (rq5.Proceed())

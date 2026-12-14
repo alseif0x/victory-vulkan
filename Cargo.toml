@@ -75,8 +75,8 @@ opt-level = 2
 
 [profile.release]
 debug = "line-tables-only"
-# Thin LTO lets the hot translator calls inline across crates; it changes no output byte.
-lto = "thin"
+# Fat LTO lets hot calls (shader translator, Vulkan recording, BCPack/detile) inline across crates.
+lto = "fat"
 
 # One codegen unit for the translator: the lowering and the optimiser call each other all the time and
 # the default 16 units cut inlining between them. The only cost is a longer build of this crate.

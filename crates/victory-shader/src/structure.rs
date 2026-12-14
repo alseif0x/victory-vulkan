@@ -52,6 +52,18 @@ pub enum Atom {
     Constant(u64),
 }
 
+impl Atom {
+    /// The values the atom's lane bit is read from: one, or none for a constant.
+    pub fn values(self) -> impl Iterator<Item = Value> {
+        match self {
+            Atom::Lane(v) | Atom::Uniform(v) | Atom::Phi(v) | Atom::Quad(v) | Atom::Opaque(v) => {
+                Some(v).into_iter()
+            }
+            Atom::Constant(_) => None.into_iter(),
+        }
+    }
+}
+
 /// Reduced ordered binary decision diagrams over [`Atom`]s.
 #[derive(Debug, Clone)]
 pub struct Bools {

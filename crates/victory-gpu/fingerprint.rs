@@ -293,23 +293,41 @@ pub(crate) fn parse_scoped_table(stripped: &str) -> ScopedTable {
 ///
 /// The resulting list is sorted by `u64` hash for O(log N) binary search at runtime.
 /// Entry order within a file and comments/blank lines do not affect any digest; editing,
-/// adding, or removing a rule for one hash changes only that hash's digest.
+/// adding, or removing a rule for one hash changes only that hash's digest. Sibling
+/// `include!("...")` fragments (e.g. `fog_tile_bounds.rs` included by `code.rs`) are
+/// expanded into the referencing entry so editing a fragment invalidates only the hash(es)
+/// that reference it rather than every entry in `BY_HASH_RULES`.
 pub(crate) fn compute_scoped_rule_digests(files: &[(String, String)]) -> Vec<(u64, [u8; 32])> {
+    let by_rel: BTreeMap<&str, &str> = files
+        .iter()
+        .map(|(rel, text)| (rel.as_str(), text.as_str()))
+        .collect();
+    let mut inlined: BTreeSet<String> = BTreeSet::new();
+    let expanded: Vec<(&str, String)> = files
+        .iter()
+        .map(|(rel, text)| {
+            let mut stack = BTreeSet::new();
+            stack.insert(rel.clone());
+            let body = inline_sibling_includes(rel, text, &by_rel, &mut inlined, &mut stack);
+            (rel.as_str(), body)
+        })
+        .collect();
+
     let mut shared_helpers: Vec<(&str, String)> = Vec::new();
     let mut per_hash: BTreeMap<u64, Vec<(&str, String, String)>> = BTreeMap::new();
 
-    for (rel, stripped) in files {
+    for (rel, stripped) in &expanded {
         let parsed = parse_scoped_table(stripped);
         if parsed.entries.is_empty() {
-            if !parsed.prelude.is_empty() {
-                shared_helpers.push((rel.as_str(), parsed.prelude));
+            if !parsed.prelude.is_empty() && !inlined.contains(*rel) {
+                shared_helpers.push((*rel, parsed.prelude));
             }
             continue;
         }
         for (h, items) in parsed.entries {
             let slot = per_hash.entry(h).or_default();
             for item in items {
-                slot.push((rel.as_str(), parsed.prelude.clone(), item));
+                slot.push((*rel, parsed.prelude.clone(), item));
             }
         }
     }
@@ -345,6 +363,80 @@ pub(crate) fn compute_scoped_rule_digests(files: &[(String, String)]) -> Vec<(u6
             (h, *hasher.finalize().as_bytes())
         })
         .collect()
+}
+
+/// Expands `include!("sibling.rs")` calls whose target exists in `by_rel` within the same
+/// directory as `rel`, recording expanded targets in `inlined` so they do not spill into
+/// `shared_helpers`.
+fn inline_sibling_includes(
+    rel: &str,
+    text: &str,
+    by_rel: &BTreeMap<&str, &str>,
+    inlined: &mut BTreeSet<String>,
+    stack: &mut BTreeSet<String>,
+) -> String {
+    let dir = rel.rsplit_once('/').map_or("", |(d, _)| d);
+    let b = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'"' {
+            let end = skip_string(b, i);
+            out.push_str(&text[i..end]);
+            i = end;
+            continue;
+        }
+        if b[i] == b'\'' {
+            let end = skip_char_or_lifetime(b, i);
+            out.push_str(&text[i..end]);
+            i = end;
+            continue;
+        }
+        if text[i..].starts_with("include!")
+            && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_'))
+        {
+            let mut j = i + "include!".len();
+            while j < b.len() && b[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if b.get(j) == Some(&b'(') {
+                j += 1;
+                while j < b.len() && b[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if b.get(j) == Some(&b'"') {
+                    let str_end = skip_string(b, j);
+                    let mut k = str_end;
+                    while k < b.len() && b[k].is_ascii_whitespace() {
+                        k += 1;
+                    }
+                    if b.get(k) == Some(&b')') && str_end >= j + 2 {
+                        let name = &text[j + 1..str_end - 1];
+                        let target = if dir.is_empty() {
+                            name.to_string()
+                        } else {
+                            format!("{dir}/{name}")
+                        };
+                        if let Some(&child) = by_rel.get(target.as_str())
+                            && stack.insert(target.clone())
+                        {
+                            inlined.insert(target.clone());
+                            let expanded =
+                                inline_sibling_includes(&target, child, by_rel, inlined, stack);
+                            stack.remove(&target);
+                            out.push_str(&expanded);
+                            i = k + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 /// Finds the `(start_of_&[, matching_])` byte offsets of the final top-level `&[ ... ]`
@@ -959,5 +1051,113 @@ version = "0.1.0"
         assert!(keys.contains(&0xf607_780a_a8e5_02d0));
         // 32-bit opcode constant 0xBF80_0000 must not be mistaken for a 64-bit hash.
         assert!(!keys.contains(&0xBF80_0000));
+    }
+
+    #[test]
+    fn scoped_rule_digests_inline_sibling_includes_without_global_invalidation() {
+        let code_file = code(
+            r#"
+            &[
+                Code { len: 100, fnv: 0x1122_3344_5566_7788, from: 0, to: 4, words: &[0xBF80_0000], every_host: true },
+                Code { len: 3744, fnv: 0x344d_95a2_00f6_26b7, from: 0x104, to: 0x110, words: include!("fog_tile_bounds.rs"), every_host: true },
+            ]
+            "#,
+        );
+        let fog_a = code("&[0x8600_1300, 0x7E00_0300, 0xBF81_0000]");
+        let fog_b = code("&[0x8600_1300, 0x7E00_0301, 0xBF81_0000]");
+        let whole_file = code("&[(0x804b_342c_b4b9_d1e9, Rule::LanePairs)]");
+
+        let map_a: BTreeMap<u64, [u8; 32]> = compute_scoped_rule_digests(&[
+            ("emit/by_hash/code.rs".into(), code_file.clone()),
+            ("emit/by_hash/fog_tile_bounds.rs".into(), fog_a),
+            ("emit/by_hash/whole.rs".into(), whole_file.clone()),
+        ])
+        .into_iter()
+        .collect();
+        let map_b: BTreeMap<u64, [u8; 32]> = compute_scoped_rule_digests(&[
+            ("emit/by_hash/code.rs".into(), code_file),
+            ("emit/by_hash/fog_tile_bounds.rs".into(), fog_b),
+            ("emit/by_hash/whole.rs".into(), whole_file),
+        ])
+        .into_iter()
+        .collect();
+
+        assert_ne!(
+            map_a[&0x344d_95a2_00f6_26b7], map_b[&0x344d_95a2_00f6_26b7],
+            "editing fog_tile_bounds.rs must invalidate the fog shader hash"
+        );
+        assert_eq!(
+            map_a[&0x1122_3344_5566_7788], map_b[&0x1122_3344_5566_7788],
+            "editing fog_tile_bounds.rs must NOT invalidate unrelated code.rs entries"
+        );
+        assert_eq!(
+            map_a[&0x804b_342c_b4b9_d1e9], map_b[&0x804b_342c_b4b9_d1e9],
+            "editing fog_tile_bounds.rs must NOT invalidate unrelated by_hash tables"
+        );
+    }
+
+    #[test]
+    fn real_by_hash_tables_parse_cleanly_without_global_invalidation() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../victory-shader/src/emit/by_hash");
+        let mut files: Vec<(String, String)> = Vec::new();
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.extension().is_none_or(|e| e != "rs") {
+                continue;
+            }
+            let name = path.file_name().unwrap().to_string_lossy();
+            let rel = format!("emit/by_hash/{name}");
+            assert!(is_scoped_rule_table(&rel), "{rel}");
+            let text = std::fs::read_to_string(&path).unwrap().replace('\r', "");
+            files.push((rel, untested(&code(&text))));
+        }
+        files.sort();
+        assert!(files.len() >= 7, "expected >=7 emit/by_hash tables, got {}", files.len());
+
+        let base: BTreeMap<u64, [u8; 32]> = compute_scoped_rule_digests(&files).into_iter().collect();
+        // Verify entries across every by_hash table are captured.
+        for expected in [
+            0x50dd_1599_dd20_8467, // code.rs: CS_TemporalResolve2_Water
+            0xdd96_a4a9_16a1_62b7, // code.rs: CS_TV_Tiled
+            0x8ea4_3934_218a_8a8f, // code.rs: TV_Tiled_LocalLights
+            0x344d_95a2_00f6_26b7, // code.rs: CS_GenerateRayCoords (fog_tile_bounds.rs)
+            0x804b_342c_b4b9_d1e9, // whole.rs + stripped_gone.rs: tiled shadow LanePairs
+            0x0a5e_cfee_6b79_e13b, // whole.rs: CS_GenerateShadowMasks_HairOnly
+            0xa53a_7977_fe76_2268, // alike.rs + whole.rs: CS_IrradianceCache_Shade
+            0x5dc3_b259_8662_2949, // idle_lds_reads.rs + stripped_gone.rs: CS_TV_Tiled
+            0xcdbe_f7a4_c5a6_bfb2, // rules.rs: CS_AlphTransmissionPrefilterMip DXIL hash
+            0x2da4_beb3_8650_9b77, // rules.rs: CS_AlphTransmissionPrefilterMip container hash
+        ] {
+            assert!(base.contains_key(&expected), "missing hash 0x{expected:016x} in BY_HASH_RULES");
+        }
+        // Forbidden #2806 shadow-atlas `<< 2` consumer patch FNV-1a hashes
+        // (`eb9a057a81d18c42` = 0x40c3_10aa_bce1_82f4, `e6ac855a4cddb16d` = 0x342a_9848_c7dc_1377)
+        // must NOT appear.
+        for forbidden in [0x40c3_10aa_bce1_82f4u64, 0x342a_9848_c7dc_1377] {
+            assert!(!base.contains_key(&forbidden), "forbidden #2806 hash 0x{forbidden:016x} present");
+        }
+
+        // Editing fog_tile_bounds.rs must invalidate ONLY 0x344d_95a2_00f6_26b7.
+        let mut edited_fog = files.clone();
+        let fog_entry = edited_fog
+            .iter_mut()
+            .find(|(rel, _)| rel == "emit/by_hash/fog_tile_bounds.rs")
+            .expect("fog_tile_bounds.rs");
+        let before_fog = fog_entry.1.clone();
+        fog_entry.1 = fog_entry.1.replace("0xBF88_0016", "0xBF88_0017");
+        assert_ne!(fog_entry.1, before_fog, "fog_tile_bounds.rs edit must change content");
+        let after_fog: BTreeMap<u64, [u8; 32]> =
+            compute_scoped_rule_digests(&edited_fog).into_iter().collect();
+        let changed: Vec<u64> = base
+            .iter()
+            .filter(|(k, v)| after_fog.get(*k) != Some(*v))
+            .map(|(k, _)| *k)
+            .collect();
+        assert_eq!(
+            changed,
+            vec![0x344d_95a2_00f6_26b7],
+            "editing fog_tile_bounds.rs invalidated unexpected hashes: {changed:x?}"
+        );
     }
 }

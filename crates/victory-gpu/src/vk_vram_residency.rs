@@ -110,8 +110,9 @@ impl VramResidencyConfig {
             hard_budget_bytes: budget_bytes,
             chunk_bytes: chunk_mb << 20,
             aliaspool_enabled: env_flag_default_on("VICTORY_VK_VRAM_ALIASPOOL"),
-            // Opt-in until `Step::Copy` / `Fill` (`layer_wrote`) and `fed_reads` are wired for
-            // the 174 MiB graphics heap; prevents missing vertex/skinning updates when excluded from `wsync`.
+            // Kept opt-in (`1`/`true`, default off) for controlled A/B benchmarking of the
+            // 174 MiB Class-2 `HeapFeed` VRAM promotion (`layer_wrote`, `fed_reads`, `cards_own`,
+            // coalesced one-way staging, and `wsync` exclusion).
             heapfeed_enabled: std::env::var_os("VICTORY_VK_VRAM_HEAPFEED")
                 .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
             wcheap_enabled: env_flag_default_on("VICTORY_VK_VRAM_WCHEAP"),
@@ -2480,9 +2481,30 @@ static HEAPFEED_HOOKED: AtomicBool = AtomicBool::new(false);
 static WCHEAP_HOOKED: AtomicBool = AtomicBool::new(false);
 static BORROWED_RELEASES_SEEN: AtomicBool = AtomicBool::new(false);
 
-/// Fast lock-free `[start, end)` bounds of the active `HeapFeed` 174 MiB graphics heap.
+/// Fast lock-free `[start, end)` bounds of the active (published) `HeapFeed` 174 MiB graphics heap.
 static HEAPFEED_START: AtomicUsize = AtomicUsize::new(0);
 static HEAPFEED_END: AtomicUsize = AtomicUsize::new(0);
+/// Capture bounds published BEFORE the initial `HeapFeed` scan starts so concurrent title
+/// announcements arriving during initial VRAM fill queue into `HeapFeedQueue` and drain
+/// strictly after the initial upload without ever being dropped or reordered.
+static HEAPFEED_CAPTURE_START: AtomicUsize = AtomicUsize::new(0);
+static HEAPFEED_CAPTURE_END: AtomicUsize = AtomicUsize::new(0);
+/// Monotonic lifetime epoch bumped on every `HeapFeed` activation and teardown so
+/// `release_overlapping` (invoked under `xmem::PHYSICAL`) can invalidate `HeapFeed`
+/// lock-free without ever waiting on `heapfeed_flush_lock` or `heapfeed_queue`.
+static HEAPFEED_EPOCH: AtomicU64 = AtomicU64::new(0);
+/// Dedicated `DEVICE_LOCAL` VRAM bytes currently held by `HeapFeed` (deducted from legacy
+/// `mapped_slab_alloc.vram_max_bytes` so total VRAM stays strictly net-zero on 8 GiB GPUs).
+static HEAPFEED_VRAM_BYTES: AtomicUsize = AtomicUsize::new(0);
+/// True whenever `HeapFeedQueue` holds queued writes not yet drained into `SlabUploadQueue`.
+static HEAPFEED_PENDING: AtomicBool = AtomicBool::new(false);
+/// Non-zero while a thread is draining/coalescing `HeapFeedQueue` into `SlabUploadQueue`,
+/// closing any race where a concurrent submit thread could skip `flush_slab_uploads`.
+static HEAPFEED_FLUSHING: AtomicUsize = AtomicUsize::new(0);
+
+/// Auto-flush threshold (16 MiB) for `HeapFeedQueue` during long loading bursts between submits.
+#[cfg(all(windows, feature = "vulkan"))]
+const HEAPFEED_AUTO_FLUSH_BYTES: usize = 16 << 20;
 
 /// Telemetry counters.
 pub struct ResidencyTelemetry {
@@ -2500,6 +2522,11 @@ pub struct ResidencyTelemetry {
     pub budget_rejects: u64,
     pub heapfeed_hooked: bool,
     pub wcheap_hooked: bool,
+    pub hf_events: u64,
+    pub hf_layer_writes: u64,
+    pub hf_flushes: u64,
+    pub hf_coalesced_spans: u64,
+    pub hf_fed_reads: u64,
 }
 
 impl ResidencyTelemetry {
@@ -2529,6 +2556,10 @@ struct GlobalMetrics {
     cb_landed_bytes: AtomicU64,
     bo_leaves: AtomicU64,
     heapfeed_events: [AtomicU64; 9],
+    hf_flushes: AtomicU64,
+    hf_coalesced_spans: AtomicU64,
+    hf_fed_reads: AtomicU64,
+    hf_layer_writes: AtomicU64,
 }
 
 static METRICS: GlobalMetrics = GlobalMetrics {
@@ -2539,6 +2570,10 @@ static METRICS: GlobalMetrics = GlobalMetrics {
     cb_landed_bytes: AtomicU64::new(0),
     bo_leaves: AtomicU64::new(0),
     heapfeed_events: [const { AtomicU64::new(0) }; 9],
+    hf_flushes: AtomicU64::new(0),
+    hf_coalesced_spans: AtomicU64::new(0),
+    hf_fed_reads: AtomicU64::new(0),
+    hf_layer_writes: AtomicU64::new(0),
 };
 
 /// Marks that all retail `HeapEvents` hooks are verified and installed.
@@ -2549,6 +2584,97 @@ pub fn heapfeed_set_hooked(on: bool) {
 #[inline]
 pub fn heapfeed_is_hooked() -> bool {
     HEAPFEED_HOOKED.load(Ordering::Acquire) && heapfeed_env_on()
+}
+
+/// Returns the active (published) `[start, end)` guest-VA span of the Class-2 `HeapFeed`
+/// graphics heap, or `None` if not resident. Lock-free.
+#[inline]
+pub fn heapfeed_span() -> Option<(usize, usize)> {
+    let end = HEAPFEED_END.load(Ordering::Acquire);
+    if end == 0 {
+        return None;
+    }
+    let start = HEAPFEED_START.load(Ordering::Acquire);
+    if start != 0 && start < end && HEAPFEED_END.load(Ordering::Acquire) == end {
+        Some((start, end))
+    } else {
+        None
+    }
+}
+
+/// Returns the `[start, end)` guest-VA span of Class-2 `HeapFeed` as soon as initial capture
+/// begins (strictly BEFORE `stamp_mem_dir` and `HEAPFEED_END` publication), closing any window
+/// where a concurrent legacy shadow stamp could overwrite `HeapFeed`'s `aux_memory_dir` pages.
+/// Lock-free.
+#[inline]
+pub fn heapfeed_capture_span() -> Option<(usize, usize)> {
+    let end = HEAPFEED_CAPTURE_END.load(Ordering::Acquire);
+    if end == 0 {
+        return None;
+    }
+    let start = HEAPFEED_CAPTURE_START.load(Ordering::Acquire);
+    if start != 0 && start < end && HEAPFEED_CAPTURE_END.load(Ordering::Acquire) == end {
+        Some((start, end))
+    } else {
+        None
+    }
+}
+
+/// Returns `true` if `[at, at + len.max(1))` is completely contained inside the active
+/// `HeapFeed` span (lock-free, equivalent to VODKA `heapfeed::holds`).
+#[inline]
+pub fn heapfeed_holds(at: usize, len: usize) -> bool {
+    let Some((start, end)) = heapfeed_span() else {
+        return false;
+    };
+    let Some(req_end) = at.checked_add(len.max(1)) else {
+        return false;
+    };
+    start <= at && req_end <= end
+}
+
+/// Returns `true` if `len > 0` and `[at, at + len)` intersects the active `HeapFeed` span
+/// (lock-free).
+#[inline]
+pub fn heapfeed_overlaps(at: usize, len: usize) -> bool {
+    if len == 0 {
+        return false;
+    }
+    let Some((start, end)) = heapfeed_span() else {
+        return false;
+    };
+    let req_end = at.saturating_add(len);
+    at < end && req_end > start
+}
+
+/// Returns the dedicated `DEVICE_LOCAL` VRAM bytes currently reserved for `HeapFeed`
+/// (`0` when `HeapFeed` is inactive).
+#[inline]
+pub fn heapfeed_vram_bytes() -> usize {
+    HEAPFEED_VRAM_BYTES.load(Ordering::Acquire)
+}
+
+/// Computes the effective legacy VRAM slab cap after accounting for a dedicated `HeapFeed`
+/// allocation so total VRAM stays strictly net-zero on 8 GiB GPUs.
+#[inline]
+pub const fn effective_legacy_vram_slab_cap(
+    vram_max_bytes: usize,
+    heapfeed_vram_bytes: usize,
+) -> usize {
+    vram_max_bytes.saturating_sub(heapfeed_vram_bytes)
+}
+
+/// Returns `true` if any `HeapFeed` writes are queued or currently being coalesced/staged
+/// into `SlabUploadQueue`. Lock-free.
+#[inline]
+pub fn heapfeed_has_pending() -> bool {
+    HEAPFEED_PENDING.load(Ordering::Acquire) || HEAPFEED_FLUSHING.load(Ordering::Acquire) != 0
+}
+
+/// Records a GPU read binding against the resident Class-2 `HeapFeed` buffer (`fed_reads`).
+#[inline]
+pub fn heapfeed_note_fed_read() {
+    METRICS.hf_fed_reads.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Marks that retail `WcHeap`/`BufObj` hooks are verified and installed.
@@ -2586,6 +2712,16 @@ static HEAPFEED_CARDS_OWN: RwLock<HeapFeedCardsOwn> = RwLock::new(HeapFeedCardsO
     heap4_and_5: Vec::new(),
 });
 
+/// Lock-free seqlock + bounding-box atomics mirroring `HEAPFEED_CARDS_OWN` so hot-path
+/// `on_heapfeed_written` skips `HEAPFEED_CARDS_OWN.read()` completely (~2 ns, zero shared
+/// cache-line writes across recording threads) whenever `[from, to)` is disjoint from the
+/// active `heap4` / `heap4_and_5` bounding box.
+static CARDS_OWN_SEQ: AtomicU64 = AtomicU64::new(0);
+static CARDS_OWN_H4_LO: AtomicUsize = AtomicUsize::new(0);
+static CARDS_OWN_H4_HI: AtomicUsize = AtomicUsize::new(0);
+static CARDS_OWN_H45_LO: AtomicUsize = AtomicUsize::new(0);
+static CARDS_OWN_H45_HI: AtomicUsize = AtomicUsize::new(0);
+
 /// Updates the strictly GPU-only frame heap 4 & 5 ranges from `frameheap_flip`.
 pub fn heapfeed_set_cards_own(heap4_ranges: &[(usize, usize)], heap5_ranges: &[(usize, usize)]) {
     let h4 = merge_intervals(heap4_ranges);
@@ -2593,9 +2729,544 @@ pub fn heapfeed_set_cards_own(heap4_ranges: &[(usize, usize)], heap5_ranges: &[(
     both.extend_from_slice(heap4_ranges);
     both.extend_from_slice(heap5_ranges);
     let h45 = merge_intervals(&both);
+    let (h4_lo, h4_hi) = h4
+        .first()
+        .zip(h4.last())
+        .map_or((0, 0), |(&(lo, _), &(_, hi))| (lo, hi));
+    let (h45_lo, h45_hi) = h45
+        .first()
+        .zip(h45.last())
+        .map_or((0, 0), |(&(lo, _), &(_, hi))| (lo, hi));
     let mut guard = HEAPFEED_CARDS_OWN.write().unwrap_or_else(|e| e.into_inner());
+    // Seqlock write begin (even -> odd).
+    CARDS_OWN_SEQ.fetch_add(1, Ordering::AcqRel);
+    std::sync::atomic::fence(Ordering::Release);
     guard.heap4 = h4;
     guard.heap4_and_5 = h45;
+    CARDS_OWN_H4_LO.store(h4_lo, Ordering::Relaxed);
+    CARDS_OWN_H4_HI.store(h4_hi, Ordering::Relaxed);
+    CARDS_OWN_H45_LO.store(h45_lo, Ordering::Relaxed);
+    CARDS_OWN_H45_HI.store(h45_hi, Ordering::Relaxed);
+    // Seqlock write end (odd -> even).
+    CARDS_OWN_SEQ.fetch_add(1, Ordering::Release);
+}
+
+/// Lock-free fast check returning `true` when `[from, to)` is provably disjoint from the
+/// `cards_own` ranges applicable to `event` (avoiding `HEAPFEED_CARDS_OWN.read()` entirely).
+/// Returns `false` if overlapping OR if a concurrent `frameheap_flip` update is in progress
+/// (caller then falls back cleanly to `HEAPFEED_CARDS_OWN.read()`).
+#[cfg(any(test, all(windows, feature = "vulkan")))]
+#[inline]
+fn cards_own_definitely_disjoint(from: usize, to: usize, event: HeapFeedEvent) -> bool {
+    let seq1 = CARDS_OWN_SEQ.load(Ordering::Acquire);
+    if (seq1 & 1) != 0 {
+        return false;
+    }
+    let (lo, hi) = if event == HeapFeedEvent::InstanceLists {
+        (
+            CARDS_OWN_H4_LO.load(Ordering::Relaxed),
+            CARDS_OWN_H4_HI.load(Ordering::Relaxed),
+        )
+    } else {
+        (
+            CARDS_OWN_H45_LO.load(Ordering::Relaxed),
+            CARDS_OWN_H45_HI.load(Ordering::Relaxed),
+        )
+    };
+    std::sync::atomic::fence(Ordering::Acquire);
+    let seq2 = CARDS_OWN_SEQ.load(Ordering::Acquire);
+    if seq1 != seq2 {
+        return false;
+    }
+    hi == 0 || to <= lo || from >= hi
+}
+
+/// Zero-allocation result of filtering `[from, to)` against sorted, disjoint `excluded` ranges.
+/// Keeps the 99%+ common cases (`Empty`, `Single`) completely on the stack without touching
+/// the global allocator.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FilteredPieces {
+    Empty,
+    Single([(usize, usize); 1]),
+    Many(Vec<(usize, usize)>),
+}
+
+impl FilteredPieces {
+    #[inline]
+    pub fn as_slice(&self) -> &[(usize, usize)] {
+        match self {
+            Self::Empty => &[],
+            Self::Single(pair) => pair.as_slice(),
+            Self::Many(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+}
+
+/// Zero-allocation fast-path interval subtraction: returns `FilteredPieces::Single` on the
+/// stack whenever `excluded` is empty, disjoint from `[from, to)`, or leaves a single
+/// surviving sub-range, and `FilteredPieces::Empty` when completely excluded.
+#[inline]
+pub fn subtract_intervals_fast(
+    from: usize,
+    to: usize,
+    excluded: &[(usize, usize)],
+) -> FilteredPieces {
+    if from >= to {
+        return FilteredPieces::Empty;
+    }
+    if excluded.is_empty() {
+        return FilteredPieces::Single([(from, to)]);
+    }
+    let idx = excluded.partition_point(|&(_, eb)| eb <= from);
+    if idx >= excluded.len() || excluded[idx].0 >= to {
+        return FilteredPieces::Single([(from, to)]);
+    }
+    let mut cur = from;
+    let mut first: Option<(usize, usize)> = None;
+    let mut many: Option<Vec<(usize, usize)>> = None;
+    for &(ea, eb) in &excluded[idx..] {
+        if ea >= to {
+            break;
+        }
+        if ea > cur {
+            let piece = (cur, ea);
+            if let Some(ref mut v) = many {
+                v.push(piece);
+            } else if let Some(prev) = first.take() {
+                many = Some(vec![prev, piece]);
+            } else {
+                first = Some(piece);
+            }
+        }
+        cur = eb.max(cur);
+        if cur >= to {
+            break;
+        }
+    }
+    if cur < to {
+        let piece = (cur, to);
+        if let Some(ref mut v) = many {
+            v.push(piece);
+        } else if let Some(prev) = first.take() {
+            many = Some(vec![prev, piece]);
+        } else {
+            first = Some(piece);
+        }
+    }
+    if let Some(v) = many {
+        FilteredPieces::Many(v)
+    } else if let Some(p) = first {
+        FilteredPieces::Single([p])
+    } else {
+        FilteredPieces::Empty
+    }
+}
+
+/// Zero-allocation variant of [`heapfeed_filter_pieces`] returning a stack-allocated
+/// [`FilteredPieces`] on the 99%+ non-splitting fast path.
+#[inline]
+pub fn heapfeed_filter_pieces_fast(
+    from: usize,
+    to: usize,
+    event: HeapFeedEvent,
+    heap4: &[(usize, usize)],
+    heap4_and_5: &[(usize, usize)],
+) -> FilteredPieces {
+    let excl = if event == HeapFeedEvent::InstanceLists {
+        heap4
+    } else {
+        heap4_and_5
+    };
+    subtract_intervals_fast(from, to, excl)
+}
+
+/// Filters `[from, to)` against `cards_own` heap 4 / heap 5 intervals according to the
+/// announcement `event`:
+/// - `HeapFeedEvent::InstanceLists` subtracts only `heap4` (frame heap 5 receives explicit
+///   instance lists from `frameheap_view_finish_fill_items`).
+/// - All other events (including `WriteBack`, `Flip`, `Material`, `RecordPool`,
+///   `TransientKick`, and `Layer` / `layer_wrote`) subtract both `heap4` and `heap5` so
+///   GPU-written frame heaps are never clobbered by CPU RAM.
+pub fn heapfeed_filter_pieces(
+    from: usize,
+    to: usize,
+    event: HeapFeedEvent,
+    heap4: &[(usize, usize)],
+    heap4_and_5: &[(usize, usize)],
+) -> Vec<(usize, usize)> {
+    heapfeed_filter_pieces_fast(from, to, event, heap4, heap4_and_5)
+        .as_slice()
+        .to_vec()
+}
+
+/// Removes the full 64 KiB pages strictly contained inside `span` from `[lo, hi)`.
+/// Used by `wsync` Step 1 `watch` registration so pages owned by `HeapFeed` never receive
+/// `PAGE_READONLY` guards, while preserving any partial leading/trailing boundary page
+/// shared with an external neighbor buffer.
+pub fn subtract_full_64k_pages_in_span(
+    lo: usize,
+    hi: usize,
+    span: (usize, usize),
+) -> Vec<(usize, usize)> {
+    if hi <= lo {
+        return Vec::new();
+    }
+    let pg_lo = span.0.next_multiple_of(65_536);
+    let pg_hi = span.1 & !65_535;
+    if pg_lo < pg_hi {
+        subtract_intervals(lo, hi, &[(pg_lo, pg_hi)])
+    } else {
+        vec![(lo, hi)]
+    }
+}
+
+/// Default max gap in bytes bridged during `HeapFeed` small-write coalescing (matches VODKA).
+pub const HEAPFEED_DEFAULT_COALESCE_GAP: usize = 2048;
+/// Maximum length of a single coalesced `HeapFeed` upload span (`256 KiB`, matches VODKA).
+pub const HEAPFEED_MAX_SPAN_BYTES: usize = 256 << 10;
+/// Maximum total bridged gap bytes across one `HeapFeed` flush (`1 MiB`, matches VODKA).
+pub const HEAPFEED_MAX_BRIDGED_GAP_BYTES: usize = 1024 << 10;
+
+/// Reads the configured `HeapFeed` small-gap coalescing threshold in bytes
+/// (`VICTORY_HEAP_GAP` or `LARP_HEAP_GAP`, default `2048` B; `0` disables gap bridging).
+pub fn heapfeed_coalesce_gap() -> usize {
+    static GAP: OnceLock<usize> = OnceLock::new();
+    *GAP.get_or_init(|| {
+        std::env::var("VICTORY_HEAP_GAP")
+            .or_else(|_| std::env::var("LARP_HEAP_GAP"))
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(HEAPFEED_DEFAULT_COALESCE_GAP)
+    })
+}
+
+/// Returns whether `[from, to)` intersects any sorted, disjoint `[a, b)` range in `skip`.
+#[inline]
+fn intersects_sorted(from: usize, to: usize, skip: &[(usize, usize)]) -> bool {
+    if from >= to || skip.is_empty() {
+        return false;
+    }
+    let idx = skip.partition_point(|&(_, end)| end <= from);
+    idx < skip.len() && skip[idx].0 < to
+}
+
+/// Single queued CPU->`HeapFeed` write captured atomically under `HeapFeedQueue`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeapFeedWrite {
+    /// Byte offset relative to the start of the `HeapFeed` graphics heap.
+    pub offset: usize,
+    /// Byte length of this write.
+    pub len: usize,
+    /// Start index of the snapshotted bytes in `HeapFeedQueue::data`.
+    pub data_start: usize,
+    /// Monotonic sequence number preserving strict last-writer-wins order on overlaps.
+    pub seq: u64,
+}
+
+/// Strictly disjoint, coalesced byte span produced when flushing `HeapFeedQueue`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeapFeedCoalescedSpan {
+    pub offset: usize,
+    pub bytes: Vec<u8>,
+}
+
+/// Pure-Rust coalescing upload queue for Class-2 `HeapFeed` announcements.
+///
+/// Title threads snapshot live guest memory directly into `data` under this leaf mutex
+/// and receive a monotonic `seq`, eliminating cross-thread stale overwrite races and
+/// per-announcement `SlabUploadQueue` lock/allocation churn. At GPU flush time,
+/// `swap_raw` double-buffers `(writes, data)` in O(1) without dropping capacity, and
+/// `coalesce_raw_into` merges overlapping, touching, and safe non-`cards_own` small-gap
+/// spans in chronological `seq` order (last-writer-wins) into a single flat scratch buffer
+/// with zero per-span heap allocations.
+#[derive(Default)]
+pub struct HeapFeedQueue {
+    writes: Vec<HeapFeedWrite>,
+    data: Vec<u8>,
+    next_seq: u64,
+}
+
+impl HeapFeedQueue {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.writes.is_empty()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.writes.len()
+    }
+
+    #[inline]
+    pub fn buffered_bytes(&self) -> usize {
+        self.data.len()
+    }
+
+    /// Appends a pre-copied byte slice at heap-relative `offset`.
+    pub fn push(&mut self, offset: usize, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let data_start = self.data.len();
+        self.data.extend_from_slice(bytes);
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.writes.push(HeapFeedWrite {
+            offset,
+            len: bytes.len(),
+            data_start,
+            seq,
+        });
+    }
+
+    /// Reserves `len` bytes inside `self.data`, invokes `read_into` to populate them
+    /// atomically under the queue lock, and records the write on success (rolling back on
+    /// unreadable guest pages).
+    pub fn push_with_reader<F>(&mut self, offset: usize, len: usize, read_into: F) -> bool
+    where
+        F: FnOnce(&mut [u8]) -> bool,
+    {
+        if len == 0 {
+            return false;
+        }
+        let data_start = self.data.len();
+        self.data.resize(data_start + len, 0);
+        if !read_into(&mut self.data[data_start..data_start + len]) {
+            self.data.truncate(data_start);
+            return false;
+        }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.writes.push(HeapFeedWrite {
+            offset,
+            len,
+            data_start,
+            seq,
+        });
+        true
+    }
+
+    pub fn clear(&mut self) {
+        self.writes.clear();
+        self.data.clear();
+    }
+
+    /// Takes the raw queued writes and payload buffer, leaving the queue empty while
+    /// preserving `next_seq` monotonicity.
+    pub fn take_raw(&mut self) -> (Vec<HeapFeedWrite>, Vec<u8>) {
+        (
+            std::mem::take(&mut self.writes),
+            std::mem::take(&mut self.data),
+        )
+    }
+
+    /// Double-buffers the raw queued writes and payload buffer by clearing caller-owned
+    /// scratch buffers and swapping them with `self.writes`/`self.data` in O(1), leaving
+    /// the queue empty while preserving both sides' heap capacity and `next_seq` monotonicity.
+    pub fn swap_raw(&mut self, writes_out: &mut Vec<HeapFeedWrite>, data_out: &mut Vec<u8>) {
+        writes_out.clear();
+        data_out.clear();
+        std::mem::swap(&mut self.writes, writes_out);
+        std::mem::swap(&mut self.data, data_out);
+    }
+
+    /// Zero-per-span-allocation coalescer writing strictly sorted, strictly disjoint
+    /// `(heap_rel_off, flat_start, len)` spans into `spans_out` and their contiguous payload
+    /// bytes into `flat_out`.
+    ///
+    /// - Strictly overlapping writes (`w.offset < comp_hi`) ALWAYS merge in chronological `seq`
+    ///   order (last-writer-wins) so adjacent emitted spans never overlap.
+    /// - Touching writes (`w.offset == comp_hi`) merge while the span stays `<= max_span`.
+    /// - Small gaps `0 < gap <= max_gap` bridge ONLY when `max_gap > 0`, resulting span
+    ///   `<= max_span`, cumulative bridged gap stays within `max_bridged_gap` (reserving 25%
+    ///   for narrow `<= 64` B gaps, matching VODKA), guest-VA gap
+    ///   `[heap_start + prev_hi, heap_start + next_lo)` does NOT intersect `cards_own_h45`
+    ///   (frame heaps 4 & 5), AND `read_gap(prev_hi, gap_dst)` returns `true`; if `read_gap`
+    ///   returns `false`, the gap bytes are rolled back and spans split cleanly.
+    #[allow(clippy::too_many_arguments)]
+    pub fn coalesce_raw_into<F>(
+        writes: &mut [HeapFeedWrite],
+        data: &[u8],
+        heap_start: usize,
+        cards_own_h45: &[(usize, usize)],
+        max_gap: usize,
+        max_span: usize,
+        max_bridged_gap: usize,
+        spans_out: &mut Vec<(usize, usize, usize)>,
+        flat_out: &mut Vec<u8>,
+        mut read_gap: F,
+    ) where
+        F: FnMut(usize, &mut [u8]) -> bool,
+    {
+        spans_out.clear();
+        flat_out.clear();
+        if writes.is_empty() {
+            return;
+        }
+        writes.sort_unstable_by_key(|w| (w.offset, w.seq));
+        if flat_out.capacity() < data.len() {
+            flat_out.reserve(data.len() - flat_out.len());
+        }
+        let max_span = max_span.max(1);
+        let large_gap_budget = (max_bridged_gap * 3) / 4;
+        let mut bridged_gap_total: usize = 0;
+
+        // Open output span state: `(span_lo, span_hi, flat_start)`.
+        let mut open: Option<(usize, usize, usize)> = None;
+
+        let n = writes.len();
+        let mut i = 0usize;
+        while i < n {
+            let comp_start = i;
+            let comp_lo = writes[i].offset;
+            let mut comp_hi = comp_lo.saturating_add(writes[i].len);
+            let mut has_overlap = false;
+            i += 1;
+            while i < n {
+                let w = writes[i];
+                let w_end = w.offset.saturating_add(w.len);
+                if w.offset < comp_hi {
+                    // Strictly overlapping: MUST remain in the same connected component so
+                    // emitted spans never overlap and chronological last-writer-wins holds.
+                    has_overlap = true;
+                    if w_end > comp_hi {
+                        comp_hi = w_end;
+                    }
+                    i += 1;
+                } else if w.offset == comp_hi && w_end.saturating_sub(comp_lo) <= max_span {
+                    comp_hi = w_end;
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            let comp_len = comp_hi - comp_lo;
+
+            // Decide whether this component extends `open` (touching or safe bridged gap) or
+            // starts a brand-new disjoint span.
+            let mut extended_open = false;
+            if let Some((span_lo, span_hi, flat_start)) = open {
+                debug_assert!(comp_lo >= span_hi);
+                let gap = comp_lo - span_hi;
+                if gap == 0 {
+                    if comp_hi.saturating_sub(span_lo) <= max_span {
+                        extended_open = true;
+                    }
+                } else if max_gap > 0
+                    && gap <= max_gap
+                    && comp_hi.saturating_sub(span_lo) <= max_span
+                {
+                    let gap_cap = if gap <= 64 {
+                        max_bridged_gap
+                    } else {
+                        large_gap_budget
+                    };
+                    if bridged_gap_total.saturating_add(gap) <= gap_cap {
+                        let gap_from = heap_start.saturating_add(span_hi);
+                        let gap_to = heap_start.saturating_add(comp_lo);
+                        if !intersects_sorted(gap_from, gap_to, cards_own_h45) {
+                            let gap_flat_start = flat_out.len();
+                            flat_out.resize(gap_flat_start + gap, 0);
+                            if read_gap(
+                                span_hi,
+                                &mut flat_out[gap_flat_start..gap_flat_start + gap],
+                            ) {
+                                bridged_gap_total += gap;
+                                extended_open = true;
+                            } else {
+                                // Unreadable gap: roll back cleanly and split spans.
+                                flat_out.truncate(gap_flat_start);
+                            }
+                        }
+                    }
+                }
+                if extended_open {
+                    open = Some((span_lo, comp_hi, flat_start));
+                } else {
+                    spans_out.push((span_lo, flat_start, span_hi - span_lo));
+                    open = Some((comp_lo, comp_hi, flat_out.len()));
+                }
+            } else {
+                open = Some((comp_lo, comp_hi, flat_out.len()));
+            }
+
+            // Append component `[comp_lo, comp_hi)` directly into `flat_out`.
+            if i == comp_start + 1 {
+                let w = writes[comp_start];
+                flat_out.extend_from_slice(&data[w.data_start..w.data_start + w.len]);
+            } else if !has_overlap {
+                // Strictly touching writes in ascending offset order: zero sort / zero memset!
+                for w in &writes[comp_start..i] {
+                    flat_out.extend_from_slice(&data[w.data_start..w.data_start + w.len]);
+                }
+            } else {
+                // Overlapping component: replay in chronological `seq` order (last-writer-wins).
+                let cluster = &mut writes[comp_start..i];
+                cluster.sort_unstable_by_key(|w| w.seq);
+                let dst_base = flat_out.len();
+                flat_out.resize(dst_base + comp_len, 0);
+                for w in cluster.iter() {
+                    let dst = dst_base + (w.offset - comp_lo);
+                    flat_out[dst..dst + w.len]
+                        .copy_from_slice(&data[w.data_start..w.data_start + w.len]);
+                }
+            }
+        }
+
+        if let Some((span_lo, span_hi, flat_start)) = open {
+            spans_out.push((span_lo, flat_start, span_hi - span_lo));
+        }
+    }
+
+    /// Coalesces raw `(writes, data)` into strictly sorted, strictly disjoint spans,
+    /// merging overlapping and touching ranges (`w.offset <= cluster_end`) in chronological
+    /// `seq` order (last-writer-wins) without bridging any unannounced gap.
+    pub fn coalesce_raw(
+        mut writes: Vec<HeapFeedWrite>,
+        data: Vec<u8>,
+    ) -> Vec<HeapFeedCoalescedSpan> {
+        let mut spans = Vec::new();
+        let mut flat = Vec::new();
+        Self::coalesce_raw_into(
+            &mut writes,
+            &data,
+            0,
+            &[],
+            0,
+            usize::MAX,
+            0,
+            &mut spans,
+            &mut flat,
+            |_, _| false,
+        );
+        spans
+            .into_iter()
+            .map(|(offset, flat_start, len)| HeapFeedCoalescedSpan {
+                offset,
+                bytes: flat[flat_start..flat_start + len].to_vec(),
+            })
+            .collect()
+    }
+
+    /// Drains and coalesces all pending writes into strictly disjoint spans.
+    pub fn drain_coalesced(&mut self) -> Vec<HeapFeedCoalescedSpan> {
+        let (writes, data) = self.take_raw();
+        Self::coalesce_raw(writes, data)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2924,6 +3595,10 @@ mod vk_impl {
     /// and never takes `BridgeState` locks in an unsafe order.
     pub struct BridgeCallbacks {
         pub stage_upload: fn(vk::Buffer, u64, &[u8]) -> bool,
+        /// Batched staging callback for `HeapFeed`: packs all `(heap_rel_off, flat_start, len)`
+        /// spans from `flat_data` into contiguous staging chunks and commits all `SlabHostCopy`
+        /// entries under a single `slab_uploads` lock, returning `(staged_ops, staged_bytes)`.
+        pub stage_upload_batch: fn(vk::Buffer, u64, &[(usize, usize, usize)], &[u8]) -> (u64, u64),
         pub stage_zero_fill: fn(vk::Buffer, u64, u64),
         pub external_vram_bytes: fn() -> usize,
         pub completed_seq: fn() -> u64,
@@ -2950,10 +3625,26 @@ mod vk_impl {
         pub buffer: vk::Buffer,
         pub offset: u64,
         pub bda: u64,
+        /// Base BDA of the backing Vulkan buffer (`alloc.handle.bda`), for `VkCopyRef`.
+        pub buf_bda: u64,
+        /// Full byte capacity of the backing Vulkan buffer (`alloc.handle.capacity`), for `VkCopyRef`.
+        pub buf_capacity: u64,
         pub entry_start: usize,
         pub entry_len: usize,
         pub open_locks: u32,
         pub copyback: Option<Arc<CopyBackState>>,
+    }
+
+    /// Reusable scratch buffers protected by `VramResidencyManager::heapfeed_flush_lock` so
+    /// `HeapFeedQueue` double-buffering (`swap_raw`) and flat coalescing (`coalesce_raw_into`)
+    /// preserve heap capacity across flushes with zero per-span `.to_vec()` allocations.
+    #[derive(Default)]
+    struct HeapFeedFlushScratch {
+        writes: Vec<HeapFeedWrite>,
+        data: Vec<u8>,
+        spans: Vec<(usize, usize, usize)>,
+        flat_data: Vec<u8>,
+        cards_own_h45: Vec<(usize, usize)>,
     }
 
     pub struct VramResidencyManager {
@@ -2970,8 +3661,13 @@ mod vk_impl {
         /// work back to what the title last wrote, or to zeros ([`Self::on_tex_unlocking`]).
         card_written: Mutex<BTreeMap<usize, Vec<(usize, usize)>>>,
         /// Dedicated fast-path reference to the active `HeapFeed` buffer once created:
-        /// `(guest_start, guest_end, vram_chunk_offset, vram_chunk_buffer)`.
-        heapfeed_buf: RwLock<Option<(usize, usize, usize, Arc<VkDeviceLocalBuffer>)>>,
+        /// `(epoch, guest_start, guest_end, vram_chunk_offset, vram_chunk_buffer)`.
+        heapfeed_buf: RwLock<Option<(u64, usize, usize, usize, Arc<VkDeviceLocalBuffer>)>>,
+        /// Leaf mutex batching CPU->`HeapFeed` announcements before coalesced VRAM staging.
+        heapfeed_queue: Mutex<HeapFeedQueue>,
+        /// Serializes initial `HeapFeed` fill and queue flushes while owning reusable scratch.
+        /// Lock order: ALWAYS `heapfeed_flush_lock` -> `heapfeed_queue` (never reversed).
+        heapfeed_flush_lock: Mutex<HeapFeedFlushScratch>,
     }
 
     static MANAGER: OnceLock<VramResidencyManager> = OnceLock::new();
@@ -2989,6 +3685,8 @@ mod vk_impl {
             pending_cb: Mutex::new(CopyBackScheduler::new()),
             card_written: Mutex::new(BTreeMap::new()),
             heapfeed_buf: RwLock::new(None),
+            heapfeed_queue: Mutex::new(HeapFeedQueue::new()),
+            heapfeed_flush_lock: Mutex::new(HeapFeedFlushScratch::default()),
         };
         if MANAGER.set(mgr).is_ok() {
             tracing::info!(
@@ -3029,7 +3727,7 @@ mod vk_impl {
         while done < len {
             let piece = (len - done).min(scratch.len());
             let slice = &mut scratch[..piece];
-            if read_title_safe(src_va + done, slice) && slice.iter().any(|&b| b != 0) {
+            if read_committed_no_fault(src_va + done, slice) && slice.iter().any(|&b| b != 0) {
                 if !(cb.stage_upload)(dst_buf, dst_off + done as u64, slice) {
                     ok = false;
                     break;
@@ -3087,17 +3785,14 @@ mod vk_impl {
         ok
     }
 
-    /// Safely copies `[src_va, src_va + dst.len())` into `dst`, zeroing unreadable pages.
-    fn read_title_safe(src_va: usize, dst: &mut [u8]) -> bool {
-        if crate::safecopy::on() {
-            if unsafe { crate::safecopy::copy_title(dst.as_mut_ptr(), src_va as *const u8, dst.len()) } {
-                return true;
-            }
-        }
-        // Page-by-page VirtualQuery fallback so uncommitted pages never fault.
+    /// Reads committed guest memory via `VirtualQuery` BEFORE touching any address, skipping
+    /// uncommitted / `PAGE_NOACCESS` / `PAGE_GUARD` holes without faulting and bypassing
+    /// `safecopy::copy_title` (`xmem::soft_read` / `xmem::PHYSICAL`).
+    fn read_committed_no_fault(src_va: usize, dst: &mut [u8]) -> bool {
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
         };
+        let safecopy_on = crate::safecopy::on();
         let mut off = 0usize;
         let mut any = false;
         while off < dst.len() {
@@ -3119,20 +3814,109 @@ mod vk_impl {
             let readable = info.State == MEM_COMMIT
                 && (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) == 0;
             if readable {
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        cur as *const u8,
-                        dst.as_mut_ptr().add(off),
-                        step,
-                    );
+                if safecopy_on {
+                    if unsafe {
+                        crate::safecopy::copy(
+                            dst.as_mut_ptr().add(off),
+                            cur as *const u8,
+                            step,
+                        )
+                    } {
+                        any = true;
+                    } else {
+                        dst[off..off + step].fill(0);
+                    }
+                } else {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            cur as *const u8,
+                            dst.as_mut_ptr().add(off),
+                            step,
+                        );
+                    }
+                    any = true;
                 }
-                any = true;
             } else {
                 dst[off..off + step].fill(0);
             }
             off += step;
         }
         any
+    }
+
+    /// Fast direct reader for committed graphics-heap bytes (`HeapFeed` announcements):
+    /// uses `safecopy::copy` directly (bypassing `safecopy::copy_title` / `xmem::soft_read`
+    /// so `xmem::PHYSICAL` is never acquired), falling back to `read_committed_no_fault`.
+    fn read_committed_safe(src_va: usize, dst: &mut [u8]) -> bool {
+        if crate::safecopy::on() {
+            if unsafe { crate::safecopy::copy(dst.as_mut_ptr(), src_va as *const u8, dst.len()) } {
+                return true;
+            }
+        }
+        read_committed_no_fault(src_va, dst)
+    }
+
+    /// Strict exact-committed reader for `HeapFeed` small-gap bridging: bypasses
+    /// `safecopy::copy_title` / `xmem::PHYSICAL` (zero deadlock risk) and returns `true`
+    /// ONLY if EVERY byte of `[src_va, src_va + dst.len())` is committed and readable.
+    /// On any uncommitted / guarded hole, returns `false` so the coalescer splits spans
+    /// cleanly without zero-filling or synthesizing unbacked bytes.
+    fn read_committed_gap_exact(src_va: usize, dst: &mut [u8]) -> bool {
+        if dst.is_empty() {
+            return true;
+        }
+        if crate::safecopy::on() {
+            return unsafe {
+                crate::safecopy::copy(dst.as_mut_ptr(), src_va as *const u8, dst.len())
+            };
+        }
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
+        };
+        let mut off = 0usize;
+        while off < dst.len() {
+            let cur = src_va.saturating_add(off);
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            let q = unsafe {
+                VirtualQuery(
+                    cur as *const std::ffi::c_void,
+                    &mut info,
+                    std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+                )
+            };
+            if q == 0 {
+                return false;
+            }
+            let readable =
+                info.State == MEM_COMMIT && (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) == 0;
+            if !readable {
+                return false;
+            }
+            let reg_end = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+            let step = reg_end.saturating_sub(cur).min(dst.len() - off);
+            if step == 0 {
+                return false;
+            }
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    cur as *const u8,
+                    dst.as_mut_ptr().add(off),
+                    step,
+                );
+            }
+            off += step;
+        }
+        true
+    }
+
+    /// Safely copies `[src_va, src_va + dst.len())` into `dst`, zeroing unreadable pages.
+    fn read_title_safe(src_va: usize, dst: &mut [u8]) -> bool {
+        if crate::safecopy::on() {
+            if unsafe { crate::safecopy::copy_title(dst.as_mut_ptr(), src_va as *const u8, dst.len()) } {
+                return true;
+            }
+        }
+        read_committed_no_fault(src_va, dst)
     }
 
     impl VramResidencyManager {
@@ -3178,6 +3962,8 @@ mod vk_impl {
                 buffer: e.alloc.handle.buffer,
                 offset: (e.alloc.offset + delta) as u64,
                 bda: e.alloc.bda + delta as u64,
+                buf_bda: e.alloc.handle.bda,
+                buf_capacity: e.alloc.handle.capacity as u64,
                 entry_start: e.start,
                 entry_len: e.len(),
                 open_locks: e.open_locks,
@@ -3248,6 +4034,9 @@ mod vk_impl {
                         hit.entry_len,
                     );
                 }
+                if hit.class == ResidencyClass::HeapFeed && !is_uav {
+                    heapfeed_note_fed_read();
+                }
                 return Some(hit);
             }
 
@@ -3274,7 +4063,14 @@ mod vk_impl {
                 if let Some((hf_start, hf_end)) = target_span
                     && self.ensure_heapfeed_allocated(hf_start, hf_end)
                 {
-                    return self.lookup(va, len);
+                    let hit = self.lookup(va, len);
+                    if let Some(ref h) = hit
+                        && h.class == ResidencyClass::HeapFeed
+                        && !is_uav
+                    {
+                        heapfeed_note_fed_read();
+                    }
+                    return hit;
                 }
             }
 
@@ -3306,6 +4102,16 @@ mod vk_impl {
         /// Promotes the entire 174 MiB graphics heap into one dedicated `DEVICE_LOCAL` buffer,
         /// uploading its initial contents once (excluding `cards_own` frame heaps 4 & 5, which
         /// are zero-filled).
+        ///
+        /// Publication ordering (race-free):
+        /// 1. Hold `heapfeed_flush_lock` and allocate the dedicated VRAM buffer.
+        /// 2. Publish `heapfeed_buf` and `HEAPFEED_CAPTURE_{START,END}` BEFORE the initial scan
+        ///    so concurrent title announcements queue into `heapfeed_queue` instead of being lost.
+        /// 3. Stage `stage_zero_fill` + `copy_title_and_stage_nonzero` (excluding `heap4_and_5`).
+        /// 4. Drain any writes queued during the initial scan strictly AFTER the initial upload.
+        /// 5. Insert into `self.map`, stamp `aux_memory_dir`, and publish `HEAPFEED_{START,END}`
+        ///    and `HEAPFEED_VRAM_BYTES` so GPU lookups and `wsync` exclusion activate only after
+        ///    the buffer is fully initialized and stamped.
         pub fn ensure_heapfeed_allocated(&self, start: usize, end: usize) -> bool {
             if HEAPFEED_END.load(Ordering::Acquire) != 0 {
                 return true;
@@ -3314,7 +4120,11 @@ mod vk_impl {
             if len == 0 || len > (512 << 20) {
                 return false;
             }
-            // Check under write lock if another thread already promoted or if overlapped.
+            let mut flush_guard = self.heapfeed_flush_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if HEAPFEED_END.load(Ordering::Acquire) != 0 {
+                return true;
+            }
+            // Check if another entry already overlaps `[start, end)`.
             {
                 let map = self.map.read().unwrap_or_else(|e| e.into_inner());
                 if map.overlaps(start, end) {
@@ -3332,31 +4142,22 @@ mod vk_impl {
             let buf_arc = Arc::clone(&alloc.handle);
             let buf_vk = buf_arc.buffer;
             let buf_off = alloc.offset;
-            let inserted = {
-                let mut map = self.map.write().unwrap_or_else(|e| e.into_inner());
-                let ok = map.insert(ResidencyEntry {
-                    start,
-                    end,
-                    class: ResidencyClass::HeapFeed,
-                    alloc: alloc.clone(),
-                    generation: 1,
-                    open_locks: 0,
-                    borrowed: false,
-                    copyback: None,
-                });
-                if ok {
-                    RESIDENT_COUNT.store(map.len(), Ordering::Release);
-                    RESIDENCY_GEN.fetch_add(1, Ordering::AcqRel);
-                }
-                ok
-            };
-            if !inserted {
-                let retire_seq = (self.cb.last_submit_seq)();
-                if let Ok(mut sub) = self.suballoc.lock() {
-                    sub.retire(alloc, retire_seq);
-                }
-                return false;
+            let alloc_vram_bytes = alloc.size;
+
+            // Start capturing concurrent title announcements BEFORE scanning title RAM so
+            // updates written during the initial 174 MiB scan queue cleanly and drain AFTER it.
+            let my_epoch = HEAPFEED_EPOCH.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+            {
+                let mut hf = self.heapfeed_buf.write().unwrap_or_else(|e| e.into_inner());
+                *hf = Some((my_epoch, start, end, buf_off, Arc::clone(&buf_arc)));
             }
+            if let Ok(mut q) = self.heapfeed_queue.lock() {
+                q.clear();
+            }
+            HEAPFEED_PENDING.store(false, Ordering::Release);
+            HEAPFEED_CAPTURE_START.store(start, Ordering::Release);
+            HEAPFEED_CAPTURE_END.store(end, Ordering::Release);
+
             // Zero-fill entire buffer first, then upload initial non-zero, non-card-owned pages.
             (self.cb.stage_zero_fill)(buf_vk, buf_off as u64, len as u64);
             let excluded = HEAPFEED_CARDS_OWN
@@ -3372,17 +4173,63 @@ mod vk_impl {
                     b - a,
                 );
             }
-            // Stamp `aux_memory_dir` for `SLOT_MEMORY` shaders.
-            (self.cb.stamp_mem_dir)(start, len, &buf_arc, buf_off);
-            {
-                let mut hf = self.heapfeed_buf.write().unwrap_or_else(|e| e.into_inner());
-                *hf = Some((start, end, buf_off, buf_arc));
+            // Drain any announcements queued concurrently during the initial scan so they
+            // land in `SlabUploadQueue` strictly AFTER the initial scan.
+            let _ = self.flush_heapfeed_uploads_locked(&mut flush_guard);
+
+            // Stamp `aux_memory_dir` BEFORE inserting into `ResidencyMap` (protected by
+            // `HEAPFEED_CAPTURE_*` already published above), then publish `ResidencyMap` and
+            // `HEAPFEED_{VRAM_BYTES,START,END}` atomically under `self.map.write()` so
+            // `release_overlapping` (which also takes `self.map.write()`) is strictly ordered
+            // either before (caught by `HEAPFEED_EPOCH`) or after publication.
+            let still_live = HEAPFEED_EPOCH.load(Ordering::Acquire) == my_epoch;
+            if still_live {
+                (self.cb.stamp_mem_dir)(start, len, &buf_arc, buf_off);
             }
-            HEAPFEED_START.store(start, Ordering::Release);
-            HEAPFEED_END.store(end, Ordering::Release);
+            let inserted = if still_live && HEAPFEED_EPOCH.load(Ordering::Acquire) == my_epoch {
+                let mut map = self.map.write().unwrap_or_else(|e| e.into_inner());
+                let ok = HEAPFEED_EPOCH.load(Ordering::Acquire) == my_epoch
+                    && map.insert(ResidencyEntry {
+                        start,
+                        end,
+                        class: ResidencyClass::HeapFeed,
+                        alloc: alloc.clone(),
+                        generation: 1,
+                        open_locks: 0,
+                        borrowed: false,
+                        copyback: None,
+                    });
+                if ok {
+                    HEAPFEED_VRAM_BYTES.store(alloc_vram_bytes, Ordering::Release);
+                    HEAPFEED_START.store(start, Ordering::Release);
+                    HEAPFEED_END.store(end, Ordering::Release);
+                    RESIDENT_COUNT.store(map.len(), Ordering::Release);
+                    RESIDENCY_GEN.fetch_add(1, Ordering::AcqRel);
+                }
+                ok
+            } else {
+                false
+            };
+            if !inserted {
+                HEAPFEED_CAPTURE_END.store(0, Ordering::Release);
+                HEAPFEED_CAPTURE_START.store(0, Ordering::Release);
+                HEAPFEED_PENDING.store(false, Ordering::Release);
+                if let Ok(mut q) = self.heapfeed_queue.lock() {
+                    q.clear();
+                }
+                if let Ok(mut hf) = self.heapfeed_buf.write() {
+                    *hf = None;
+                }
+                let retire_seq = (self.cb.last_submit_seq)();
+                if let Ok(mut sub) = self.suballoc.lock() {
+                    sub.retire(alloc, retire_seq);
+                }
+                return false;
+            }
             tracing::info!(
                 start = format_args!("{start:#x}"),
                 mb = len >> 20,
+                vram_mb = alloc_vram_bytes >> 20,
                 bda = format_args!("{:#x}", alloc.bda),
                 "[victory-vram] promoted graphics heap to DEVICE_LOCAL VRAM (Class 2 HeapFeed)"
             );
@@ -3464,15 +4311,20 @@ mod vk_impl {
             true
         }
 
-        /// Handles a `HeapFeed` announcement from a title hook, copying title RAM immediately
-        /// on the calling thread and enqueueing a one-way `SlabUploadQueue` copy.
+        /// Handles a `HeapFeed` announcement from a title hook or `layer_wrote` (`Step::Copy` /
+        /// `MemoryWrite` / `ReadBack`), snapshotting title RAM atomically under `heapfeed_queue`
+        /// so cross-thread writes preserve strict last-writer-wins order and coalesce into
+        /// disjoint spans at GPU flush time.
         pub fn on_heapfeed_written(&self, address: usize, len: usize, event: HeapFeedEvent) {
             if len == 0 || !self.cfg.heapfeed_enabled {
                 return;
             }
-            let h_start = HEAPFEED_START.load(Ordering::Acquire);
-            let h_end = HEAPFEED_END.load(Ordering::Acquire);
+            let h_end = HEAPFEED_CAPTURE_END.load(Ordering::Acquire);
             if h_end == 0 {
+                return;
+            }
+            let h_start = HEAPFEED_CAPTURE_START.load(Ordering::Acquire);
+            if h_start == 0 || h_start >= h_end || HEAPFEED_CAPTURE_END.load(Ordering::Acquire) != h_end {
                 return;
             }
             let end = address.saturating_add(len);
@@ -3484,37 +4336,211 @@ mod vk_impl {
             if from >= to {
                 return;
             }
-            let (buf_vk, buf_off) = {
-                let hf = self.heapfeed_buf.read().unwrap_or_else(|e| e.into_inner());
-                let Some((s, _, off, ref b)) = *hf else {
-                    return;
-                };
-                if s != h_start {
-                    return;
-                }
-                (b.buffer, off)
-            };
             // Frame heap 4 is strictly GPU-only for ALL events; frame heap 5 is strictly
             // GPU-only for all events EXCEPT explicit `InstanceLists` from `view_finish`.
-            let pieces = {
+            // Fast path: lock-free seqlock bounding box skips `HEAPFEED_CARDS_OWN.read()`
+            // and heap allocation completely on 99%+ of calls!
+            let pieces = if cards_own_definitely_disjoint(from, to, event) {
+                FilteredPieces::Single([(from, to)])
+            } else {
                 let own = HEAPFEED_CARDS_OWN.read().unwrap_or_else(|e| e.into_inner());
-                let excl = if event == HeapFeedEvent::InstanceLists {
-                    &own.heap4
-                } else {
-                    &own.heap4_and_5
-                };
-                subtract_intervals(from, to, excl)
+                heapfeed_filter_pieces_fast(from, to, event, &own.heap4, &own.heap4_and_5)
             };
-            for (a, b) in pieces {
-                if copy_title_and_stage(
-                    &self.cb,
-                    buf_vk,
-                    (buf_off + (a - h_start)) as u64,
-                    a,
-                    b - a,
-                ) {
-                    METRICS.heapfeed_events[event as usize].fetch_add(1, Ordering::Relaxed);
+            if pieces.is_empty() {
+                return;
+            }
+            let mut queued_pieces = 0u64;
+            let buffered_bytes = {
+                let mut q = self.heapfeed_queue.lock().unwrap_or_else(|e| e.into_inner());
+                for &(a, b) in pieces.as_slice() {
+                    let piece_len = b - a;
+                    let rel_off = a - h_start;
+                    // Use direct committed-page reader (bypasses `copy_title` / `xmem::soft_read`)
+                    // so `heapfeed_queue` never acquires `xmem::PHYSICAL`.
+                    if q.push_with_reader(rel_off, piece_len, |dst| read_committed_safe(a, dst)) {
+                        queued_pieces += 1;
+                    }
                 }
+                if queued_pieces > 0 {
+                    HEAPFEED_PENDING.store(true, Ordering::Release);
+                }
+                q.buffered_bytes()
+            };
+            if queued_pieces > 0 {
+                METRICS.heapfeed_events[event as usize].fetch_add(queued_pieces, Ordering::Relaxed);
+                if event == HeapFeedEvent::Layer {
+                    METRICS.hf_layer_writes.fetch_add(queued_pieces, Ordering::Relaxed);
+                }
+                // Keep queue memory bounded during long loading bursts between GPU submits.
+                // Skip auto-flush while initial fill is still running (`HEAPFEED_END == 0`).
+                if buffered_bytes >= HEAPFEED_AUTO_FLUSH_BYTES
+                    && HEAPFEED_END.load(Ordering::Acquire) != 0
+                {
+                    let _ = self.flush_heapfeed_uploads();
+                }
+            }
+        }
+
+        /// Fallback path for `VkCmd::CopyBuffer` when `dst_va` lies inside `HeapFeed` VRAM
+        /// and `src_va` is unimported CPU RAM that did not translate to a Vulkan buffer:
+        /// reads live guest bytes from `src_va` **before** acquiring `heapfeed_queue` (so a
+        /// `src_va` in `xmem::LAZY` can safely acquire `xmem::PHYSICAL` without lock inversion)
+        /// and stages them into `HeapFeed` at `dst_va` (respecting `cards_own` heap 4 & 5).
+        pub fn on_heapfeed_copy_from_guest(&self, dst_va: usize, src_va: usize, len: usize) -> bool {
+            if len == 0 || src_va < 0x10000 || !self.cfg.heapfeed_enabled {
+                return false;
+            }
+            let Some((h_start, h_end)) = heapfeed_span() else {
+                return false;
+            };
+            let dst_end = dst_va.saturating_add(len);
+            if dst_va >= h_end || dst_end <= h_start {
+                return false;
+            }
+            let from = dst_va.max(h_start);
+            let to = dst_end.min(h_end);
+            if from >= to {
+                return false;
+            }
+            let pieces = if cards_own_definitely_disjoint(from, to, HeapFeedEvent::Layer) {
+                FilteredPieces::Single([(from, to)])
+            } else {
+                let own = HEAPFEED_CARDS_OWN.read().unwrap_or_else(|e| e.into_inner());
+                heapfeed_filter_pieces_fast(from, to, HeapFeedEvent::Layer, &own.heap4, &own.heap4_and_5)
+            };
+            if pieces.is_empty() {
+                return false;
+            }
+            // Snapshot arbitrary guest `piece_src` bytes BEFORE locking `heapfeed_queue` so
+            // `read_title_safe` -> `xmem::soft_read` / `LAZY` fault can never invert locks
+            // with `xmem::PHYSICAL`.
+            let piece_slice = pieces.as_slice();
+            let mut snapshots: Vec<(usize, Vec<u8>)> = Vec::with_capacity(piece_slice.len());
+            for &(a, b) in piece_slice {
+                let piece_len = b - a;
+                let rel_off = a - h_start;
+                let piece_src = src_va.saturating_add(a - dst_va);
+                let mut buf = vec![0u8; piece_len];
+                if read_title_safe(piece_src, &mut buf) {
+                    snapshots.push((rel_off, buf));
+                }
+            }
+            if snapshots.is_empty() {
+                return false;
+            }
+            let queued_pieces = snapshots.len() as u64;
+            {
+                let mut q = self.heapfeed_queue.lock().unwrap_or_else(|e| e.into_inner());
+                for (rel_off, buf) in snapshots {
+                    q.push(rel_off, &buf);
+                }
+                HEAPFEED_PENDING.store(true, Ordering::Release);
+            }
+            METRICS.heapfeed_events[HeapFeedEvent::Layer as usize]
+                .fetch_add(queued_pieces, Ordering::Relaxed);
+            METRICS.hf_layer_writes.fetch_add(queued_pieces, Ordering::Relaxed);
+            true
+        }
+
+        /// Drains all queued `HeapFeed` announcements, coalesces overlapping/touching and
+        /// safe non-`cards_own` small-gap spans in strict chronological last-writer-wins
+        /// order into strictly disjoint regions using reusable scratch buffers, and batch-
+        /// stages them into `SlabUploadQueue` ahead of GPU execution (`fed_reads`).
+        pub fn flush_heapfeed_uploads(&self) -> bool {
+            if !heapfeed_has_pending() {
+                return false;
+            }
+            let mut scratch = self.heapfeed_flush_lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.flush_heapfeed_uploads_locked(&mut scratch)
+        }
+
+        fn flush_heapfeed_uploads_locked(&self, scratch: &mut HeapFeedFlushScratch) -> bool {
+            struct FlushGuard;
+            impl Drop for FlushGuard {
+                fn drop(&mut self) {
+                    HEAPFEED_FLUSHING.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+            HEAPFEED_FLUSHING.fetch_add(1, Ordering::SeqCst);
+            let _in_flight = FlushGuard;
+
+            {
+                let mut q = self.heapfeed_queue.lock().unwrap_or_else(|e| e.into_inner());
+                HEAPFEED_PENDING.store(false, Ordering::SeqCst);
+                if q.is_empty() {
+                    return false;
+                }
+                q.swap_raw(&mut scratch.writes, &mut scratch.data);
+            }
+            let (epoch, h_start, h_end, buf_off, buf_arc) = {
+                let hf = self.heapfeed_buf.read().unwrap_or_else(|e| e.into_inner());
+                let Some((ep, start, end, off, ref b)) = *hf else {
+                    scratch.writes.clear();
+                    scratch.data.clear();
+                    return false;
+                };
+                (ep, start, end, off, Arc::clone(b))
+            };
+            if HEAPFEED_EPOCH.load(Ordering::Acquire) != epoch {
+                scratch.writes.clear();
+                scratch.data.clear();
+                return false;
+            }
+            // Snapshot `cards_own.heap4_and_5` ONCE into reusable scratch before coalescing:
+            // small-gap bridging MUST NEVER bridge across ANY frame heap 4 or 5 GPU-only range!
+            scratch.cards_own_h45.clear();
+            {
+                let own = HEAPFEED_CARDS_OWN.read().unwrap_or_else(|e| e.into_inner());
+                scratch.cards_own_h45.extend_from_slice(&own.heap4_and_5);
+            }
+            let h_len = h_end.saturating_sub(h_start);
+            let max_gap = heapfeed_coalesce_gap();
+            HeapFeedQueue::coalesce_raw_into(
+                &mut scratch.writes,
+                &scratch.data,
+                h_start,
+                &scratch.cards_own_h45,
+                max_gap,
+                HEAPFEED_MAX_SPAN_BYTES,
+                HEAPFEED_MAX_BRIDGED_GAP_BYTES,
+                &mut scratch.spans,
+                &mut scratch.flat_data,
+                |rel_off, dst| {
+                    rel_off
+                        .checked_add(dst.len())
+                        .is_some_and(|e| e <= h_len)
+                        && h_start
+                            .checked_add(rel_off)
+                            .is_some_and(|va| read_committed_gap_exact(va, dst))
+                },
+            );
+            scratch.writes.clear();
+            scratch.data.clear();
+            if scratch.spans.is_empty() || HEAPFEED_EPOCH.load(Ordering::Acquire) != epoch {
+                scratch.spans.clear();
+                scratch.flat_data.clear();
+                return false;
+            }
+            let buf_vk = buf_arc.buffer;
+            let span_count = scratch.spans.len() as u64;
+            let (staged_ops, staged_bytes) = (self.cb.stage_upload_batch)(
+                buf_vk,
+                buf_off as u64,
+                &scratch.spans,
+                &scratch.flat_data,
+            );
+            scratch.spans.clear();
+            scratch.flat_data.clear();
+            if staged_ops > 0 {
+                METRICS.uploads.fetch_add(staged_ops, Ordering::Relaxed);
+                METRICS.upload_bytes.fetch_add(staged_bytes, Ordering::Relaxed);
+                METRICS.hf_flushes.fetch_add(1, Ordering::Relaxed);
+                METRICS
+                    .hf_coalesced_spans
+                    .fetch_add(span_count, Ordering::Relaxed);
+                true
+            } else {
+                false
             }
         }
 
@@ -3603,8 +4629,20 @@ mod vk_impl {
                     self.card_written.lock().unwrap_or_else(|e| e.into_inner()).remove(&entry.start);
                 }
                 if entry.class == ResidencyClass::HeapFeed {
+                    // Never acquire `heapfeed_flush_lock` or block on `heapfeed_queue` here:
+                    // `release_overlapping` can be invoked under `xmem::PHYSICAL`, so teardown
+                    // invalidates lock-free via `HEAPFEED_EPOCH` (any in-flight flush holds a
+                    // cloned `Arc<VkDeviceLocalBuffer>` and discards stale-epoch writes).
+                    HEAPFEED_EPOCH.fetch_add(1, Ordering::AcqRel);
                     HEAPFEED_END.store(0, Ordering::Release);
                     HEAPFEED_START.store(0, Ordering::Release);
+                    HEAPFEED_CAPTURE_END.store(0, Ordering::Release);
+                    HEAPFEED_CAPTURE_START.store(0, Ordering::Release);
+                    HEAPFEED_VRAM_BYTES.store(0, Ordering::Release);
+                    HEAPFEED_PENDING.store(false, Ordering::Release);
+                    if let Ok(mut q) = self.heapfeed_queue.try_lock() {
+                        q.clear();
+                    }
                     if let Ok(mut hf) = self.heapfeed_buf.write() {
                         *hf = None;
                     }
@@ -4020,6 +5058,11 @@ mod vk_impl {
                         s.budget_rejects(),
                     )
                 });
+            let hf_events: u64 = METRICS
+                .heapfeed_events
+                .iter()
+                .map(|c| c.load(Ordering::Relaxed))
+                .sum();
             ResidencyTelemetry {
                 class_counts,
                 class_bytes,
@@ -4035,6 +5078,11 @@ mod vk_impl {
                 budget_rejects,
                 heapfeed_hooked: heapfeed_is_hooked(),
                 wcheap_hooked: wcheap_is_hooked(),
+                hf_events,
+                hf_layer_writes: METRICS.hf_layer_writes.load(Ordering::Relaxed),
+                hf_flushes: METRICS.hf_flushes.load(Ordering::Relaxed),
+                hf_coalesced_spans: METRICS.hf_coalesced_spans.load(Ordering::Relaxed),
+                hf_fed_reads: METRICS.hf_fed_reads.load(Ordering::Relaxed),
             }
         }
     }
@@ -4058,6 +5106,23 @@ pub fn heapfeed_written(address: usize, len: usize, event: HeapFeedEvent) {
     }
     #[cfg(not(all(windows, feature = "vulkan")))]
     let _ = (address, len, event);
+}
+
+/// Announces an emulation-layer write into title memory (`Step::Copy`, `Step::Placed`,
+/// `VkCompletionAction::MemoryWrite`, `ReadBack`) so any slice overlapping the resident
+/// Class-2 `HeapFeed` graphics heap is propagated into VRAM (excluding `cards_own`
+/// frame heaps 4 & 5). Lock-free no-op when `HeapFeed` is inactive.
+#[inline]
+pub fn heapfeed_layer_wrote(address: usize, len: usize) {
+    if len == 0 || HEAPFEED_CAPTURE_END.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    #[cfg(all(windows, feature = "vulkan"))]
+    if let Some(mgr) = vk_impl::manager() {
+        mgr.on_heapfeed_written(address, len, HeapFeedEvent::Layer);
+    }
+    #[cfg(not(all(windows, feature = "vulkan")))]
+    let _ = address;
 }
 
 /// Called from `resource.rs` (`CreatePlacedResourceX` for `BUFFER`) so buffers created
@@ -4134,7 +5199,10 @@ pub fn on_buffer_registered(start: usize, len: usize) {
     let in_low_4g = (start as u64)
         .checked_add(len as u64)
         .is_some_and(|e| e <= (1u64 << 32));
-    if len >= (64 << 20) && (in_graphics_heap(start, len) || in_low_4g) {
+    if len >= (64 << 20)
+        && (in_graphics_heap(start, len)
+            || (in_low_4g && !in_alias_pool(start, len) && !in_wc_heap(start, len)))
+    {
         register_graphics_heap_buffer(start, len);
         return;
     }
@@ -4275,6 +5343,14 @@ pub fn on_buffer_resource_dropped(start: usize) {
 
 /// Called from `vulkan_bridge::on_host_memory_freeing` when title pages are freed/unmapped.
 pub fn on_host_memory_freeing(at: usize, len: usize) {
+    if len > 0
+        && let Some((c_start, c_end)) = heapfeed_capture_span()
+        && at < c_end
+        && at.saturating_add(len) > c_start
+    {
+        // Abort any in-progress `ensure_heapfeed_allocated` before it can publish into `map`.
+        HEAPFEED_EPOCH.fetch_add(1, Ordering::AcqRel);
+    }
     on_xmem_free(at, len);
     #[cfg(all(windows, feature = "vulkan"))]
     if let Some(mgr) = vk_impl::manager() {
@@ -4288,6 +5364,11 @@ pub fn telemetry_snapshot() -> ResidencyTelemetry {
     if let Some(mgr) = vk_impl::manager() {
         return mgr.telemetry();
     }
+    let hf_events: u64 = METRICS
+        .heapfeed_events
+        .iter()
+        .map(|c| c.load(Ordering::Relaxed))
+        .sum();
     ResidencyTelemetry {
         class_counts: [0; ResidencyClass::COUNT],
         class_bytes: [0; ResidencyClass::COUNT],
@@ -4303,6 +5384,11 @@ pub fn telemetry_snapshot() -> ResidencyTelemetry {
         budget_rejects: 0,
         heapfeed_hooked: heapfeed_is_hooked(),
         wcheap_hooked: wcheap_is_hooked(),
+        hf_events,
+        hf_layer_writes: METRICS.hf_layer_writes.load(Ordering::Relaxed),
+        hf_flushes: METRICS.hf_flushes.load(Ordering::Relaxed),
+        hf_coalesced_spans: METRICS.hf_coalesced_spans.load(Ordering::Relaxed),
+        hf_fed_reads: METRICS.hf_fed_reads.load(Ordering::Relaxed),
     }
 }
 
@@ -5273,5 +6359,790 @@ mod tests {
         on_xmem_free(wc_base, wc_len);
         assert!(!overlaps_promotable_reservation_with(alias_base, alias_end, true, true));
         assert!(!overlaps_promotable_reservation_with(gfx_base, gfx_end, true, true));
+    }
+
+    #[test]
+    fn heapfeed_queue_coalesces_touching_and_overlapping_last_writer_wins() {
+        let mut q = HeapFeedQueue::new();
+        assert!(q.is_empty());
+        assert_eq!(q.len(), 0);
+        assert_eq!(q.buffered_bytes(), 0);
+        assert!(q.drain_coalesced().is_empty());
+
+        // Unreadable guest pages via `push_with_reader` must roll back cleanly.
+        assert!(!q.push_with_reader(0x100, 64, |_| false));
+        assert!(q.is_empty());
+        assert_eq!(q.buffered_bytes(), 0);
+
+        // Zero-length writes are ignored.
+        q.push(0x100, &[]);
+        assert!(!q.push_with_reader(0x100, 0, |_| true));
+        assert!(q.is_empty());
+
+        // Overlapping + out-of-order offset writes:
+        // seq 0: [100..108) = [1, 1, 1, 1, 1, 1, 1, 1]
+        // seq 1: [104..112) = [2, 2, 2, 2, 2, 2, 2, 2]
+        // seq 2: [96..106)  = [3, 3, 3, 3, 3, 3, 3, 3, 3, 3]  (earlier offset, LATER seq!)
+        // seq 3: [112..116) = [4, 4, 4, 4]                    (exact touching right neighbor)
+        // seq 4: [117..121) = [5, 5, 5, 5]                    (1-byte gap at 116 -> MUST NOT bridge!)
+        // seq 5: [200..204) = [6, 6, 6, 6]                    (isolated disjoint span)
+        q.push(100, &[1u8; 8]);
+        q.push(104, &[2u8; 8]);
+        assert!(q.push_with_reader(96, 10, |dst| {
+            dst.fill(3u8);
+            true
+        }));
+        q.push(112, &[4u8; 4]);
+        q.push(117, &[5u8; 4]);
+        q.push(200, &[6u8; 4]);
+        assert_eq!(q.len(), 6);
+        assert_eq!(q.buffered_bytes(), 8 + 8 + 10 + 4 + 4 + 4);
+
+        let spans = q.drain_coalesced();
+        assert!(q.is_empty());
+        assert_eq!(q.buffered_bytes(), 0);
+        assert_eq!(spans.len(), 3, "1-byte gap at 116 must keep spans strictly disjoint");
+
+        // Span 0: [96..116) = 10x(3) + 6x(2) + 4x(4).
+        // Specifically:
+        //   96..106 -> 3 (seq 2 overwrote seq 0 [100..106] and seq 1 [104..106]!)
+        //  106..112 -> 2 (seq 1 overwrote seq 0 [106..108])
+        //  112..116 -> 4 (seq 3 touched 112)
+        assert_eq!(spans[0].offset, 96);
+        let mut expected0 = Vec::new();
+        expected0.extend_from_slice(&[3u8; 10]);
+        expected0.extend_from_slice(&[2u8; 6]);
+        expected0.extend_from_slice(&[4u8; 4]);
+        assert_eq!(spans[0].bytes, expected0);
+
+        // Span 1: [117..121) = [5; 4] (gap byte 116 untouched -> GPU writes in gaps preserved!).
+        assert_eq!(spans[1].offset, 117);
+        assert_eq!(spans[1].bytes, vec![5u8; 4]);
+
+        // Span 2: [200..204) = [6; 4].
+        assert_eq!(spans[2].offset, 200);
+        assert_eq!(spans[2].bytes, vec![6u8; 4]);
+
+        // Verify strictly sorted, strictly disjoint output invariant across all spans.
+        for pair in spans.windows(2) {
+            assert!(pair[0].offset + pair[0].bytes.len() < pair[1].offset);
+        }
+
+        // Subsequent pushes after drain retain monotonic `next_seq`.
+        q.push(50, &[0xAA; 4]);
+        q.push(52, &[0xBB; 4]);
+        let spans2 = q.drain_coalesced();
+        assert_eq!(spans2.len(), 1);
+        assert_eq!(spans2[0].offset, 50);
+        assert_eq!(spans2[0].bytes, vec![0xAA, 0xAA, 0xBB, 0xBB, 0xBB, 0xBB]);
+    }
+
+    #[test]
+    fn heapfeed_cards_own_heap4_vs_heap5_and_layer_wrote_filtering() {
+        // Simulate 174 MiB graphics heap [0x0d4c_0000, 0x182c_0000) with:
+        //   Frame Heap 4 (strictly GPU-only for ALL events): [0x1000_0000, 0x1040_0000)
+        //   Frame Heap 5 (GPU-only except explicit InstanceLists): [0x1040_0000, 0x1080_0000)
+        let h4 = vec![(0x1000_0000usize, 0x1040_0000usize)];
+        let h5 = vec![(0x1040_0000usize, 0x1080_0000usize)];
+        let h45 = merge_intervals(&[h4[0], h5[0]]);
+        assert_eq!(h45, vec![(0x1000_0000, 0x1080_0000)]);
+
+        // A broad write spanning before heap4, across heap4 & heap5, and past heap5:
+        let from = 0x0ff0_0000usize;
+        let to = 0x1090_0000usize;
+
+        // Every non-InstanceLists event (including WriteBack, Flip, Material, RecordPool,
+        // TransientKick, and Layer / `layer_wrote`) MUST exclude BOTH heap4 and heap5!
+        for event in [
+            HeapFeedEvent::WriteBack,
+            HeapFeedEvent::Flip,
+            HeapFeedEvent::TransientRelease,
+            HeapFeedEvent::TransientKick,
+            HeapFeedEvent::TransientRetired,
+            HeapFeedEvent::Material,
+            HeapFeedEvent::RecordPool,
+            HeapFeedEvent::Layer,
+        ] {
+            let pieces = heapfeed_filter_pieces(from, to, event, &h4, &h45);
+            assert_eq!(
+                pieces,
+                vec![(0x0ff0_0000, 0x1000_0000), (0x1080_0000, 0x1090_0000)],
+                "event {event:?} must exclude both heap4 and heap5"
+            );
+            // A `layer_wrote` or regular write completely inside heap5 produces 0 pieces.
+            assert!(
+                heapfeed_filter_pieces(0x1050_0000, 0x1060_0000, event, &h4, &h45).is_empty(),
+                "event {event:?} inside heap5 must be dropped"
+            );
+            // Inside heap4 produces 0 pieces.
+            assert!(
+                heapfeed_filter_pieces(0x1010_0000, 0x1020_0000, event, &h4, &h45).is_empty(),
+                "event {event:?} inside heap4 must be dropped"
+            );
+        }
+
+        // `HeapFeedEvent::InstanceLists` from `frameheap_view_finish_fill_items` MUST upload
+        // into heap5 while STILL excluding heap4!
+        let il_broad = heapfeed_filter_pieces(from, to, HeapFeedEvent::InstanceLists, &h4, &h45);
+        assert_eq!(
+            il_broad,
+            vec![(0x0ff0_0000, 0x1000_0000), (0x1040_0000, 0x1090_0000)]
+        );
+        let il_in_h5 = heapfeed_filter_pieces(
+            0x1050_0000,
+            0x1060_0000,
+            HeapFeedEvent::InstanceLists,
+            &h4,
+            &h45,
+        );
+        assert_eq!(il_in_h5, vec![(0x1050_0000, 0x1060_0000)]);
+        assert!(
+            heapfeed_filter_pieces(0x1010_0000, 0x1020_0000, HeapFeedEvent::InstanceLists, &h4, &h45)
+                .is_empty(),
+            "InstanceLists must still never overwrite GPU-owned heap4"
+        );
+
+        // Verify `heapfeed_set_cards_own` merges unsorted/overlapping slices safely, then restore.
+        let _cards_lock = CARDS_OWN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        heapfeed_set_cards_own(
+            &[(0x1020_0000, 0x1040_0000), (0x1000_0000, 0x1025_0000)],
+            &[(0x1040_0000, 0x1080_0000)],
+        );
+        {
+            let guard = HEAPFEED_CARDS_OWN.read().unwrap();
+            assert_eq!(guard.heap4, vec![(0x1000_0000, 0x1040_0000)]);
+            assert_eq!(guard.heap4_and_5, vec![(0x1000_0000, 0x1080_0000)]);
+        }
+        heapfeed_set_cards_own(&[], &[]);
+    }
+
+    #[test]
+    fn heapfeed_layer_wrote_and_fed_reads_ordering_contract() {
+        // Guard restoring global HeapFeed test atomics even on assertion panic.
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                HEAPFEED_END.store(0, Ordering::Release);
+                HEAPFEED_START.store(0, Ordering::Release);
+                HEAPFEED_CAPTURE_END.store(0, Ordering::Release);
+                HEAPFEED_CAPTURE_START.store(0, Ordering::Release);
+                HEAPFEED_VRAM_BYTES.store(0, Ordering::Release);
+                HEAPFEED_PENDING.store(false, Ordering::Release);
+                HEAPFEED_FLUSHING.store(0, Ordering::Release);
+            }
+        }
+        let _guard = ResetGuard;
+
+        let hf_start = 0x0d4c_0000usize;
+        let hf_len = 174usize << 20;
+        let hf_end = hf_start + hf_len; // 0x182c_0000
+
+        // Inactive initially.
+        HEAPFEED_END.store(0, Ordering::Release);
+        HEAPFEED_START.store(0, Ordering::Release);
+        HEAPFEED_CAPTURE_END.store(0, Ordering::Release);
+        HEAPFEED_CAPTURE_START.store(0, Ordering::Release);
+        assert_eq!(heapfeed_span(), None);
+        assert_eq!(heapfeed_capture_span(), None);
+        assert!(!heapfeed_holds(hf_start, 64));
+        assert!(!heapfeed_overlaps(hf_start, 64));
+        assert!(!heapfeed_has_pending());
+        // Calling `heapfeed_layer_wrote` while inactive is a safe lock-free no-op.
+        heapfeed_layer_wrote(hf_start, 4096);
+
+        // Capture span is visible BEFORE active span (`aux_memory_dir` publish-window protection)
+        // and bumps `HEAPFEED_EPOCH` if `on_host_memory_freeing` overlaps it mid-init.
+        HEAPFEED_CAPTURE_START.store(hf_start, Ordering::Release);
+        HEAPFEED_CAPTURE_END.store(hf_end, Ordering::Release);
+        assert_eq!(heapfeed_capture_span(), Some((hf_start, hf_end)));
+        assert_eq!(heapfeed_span(), None);
+        let ep0 = HEAPFEED_EPOCH.load(Ordering::Acquire);
+        on_host_memory_freeing(hf_start + 0x10_0000, 0x1000);
+        assert_ne!(
+            HEAPFEED_EPOCH.load(Ordering::Acquire),
+            ep0,
+            "overlapping free during HeapFeed capture must bump HEAPFEED_EPOCH"
+        );
+
+        // Publish active HeapFeed span and verify lock-free `holds` / `overlaps` boundaries.
+        HEAPFEED_START.store(hf_start, Ordering::Release);
+        HEAPFEED_END.store(hf_end, Ordering::Release);
+        HEAPFEED_VRAM_BYTES.store(hf_len, Ordering::Release);
+        assert_eq!(heapfeed_span(), Some((hf_start, hf_end)));
+        assert_eq!(heapfeed_vram_bytes(), hf_len);
+
+        assert!(heapfeed_holds(hf_start, hf_len));
+        assert!(heapfeed_holds(hf_start + 0x1000, 4096));
+        assert!(!heapfeed_holds(hf_start - 1, 2));
+        assert!(!heapfeed_holds(hf_end - 1, 2));
+        assert!(!heapfeed_holds(hf_end, 1));
+        assert!(!heapfeed_holds(usize::MAX - 4, 16));
+
+        assert!(!heapfeed_overlaps(hf_start, 0));
+        assert!(!heapfeed_overlaps(hf_start - 0x1000, 0x1000));
+        assert!(!heapfeed_overlaps(hf_end, 0x1000));
+        assert!(heapfeed_overlaps(hf_start - 0x1000, 0x1001));
+        assert!(heapfeed_overlaps(hf_end - 1, 0x1000));
+        assert!(heapfeed_overlaps(hf_start - 0x10_0000, hf_len + 0x20_0000));
+
+        // Verify `fed_reads` flush-ordering race closure:
+        // When `HEAPFEED_PENDING` is cleared during a flush drain while `HEAPFEED_FLUSHING > 0`,
+        // `heapfeed_has_pending()` MUST stay `true` until staging into `SlabUploadQueue` completes!
+        HEAPFEED_PENDING.store(true, Ordering::Release);
+        assert!(heapfeed_has_pending());
+        HEAPFEED_FLUSHING.fetch_add(1, Ordering::SeqCst);
+        HEAPFEED_PENDING.store(false, Ordering::SeqCst);
+        assert!(
+            heapfeed_has_pending(),
+            "concurrent submit thread must still wait for in-flight HeapFeed flush before reading VRAM"
+        );
+        HEAPFEED_FLUSHING.fetch_sub(1, Ordering::SeqCst);
+        assert!(!heapfeed_has_pending());
+
+        // Verify `fed_reads` telemetry counter increments cleanly.
+        let fr0 = telemetry_snapshot().hf_fed_reads;
+        heapfeed_note_fed_read();
+        heapfeed_note_fed_read();
+        assert_eq!(telemetry_snapshot().hf_fed_reads, fr0 + 2);
+    }
+
+    #[test]
+    fn heapfeed_wsync_exclusion_full_and_partial_overlap_with_budget_math() {
+        // Exact GTA 6 geometry:
+        //   185 MiB reservation: [0x0c9c_0000, 0x182c_0000)
+        //   174 MiB HeapFeed:    [0x0d4c_0000, 0x182c_0000)
+        //   11 MiB sibling head: [0x0c9c_0000, 0x0d4c_0000)
+        let resv_lo = 0x0c9c_0000usize;
+        let hf_lo = 0x0d4c_0000usize;
+        let hf_len = 174usize << 20;
+        let hf_hi = hf_lo + hf_len; // 0x182c_0000
+
+        let mut map: ResidencyMap<u32> = ResidencyMap::new();
+        assert!(map.insert(ResidencyEntry {
+            start: hf_lo,
+            end: hf_hi,
+            class: ResidencyClass::HeapFeed,
+            alloc: Suballoc {
+                handle: 42,
+                chunk_id: None,
+                offset: 0,
+                size: hf_len,
+                bda: 0x4_0000_0000,
+            },
+            generation: 1,
+            open_locks: 0,
+            borrowed: false,
+            copyback: None,
+        }));
+
+        // 1. Full containment inside HeapFeed -> 100% skipped by `wsync`.
+        assert!(map.is_fully_covered(hf_lo, hf_hi));
+        assert!(map.is_fully_covered(hf_lo + 0x10_0000, hf_lo + 0x20_0000));
+        let ov_full = map.ranges_overlapping(hf_lo, hf_hi);
+        assert!(subtract_intervals(hf_lo, hf_hi, &ov_full).is_empty());
+
+        // 2. Partial overlap: 185 MiB enclosing shadow leaves ONLY the 11 MiB non-heap prefix!
+        assert!(!map.is_fully_covered(resv_lo, hf_hi));
+        let ov_resv = map.ranges_overlapping(resv_lo, hf_hi);
+        assert_eq!(ov_resv, vec![(hf_lo, hf_hi)]);
+        assert_eq!(
+            subtract_intervals(resv_lo, hf_hi, &ov_resv),
+            vec![(resv_lo, hf_lo)]
+        );
+
+        // 3. Partial overlap: 6 MiB WideShadow straddling HeapFeed start [0x0d40_0000, 0x0da0_0000).
+        let ws_lo = 0x0d40_0000usize;
+        let ws_hi = 0x0da0_0000usize;
+        let ov_ws = map.ranges_overlapping(ws_lo, ws_hi);
+        assert_eq!(ov_ws, vec![(hf_lo, ws_hi)]);
+        assert_eq!(
+            subtract_intervals(ws_lo, ws_hi, &ov_ws),
+            vec![(ws_lo, hf_lo)]
+        );
+
+        // 4. Step 1 `watch` 64 KiB page clipping:
+        //    - Aligned HeapFeed span clips all 2784 64 KiB pages out of the 185 MiB reservation.
+        assert_eq!(
+            subtract_full_64k_pages_in_span(resv_lo, hf_hi, (hf_lo, hf_hi)),
+            vec![(resv_lo, hf_lo)]
+        );
+        //    - Unaligned span preserves partial leading/trailing boundary pages while stripping
+        //      only full interior 64 KiB pages [0x0d4d_0000, 0x0d50_0000).
+        assert_eq!(
+            subtract_full_64k_pages_in_span(
+                0x0d4c_0000,
+                0x0d51_0000,
+                (0x0d4c_1000, 0x0d50_2000),
+            ),
+            vec![(0x0d4c_0000, 0x0d4d_0000), (0x0d50_0000, 0x0d51_0000)]
+        );
+
+        // 5. 8 GiB RTX 3070 Ti memory budget safety:
+        //    Launcher: VICTORY_VK_VRAM_SLAB_MB=1280, RT card pages=192 -> 1088 MiB slab cap,
+        //    hard budget = 5600 MiB. Dedicated 174 MiB HeapFeed + 215 MiB WcHeap + 55 MiB BufObj
+        //    + 1 MiB CopyBack + 3500 MiB textures must fit cleanly and keep legacy slabs net-zero!
+        let launcher_slab_cap = (1280usize - 192) << 20; // 1088 MiB
+        let hard_budget = DEFAULT_VRAM_BUDGET_MB << 20; // 5600 MiB
+        let mut sub: VramSuballocator<u32> =
+            VramSuballocator::new(DEFAULT_VRAM_CHUNK_MB << 20, launcher_slab_cap, hard_budget);
+        let mut next_h = 1u32;
+        let tex_and_legacy_vram = 3500usize << 20;
+
+        // Allocate dedicated 174 MiB HeapFeed buffer.
+        let hf_alloc = sub
+            .allocate(hf_len, 65_536, 0, tex_and_legacy_vram, |bytes| {
+                let h = next_h;
+                next_h += 1;
+                Some((h, 0x4_0000_0000 + (bytes as u64)))
+            })
+            .expect("174 MiB HeapFeed must fit within 8 GiB RTX 3070 Ti budget");
+        assert!(hf_alloc.chunk_id.is_none(), "174 MiB HeapFeed uses dedicated buffer");
+        assert_eq!(hf_alloc.size, hf_len);
+
+        // Allocate 215 MiB WcHeap + 55 MiB BufObj + 1 MiB CopyBack alongside HeapFeed.
+        for sz in [64 << 20, 64 << 20, 64 << 20, 23 << 20, 55 << 20, 1 << 20] {
+            assert!(
+                sub.allocate(sz, 65_536, 0, tex_and_legacy_vram, |_| {
+                    let h = next_h;
+                    next_h += 1;
+                    Some((h, 0x5_0000_0000 + u64::from(h) * (64 << 20)))
+                })
+                .is_some(),
+                "WcHeap/BufObj/CopyBack must fit alongside 174 MiB HeapFeed"
+            );
+        }
+        assert!(sub.total_vram_bytes() <= launcher_slab_cap);
+        assert!(tex_and_legacy_vram + sub.total_vram_bytes() <= hard_budget);
+        assert_eq!(sub.budget_rejects(), 0);
+
+        // Legacy VRAM slab cap drops by exact HeapFeed allocation (1088 -> 914 MiB), staying
+        // net-zero when HeapFeed=1 and bit-for-bit identical (1088 MiB) when HeapFeed=0!
+        assert_eq!(
+            effective_legacy_vram_slab_cap(launcher_slab_cap, hf_alloc.size),
+            914usize << 20
+        );
+        assert_eq!(
+            effective_legacy_vram_slab_cap(launcher_slab_cap, 0),
+            launcher_slab_cap
+        );
+    }
+
+    static CARDS_OWN_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn heapfeed_gap_bridging_respects_cards_own_read_failure_budget_and_lww() {
+        let heap_start = 0x0d4c_0000usize;
+        // Simulated committed guest heap RAM (64 KiB) filled with deterministic pattern.
+        let guest_ram: Vec<u8> = (0..65_536usize)
+            .map(|i| ((i.wrapping_mul(29) ^ (i >> 3) ^ 0x5A) & 0xFF) as u8)
+            .collect();
+
+        // Strictly GPU-owned `cards_own.heap4_and_5` window at heap-rel [0x2000, 0x2400).
+        // Gap bridging MUST NEVER touch or bridge ANY byte overlapping this window!
+        let cards_own_h45 = vec![(heap_start + 0x2000, heap_start + 0x2400)];
+
+        let mut q = HeapFeedQueue::new();
+        // 1. Overlapping + out-of-order writes at [0x0100..0x0140) + 64B gap [0x0140..0x0180)
+        //    + write at [0x0180..0x01C0) -> bridges into ONE span [0x0100..0x01C0) with exact
+        //    last-writer-wins bytes and exact `guest_ram` gap bytes!
+        q.push(0x0100, &[0x11u8; 48]);
+        q.push(0x0120, &[0x22u8; 32]); // overlaps [0x0120..0x0130), extends to 0x0140
+        q.push(0x0108, &[0x33u8; 16]); // later seq overwriting [0x0108..0x0118)
+        q.push(0x0180, &[0x44u8; 64]); // 64B gap [0x0140..0x0180) -> MUST bridge!
+
+        // 2. Gap overlapping `cards_own.heap4_and_5`:
+        //    - Write right before heap4/5: [0x1FC0..0x2000)
+        //    - Write right after  heap4/5: [0x2400..0x2440) (gap = 1024B <= 2048B, INSIDE cards_own!)
+        //    - Write starting 1 byte into cards_own gap: [0x1F80..0x1FC0) vs [0x2000..0x2400)
+        //      (actually [0x1FC0..0x2000) -> [0x2001..0x2041) has gap [0x2000..0x2001) overlapping cards_own!)
+        q.push(0x1FC0, &[0x55u8; 64]);
+        q.push(0x2400, &[0x66u8; 64]);
+
+        // 3. Gap with unreadable guest page (`read_gap` returns `false`):
+        //    [0x4000..0x4040) and [0x4080..0x40C0) (gap [0x4040..0x4080) fails read_gap -> split cleanly!)
+        //    Followed by [0x4100..0x4140) (gap [0x40C0..0x4100) succeeds -> bridges with [0x4080..0x40C0)!)
+        q.push(0x4000, &[0x77u8; 64]);
+        q.push(0x4080, &[0x88u8; 64]);
+        q.push(0x4100, &[0x99u8; 64]);
+
+        // 4. Gap > max_gap (2049B > 2048B): [0x6000..0x6040) and [0x6841..0x6881) -> MUST NOT bridge!
+        q.push(0x6000, &[0xAAu8; 64]);
+        q.push(0x6841, &[0xBBu8; 64]);
+
+        let mut writes = Vec::new();
+        let mut data = Vec::new();
+        let mut spans = Vec::new();
+        let mut flat = Vec::new();
+        q.swap_raw(&mut writes, &mut data);
+        assert!(q.is_empty());
+
+        let mut gap_reads: Vec<(usize, usize)> = Vec::new();
+        HeapFeedQueue::coalesce_raw_into(
+            &mut writes,
+            &data,
+            heap_start,
+            &cards_own_h45,
+            HEAPFEED_DEFAULT_COALESCE_GAP,
+            HEAPFEED_MAX_SPAN_BYTES,
+            HEAPFEED_MAX_BRIDGED_GAP_BYTES,
+            &mut spans,
+            &mut flat,
+            |rel_off, dst| {
+                // Assert `read_gap` is NEVER called for any byte inside `cards_own_h45`!
+                assert!(
+                    !intersects_sorted(
+                        heap_start + rel_off,
+                        heap_start + rel_off + dst.len(),
+                        &cards_own_h45
+                    ),
+                    "coalesce_raw_into must NEVER attempt to read a cards_own gap ({rel_off:#x}..{:#x})",
+                    rel_off + dst.len()
+                );
+                gap_reads.push((rel_off, dst.len()));
+                // Simulate unreadable page at [0x4040..0x4080).
+                if rel_off == 0x4040 {
+                    dst.fill(0xFE); // dirty scratch to verify rollback!
+                    return false;
+                }
+                dst.copy_from_slice(&guest_ram[rel_off..rel_off + dst.len()]);
+                true
+            },
+        );
+
+        // Expected 7 disjoint spans:
+        //  0: [0x0100..0x01C0) len 0xC0 (merged overlaps + bridged 64B gap [0x0140..0x0180))
+        //  1: [0x1FC0..0x2000) len 0x40 (stopped before cards_own!)
+        //  2: [0x2400..0x2440) len 0x40 (NOT bridged across cards_own!)
+        //  3: [0x4000..0x4040) len 0x40 (split cleanly on read_gap == false!)
+        //  4: [0x4080..0x4140) len 0xC0 (bridged readable gap [0x40C0..0x4100)!)
+        //  5: [0x6000..0x6040) len 0x40 (gap 2049B > 2048B -> not bridged)
+        //  6: [0x6841..0x6881) len 0x40
+        assert_eq!(spans.len(), 7, "unexpected spans: {spans:?}");
+        assert_eq!(spans[0].0, 0x0100);
+        assert_eq!(spans[0].2, 0x00C0);
+        let s0 = &flat[spans[0].1..spans[0].1 + spans[0].2];
+        assert_eq!(&s0[0x00..0x08], &[0x11u8; 8]);
+        assert_eq!(&s0[0x08..0x18], &[0x33u8; 16]); // LWW: seq 2 overwrote seq 0!
+        assert_eq!(&s0[0x18..0x20], &[0x11u8; 8]);
+        assert_eq!(&s0[0x20..0x40], &[0x22u8; 32]); // LWW: seq 1 overwrote [0x20..0x30)
+        assert_eq!(&s0[0x40..0x80], &guest_ram[0x0140..0x0180]); // exact bridged gap bytes
+        assert_eq!(&s0[0x80..0xC0], &[0x44u8; 64]);
+
+        assert_eq!((spans[1].0, spans[1].2), (0x1FC0, 64));
+        assert_eq!(&flat[spans[1].1..spans[1].1 + 64], &[0x55u8; 64]);
+        assert_eq!((spans[2].0, spans[2].2), (0x2400, 64));
+        assert_eq!(&flat[spans[2].1..spans[2].1 + 64], &[0x66u8; 64]);
+
+        // Unreadable gap at 0x4040 rolled back with zero corruption of span 3 or span 4.
+        assert_eq!((spans[3].0, spans[3].2), (0x4000, 64));
+        assert_eq!(&flat[spans[3].1..spans[3].1 + 64], &[0x77u8; 64]);
+        assert_eq!((spans[4].0, spans[4].2), (0x4080, 0xC0));
+        let s4 = &flat[spans[4].1..spans[4].1 + spans[4].2];
+        assert_eq!(&s4[0x00..0x40], &[0x88u8; 64]);
+        assert_eq!(&s4[0x40..0x80], &guest_ram[0x40C0..0x4100]);
+        assert_eq!(&s4[0x80..0xC0], &[0x99u8; 64]);
+
+        assert_eq!((spans[5].0, spans[5].2), (0x6000, 64));
+        assert_eq!((spans[6].0, spans[6].2), (0x6841, 64));
+
+        // Verify `max_span` cap and `max_bridged_gap` (75% large-gap cap + 25% <= 64B reserve):
+        // max_bridged_gap = 400 -> large_gap_budget = 300, narrow <= 64B allowed up to 400!
+        let mut q2 = HeapFeedQueue::new();
+        q2.push(0, &[1u8; 32]);
+        q2.push(32 + 200, &[2u8; 32]); // large gap 200 <= 300 -> bridged (total=200)
+        q2.push(264 + 150, &[3u8; 32]); // large gap 150 -> 200+150=350 > 300 -> NOT bridged!
+        q2.push(446 + 64, &[4u8; 32]); // narrow gap 64 -> 200+64=264 <= 400 -> bridged (total=264)
+        q2.push(542 + 64, &[5u8; 32]); // narrow gap 64 -> 264+64=328 <= 400 -> bridged (total=328)
+        q2.push(638 + 64, &[6u8; 32]); // narrow gap 64 -> 328+64=392 <= 400 -> bridged (total=392)
+        q2.push(734 + 64, &[7u8; 32]); // narrow gap 64 -> 392+64=456 > 400 -> NOT bridged!
+        q2.swap_raw(&mut writes, &mut data);
+        HeapFeedQueue::coalesce_raw_into(
+            &mut writes,
+            &data,
+            heap_start,
+            &[],
+            2048,
+            4096,
+            400,
+            &mut spans,
+            &mut flat,
+            |rel_off, dst| {
+                dst.copy_from_slice(&guest_ram[rel_off..rel_off + dst.len()]);
+                true
+            },
+        );
+        assert_eq!(spans.len(), 3, "expected 3 spans under 75%/25% bridged-gap budget: {spans:?}");
+        assert_eq!((spans[0].0, spans[0].2), (0, 264)); // bridged 200B
+        assert_eq!((spans[1].0, spans[1].2), (414, 734 - 414)); // bridged 3x64B narrow gaps (414..734)!
+        assert_eq!((spans[2].0, spans[2].2), (798, 32)); // over 400B total cap -> split!
+
+        // Verify `max_span` splits bridged/touching chains cleanly without breaking disjointness.
+        let mut q3 = HeapFeedQueue::new();
+        q3.push(0, &[1u8; 128]);
+        q3.push(192, &[2u8; 128]); // 64B gap -> 0..320 > max_span(256) -> MUST NOT bridge!
+        q3.push(320, &[3u8; 128]); // touching [192..320) -> 192..448 = 256 <= max_span(256) -> merge!
+        q3.push(448, &[4u8; 64]); // touching [192..448) -> 192..512 = 320 > max_span(256) -> split!
+        q3.swap_raw(&mut writes, &mut data);
+        HeapFeedQueue::coalesce_raw_into(
+            &mut writes,
+            &data,
+            heap_start,
+            &[],
+            2048,
+            256,
+            4096,
+            &mut spans,
+            &mut flat,
+            |rel_off, dst| {
+                dst.copy_from_slice(&guest_ram[rel_off..rel_off + dst.len()]);
+                true
+            },
+        );
+        assert_eq!(spans.len(), 3, "max_span=256 split mismatch: {spans:?}");
+        assert_eq!((spans[0].0, spans[0].2), (0, 128));
+        assert_eq!((spans[1].0, spans[1].2), (192, 256));
+        assert_eq!((spans[2].0, spans[2].2), (448, 64));
+
+        // Verify 1-byte overlap on left/right edge of `cards_own_h45` blocks bridging too!
+        let mut q4 = HeapFeedQueue::new();
+        q4.push(0x1F80, &[1u8; 64]); // ends at 0x1FC0
+        q4.push(0x2001, &[2u8; 64]); // gap [0x1FC0..0x2001) overlaps cards_own [0x2000..0x2400) by 1B!
+        q4.swap_raw(&mut writes, &mut data);
+        HeapFeedQueue::coalesce_raw_into(
+            &mut writes,
+            &data,
+            heap_start,
+            &cards_own_h45,
+            2048,
+            HEAPFEED_MAX_SPAN_BYTES,
+            HEAPFEED_MAX_BRIDGED_GAP_BYTES,
+            &mut spans,
+            &mut flat,
+            |_, _| panic!("must never read gap overlapping cards_own by 1 byte"),
+        );
+        assert_eq!(spans.len(), 2);
+    }
+
+    #[test]
+    fn heapfeed_zero_alloc_filter_and_seqlock_cards_own_fast_path() {
+        let h4 = vec![(0x1000_0000usize, 0x1040_0000usize)];
+        let h5 = vec![(0x1040_0000usize, 0x1080_0000usize)];
+        let h45 = merge_intervals(&[h4[0], h5[0]]);
+
+        // 1. Empty exclusions -> stack `Single` (zero Vec allocation).
+        assert_eq!(
+            subtract_intervals_fast(0x0d50_0000, 0x0d50_0040, &[]),
+            FilteredPieces::Single([(0x0d50_0000, 0x0d50_0040)])
+        );
+        // 2. Non-overlapping -> stack `Single` (zero Vec allocation).
+        assert_eq!(
+            heapfeed_filter_pieces_fast(
+                0x0d50_0000,
+                0x0d50_0040,
+                HeapFeedEvent::RecordPool,
+                &h4,
+                &h45,
+            ),
+            FilteredPieces::Single([(0x0d50_0000, 0x0d50_0040)])
+        );
+        // 3. Left-clipped or right-clipped yielding 1 piece -> stack `Single`!
+        assert_eq!(
+            heapfeed_filter_pieces_fast(
+                0x0ff0_0000,
+                0x1020_0000,
+                HeapFeedEvent::WriteBack,
+                &h4,
+                &h45,
+            ),
+            FilteredPieces::Single([(0x0ff0_0000, 0x1000_0000)])
+        );
+        assert_eq!(
+            heapfeed_filter_pieces_fast(
+                0x1060_0000,
+                0x1090_0000,
+                HeapFeedEvent::WriteBack,
+                &h4,
+                &h45,
+            ),
+            FilteredPieces::Single([(0x1080_0000, 0x1090_0000)])
+        );
+        // 4. Fully covered -> stack `Empty`!
+        assert_eq!(
+            heapfeed_filter_pieces_fast(
+                0x1050_0000,
+                0x1060_0000,
+                HeapFeedEvent::Layer,
+                &h4,
+                &h45,
+            ),
+            FilteredPieces::Empty
+        );
+        // 5. `InstanceLists` inside heap5 -> stack `Single` (disjoint from heap4)!
+        assert_eq!(
+            heapfeed_filter_pieces_fast(
+                0x1050_0000,
+                0x1060_0000,
+                HeapFeedEvent::InstanceLists,
+                &h4,
+                &h45,
+            ),
+            FilteredPieces::Single([(0x1050_0000, 0x1060_0000)])
+        );
+        // 6. Split across excluded middle -> `Many(Vec)` matching `subtract_intervals`.
+        assert_eq!(
+            heapfeed_filter_pieces_fast(
+                0x0ff0_0000,
+                0x1090_0000,
+                HeapFeedEvent::Material,
+                &h4,
+                &h45,
+            ),
+            FilteredPieces::Many(vec![(0x0ff0_0000, 0x1000_0000), (0x1080_0000, 0x1090_0000)])
+        );
+
+        // 7. Seqlock bounding-box lock-free fast path (`cards_own_definitely_disjoint`).
+        let _cards_lock = CARDS_OWN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        struct CardsReset;
+        impl Drop for CardsReset {
+            fn drop(&mut self) {
+                heapfeed_set_cards_own(&[], &[]);
+            }
+        }
+        let _reset = CardsReset;
+
+        heapfeed_set_cards_own(&[], &[]);
+        assert!(cards_own_definitely_disjoint(
+            0x1010_0000,
+            0x1020_0000,
+            HeapFeedEvent::WriteBack
+        ));
+
+        heapfeed_set_cards_own(&h4, &h5);
+        // Outside [heap4..heap5]: disjoint for all events (skips RwLock::read()!).
+        assert!(cards_own_definitely_disjoint(
+            0x0d50_0000,
+            0x0d50_0040,
+            HeapFeedEvent::RecordPool
+        ));
+        assert!(cards_own_definitely_disjoint(
+            0x1080_0000,
+            0x1080_0040,
+            HeapFeedEvent::Material
+        ));
+        // Inside heap5: NOT disjoint for non-InstanceLists, IS disjoint for InstanceLists!
+        assert!(!cards_own_definitely_disjoint(
+            0x1050_0000,
+            0x1050_0040,
+            HeapFeedEvent::WriteBack
+        ));
+        assert!(cards_own_definitely_disjoint(
+            0x1050_0000,
+            0x1050_0040,
+            HeapFeedEvent::InstanceLists
+        ));
+        // Inside heap4: NOT disjoint even for InstanceLists!
+        assert!(!cards_own_definitely_disjoint(
+            0x1010_0000,
+            0x1010_0040,
+            HeapFeedEvent::InstanceLists
+        ));
+        // Odd seqlock (simulated concurrent `frameheap_flip`): conservatively returns `false`!
+        CARDS_OWN_SEQ.fetch_add(1, Ordering::AcqRel);
+        assert!(!cards_own_definitely_disjoint(
+            0x0d50_0000,
+            0x0d50_0040,
+            HeapFeedEvent::RecordPool
+        ));
+        CARDS_OWN_SEQ.fetch_add(1, Ordering::Release);
+        assert!(cards_own_definitely_disjoint(
+            0x0d50_0000,
+            0x0d50_0040,
+            HeapFeedEvent::RecordPool
+        ));
+    }
+
+    #[test]
+    fn heapfeed_double_buffer_swap_and_scratch_preserve_capacity_across_flushes() {
+        let mut q = HeapFeedQueue::new();
+        let mut scratch_writes: Vec<HeapFeedWrite> = Vec::new();
+        let mut scratch_data: Vec<u8> = Vec::new();
+        let mut spans: Vec<(usize, usize, usize)> = Vec::new();
+        let mut flat: Vec<u8> = Vec::new();
+
+        // Warm up both sides of the double buffer (`q` and `scratch_*`) over 2 flushes.
+        let mut steady_ptrs: Option<(
+            *const HeapFeedWrite,
+            *const HeapFeedWrite,
+            *const u8,
+            *const u8,
+            *const (usize, usize, usize),
+            *const u8,
+        )> = None;
+        for round in 0..4usize {
+            for k in 0..64usize {
+                let off = k * 128;
+                q.push(off, &[(round as u8).wrapping_add(k as u8); 64]);
+            }
+            q.swap_raw(&mut scratch_writes, &mut scratch_data);
+            assert!(q.is_empty());
+            assert_eq!(scratch_writes.len(), 64);
+            assert_eq!(scratch_data.len(), 64 * 64);
+
+            HeapFeedQueue::coalesce_raw_into(
+                &mut scratch_writes,
+                &scratch_data,
+                0x0d4c_0000,
+                &[],
+                2048,
+                HEAPFEED_MAX_SPAN_BYTES,
+                HEAPFEED_MAX_BRIDGED_GAP_BYTES,
+                &mut spans,
+                &mut flat,
+                |_, dst| {
+                    dst.fill(0xCC);
+                    true
+                },
+            );
+            // 64 writes spaced by 128B (64B gaps) all bridge into 1 single 8128B span!
+            assert_eq!(spans.len(), 1);
+            assert_eq!((spans[0].0, spans[0].2), (0, 63 * 128 + 64));
+
+            if round == 1 {
+                // After 2 swaps, BOTH sides of the double buffer + coalesced scratch are warm!
+                assert!(q.writes.capacity() >= 64);
+                assert!(q.data.capacity() >= 64 * 64);
+                assert!(scratch_writes.capacity() >= 64);
+                assert!(scratch_data.capacity() >= 64 * 64);
+                assert!(spans.capacity() >= 1);
+                assert!(flat.capacity() >= 63 * 128 + 64);
+                steady_ptrs = Some((
+                    q.writes.as_ptr(),
+                    scratch_writes.as_ptr(),
+                    q.data.as_ptr(),
+                    scratch_data.as_ptr(),
+                    spans.as_ptr(),
+                    flat.as_ptr(),
+                ));
+            } else if let Some((w0, w1, d0, d1, sp_ptr, fl_ptr)) = steady_ptrs {
+                // Zero reallocations across steady-state flushes: `q`/`scratch` ping-pong the
+                // exact same 2 heap buffers while `spans`/`flat` retain their exact allocations!
+                assert!(
+                    (q.writes.as_ptr() == w0 && scratch_writes.as_ptr() == w1)
+                        || (q.writes.as_ptr() == w1 && scratch_writes.as_ptr() == w0),
+                    "double-buffered writes vecs must reuse allocations across flushes"
+                );
+                assert!(
+                    (q.data.as_ptr() == d0 && scratch_data.as_ptr() == d1)
+                        || (q.data.as_ptr() == d1 && scratch_data.as_ptr() == d0),
+                    "double-buffered data vecs must reuse allocations across flushes"
+                );
+                assert_eq!(spans.as_ptr(), sp_ptr, "spans scratch must not reallocate");
+                assert_eq!(flat.as_ptr(), fl_ptr, "flat_data scratch must not reallocate");
+            }
+            scratch_writes.clear();
+            scratch_data.clear();
+        }
+        // Monotonic `next_seq` preserved across all 4 double-buffered swaps (4 * 64 = 256).
+        assert_eq!(q.next_seq, 256);
     }
 }

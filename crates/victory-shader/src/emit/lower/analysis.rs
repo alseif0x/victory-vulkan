@@ -107,9 +107,15 @@ pub(super) fn every_thread_blocks(st: &Structured) -> Option<Vec<bool>> {
 }
 
 /// Per-lane branch regions. `skip_wide` leaves out branches the wave takes together.
+/// With `every`, every branch (including scalar/uniform and wave-wide branches) is returned,
+/// for [`crate::emit::alike`] which decides itself which branches the wave takes together.
 /// A branch that closes a loop (the code leads back to it) is in its own region: a lane
 /// that left the loop does not run it again.
-fn control_regions(st: &Structured, skip_wide: bool) -> Option<Vec<(usize, Vec<bool>)>> {
+fn control_regions_of(
+    st: &Structured,
+    skip_wide: bool,
+    every: bool,
+) -> Option<Vec<(usize, Vec<bool>)>> {
     let n = st.exits.len();
     let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (b, e) in st.exits.iter().enumerate() {
@@ -126,7 +132,17 @@ fn control_regions(st: &Structured, skip_wide: bool) -> Option<Vec<(usize, Vec<b
     // post-dominators (bitsets; a virtual exit after every End)
     let words = n.div_ceil(64);
     let full = vec![u64::MAX; words];
-    let mut pdom: Vec<Vec<u64>> = (0..n).map(|b| if succ[b].is_empty() { let mut v = vec![0; words]; v[b / 64] |= 1 << (b % 64); v } else { full.clone() }).collect();
+    let mut pdom: Vec<Vec<u64>> = (0..n)
+        .map(|b| {
+            if succ[b].is_empty() {
+                let mut v = vec![0; words];
+                v[b / 64] |= 1 << (b % 64);
+                v
+            } else {
+                full.clone()
+            }
+        })
+        .collect();
     let mut changed = true;
     while changed {
         changed = false;
@@ -151,8 +167,9 @@ fn control_regions(st: &Structured, skip_wide: bool) -> Option<Vec<(usize, Vec<b
     for (d, e) in st.exits.iter().enumerate() {
         let LaneExit::Branch { when, .. } = *e else { continue };
         // (a branch each host wave takes for itself separates the halves of a console wave)
-        if st.wide.contains(&d) && !st.host_wide.contains(&d) && skip_wide
-            || st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_)))
+        if !every
+            && (st.wide.contains(&d) && !st.host_wide.contains(&d) && skip_wide
+                || st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_))))
         {
             continue; // a wave-wide or uniform branch: all lanes go the same way
         }
@@ -171,6 +188,111 @@ fn control_regions(st: &Structured, skip_wide: bool) -> Option<Vec<(usize, Vec<b
     Some(regions)
 }
 
+fn control_regions(st: &Structured, skip_wide: bool) -> Option<Vec<(usize, Vec<bool>)>> {
+    control_regions_of(st, skip_wide, false)
+}
+
+/// Branch regions for [`crate::emit::alike`] (`every = true` includes scalar and wave-wide branches).
+pub(in crate::emit) fn branch_regions(st: &Structured, every: bool) -> Option<Vec<(usize, Vec<bool>)>> {
+    control_regions_of(st, true, every)
+}
+
+/// Per IR block: it ends in a per-lane branch that is reached again from itself by way of
+/// blocks only some lanes run ([`lane_regions`]), and the lanes it lets go come together again
+/// with those that stay (the branch has a post-dominator) – the test of a loop each lane
+/// leaves on its own. None with an indirect exit.
+pub(in crate::emit) fn own_loop_tests(st: &Structured) -> Option<Vec<bool>> {
+    let n = st.exits.len();
+    let succ = |b: usize| -> Vec<usize> {
+        match st.exits[b] {
+            LaneExit::Jump(t) => vec![t],
+            LaneExit::Branch { taken, not_taken, .. } => vec![taken, not_taken],
+            LaneExit::End | LaneExit::Indirect => Vec::new(),
+        }
+    };
+    let mut tests = vec![false; n];
+    for (d, region) in lane_regions(st)? {
+        // what the branch leads to: its region, and the blocks the region ends at
+        let next: Vec<usize> = (0..n).filter(|&b| b == d || region[b]).flat_map(succ).collect();
+        let again = region[d] || next.contains(&d);
+        let rejoin = next.iter().any(|&b| b != d && !region[b]);
+        tests[d] = again && rejoin;
+    }
+    Some(tests)
+}
+
+/// Per IR block: the test of a loop each lane leaves on its own ([`own_loop_tests`]), or a block
+/// of its region, which only the lanes still going around run (the loop's other blocks). The
+/// threads of a group pass through each of them a different number of times. None with an
+/// indirect exit.
+pub(in crate::emit) fn own_loop_blocks(st: &Structured) -> Option<Vec<bool>> {
+    let tests = own_loop_tests(st)?;
+    let mut blocks = tests.clone();
+    for (d, region) in lane_regions(st)? {
+        if tests[d] {
+            for (b, &inside) in region.iter().enumerate() {
+                blocks[b] |= inside;
+            }
+        }
+    }
+    Some(blocks)
+}
+
+/// Scalars (SGPR values that are not lane masks, and SCC) written where only some lanes run
+/// (in the region of a per-lane branch) and read where the others run too: (code offset of
+/// the block that writes, of the block that reads). None with an indirect exit.
+pub(in crate::emit) fn scalar_escapes(p: &Program, st: &Structured) -> Option<Vec<(usize, usize)>> {
+    let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
+    let scalar = |r: Reg, v: Value| match r {
+        Reg::S(c) => c != EXEC && c != EXEC + 1 && !is_mask(v),
+        Reg::Scc => !st.scc_some.contains_key(&v),
+        _ => false,
+    };
+    let mut def: HashMap<Value, usize> = HashMap::default();
+    for (b, block) in p.blocks.iter().enumerate() {
+        for phi in &block.phis {
+            if scalar(phi.reg, phi.value) {
+                def.insert(phi.value, b);
+            }
+        }
+        for inst in &block.insts {
+            for &(r, w) in &inst.writes {
+                if scalar(r, w) {
+                    def.insert(w, b);
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (_, region) in lane_regions(st)? {
+        let inside = |b: usize| region.get(b).copied().unwrap_or(false);
+        for (b, block) in p.blocks.iter().enumerate() {
+            if inside(b) {
+                continue;
+            }
+            for phi in &block.phis {
+                for &q in &block.preds {
+                    if inside(q) && scalar(phi.reg, phi.value) {
+                        out.push((p.blocks[q].offset, p.blocks[b].offset));
+                    }
+                }
+            }
+            for inst in &block.insts {
+                for &(_, v) in &inst.reads {
+                    if let Some(&d) = def.get(&v)
+                        && inside(d)
+                    {
+                        out.push((p.blocks[d].offset, p.blocks[b].offset));
+                    }
+                }
+            }
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    Some(out)
+}
+
 /// The per-lane branches (by block) whose regions hold a block of `needs` (blocks where two
 /// host waves must meet, [`take_needs`]): the ones to take wave-wide
 /// ([`crate::structure::structure_wide`]) so that every lane runs those blocks. None if one
@@ -184,6 +306,21 @@ pub(in crate::emit) fn branches_around(st: &Structured, needs: &[usize]) -> Opti
         }
     }
     Some(out)
+}
+
+/// [`branches_around`] for the program being emitted: with `by_hash::ALIKE`, the branches
+/// at which lanes may part are those [`crate::emit::alike`] finds (including maker-aware
+/// widening for not-alike scalar branches such as `CS_IrradianceCache_Shade`).
+pub(in crate::emit) fn branches_around_of(
+    p: &Program,
+    st: &Structured,
+    res: &crate::resource::Resources,
+    needs: &[usize],
+) -> Option<Vec<usize>> {
+    if crate::emit::by_hash::current_lowering().alike {
+        return crate::emit::alike::find(p, st, &res.waterfall.reads)?.branches_around(p, st, needs);
+    }
+    branches_around(st, needs)
 }
 
 /// The per-lane branches (by block) that close a loop or leave one, whose wave-wide meaning

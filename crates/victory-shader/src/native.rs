@@ -189,23 +189,33 @@ impl NativeProgram {
         self.code_for_ir().into_owned()
     }
 
-    /// Borrows the stored code when there are no export words to replace.
+    /// Borrows the stored code when there are neither per-hash code rules nor export words to replace.
     pub(crate) fn code_for_ir(&self) -> Cow<'_, [u8]> {
-        let StageIo::Ps { patches, .. } = &self.io else {
-            return Cow::Borrowed(&self.code);
+        let has_code_rules = crate::emit::by_hash::has_code_rules(&self.code);
+        let patches = match &self.io {
+            StageIo::Ps { patches, .. } => {
+                let any_patch = !patches.iter().all(|patch| {
+                    // Keep the original checked offset arithmetic even for empty patches.
+                    let _ = patch.offset as usize * 4;
+                    patch.code.is_empty()
+                });
+                any_patch.then_some(patches.as_slice())
+            }
+            _ => None,
         };
-        if patches.iter().all(|patch| {
-            // Keep the original checked offset arithmetic even for empty patches.
-            let _ = patch.offset as usize * 4;
-            patch.code.is_empty()
-        }) {
+        if !has_code_rules && patches.is_none() {
             return Cow::Borrowed(&self.code);
         }
         let mut code = self.code.clone();
-        for p in patches {
-            let at = p.offset as usize * 4;
-            for (i, word) in p.code.iter().enumerate() {
-                code[at + 4 * i..at + 4 * i + 4].copy_from_slice(&word.to_le_bytes());
+        if has_code_rules {
+            crate::emit::by_hash::replace_code(&mut code);
+        }
+        if let Some(patches) = patches {
+            for p in patches {
+                let at = p.offset as usize * 4;
+                for (i, word) in p.code.iter().enumerate() {
+                    code[at + 4 * i..at + 4 * i + 4].copy_from_slice(&word.to_le_bytes());
+                }
             }
         }
         Cow::Owned(code)
