@@ -13,7 +13,7 @@ use ash::vk;
 use crate::cmd::{ColorAttachment, CommandRecorder, DepthAttachment};
 use crate::device::VulkanDevice;
 
-const RING_SETS: usize = 6;
+const RING_SETS: usize = 32;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -37,6 +37,10 @@ pub struct PlaneCompositor {
 }
 
 impl PlaneCompositor {
+    /// Number of descriptor sets in the compositor's rotation ring (sized for
+    /// 2-frame pipelining × 2×/3× frame generation with ample headroom).
+    pub const RING_SETS: usize = RING_SETS;
+
     /// Creates a compositor pipeline targeting `target_format`.
     pub fn new(device: Arc<VulkanDevice>, target_format: vk::Format) -> Result<Self> {
         let raw = &device.device;
@@ -732,3 +736,14 @@ const DEPTH_BLIT_FS_SPV: &[u32] = &[
     0x00000007, 0x0000001b, 0x0000001a, 0x00000000, 0x0003003e, 0x00000003,
     0x0000001b, 0x000100fd, 0x00010038,
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compositor_ring_sets_has_framegen_headroom() {
+        assert_eq!(PlaneCompositor::RING_SETS, 32);
+        assert_eq!(RING_SETS, 32);
+    }
+}

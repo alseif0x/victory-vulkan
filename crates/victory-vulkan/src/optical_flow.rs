@@ -252,10 +252,23 @@ pub struct OpticalFlowImage {
     pub height: u32,
     pub usage: vk::ImageUsageFlags,
     pub ofa_usage: vk::OpticalFlowUsageFlagsNV,
+    sharing_mode: vk::SharingMode,
+    queue_families: Vec<u32>,
     alloc: VramAllocation,
 }
 
 impl OpticalFlowImage {
+    /// Returns the `VkSharingMode` configured for this image (`CONCURRENT` when Graphics
+    /// and Optical Flow / Async Compute occupy distinct queue families).
+    pub fn sharing_mode(&self) -> vk::SharingMode {
+        self.sharing_mode
+    }
+
+    /// Returns the distinct queue family indices allowed to access this image without QFOT barriers.
+    pub fn queue_families(&self) -> &[u32] {
+        &self.queue_families
+    }
+
     /// Allocates an OFA-compatible 2D `DEVICE_LOCAL` image and view.
     ///
     /// Automatically configures `SHARING_MODE_CONCURRENT` across distinct Graphics / Async
@@ -363,9 +376,47 @@ impl OpticalFlowImage {
             height: height.max(1),
             usage,
             ofa_usage,
+            sharing_mode,
+            queue_families: qfam_indices,
             alloc,
         })
     }
+}
+
+fn supports_ofa_image_usage(
+    dev: &VulkanDevice,
+    format: vk::Format,
+    usage: vk::ImageUsageFlags,
+    ofa_usage: vk::OpticalFlowUsageFlagsNV,
+) -> bool {
+    let mut ofa_fmt_info = vk::OpticalFlowImageFormatInfoNV::default().usage(ofa_usage);
+    let fmt_info = vk::PhysicalDeviceImageFormatInfo2::default()
+        .format(format)
+        .ty(vk::ImageType::TYPE_2D)
+        .tiling(vk::ImageTiling::OPTIMAL)
+        .usage(usage)
+        .push_next(&mut ofa_fmt_info);
+    let mut props = vk::ImageFormatProperties2::default();
+    unsafe {
+        dev.instance
+            .get_physical_device_image_format_properties2(dev.physical_device, &fmt_info, &mut props)
+            .is_ok()
+    }
+}
+
+fn coalesce_timeline_waits(waits: &[TimelineWait]) -> Vec<(vk::Semaphore, u64)> {
+    let mut merged: Vec<(vk::Semaphore, u64)> = Vec::with_capacity(waits.len());
+    for w in waits {
+        if w.value == 0 || w.semaphore == vk::Semaphore::null() {
+            continue;
+        }
+        if let Some(existing) = merged.iter_mut().find(|(sem, _)| *sem == w.semaphore) {
+            existing.1 = existing.1.max(w.value);
+        } else {
+            merged.push((w.semaphore, w.value));
+        }
+    }
+    merged
 }
 
 impl Drop for OpticalFlowImage {
@@ -476,7 +527,15 @@ impl OpticalFlowEngine {
             }
         };
 
-        let out_usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC;
+        let mut out_usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC;
+        if supports_ofa_image_usage(
+            &dev,
+            resolved.flow_vector_format,
+            out_usage | vk::ImageUsageFlags::STORAGE,
+            vk::OpticalFlowUsageFlagsNV::OUTPUT,
+        ) {
+            out_usage |= vk::ImageUsageFlags::STORAGE;
+        }
         let flow_vector = match OpticalFlowImage::new(
             dev.clone(),
             resolved.flow_width,
@@ -604,12 +663,21 @@ impl OpticalFlowEngine {
         self.queue_family
     }
 
-    /// Forward optical flow vector output image (`R16G16_SFLOAT` / `R16G16_SNORM` / `R16G16_SINT`).
+    /// Primary optical flow vector output image (`VK_OPTICAL_FLOW_SESSION_BINDING_POINT_FLOW_VECTOR_NV`).
+    ///
+    /// Per `VK_NV_optical_flow` (and verified on RTX `Fam 5` silicon), when `execute(prev, curr, ...)`
+    /// binds `prev` as `REFERENCE` and `curr` as `INPUT`, this map stores flow vectors from
+    /// `INPUT (curr)` -> `REFERENCE (prev)` (`-dx` for a feature moving by `+dx` from `prev` to `curr`).
     pub fn flow_vector_image(&self) -> &OpticalFlowImage {
         &self.flow_vector
     }
 
-    /// Backward optical flow vector output image when `bidirectional == true`.
+    /// Backward optical flow vector output image (`VK_OPTICAL_FLOW_SESSION_BINDING_POINT_BACKWARD_FLOW_VECTOR_NV`)
+    /// when `bidirectional == true`.
+    ///
+    /// Per `VK_NV_optical_flow` (and verified on RTX `Fam 5` silicon), when `execute(prev, curr, ...)`
+    /// binds `prev` as `REFERENCE` and `curr` as `INPUT`, this map stores flow vectors from
+    /// `REFERENCE (prev)` -> `INPUT (curr)` (`+dx` for a feature moving by `+dx` from `prev` to `curr`).
     pub fn backward_flow_vector_image(&self) -> Option<&OpticalFlowImage> {
         self.backward_flow_vector.as_ref()
     }
@@ -756,10 +824,18 @@ impl OpticalFlowEngine {
             base_array_layer: 0,
             layer_count: 1,
         };
-        let old_flow_layout = if self.flow_initialized {
-            vk::ImageLayout::GENERAL
+        let (old_flow_layout, pre_src_stage, pre_src_access) = if self.flow_initialized {
+            (
+                vk::ImageLayout::GENERAL,
+                vk::PipelineStageFlags2::OPTICAL_FLOW_NV,
+                vk::AccessFlags2::OPTICAL_FLOW_WRITE_NV,
+            )
         } else {
-            vk::ImageLayout::UNDEFINED
+            (
+                vk::ImageLayout::UNDEFINED,
+                vk::PipelineStageFlags2::TOP_OF_PIPE,
+                vk::AccessFlags2::NONE,
+            )
         };
 
         unsafe {
@@ -773,8 +849,8 @@ impl OpticalFlowEngine {
             let mut pre_barriers = Vec::with_capacity(2);
             pre_barriers.push(
                 vk::ImageMemoryBarrier2::default()
-                    .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
-                    .src_access_mask(vk::AccessFlags2::NONE)
+                    .src_stage_mask(pre_src_stage)
+                    .src_access_mask(pre_src_access)
                     .dst_stage_mask(vk::PipelineStageFlags2::OPTICAL_FLOW_NV)
                     .dst_access_mask(vk::AccessFlags2::OPTICAL_FLOW_WRITE_NV)
                     .old_layout(old_flow_layout)
@@ -785,8 +861,8 @@ impl OpticalFlowEngine {
             if let Some(ref bwd) = self.backward_flow_vector {
                 pre_barriers.push(
                     vk::ImageMemoryBarrier2::default()
-                        .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
-                        .src_access_mask(vk::AccessFlags2::NONE)
+                        .src_stage_mask(pre_src_stage)
+                        .src_access_mask(pre_src_access)
                         .dst_stage_mask(vk::PipelineStageFlags2::OPTICAL_FLOW_NV)
                         .dst_access_mask(vk::AccessFlags2::OPTICAL_FLOW_WRITE_NV)
                         .old_layout(old_flow_layout)
@@ -806,14 +882,41 @@ impl OpticalFlowEngine {
             let exec_info = vk::OpticalFlowExecuteInfoNV::default().flags(exec_flags);
             (ext_ofa.fp().cmd_optical_flow_execute_nv)(cmd, self.session, &exec_info);
 
-            // Flush OFA writes for cross-queue consumption by Graphics / Async Compute.
-            let post_barrier = vk::MemoryBarrier2::default()
+            // Make OFA writes available in VK_IMAGE_LAYOUT_GENERAL for cross-queue
+            // consumption by Graphics (`Fam 0`) / Async Compute (`Fam 2`) before signaling `self.fence`.
+            let post_mem_barrier = vk::MemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::OPTICAL_FLOW_NV)
                 .src_access_mask(vk::AccessFlags2::OPTICAL_FLOW_WRITE_NV)
                 .dst_stage_mask(vk::PipelineStageFlags2::NONE)
                 .dst_access_mask(vk::AccessFlags2::NONE);
+            let mut post_img_barriers = Vec::with_capacity(2);
+            post_img_barriers.push(
+                vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::OPTICAL_FLOW_NV)
+                    .src_access_mask(vk::AccessFlags2::OPTICAL_FLOW_WRITE_NV)
+                    .dst_stage_mask(vk::PipelineStageFlags2::NONE)
+                    .dst_access_mask(vk::AccessFlags2::NONE)
+                    .old_layout(vk::ImageLayout::GENERAL)
+                    .new_layout(vk::ImageLayout::GENERAL)
+                    .image(self.flow_vector.image)
+                    .subresource_range(subresource),
+            );
+            if let Some(ref bwd) = self.backward_flow_vector {
+                post_img_barriers.push(
+                    vk::ImageMemoryBarrier2::default()
+                        .src_stage_mask(vk::PipelineStageFlags2::OPTICAL_FLOW_NV)
+                        .src_access_mask(vk::AccessFlags2::OPTICAL_FLOW_WRITE_NV)
+                        .dst_stage_mask(vk::PipelineStageFlags2::NONE)
+                        .dst_access_mask(vk::AccessFlags2::NONE)
+                        .old_layout(vk::ImageLayout::GENERAL)
+                        .new_layout(vk::ImageLayout::GENERAL)
+                        .image(bwd.image)
+                        .subresource_range(subresource),
+                );
+            }
             let post_dep = vk::DependencyInfo::default()
-                .memory_barriers(std::slice::from_ref(&post_barrier));
+                .memory_barriers(std::slice::from_ref(&post_mem_barrier))
+                .image_memory_barriers(&post_img_barriers);
             d.cmd_pipeline_barrier2(cmd, &post_dep);
 
             d.end_command_buffer(cmd)
@@ -821,13 +924,13 @@ impl OpticalFlowEngine {
         }
 
         let signal_val = self.fence.reserve_signal();
-        let vk_waits: Vec<vk::SemaphoreSubmitInfo<'_>> = waits
-            .iter()
-            .filter(|w| w.value > 0 && w.semaphore != vk::Semaphore::null())
-            .map(|w| {
+        let merged_waits = coalesce_timeline_waits(waits);
+        let vk_waits: Vec<vk::SemaphoreSubmitInfo<'_>> = merged_waits
+            .into_iter()
+            .map(|(semaphore, value)| {
                 vk::SemaphoreSubmitInfo::default()
-                    .semaphore(w.semaphore)
-                    .value(w.value)
+                    .semaphore(semaphore)
+                    .value(value)
                     .stage_mask(vk::PipelineStageFlags2::OPTICAL_FLOW_NV)
             })
             .collect();
@@ -1055,5 +1158,420 @@ mod tests {
         };
         gfx.wait(consume_val).expect("wait consume_val");
         assert!(ofa.completed_value().expect("ofa completed_value") >= ofa_val);
+    }
+
+    #[test]
+    fn coalesce_timeline_waits_merges_duplicates_and_filters_empty() {
+        use ash::vk::Handle;
+
+        let sem_a = vk::Semaphore::from_raw(11);
+        let sem_b = vk::Semaphore::from_raw(22);
+        let waits = [
+            TimelineWait::all_commands(vk::Semaphore::null(), 5),
+            TimelineWait::all_commands(sem_a, 0),
+            TimelineWait::all_commands(sem_a, 7),
+            TimelineWait::all_commands(sem_b, 3),
+            TimelineWait::all_commands(sem_a, 12),
+            TimelineWait::all_commands(sem_a, 9),
+            TimelineWait::all_commands(sem_b, 2),
+        ];
+        let merged = coalesce_timeline_waits(&waits);
+        assert_eq!(merged, vec![(sem_a, 12), (sem_b, 3)]);
+    }
+
+    struct TestHostBuffer {
+        dev: Arc<VulkanDevice>,
+        buffer: vk::Buffer,
+        memory: vk::DeviceMemory,
+        ptr: *mut u8,
+        size: usize,
+    }
+
+    impl TestHostBuffer {
+        fn new(dev: Arc<VulkanDevice>, size: usize, usage: vk::BufferUsageFlags) -> Result<Self> {
+            let info = vk::BufferCreateInfo::default()
+                .size(size as u64)
+                .usage(usage)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE);
+            let buffer = unsafe { dev.device.create_buffer(&info, None)? };
+            let req = unsafe { dev.device.get_buffer_memory_requirements(buffer) };
+            let want =
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+            let mem_type = (0..dev.memory_properties.memory_type_count)
+                .find(|&i| {
+                    (req.memory_type_bits & (1u32 << i)) != 0
+                        && dev.memory_properties.memory_types[i as usize]
+                            .property_flags
+                            .contains(want)
+                })
+                .context("No HOST_VISIBLE | HOST_COHERENT memory type")?;
+            let alloc_info = vk::MemoryAllocateInfo::default()
+                .allocation_size(req.size)
+                .memory_type_index(mem_type);
+            let memory = unsafe { dev.device.allocate_memory(&alloc_info, None)? };
+            unsafe {
+                dev.device.bind_buffer_memory(buffer, memory, 0)?;
+            }
+            let ptr = unsafe {
+                dev.device
+                    .map_memory(memory, 0, req.size, vk::MemoryMapFlags::empty())?
+            } as *mut u8;
+            Ok(Self {
+                dev,
+                buffer,
+                memory,
+                ptr,
+                size,
+            })
+        }
+
+        fn as_mut_slice(&mut self) -> &mut [u8] {
+            unsafe { std::slice::from_raw_parts_mut(self.ptr, self.size) }
+        }
+
+        fn as_slice(&self) -> &[u8] {
+            unsafe { std::slice::from_raw_parts(self.ptr, self.size) }
+        }
+    }
+
+    impl Drop for TestHostBuffer {
+        fn drop(&mut self) {
+            unsafe {
+                self.dev.device.unmap_memory(self.memory);
+                self.dev.device.destroy_buffer(self.buffer, None);
+                self.dev.device.free_memory(self.memory, None);
+            }
+        }
+    }
+
+    #[test]
+    fn optical_flow_bidirectional_and_timeline_chain_on_live_rtx_fam5() {
+        let Ok(dev) = VulkanDevice::new() else {
+            return;
+        };
+        if !OpticalFlowEngine::is_supported(&dev) {
+            return;
+        }
+        let width = 256u32;
+        let height = 256u32;
+        let mut cfg = OpticalFlowConfig::frame_gen(width, height);
+        cfg.bidirectional = true;
+        let Some(mut ofa) = OpticalFlowEngine::try_new(dev.clone(), cfg).expect("OFA try_new") else {
+            return;
+        };
+
+        assert!(
+            dev.caps.optical_flow.bidirectional_flow_supported,
+            "Expected live RTX hardware OFA to support bidirectional flow"
+        );
+        assert!(ofa.config().bidirectional);
+        let fwd_img = ofa.flow_vector_image();
+        let bwd_img = ofa
+            .backward_flow_vector_image()
+            .expect("backward_flow_vector_image must be Some when bidirectional=true");
+
+        let ofa_fam = dev.optical_flow_queue_family.unwrap();
+        let distinct_qfams = dev.graphics_queue_family != ofa_fam;
+        assert!(fwd_img.usage.contains(vk::ImageUsageFlags::SAMPLED));
+        assert!(bwd_img.usage.contains(vk::ImageUsageFlags::SAMPLED));
+        if distinct_qfams {
+            assert_eq!(fwd_img.sharing_mode(), vk::SharingMode::CONCURRENT);
+            assert_eq!(bwd_img.sharing_mode(), vk::SharingMode::CONCURRENT);
+            assert!(fwd_img.queue_families().contains(&dev.graphics_queue_family));
+            assert!(fwd_img.queue_families().contains(&ofa_fam));
+            assert!(bwd_img.queue_families().contains(&dev.graphics_queue_family));
+            assert!(bwd_img.queue_families().contains(&ofa_fam));
+        }
+
+        let prev_img = ofa.create_input_image().expect("create prev OFA input image");
+        let curr_img = ofa.create_input_image().expect("create curr OFA input image");
+        assert!(
+            prev_img
+                .usage
+                .contains(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED)
+        );
+        assert!(
+            curr_img
+                .usage
+                .contains(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED)
+        );
+        if distinct_qfams {
+            assert_eq!(prev_img.sharing_mode(), vk::SharingMode::CONCURRENT);
+            assert_eq!(curr_img.sharing_mode(), vk::SharingMode::CONCURRENT);
+            assert!(prev_img.queue_families().contains(&dev.graphics_queue_family));
+            assert!(prev_img.queue_families().contains(&ofa_fam));
+        }
+
+        let (fw, fh) = ofa.flow_vector_extent();
+        let flow_fmt = ofa.flow_vector_format();
+        eprintln!(
+            "[OFA live test] input_fmt={:?} flow_fmt={:?} flow_extent={}x{} out_usage={:?} fwd_qfam={:?}",
+            ofa.input_format(),
+            flow_fmt,
+            fw,
+            fh,
+            fwd_img.usage,
+            fwd_img.queue_families(),
+        );
+
+        // Synthesize two 256x256 textured RGBA8 frames where every feature at (x, y) in `prev`
+        // moves rigidly to (x + SHIFT_X, y) in `curr` (dx = +8 px, dy = 0 px).
+        const SHIFT_X: i32 = 8;
+        let sample_pattern = |x: i32, y: i32| -> [u8; 4] {
+            let gx = x.rem_euclid(32);
+            let gy = y.rem_euclid(32);
+            let checker = ((x.div_euclid(16) ^ y.div_euclid(16)) & 1) as u8;
+            let wave_x = (((x as f32) * 0.27).sin() * 55.0 + 128.0) as u8;
+            let wave_y = (((y as f32) * 0.31).cos() * 55.0 + 128.0) as u8;
+            let ring = if (gx - 16) * (gx - 16) + (gy - 16) * (gy - 16) < 49 {
+                235u8
+            } else {
+                30u8
+            };
+            let luma = if checker != 0 {
+                wave_x.saturating_add(ring / 3)
+            } else {
+                wave_y.saturating_sub(ring / 4)
+            };
+            [luma, luma, luma, 255]
+        };
+
+        let frame_bytes = (width * height * 4) as usize;
+        let mut prev_stage =
+            TestHostBuffer::new(dev.clone(), frame_bytes, vk::BufferUsageFlags::TRANSFER_SRC)
+                .expect("prev_stage");
+        let mut curr_stage =
+            TestHostBuffer::new(dev.clone(), frame_bytes, vk::BufferUsageFlags::TRANSFER_SRC)
+                .expect("curr_stage");
+        {
+            let p_buf = prev_stage.as_mut_slice();
+            let c_buf = curr_stage.as_mut_slice();
+            for y in 0..height as i32 {
+                for x in 0..width as i32 {
+                    let off = ((y as u32 * width + x as u32) * 4) as usize;
+                    let p_px = sample_pattern(x, y);
+                    let c_px = sample_pattern(x - SHIFT_X, y);
+                    p_buf[off..off + 4].copy_from_slice(&p_px);
+                    c_buf[off..off + 4].copy_from_slice(&c_px);
+                }
+            }
+        }
+
+        let flow_bytes = (fw * fh * 4) as usize;
+        let fwd_readback =
+            TestHostBuffer::new(dev.clone(), flow_bytes, vk::BufferUsageFlags::TRANSFER_DST)
+                .expect("fwd_readback");
+        let bwd_readback =
+            TestHostBuffer::new(dev.clone(), flow_bytes, vk::BufferUsageFlags::TRANSFER_DST)
+                .expect("bwd_readback");
+
+        let mut gfx = CommandRing::with_slots(dev.clone(), 4).expect("create gfx ring");
+        let sub = vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        let sub_layers = vk::ImageSubresourceLayers {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            mip_level: 0,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        let copy_in = vk::BufferImageCopy::default()
+            .image_subresource(sub_layers)
+            .image_extent(vk::Extent3D {
+                width,
+                height,
+                depth: 1,
+            });
+
+        // 1. Fam 0: copy synthetic prev & curr frames into OFA inputs and transition -> GENERAL.
+        let prior_seq = {
+            let rec = gfx.begin().expect("prior begin");
+            rec.submit().expect("prior submit")
+        };
+        let copy_seq = {
+            let mut rec = gfx.begin().expect("copy begin");
+            for img in [prev_img.image, curr_img.image] {
+                rec.image_barrier(
+                    img,
+                    sub,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::PipelineStageFlags2::TOP_OF_PIPE,
+                    vk::AccessFlags2::NONE,
+                    vk::PipelineStageFlags2::TRANSFER,
+                    vk::AccessFlags2::TRANSFER_WRITE,
+                );
+            }
+            rec.copy_buffer_to_image(
+                prev_stage.buffer,
+                prev_img.image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                std::slice::from_ref(&copy_in),
+            );
+            rec.copy_buffer_to_image(
+                curr_stage.buffer,
+                curr_img.image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                std::slice::from_ref(&copy_in),
+            );
+            for img in [prev_img.image, curr_img.image] {
+                rec.image_barrier(
+                    img,
+                    sub,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::ImageLayout::GENERAL,
+                    vk::PipelineStageFlags2::TRANSFER,
+                    vk::AccessFlags2::TRANSFER_WRITE,
+                    vk::PipelineStageFlags2::ALL_COMMANDS,
+                    vk::AccessFlags2::MEMORY_READ,
+                );
+            }
+            rec.submit().expect("copy submit")
+        };
+
+        // 2. Fam 5: chain OFA waiting on BOTH copy_seq and prior_seq (zero CPU wait!).
+        let ofa_seq1 = ofa
+            .execute(
+                prev_img.view,
+                curr_img.view,
+                &[
+                    TimelineWait::all_commands(gfx.timeline_semaphore(), copy_seq),
+                    TimelineWait::all_commands(gfx.timeline_semaphore(), prior_seq),
+                ],
+                true,
+            )
+            .expect("bidirectional OFA execute #1");
+        assert!(ofa_seq1 >= 1);
+
+        // 3. Fam 0: wait on Fam 5 via timeline semaphore and read back both flow images directly
+        //    from VK_IMAGE_LAYOUT_GENERAL (zero QFOT barrier!).
+        let copy_flow = vk::BufferImageCopy::default()
+            .image_subresource(sub_layers)
+            .image_extent(vk::Extent3D {
+                width: fw,
+                height: fh,
+                depth: 1,
+            });
+        let fwd_raw_img = ofa.flow_vector_image().image;
+        let bwd_raw_img = ofa.backward_flow_vector_image().unwrap().image;
+        let readback_seq = {
+            let mut rec = gfx.begin().expect("readback begin");
+            rec.memory_barrier(
+                vk::PipelineStageFlags2::ALL_COMMANDS,
+                vk::AccessFlags2::MEMORY_WRITE,
+                vk::PipelineStageFlags2::TRANSFER,
+                vk::AccessFlags2::TRANSFER_READ,
+            );
+            rec.copy_image_to_buffer(
+                fwd_raw_img,
+                vk::ImageLayout::GENERAL,
+                fwd_readback.buffer,
+                std::slice::from_ref(&copy_flow),
+            );
+            rec.copy_image_to_buffer(
+                bwd_raw_img,
+                vk::ImageLayout::GENERAL,
+                bwd_readback.buffer,
+                std::slice::from_ref(&copy_flow),
+            );
+            rec.host_readback_barrier(
+                vk::PipelineStageFlags2::TRANSFER,
+                vk::AccessFlags2::TRANSFER_WRITE,
+            );
+            rec.submit_with_waits(
+                &[ofa.timeline_wait(ofa_seq1, vk::PipelineStageFlags2::TRANSFER)],
+                None,
+                None,
+            )
+            .expect("readback submit_with_waits")
+        };
+
+        gfx.wait(readback_seq).expect("wait readback_seq");
+        assert!(ofa.completed_value().expect("ofa completed") >= ofa_seq1);
+
+        // 4. Decode interior S10.5 flow vectors (skipping 16px border = 4 flow cells).
+        assert_eq!(
+            flow_fmt,
+            vk::Format::R16G16_S10_5_NV,
+            "Expected NVIDIA RTX OFA output format R16G16_S10_5_NV"
+        );
+        let decode_mean_px = |bytes: &[u8]| -> (f64, f64, usize) {
+            let mut sum_x = 0.0f64;
+            let mut sum_y = 0.0f64;
+            let mut count = 0usize;
+            let margin_x = (fw / 4).max(4);
+            let margin_y = (fh / 4).max(4);
+            for y in margin_y..(fh - margin_y) {
+                for x in margin_x..(fw - margin_x) {
+                    let off = ((y * fw + x) * 4) as usize;
+                    let fx = i16::from_le_bytes([bytes[off], bytes[off + 1]]) as f64 / 32.0;
+                    let fy = i16::from_le_bytes([bytes[off + 2], bytes[off + 3]]) as f64 / 32.0;
+                    sum_x += fx;
+                    sum_y += fy;
+                    count += 1;
+                }
+            }
+            (sum_x / count.max(1) as f64, sum_y / count.max(1) as f64, count)
+        };
+
+        let (fwd_mx, fwd_my, n_cells) = decode_mean_px(fwd_readback.as_slice());
+        let (bwd_mx, bwd_my, _) = decode_mean_px(bwd_readback.as_slice());
+        eprintln!(
+            "[OFA live test] shift=(+{SHIFT_X}, 0) px over {n_cells} interior cells: \
+             FLOW_VECTOR(mean)=({fwd_mx:+.2}, {fwd_my:+.2}) px, \
+             BACKWARD_FLOW_VECTOR(mean)=({bwd_mx:+.2}, {bwd_my:+.2}) px"
+        );
+        // Per VK_NV_optical_flow spec (verified on live RTX Fam 5):
+        //   FLOW_VECTOR          = INPUT (curr) -> REFERENCE (prev) = -SHIFT_X (-8.0 px)
+        //   BACKWARD_FLOW_VECTOR = REFERENCE (prev) -> INPUT (curr) = +SHIFT_X (+8.0 px)
+        assert!(
+            fwd_mx < -4.0 && fwd_mx > -12.0,
+            "Expected FLOW_VECTOR.x (INPUT->REFERENCE) near -{SHIFT_X}.0 px, got ({fwd_mx:.2}, {fwd_my:.2})"
+        );
+        assert!(
+            bwd_mx > 4.0 && bwd_mx < 12.0,
+            "Expected BACKWARD_FLOW_VECTOR.x (REFERENCE->INPUT) near +{SHIFT_X}.0 px, got ({bwd_mx:.2}, {bwd_my:.2})"
+        );
+        assert!(
+            fwd_my.abs() < 2.0 && bwd_my.abs() < 2.0,
+            "Expected near-zero vertical flow, got fwd_y={fwd_my:.2} bwd_y={bwd_my:.2}"
+        );
+        assert!(
+            (fwd_mx + bwd_mx).abs() < 2.0,
+            "Expected forward and backward OFA vectors to have opposite signs: fwd={fwd_mx:.2}, bwd={bwd_mx:.2}"
+        );
+
+        // 5. Execute a second steady-state frame with temporal hints enabled (`disable_temporal_hints=false`),
+        //    waiting on `readback_seq` on Fam 5, and verify Fam 0 consumes it cleanly.
+        let ofa_seq2 = ofa
+            .execute(
+                prev_img.view,
+                curr_img.view,
+                &[TimelineWait::all_commands(gfx.timeline_semaphore(), readback_seq)],
+                false,
+            )
+            .expect("bidirectional OFA execute #2 (temporal hints enabled)");
+        assert!(ofa_seq2 > ofa_seq1);
+        let consume2 = {
+            let mut rec = gfx.begin().expect("consume2 begin");
+            rec.memory_barrier(
+                vk::PipelineStageFlags2::ALL_COMMANDS,
+                vk::AccessFlags2::MEMORY_WRITE,
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_READ,
+            );
+            rec.submit_with_waits(
+                &[ofa.timeline_wait(ofa_seq2, vk::PipelineStageFlags2::COMPUTE_SHADER)],
+                None,
+                None,
+            )
+            .expect("consume2 submit")
+        };
+        gfx.wait(consume2).expect("wait consume2");
+        assert!(ofa.completed_value().expect("ofa completed #2") >= ofa_seq2);
     }
 }

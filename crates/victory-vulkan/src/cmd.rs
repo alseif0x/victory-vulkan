@@ -545,6 +545,7 @@ pub struct CommandRecorder<'a> {
 
 impl<'a> CommandRecorder<'a> {
     /// Returns the underlying raw Vulkan command buffer handle.
+    #[inline]
     pub fn raw(&self) -> vk::CommandBuffer {
         self.cmd
     }
@@ -558,6 +559,7 @@ impl<'a> CommandRecorder<'a> {
     }
 
     /// Returns the owning Vulkan device for inspecting device capabilities while recording.
+    #[inline]
     pub fn device(&self) -> &VulkanDevice {
         &self.ring.dev
     }
@@ -632,6 +634,7 @@ impl<'a> CommandRecorder<'a> {
         self.last_graphics_embedded_layout = vk::PipelineLayout::null();
     }
 
+    #[inline]
     pub fn bind_pipeline(&mut self, bind_point: vk::PipelineBindPoint, pipeline: vk::Pipeline) {
         match bind_point {
             vk::PipelineBindPoint::COMPUTE => {
@@ -667,26 +670,40 @@ impl<'a> CommandRecorder<'a> {
         }
     }
 
+    #[inline]
     pub fn bind_compute_pipeline(&mut self, pso: &VulkanPipeline) {
         self.last_compute_victory_layout = Some((pso.layout, pso.static_sampler_set_layout()));
         if self.last_compute_pso == pso.pipeline {
             return;
         }
-        self.last_compute_pso = pso.pipeline;
+        self.emit_bind_compute_pipeline(pso.pipeline);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn emit_bind_compute_pipeline(&mut self, pipeline: vk::Pipeline) {
+        self.last_compute_pso = pipeline;
         unsafe {
             self.ring.dev.device.cmd_bind_pipeline(
                 self.cmd,
                 vk::PipelineBindPoint::COMPUTE,
-                pso.pipeline,
+                pipeline,
             );
         }
     }
 
+    #[inline]
     pub fn bind_graphics_pipeline(&mut self, pso: &VulkanPipeline) {
         self.last_graphics_victory_layout = Some((pso.layout, pso.static_sampler_set_layout()));
         if self.last_graphics_pso == pso.pipeline {
             return;
         }
+        self.emit_bind_graphics_pipeline(pso);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn emit_bind_graphics_pipeline(&mut self, pso: &VulkanPipeline) {
         self.last_graphics_pso = pso.pipeline;
         if !pso.is_mesh && !pso.has_dynamic_vertex_stride {
             // Binding a vertex-input graphics pipeline without
@@ -731,39 +748,51 @@ impl<'a> CommandRecorder<'a> {
         unsafe { res_heap.bind(self.cmd, bind_point, layout, 0) }
     }
 
+    #[inline]
     fn ensure_descriptor_buffers_bound(
         &mut self,
         res_heap: &DescriptorBufferHeap,
         samp_heap: &DescriptorBufferHeap,
     ) -> Result<bool> {
-        if self.bound_res_addr != res_heap.device_address
-            || self.bound_samp_addr != samp_heap.device_address
-            || self.bound_res_set_layout != res_heap.set_layout
-            || self.bound_samp_set_layout != samp_heap.set_layout
+        if self.bound_res_addr == res_heap.device_address
+            && self.bound_samp_addr == samp_heap.device_address
+            && self.bound_res_set_layout == res_heap.set_layout
+            && self.bound_samp_set_layout == samp_heap.set_layout
         {
-            if self.in_render_pass {
-                bail!("bind_descriptor_buffers must be called before begin_rendering");
-            }
-            unsafe {
-                DescriptorBufferHeap::bind_descriptor_buffers_pair(self.cmd, res_heap, samp_heap)?;
-            }
-            self.bound_res_addr = res_heap.device_address;
-            self.bound_samp_addr = samp_heap.device_address;
-            self.bound_res_set_layout = res_heap.set_layout;
-            self.bound_samp_set_layout = samp_heap.set_layout;
-            self.last_cmp_sets01_bound = false;
-            self.last_gfx_sets01_bound = false;
-            self.last_cmp_embedded_set2 = None;
-            self.last_gfx_embedded_set2 = None;
-            self.last_compute_desc_layout = vk::PipelineLayout::null();
-            self.last_graphics_desc_layout = vk::PipelineLayout::null();
-            self.last_compute_embedded_layout = vk::PipelineLayout::null();
-            self.last_graphics_embedded_layout = vk::PipelineLayout::null();
-            return Ok(true);
+            return Ok(false);
         }
-        Ok(false)
+        self.emit_bind_descriptor_buffers_pair(res_heap, samp_heap)
     }
 
+    #[cold]
+    #[inline(never)]
+    fn emit_bind_descriptor_buffers_pair(
+        &mut self,
+        res_heap: &DescriptorBufferHeap,
+        samp_heap: &DescriptorBufferHeap,
+    ) -> Result<bool> {
+        if self.in_render_pass {
+            bail!("bind_descriptor_buffers must be called before begin_rendering");
+        }
+        unsafe {
+            DescriptorBufferHeap::bind_descriptor_buffers_pair(self.cmd, res_heap, samp_heap)?;
+        }
+        self.bound_res_addr = res_heap.device_address;
+        self.bound_samp_addr = samp_heap.device_address;
+        self.bound_res_set_layout = res_heap.set_layout;
+        self.bound_samp_set_layout = samp_heap.set_layout;
+        self.last_cmp_sets01_bound = false;
+        self.last_gfx_sets01_bound = false;
+        self.last_cmp_embedded_set2 = None;
+        self.last_gfx_embedded_set2 = None;
+        self.last_compute_desc_layout = vk::PipelineLayout::null();
+        self.last_graphics_desc_layout = vk::PipelineLayout::null();
+        self.last_compute_embedded_layout = vk::PipelineLayout::null();
+        self.last_graphics_embedded_layout = vk::PipelineLayout::null();
+        Ok(true)
+    }
+
+    #[inline]
     fn bind_victory_abi_sets01(
         &mut self,
         bind_point: vk::PipelineBindPoint,
@@ -772,6 +801,25 @@ impl<'a> CommandRecorder<'a> {
         samp_heap: &DescriptorBufferHeap,
     ) -> Result<()> {
         let rebound_bufs = self.ensure_descriptor_buffers_bound(res_heap, samp_heap)?;
+        let already_bound = match bind_point {
+            vk::PipelineBindPoint::COMPUTE => self.last_cmp_sets01_bound,
+            vk::PipelineBindPoint::GRAPHICS => self.last_gfx_sets01_bound,
+            _ => false,
+        };
+        if !rebound_bufs && already_bound {
+            return Ok(());
+        }
+        self.emit_bind_victory_abi_sets01(bind_point, layout, res_heap)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn emit_bind_victory_abi_sets01(
+        &mut self,
+        bind_point: vk::PipelineBindPoint,
+        layout: vk::PipelineLayout,
+        res_heap: &DescriptorBufferHeap,
+    ) -> Result<()> {
         let (sets01_bound, raw_desc, embedded_set2, raw_embedded) = match bind_point {
             vk::PipelineBindPoint::COMPUTE => (
                 &mut self.last_cmp_sets01_bound,
@@ -793,66 +841,65 @@ impl<'a> CommandRecorder<'a> {
                 };
             }
         };
-        if rebound_bufs || !*sets01_bound {
-            unsafe {
-                DescriptorBufferHeap::set_descriptor_buffer_offsets_pair(
-                    self.cmd, bind_point, layout, res_heap,
-                )?;
-            }
-            *sets01_bound = true;
-            *raw_desc = vk::PipelineLayout::null();
-            *embedded_set2 = None;
-            *raw_embedded = vk::PipelineLayout::null();
-            #[cfg(test)]
-            {
-                self.desc_offset_emits += 1;
-            }
+        unsafe {
+            DescriptorBufferHeap::set_descriptor_buffer_offsets_pair(
+                self.cmd, bind_point, layout, res_heap,
+            )?;
+        }
+        *sets01_bound = true;
+        *raw_desc = vk::PipelineLayout::null();
+        *embedded_set2 = None;
+        *raw_embedded = vk::PipelineLayout::null();
+        #[cfg(test)]
+        {
+            self.desc_offset_emits += 1;
         }
         Ok(())
     }
 
+    #[inline]
     fn bind_victory_abi_embedded_set2(
         &mut self,
         bind_point: vk::PipelineBindPoint,
         layout: vk::PipelineLayout,
         set2_layout: vk::DescriptorSetLayout,
     ) -> Result<()> {
-        let (embedded_set2, raw_embedded) = match bind_point {
-            vk::PipelineBindPoint::COMPUTE => (
-                &mut self.last_cmp_embedded_set2,
-                &mut self.last_compute_embedded_layout,
-            ),
-            vk::PipelineBindPoint::GRAPHICS => (
-                &mut self.last_gfx_embedded_set2,
-                &mut self.last_graphics_embedded_layout,
-            ),
-            _ => {
-                let Some(ext_db) = self.ring.dev.ext_descriptor_buffer.as_ref() else {
-                    bail!("Device does not support VK_EXT_descriptor_buffer");
-                };
-                unsafe {
-                    ext_db.cmd_bind_descriptor_buffer_embedded_samplers(
-                        self.cmd, bind_point, layout, 2,
-                    );
-                }
-                #[cfg(test)]
-                {
-                    self.embedded_sampler_emits += 1;
-                }
-                return Ok(());
-            }
+        let already_bound = match bind_point {
+            vk::PipelineBindPoint::COMPUTE => self.last_cmp_embedded_set2 == Some(set2_layout),
+            vk::PipelineBindPoint::GRAPHICS => self.last_gfx_embedded_set2 == Some(set2_layout),
+            _ => false,
         };
-        if *embedded_set2 == Some(set2_layout) {
+        if already_bound {
             return Ok(());
         }
+        self.emit_bind_victory_abi_embedded_set2(bind_point, layout, set2_layout)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn emit_bind_victory_abi_embedded_set2(
+        &mut self,
+        bind_point: vk::PipelineBindPoint,
+        layout: vk::PipelineLayout,
+        set2_layout: vk::DescriptorSetLayout,
+    ) -> Result<()> {
         let Some(ext_db) = self.ring.dev.ext_descriptor_buffer.as_ref() else {
             bail!("Device does not support VK_EXT_descriptor_buffer");
         };
         unsafe {
             ext_db.cmd_bind_descriptor_buffer_embedded_samplers(self.cmd, bind_point, layout, 2);
         }
-        *embedded_set2 = Some(set2_layout);
-        *raw_embedded = vk::PipelineLayout::null();
+        match bind_point {
+            vk::PipelineBindPoint::COMPUTE => {
+                self.last_cmp_embedded_set2 = Some(set2_layout);
+                self.last_compute_embedded_layout = vk::PipelineLayout::null();
+            }
+            vk::PipelineBindPoint::GRAPHICS => {
+                self.last_gfx_embedded_set2 = Some(set2_layout);
+                self.last_graphics_embedded_layout = vk::PipelineLayout::null();
+            }
+            _ => {}
+        }
         #[cfg(test)]
         {
             self.embedded_sampler_emits += 1;
@@ -867,6 +914,7 @@ impl<'a> CommandRecorder<'a> {
     /// bound outside a render pass; subsequent descriptor-heap binds inside a render pass
     /// then only issue `vkCmdSetDescriptorBufferOffsetsEXT` (once per CB per bind point for
     /// Victory ABI pipelines).
+    #[inline]
     pub fn bind_descriptor_buffers(
         &mut self,
         res_heap: &DescriptorBufferHeap,
@@ -887,6 +935,7 @@ impl<'a> CommandRecorder<'a> {
     /// is emitted at most ONCE per command buffer per bind point (until invalidated), and
     /// `vkCmdBindDescriptorBufferEmbeddedSamplersEXT` for Set 2 is emitted ONLY when
     /// `pso.static_sampler_set_layout()` actually changes.
+    #[inline]
     pub fn bind_pipeline_descriptors(
         &mut self,
         pso: &VulkanPipeline,
@@ -913,6 +962,7 @@ impl<'a> CommandRecorder<'a> {
     /// [`Self::bind_compute_pipeline`] or [`Self::bind_graphics_pipeline`]), Sets 0 & 1 offsets
     /// are emitted at most once per command buffer per bind point across ALL Victory ABI layouts
     /// (even across distinct Set 2 static-sampler sets) without disturbing Set 2.
+    #[inline]
     pub fn bind_descriptor_heaps(
         &mut self,
         bind_point: vk::PipelineBindPoint,
@@ -976,6 +1026,7 @@ impl<'a> CommandRecorder<'a> {
     /// Binds an `EMBEDDED_IMMUTABLE_SAMPLERS_EXT` descriptor set (e.g. Set 2 static samplers)
     /// for a pipeline using `VK_EXT_descriptor_buffer`, skipping redundant binds when Set 2
     /// has not changed.
+    #[inline]
     pub fn bind_embedded_samplers(
         &mut self,
         bind_point: vk::PipelineBindPoint,
@@ -1031,6 +1082,7 @@ impl<'a> CommandRecorder<'a> {
     }
 
     /// Pushes raw constant bytes to `layout`.
+    #[inline]
     pub fn push_constants(
         &mut self,
         layout: vk::PipelineLayout,
@@ -1064,6 +1116,7 @@ impl<'a> CommandRecorder<'a> {
     /// Packs root descriptors (64-bit `VkDeviceAddress` at `[0 .. 8*N)`) followed by
     /// 32-bit root constants at `[8*N ..)` matching `VictoryAbiSpec` and pushes them
     /// in a single `vkCmdPushConstants` call.
+    #[inline]
     pub fn push_victory_abi(
         &mut self,
         layout: vk::PipelineLayout,
@@ -1218,6 +1271,7 @@ impl<'a> CommandRecorder<'a> {
         }
     }
 
+    #[inline]
     pub fn set_viewport(&mut self, viewport: vk::Viewport) {
         let key = [
             viewport.x.to_bits(),
@@ -1230,6 +1284,12 @@ impl<'a> CommandRecorder<'a> {
         if self.last_vp == Some(key) {
             return;
         }
+        self.emit_set_viewport(key, viewport);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn emit_set_viewport(&mut self, key: [u32; 6], viewport: vk::Viewport) {
         self.last_vp = Some(key);
         unsafe {
             self.ring
@@ -1243,26 +1303,34 @@ impl<'a> CommandRecorder<'a> {
         }
     }
 
+    #[inline]
     pub fn set_viewports(&mut self, viewports: &[vk::Viewport]) {
         if viewports.len() == 1 {
             self.set_viewport(viewports[0]);
             return;
         }
         if !viewports.is_empty() {
-            self.last_vp = None;
-            unsafe {
-                self.ring
-                    .dev
-                    .device
-                    .cmd_set_viewport(self.cmd, 0, viewports);
-            }
-            #[cfg(test)]
-            {
-                self.dyn_state_emits += 1;
-            }
+            self.emit_set_viewports(viewports);
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn emit_set_viewports(&mut self, viewports: &[vk::Viewport]) {
+        self.last_vp = None;
+        unsafe {
+            self.ring
+                .dev
+                .device
+                .cmd_set_viewport(self.cmd, 0, viewports);
+        }
+        #[cfg(test)]
+        {
+            self.dyn_state_emits += 1;
+        }
+    }
+
+    #[inline]
     pub fn set_scissor(&mut self, scissor: vk::Rect2D) {
         let key = [
             scissor.offset.x,
@@ -1273,6 +1341,12 @@ impl<'a> CommandRecorder<'a> {
         if self.last_sc == Some(key) {
             return;
         }
+        self.emit_set_scissor(key, scissor);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn emit_set_scissor(&mut self, key: [i32; 4], scissor: vk::Rect2D) {
         self.last_sc = Some(key);
         unsafe {
             self.ring
@@ -1286,23 +1360,31 @@ impl<'a> CommandRecorder<'a> {
         }
     }
 
+    #[inline]
     pub fn set_scissors(&mut self, scissors: &[vk::Rect2D]) {
         if scissors.len() == 1 {
             self.set_scissor(scissors[0]);
             return;
         }
         if !scissors.is_empty() {
-            self.last_sc = None;
-            unsafe {
-                self.ring.dev.device.cmd_set_scissor(self.cmd, 0, scissors);
-            }
-            #[cfg(test)]
-            {
-                self.dyn_state_emits += 1;
-            }
+            self.emit_set_scissors(scissors);
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn emit_set_scissors(&mut self, scissors: &[vk::Rect2D]) {
+        self.last_sc = None;
+        unsafe {
+            self.ring.dev.device.cmd_set_scissor(self.cmd, 0, scissors);
+        }
+        #[cfg(test)]
+        {
+            self.dyn_state_emits += 1;
+        }
+    }
+
+    #[inline]
     pub fn set_blend_constants(&mut self, constants: [f32; 4]) {
         let key = [
             constants[0].to_bits(),
@@ -1313,6 +1395,12 @@ impl<'a> CommandRecorder<'a> {
         if self.last_blend == Some(key) {
             return;
         }
+        self.emit_set_blend_constants(key, constants);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn emit_set_blend_constants(&mut self, key: [u32; 4], constants: [f32; 4]) {
         self.last_blend = Some(key);
         unsafe {
             self.ring
@@ -1326,10 +1414,17 @@ impl<'a> CommandRecorder<'a> {
         }
     }
 
+    #[inline]
     pub fn set_stencil_reference(&mut self, reference: u32) {
         if self.last_stencil == Some(reference) {
             return;
         }
+        self.emit_set_stencil_reference(reference);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn emit_set_stencil_reference(&mut self, reference: u32) {
         self.last_stencil = Some(reference);
         unsafe {
             self.ring.dev.device.cmd_set_stencil_reference(
@@ -1344,11 +1439,23 @@ impl<'a> CommandRecorder<'a> {
         }
     }
 
+    #[inline]
     pub fn set_depth_bounds(&mut self, min_depth_bounds: f32, max_depth_bounds: f32) {
         let key = [min_depth_bounds.to_bits(), max_depth_bounds.to_bits()];
         if self.last_db == Some(key) {
             return;
         }
+        self.emit_set_depth_bounds(key, min_depth_bounds, max_depth_bounds);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn emit_set_depth_bounds(
+        &mut self,
+        key: [u32; 2],
+        min_depth_bounds: f32,
+        max_depth_bounds: f32,
+    ) {
         self.last_db = Some(key);
         unsafe {
             self.ring
@@ -1362,10 +1469,17 @@ impl<'a> CommandRecorder<'a> {
         }
     }
 
+    #[inline]
     pub fn set_primitive_topology(&mut self, topology: vk::PrimitiveTopology) {
         if self.last_topo == Some(topology) {
             return;
         }
+        self.emit_set_primitive_topology(topology);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn emit_set_primitive_topology(&mut self, topology: vk::PrimitiveTopology) {
         self.last_topo = Some(topology);
         unsafe {
             self.ring
@@ -1379,6 +1493,7 @@ impl<'a> CommandRecorder<'a> {
         }
     }
 
+    #[inline]
     pub fn bind_vertex_buffers(
         &mut self,
         first_binding: u32,
@@ -1405,45 +1520,68 @@ impl<'a> CommandRecorder<'a> {
             if lo == n {
                 return;
             }
-            let mut hi = n;
-            while hi > lo {
-                let idx = hi - 1;
-                let slot = (first_binding as usize).saturating_add(idx);
-                if slot < MAX_TRACKED_VB_SLOTS
-                    && self.bound_vbs[slot]
-                        .is_some_and(|b| b.buffer == buffers[idx] && b.offset == offsets[idx])
-                {
-                    hi -= 1;
-                } else {
-                    break;
-                }
-            }
-            for idx in lo..hi {
-                let slot = (first_binding as usize).saturating_add(idx);
-                if slot < MAX_TRACKED_VB_SLOTS {
-                    self.bound_vbs[slot] = Some(BoundVertexBuffer {
-                        buffer: buffers[idx],
-                        offset: offsets[idx],
-                        stride: None,
-                    });
-                    self.bound_vb_stride_mask &= !(1u32 << slot);
-                }
-            }
-            unsafe {
-                self.ring.dev.device.cmd_bind_vertex_buffers(
-                    self.cmd,
-                    first_binding + lo as u32,
-                    &buffers[lo..hi],
-                    &offsets[lo..hi],
-                );
-            }
-            #[cfg(test)]
-            {
-                self.vb_bind_emits += 1;
-            }
+            self.emit_bind_vertex_buffers_range(first_binding, buffers, offsets, lo);
             return;
         }
-        for idx in 0..n {
+        self.emit_bind_vertex_buffers_raw(first_binding, buffers, offsets);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn emit_bind_vertex_buffers_range(
+        &mut self,
+        first_binding: u32,
+        buffers: &[vk::Buffer],
+        offsets: &[u64],
+        lo: usize,
+    ) {
+        let mut hi = buffers.len();
+        while hi > lo {
+            let idx = hi - 1;
+            let slot = (first_binding as usize).saturating_add(idx);
+            if slot < MAX_TRACKED_VB_SLOTS
+                && self.bound_vbs[slot]
+                    .is_some_and(|b| b.buffer == buffers[idx] && b.offset == offsets[idx])
+            {
+                hi -= 1;
+            } else {
+                break;
+            }
+        }
+        for idx in lo..hi {
+            let slot = (first_binding as usize).saturating_add(idx);
+            if slot < MAX_TRACKED_VB_SLOTS {
+                self.bound_vbs[slot] = Some(BoundVertexBuffer {
+                    buffer: buffers[idx],
+                    offset: offsets[idx],
+                    stride: None,
+                });
+                self.bound_vb_stride_mask &= !(1u32 << slot);
+            }
+        }
+        unsafe {
+            self.ring.dev.device.cmd_bind_vertex_buffers(
+                self.cmd,
+                first_binding + lo as u32,
+                &buffers[lo..hi],
+                &offsets[lo..hi],
+            );
+        }
+        #[cfg(test)]
+        {
+            self.vb_bind_emits += 1;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn emit_bind_vertex_buffers_raw(
+        &mut self,
+        first_binding: u32,
+        buffers: &[vk::Buffer],
+        offsets: &[u64],
+    ) {
+        for idx in 0..buffers.len() {
             let slot = (first_binding as usize).saturating_add(idx);
             if slot < MAX_TRACKED_VB_SLOTS {
                 self.bound_vbs[slot] = None;
@@ -1462,6 +1600,58 @@ impl<'a> CommandRecorder<'a> {
         }
     }
 
+    /// Fast single-slot path equivalent to `bind_vertex_buffers_with_strides(slot, &[buffer], &[offset], &[stride])`,
+    /// sharing the exact same `bound_vbs` / `bound_vb_stride_mask` deduplication state.
+    #[inline]
+    pub fn bind_vertex_buffer_with_stride(
+        &mut self,
+        slot: u32,
+        buffer: vk::Buffer,
+        offset: u64,
+        stride: u64,
+    ) {
+        let idx = slot as usize;
+        let entry = BoundVertexBuffer {
+            buffer,
+            offset,
+            stride: Some(stride),
+        };
+        if idx < MAX_TRACKED_VB_SLOTS && self.bound_vbs[idx] == Some(entry) {
+            return;
+        }
+        self.emit_bind_vertex_buffer_with_stride(slot, entry, stride);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn emit_bind_vertex_buffer_with_stride(
+        &mut self,
+        slot: u32,
+        entry: BoundVertexBuffer,
+        stride: u64,
+    ) {
+        let idx = slot as usize;
+        if idx < MAX_TRACKED_VB_SLOTS {
+            self.bound_vbs[idx] = Some(entry);
+            self.bound_vb_stride_mask |= 1u32 << idx;
+        }
+        unsafe {
+            self.ring.dev.device.cmd_bind_vertex_buffers2(
+                self.cmd,
+                slot,
+                std::slice::from_ref(&entry.buffer),
+                std::slice::from_ref(&entry.offset),
+                None,
+                Some(std::slice::from_ref(&stride)),
+            );
+        }
+        #[cfg(test)]
+        {
+            self.vb_bind_emits += 1;
+        }
+    }
+
+    #[inline]
     pub fn bind_vertex_buffers_with_strides(
         &mut self,
         first_binding: u32,
@@ -1473,6 +1663,10 @@ impl<'a> CommandRecorder<'a> {
             return;
         }
         let n = buffers.len();
+        if n == 1 && offsets.len() == 1 && strides.len() == 1 {
+            self.bind_vertex_buffer_with_stride(first_binding, buffers[0], offsets[0], strides[0]);
+            return;
+        }
         if offsets.len() == n && strides.len() == n {
             let mut lo = 0usize;
             while lo < n {
@@ -1493,51 +1687,82 @@ impl<'a> CommandRecorder<'a> {
             if lo == n {
                 return;
             }
-            let mut hi = n;
-            while hi > lo {
-                let idx = hi - 1;
-                let slot = (first_binding as usize).saturating_add(idx);
-                if slot < MAX_TRACKED_VB_SLOTS
-                    && self.bound_vbs[slot]
-                        == Some(BoundVertexBuffer {
-                            buffer: buffers[idx],
-                            offset: offsets[idx],
-                            stride: Some(strides[idx]),
-                        })
-                {
-                    hi -= 1;
-                } else {
-                    break;
-                }
-            }
-            for idx in lo..hi {
-                let slot = (first_binding as usize).saturating_add(idx);
-                if slot < MAX_TRACKED_VB_SLOTS {
-                    self.bound_vbs[slot] = Some(BoundVertexBuffer {
+            self.emit_bind_vertex_buffers_with_strides_range(
+                first_binding,
+                buffers,
+                offsets,
+                strides,
+                lo,
+            );
+            return;
+        }
+        self.emit_bind_vertex_buffers_with_strides_raw(first_binding, buffers, offsets, strides);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn emit_bind_vertex_buffers_with_strides_range(
+        &mut self,
+        first_binding: u32,
+        buffers: &[vk::Buffer],
+        offsets: &[u64],
+        strides: &[u64],
+        lo: usize,
+    ) {
+        let mut hi = buffers.len();
+        while hi > lo {
+            let idx = hi - 1;
+            let slot = (first_binding as usize).saturating_add(idx);
+            if slot < MAX_TRACKED_VB_SLOTS
+                && self.bound_vbs[slot]
+                    == Some(BoundVertexBuffer {
                         buffer: buffers[idx],
                         offset: offsets[idx],
                         stride: Some(strides[idx]),
-                    });
-                    self.bound_vb_stride_mask |= 1u32 << slot;
-                }
-            }
-            unsafe {
-                self.ring.dev.device.cmd_bind_vertex_buffers2(
-                    self.cmd,
-                    first_binding + lo as u32,
-                    &buffers[lo..hi],
-                    &offsets[lo..hi],
-                    None,
-                    Some(&strides[lo..hi]),
-                );
-            }
-            #[cfg(test)]
+                    })
             {
-                self.vb_bind_emits += 1;
+                hi -= 1;
+            } else {
+                break;
             }
-            return;
         }
-        for idx in 0..n {
+        for idx in lo..hi {
+            let slot = (first_binding as usize).saturating_add(idx);
+            if slot < MAX_TRACKED_VB_SLOTS {
+                self.bound_vbs[slot] = Some(BoundVertexBuffer {
+                    buffer: buffers[idx],
+                    offset: offsets[idx],
+                    stride: Some(strides[idx]),
+                });
+                self.bound_vb_stride_mask |= 1u32 << slot;
+            }
+        }
+        unsafe {
+            self.ring.dev.device.cmd_bind_vertex_buffers2(
+                self.cmd,
+                first_binding + lo as u32,
+                &buffers[lo..hi],
+                &offsets[lo..hi],
+                None,
+                Some(&strides[lo..hi]),
+            );
+        }
+        #[cfg(test)]
+        {
+            self.vb_bind_emits += 1;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn emit_bind_vertex_buffers_with_strides_raw(
+        &mut self,
+        first_binding: u32,
+        buffers: &[vk::Buffer],
+        offsets: &[u64],
+        strides: &[u64],
+    ) {
+        for idx in 0..buffers.len() {
             let slot = (first_binding as usize).saturating_add(idx);
             if slot < MAX_TRACKED_VB_SLOTS {
                 self.bound_vbs[slot] = None;
@@ -1560,6 +1785,7 @@ impl<'a> CommandRecorder<'a> {
         }
     }
 
+    #[inline]
     pub fn bind_index_buffer(
         &mut self,
         buffer: vk::Buffer,
@@ -1570,12 +1796,18 @@ impl<'a> CommandRecorder<'a> {
         if self.bound_ib == Some(key) {
             return;
         }
+        self.emit_bind_index_buffer(key);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn emit_bind_index_buffer(&mut self, key: (vk::Buffer, u64, vk::IndexType)) {
         self.bound_ib = Some(key);
         unsafe {
             self.ring
                 .dev
                 .device
-                .cmd_bind_index_buffer(self.cmd, buffer, offset, index_type);
+                .cmd_bind_index_buffer(self.cmd, key.0, key.1, key.2);
         }
         #[cfg(test)]
         {
@@ -1583,6 +1815,7 @@ impl<'a> CommandRecorder<'a> {
         }
     }
 
+    #[inline]
     pub fn draw(
         &mut self,
         vertex_count: u32,
@@ -1601,6 +1834,7 @@ impl<'a> CommandRecorder<'a> {
         }
     }
 
+    #[inline]
     pub fn draw_indexed(
         &mut self,
         index_count: u32,
@@ -1621,6 +1855,7 @@ impl<'a> CommandRecorder<'a> {
         }
     }
 
+    #[inline]
     pub fn draw_mesh_tasks(&mut self, group_x: u32, group_y: u32, group_z: u32) -> Result<()> {
         let Some(ext_mesh) = self.ring.dev.ext_mesh_shader.as_ref() else {
             bail!("Device does not support VK_EXT_mesh_shader");
@@ -1631,6 +1866,7 @@ impl<'a> CommandRecorder<'a> {
         Ok(())
     }
 
+    #[inline]
     pub fn draw_indirect(
         &mut self,
         buffer: vk::Buffer,
@@ -1646,6 +1882,7 @@ impl<'a> CommandRecorder<'a> {
         }
     }
 
+    #[inline]
     pub fn draw_indirect_count(
         &mut self,
         buffer: vk::Buffer,
@@ -1668,6 +1905,7 @@ impl<'a> CommandRecorder<'a> {
         }
     }
 
+    #[inline]
     pub fn draw_indexed_indirect(
         &mut self,
         buffer: vk::Buffer,
@@ -1683,6 +1921,7 @@ impl<'a> CommandRecorder<'a> {
         }
     }
 
+    #[inline]
     pub fn draw_indexed_indirect_count(
         &mut self,
         buffer: vk::Buffer,
@@ -1705,6 +1944,7 @@ impl<'a> CommandRecorder<'a> {
         }
     }
 
+    #[inline]
     pub fn draw_mesh_tasks_indirect(
         &mut self,
         buffer: vk::Buffer,
@@ -1721,6 +1961,7 @@ impl<'a> CommandRecorder<'a> {
         Ok(())
     }
 
+    #[inline]
     pub fn draw_mesh_tasks_indirect_count(
         &mut self,
         buffer: vk::Buffer,
@@ -1763,6 +2004,7 @@ impl<'a> CommandRecorder<'a> {
         }
     }
 
+    #[inline]
     pub fn dispatch(&mut self, group_x: u32, group_y: u32, group_z: u32) {
         unsafe {
             self.ring
@@ -1772,6 +2014,7 @@ impl<'a> CommandRecorder<'a> {
         }
     }
 
+    #[inline]
     pub fn dispatch_indirect(&mut self, buffer: vk::Buffer, offset: u64) {
         unsafe {
             self.ring
@@ -1890,6 +2133,7 @@ impl<'a> CommandRecorder<'a> {
         }
     }
 
+    #[inline]
     pub fn memory_barrier(
         &mut self,
         src_stage: vk::PipelineStageFlags2,
@@ -1908,6 +2152,7 @@ impl<'a> CommandRecorder<'a> {
         }
     }
 
+    #[inline]
     #[allow(clippy::too_many_arguments)]
     pub fn image_barrier(
         &mut self,
@@ -1937,6 +2182,7 @@ impl<'a> CommandRecorder<'a> {
     }
 
     /// Emits any combination of memory and image barriers in a single `vkCmdPipelineBarrier2` call.
+    #[inline]
     pub fn pipeline_barriers(
         &mut self,
         memory_barriers: &[vk::MemoryBarrier2],
@@ -3459,6 +3705,111 @@ mod tests {
             dev.device.unmap_memory(rb_mem);
             dev.device.destroy_buffer(rb, None);
             dev.device.free_memory(rb_mem, None);
+        }
+    }
+
+    #[test]
+    fn bind_vertex_buffer_with_stride_matches_multi_vb_dedup_state() {
+        let Ok(dev) = VulkanDevice::new() else {
+            return;
+        };
+        let mut ring = CommandRing::new(dev.clone()).expect("CommandRing");
+
+        let make_vb = || -> (vk::Buffer, vk::DeviceMemory) {
+            let info = vk::BufferCreateInfo::default()
+                .size(4096)
+                .usage(vk::BufferUsageFlags::VERTEX_BUFFER)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE);
+            let buf = unsafe { dev.device.create_buffer(&info, None).unwrap() };
+            let req = unsafe { dev.device.get_buffer_memory_requirements(buf) };
+            let mem_type = dev
+                .find_host_visible_coherent_memory_type(req.memory_type_bits)
+                .unwrap();
+            let alloc = vk::MemoryAllocateInfo::default()
+                .allocation_size(req.size)
+                .memory_type_index(mem_type);
+            let mem = unsafe { dev.device.allocate_memory(&alloc, None).unwrap() };
+            unsafe { dev.device.bind_buffer_memory(buf, mem, 0).unwrap() };
+            (buf, mem)
+        };
+        let (b1, m1) = make_vb();
+        let (b2, m2) = make_vb();
+
+        {
+            let mut rec = ring.begin().expect("begin");
+
+            // 1. Single-VB bind followed by identical single-VB and multi-VB calls must dedup.
+            rec.bind_vertex_buffer_with_stride(0, b1, 16, 32);
+            assert_eq!(rec.vb_bind_emits, 1);
+            assert_eq!(rec.bound_vb_stride_mask, 1 << 0);
+            rec.bind_vertex_buffer_with_stride(0, b1, 16, 32);
+            rec.bind_vertex_buffers_with_strides(0, &[b1], &[16], &[32]);
+            assert_eq!(
+                rec.vb_bind_emits, 1,
+                "single-VB and 1-element multi-VB must share dedup state"
+            );
+
+            // 2. Bind slot 1 via single-VB, then verify multi-VB over [0, 1] fully dedups.
+            rec.bind_vertex_buffer_with_stride(1, b2, 64, 48);
+            assert_eq!(rec.vb_bind_emits, 2);
+            assert_eq!(rec.bound_vb_stride_mask, (1 << 0) | (1 << 1));
+            rec.bind_vertex_buffers_with_strides(0, &[b1, b2], &[16, 64], &[32, 48]);
+            assert_eq!(
+                rec.vb_bind_emits, 2,
+                "multi-VB over slots populated by single-VB must dedup"
+            );
+
+            // 3. Multi-VB update of slot 0 + slot 1, then single-VB reads of each must dedup.
+            rec.bind_vertex_buffers_with_strides(0, &[b2, b1], &[0, 32], &[16, 64]);
+            assert_eq!(rec.vb_bind_emits, 3);
+            rec.bind_vertex_buffer_with_stride(0, b2, 0, 16);
+            rec.bind_vertex_buffer_with_stride(1, b1, 32, 64);
+            assert_eq!(
+                rec.vb_bind_emits, 3,
+                "single-VB over slots populated by multi-VB must dedup"
+            );
+
+            // 4. Stride, offset, or buffer changes must re-emit exactly once each.
+            rec.bind_vertex_buffer_with_stride(0, b2, 0, 24);
+            assert_eq!(rec.vb_bind_emits, 4, "stride change must emit");
+            rec.bind_vertex_buffer_with_stride(0, b2, 8, 24);
+            assert_eq!(rec.vb_bind_emits, 5, "offset change must emit");
+            rec.bind_vertex_buffer_with_stride(0, b1, 8, 24);
+            assert_eq!(rec.vb_bind_emits, 6, "buffer change must emit");
+
+            // 5. Non-dynamic-stride bind clears stride mask bit; next single-VB with stride re-emits.
+            rec.bind_vertex_buffers(0, &[b2], &[0]);
+            assert_eq!(rec.vb_bind_emits, 7);
+            assert_eq!(rec.bound_vb_stride_mask & (1 << 0), 0);
+            rec.bind_vertex_buffer_with_stride(0, b2, 0, 16);
+            assert_eq!(
+                rec.vb_bind_emits, 8,
+                "single-VB with stride must emit after stride-less bind"
+            );
+            assert_ne!(rec.bound_vb_stride_mask & (1 << 0), 0);
+
+            // 6. invalidate_vb_strides (triggered by non-dynamic-stride pipelines) must invalidate
+            //    single-VB stride state while preserving buffer/offset.
+            rec.invalidate_vb_strides();
+            assert_eq!(rec.bound_vb_stride_mask, 0);
+            rec.bind_vertex_buffers(0, &[b2], &[0]);
+            assert_eq!(rec.vb_bind_emits, 8, "buffer/offset still cached after stride invalidation");
+            rec.bind_vertex_buffer_with_stride(0, b2, 0, 16);
+            assert_eq!(rec.vb_bind_emits, 9, "stride must re-emit after invalidate_vb_strides");
+
+            // 7. invalidate_external_bindings resets single-VB cache.
+            rec.invalidate_external_bindings();
+            rec.bind_vertex_buffer_with_stride(0, b2, 0, 16);
+            assert_eq!(rec.vb_bind_emits, 10);
+
+            rec.submit_and_wait().expect("submit single-VB dedup test");
+        }
+
+        unsafe {
+            dev.device.destroy_buffer(b1, None);
+            dev.device.free_memory(m1, None);
+            dev.device.destroy_buffer(b2, None);
+            dev.device.free_memory(m2, None);
         }
     }
 }

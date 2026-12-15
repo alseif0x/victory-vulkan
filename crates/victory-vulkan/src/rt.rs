@@ -6,6 +6,7 @@
 //! 64-byte `VkAccelerationStructureInstanceKHR` packing (identical to
 //! `D3D12_RAYTRACING_INSTANCE_DESC`).
 
+use std::cell::RefCell;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
@@ -459,6 +460,31 @@ pub struct BlasBatchItem<'a> {
     pub scratch_bda: u64,
 }
 
+/// One TLAS build or update entry inside a [`VulkanRtEngine::cmd_build_tlas_batch`] call.
+#[derive(Clone, Copy, Debug)]
+pub struct TlasBatchItem {
+    pub dst: vk::AccelerationStructureKHR,
+    pub src: Option<vk::AccelerationStructureKHR>,
+    pub instances_bda: vk::DeviceAddress,
+    pub instance_count: u32,
+    pub scratch_bda: vk::DeviceAddress,
+    pub flags: vk::BuildAccelerationStructureFlagsKHR,
+}
+
+/// Thread-local reusable scratch buffers for zero-allocation batched AS build recording.
+#[derive(Default)]
+struct RtBatchScratch {
+    flat_geoms: Vec<vk::AccelerationStructureGeometryKHR<'static>>,
+    flat_ranges: Vec<vk::AccelerationStructureBuildRangeInfoKHR>,
+    spans: Vec<(usize, usize, usize)>,
+    build_infos: Vec<vk::AccelerationStructureBuildGeometryInfoKHR<'static>>,
+    range_ptrs: Vec<*const vk::AccelerationStructureBuildRangeInfoKHR>,
+}
+
+thread_local! {
+    static RT_BATCH_SCRATCH: RefCell<RtBatchScratch> = RefCell::new(RtBatchScratch::default());
+}
+
 /// Acceleration structure prebuild memory requirements.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BuildSizes {
@@ -860,39 +886,54 @@ impl VulkanRtEngine {
         scratch_bda: vk::DeviceAddress,
         flags: vk::BuildAccelerationStructureFlagsKHR,
     ) {
-        let (vk_geoms, prim_counts) = Self::build_tri_vk_geoms(geoms);
-        let ranges: Vec<vk::AccelerationStructureBuildRangeInfoKHR> = prim_counts
-            .iter()
-            .map(|&n| {
-                vk::AccelerationStructureBuildRangeInfoKHR::default()
-                    .primitive_count(n)
-                    .primitive_offset(0)
-                    .first_vertex(0)
-                    .transform_offset(0)
-            })
-            .collect();
-        let mut build_info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
-            .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL)
-            .flags(flags)
-            .mode(if src_update.is_some() {
-                vk::BuildAccelerationStructureModeKHR::UPDATE
-            } else {
-                vk::BuildAccelerationStructureModeKHR::BUILD
-            })
-            .dst_acceleration_structure(dst)
-            .geometries(&vk_geoms)
-            .scratch_data(vk::DeviceOrHostAddressKHR {
-                device_address: scratch_bda,
-            });
-        if let Some(src) = src_update {
-            build_info = build_info.src_acceleration_structure(src);
+        if geoms.is_empty() {
+            return;
         }
-        let infos = [build_info];
-        let range_slices: [&[vk::AccelerationStructureBuildRangeInfoKHR]; 1] = [&ranges];
-        unsafe {
-            self.ext()
-                .cmd_build_acceleration_structures(rec.raw(), &infos, &range_slices);
-        }
+        RT_BATCH_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            scratch.flat_geoms.clear();
+            scratch.flat_ranges.clear();
+            scratch.flat_geoms.reserve(geoms.len());
+            scratch.flat_ranges.reserve(geoms.len());
+            for g in geoms {
+                let (vk_g, n) = Self::build_one_tri_vk_geom(g);
+                scratch.flat_geoms.push(vk_g);
+                scratch.flat_ranges.push(
+                    vk::AccelerationStructureBuildRangeInfoKHR::default()
+                        .primitive_count(n)
+                        .primitive_offset(0)
+                        .first_vertex(0)
+                        .transform_offset(0),
+                );
+            }
+            let mut build_info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
+                .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL)
+                .flags(flags)
+                .mode(if src_update.is_some() {
+                    vk::BuildAccelerationStructureModeKHR::UPDATE
+                } else {
+                    vk::BuildAccelerationStructureModeKHR::BUILD
+                })
+                .dst_acceleration_structure(dst)
+                .geometries(&scratch.flat_geoms)
+                .scratch_data(vk::DeviceOrHostAddressKHR {
+                    device_address: scratch_bda,
+                });
+            if let Some(src) = src_update {
+                build_info = build_info.src_acceleration_structure(src);
+            }
+            let range_ptr = scratch.flat_ranges.as_ptr();
+            unsafe {
+                (self.ext().fp().cmd_build_acceleration_structures_khr)(
+                    rec.raw(),
+                    1,
+                    &build_info,
+                    &range_ptr,
+                );
+            }
+            scratch.flat_geoms.clear();
+            scratch.flat_ranges.clear();
+        });
     }
 
     pub fn cmd_build_blas_aabbs(
@@ -945,7 +986,7 @@ impl VulkanRtEngine {
     }
 
     /// Records a batch of BLAS builds/updates in a **single** `vkCmdBuildAccelerationStructuresKHR`
-    /// call.
+    /// call, reusing thread-local scratch buffers for zero per-call heap allocations after warm-up.
     ///
     /// Empty batches or items with empty `geometries` are skipped cleanly. Callers must ensure
     /// scratch buffers across all items in the batch do not overlap.
@@ -959,71 +1000,101 @@ impl VulkanRtEngine {
             return;
         }
 
-        // Flatten all per-item geometry and range arrays into two contiguous Vecs so their
-        // pointers remain stable for the duration of `vkCmdBuildAccelerationStructuresKHR`.
-        let mut flat_geoms: Vec<vk::AccelerationStructureGeometryKHR<'static>> =
-            Vec::with_capacity(total_geoms);
-        let mut flat_ranges: Vec<vk::AccelerationStructureBuildRangeInfoKHR> =
-            Vec::with_capacity(total_geoms);
-        let mut spans: Vec<(usize, usize, usize)> = Vec::with_capacity(items.len());
+        RT_BATCH_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            scratch.flat_geoms.clear();
+            scratch.flat_ranges.clear();
+            scratch.spans.clear();
+            scratch.build_infos.clear();
+            scratch.range_ptrs.clear();
 
-        for (item_idx, item) in items.iter().enumerate() {
-            if item.geometries.is_empty() {
-                continue;
+            scratch.flat_geoms.reserve(total_geoms);
+            scratch.flat_ranges.reserve(total_geoms);
+            scratch.spans.reserve(items.len());
+
+            // Flatten all per-item geometry and range arrays into two contiguous Vecs so their
+            // pointers remain stable for the duration of `vkCmdBuildAccelerationStructuresKHR`.
+            for (item_idx, item) in items.iter().enumerate() {
+                if item.geometries.is_empty() {
+                    continue;
+                }
+                let start = scratch.flat_geoms.len();
+                for geom in item.geometries {
+                    let (vk_geom, prim_count) = match geom {
+                        BlasGeometryInput::Triangles(t) => Self::build_one_tri_vk_geom(t),
+                        BlasGeometryInput::Aabbs(a) => Self::build_one_aabb_vk_geom(a),
+                    };
+                    scratch.flat_geoms.push(vk_geom);
+                    scratch.flat_ranges.push(
+                        vk::AccelerationStructureBuildRangeInfoKHR::default()
+                            .primitive_count(prim_count)
+                            .primitive_offset(0)
+                            .first_vertex(0)
+                            .transform_offset(0),
+                    );
+                }
+                let end = scratch.flat_geoms.len();
+                scratch.spans.push((item_idx, start, end));
             }
-            let start = flat_geoms.len();
-            for geom in item.geometries {
-                let (vk_geom, prim_count) = match geom {
-                    BlasGeometryInput::Triangles(t) => Self::build_one_tri_vk_geom(t),
-                    BlasGeometryInput::Aabbs(a) => Self::build_one_aabb_vk_geom(a),
-                };
-                flat_geoms.push(vk_geom);
-                flat_ranges.push(
-                    vk::AccelerationStructureBuildRangeInfoKHR::default()
-                        .primitive_count(prim_count)
-                        .primitive_offset(0)
-                        .first_vertex(0)
-                        .transform_offset(0),
+
+            if scratch.spans.is_empty() {
+                return;
+            }
+
+            let span_count = scratch.spans.len();
+            scratch.build_infos.reserve(span_count);
+            scratch.range_ptrs.reserve(span_count);
+
+            let geoms_base = scratch.flat_geoms.as_ptr();
+            let ranges_base = scratch.flat_ranges.as_ptr();
+
+            let RtBatchScratch {
+                spans,
+                build_infos,
+                range_ptrs,
+                ..
+            } = &mut *scratch;
+
+            for &(item_idx, start, end) in spans.iter() {
+                let item = &items[item_idx];
+                let mut build_info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
+                    .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL)
+                    .flags(item.flags)
+                    .mode(if item.src.is_some() {
+                        vk::BuildAccelerationStructureModeKHR::UPDATE
+                    } else {
+                        vk::BuildAccelerationStructureModeKHR::BUILD
+                    })
+                    .dst_acceleration_structure(item.dst)
+                    .scratch_data(vk::DeviceOrHostAddressKHR {
+                        device_address: item.scratch_bda,
+                    });
+                if let Some(src) = item.src {
+                    build_info = build_info.src_acceleration_structure(src);
+                }
+                build_info.geometry_count = (end - start) as u32;
+                // SAFETY: `flat_geoms` and `flat_ranges` are fully populated and not mutated
+                // again until after `cmd_build_acceleration_structures_khr` returns.
+                build_info.p_geometries = unsafe { geoms_base.add(start) };
+                build_infos.push(build_info);
+                range_ptrs.push(unsafe { ranges_base.add(start) });
+            }
+
+            unsafe {
+                (self.ext().fp().cmd_build_acceleration_structures_khr)(
+                    rec.raw(),
+                    scratch.build_infos.len() as u32,
+                    scratch.build_infos.as_ptr(),
+                    scratch.range_ptrs.as_ptr(),
                 );
             }
-            spans.push((item_idx, start, flat_geoms.len()));
-        }
 
-        if spans.is_empty() {
-            return;
-        }
-
-        let mut build_infos: Vec<vk::AccelerationStructureBuildGeometryInfoKHR<'_>> =
-            Vec::with_capacity(spans.len());
-        let mut range_slices: Vec<&[vk::AccelerationStructureBuildRangeInfoKHR]> =
-            Vec::with_capacity(spans.len());
-
-        for &(item_idx, start, end) in &spans {
-            let item = &items[item_idx];
-            let mut build_info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
-                .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL)
-                .flags(item.flags)
-                .mode(if item.src.is_some() {
-                    vk::BuildAccelerationStructureModeKHR::UPDATE
-                } else {
-                    vk::BuildAccelerationStructureModeKHR::BUILD
-                })
-                .dst_acceleration_structure(item.dst)
-                .geometries(&flat_geoms[start..end])
-                .scratch_data(vk::DeviceOrHostAddressKHR {
-                    device_address: item.scratch_bda,
-                });
-            if let Some(src) = item.src {
-                build_info = build_info.src_acceleration_structure(src);
-            }
-            build_infos.push(build_info);
-            range_slices.push(&flat_ranges[start..end]);
-        }
-
-        unsafe {
-            self.ext()
-                .cmd_build_acceleration_structures(rec.raw(), &build_infos, &range_slices);
-        }
+            scratch.build_infos.clear();
+            scratch.range_ptrs.clear();
+            scratch.spans.clear();
+            scratch.flat_geoms.clear();
+            scratch.flat_ranges.clear();
+        });
     }
 
     pub fn cmd_build_tlas(
@@ -1090,12 +1161,121 @@ impl VulkanRtEngine {
             .primitive_offset(0)
             .first_vertex(0)
             .transform_offset(0)];
-        let infos = [build_info];
-        let range_slices: [&[vk::AccelerationStructureBuildRangeInfoKHR]; 1] = [&range];
+        let range_ptr = range.as_ptr();
         unsafe {
-            self.ext()
-                .cmd_build_acceleration_structures(rec.raw(), &infos, &range_slices);
+            (self.ext().fp().cmd_build_acceleration_structures_khr)(
+                rec.raw(),
+                1,
+                &build_info,
+                &range_ptr,
+            );
         }
+    }
+
+    /// Records a batch of independent TLAS builds/updates in a **single**
+    /// `vkCmdBuildAccelerationStructuresKHR` call, reusing thread-local scratch buffers for
+    /// zero per-call heap allocations after warm-up.
+    ///
+    /// Empty batches are skipped cleanly. Callers must ensure scratch buffers and
+    /// destination handles across all items in the batch do not overlap.
+    pub fn cmd_build_tlas_batch(&self, rec: &mut CommandRecorder<'_>, items: &[TlasBatchItem]) {
+        if items.is_empty() {
+            return;
+        }
+        if items.len() == 1 {
+            let item = &items[0];
+            self.cmd_build_tlas_handle(
+                rec,
+                item.dst,
+                item.src,
+                item.instances_bda,
+                item.instance_count,
+                item.scratch_bda,
+                item.flags,
+            );
+            return;
+        }
+
+        RT_BATCH_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            scratch.flat_geoms.clear();
+            scratch.flat_ranges.clear();
+            scratch.build_infos.clear();
+            scratch.range_ptrs.clear();
+
+            let n = items.len();
+            scratch.flat_geoms.reserve(n);
+            scratch.flat_ranges.reserve(n);
+            scratch.build_infos.reserve(n);
+            scratch.range_ptrs.reserve(n);
+
+            for item in items {
+                let instances = vk::AccelerationStructureGeometryInstancesDataKHR::default()
+                    .array_of_pointers(false)
+                    .data(vk::DeviceOrHostAddressConstKHR {
+                        device_address: item.instances_bda,
+                    });
+                scratch.flat_geoms.push(
+                    vk::AccelerationStructureGeometryKHR::default()
+                        .geometry_type(vk::GeometryTypeKHR::INSTANCES)
+                        .geometry(vk::AccelerationStructureGeometryDataKHR { instances }),
+                );
+                scratch.flat_ranges.push(
+                    vk::AccelerationStructureBuildRangeInfoKHR::default()
+                        .primitive_count(item.instance_count)
+                        .primitive_offset(0)
+                        .first_vertex(0)
+                        .transform_offset(0),
+                );
+            }
+
+            let geoms_base = scratch.flat_geoms.as_ptr();
+            let ranges_base = scratch.flat_ranges.as_ptr();
+
+            let RtBatchScratch {
+                build_infos,
+                range_ptrs,
+                ..
+            } = &mut *scratch;
+
+            for (i, item) in items.iter().enumerate() {
+                let mut build_info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
+                    .ty(vk::AccelerationStructureTypeKHR::TOP_LEVEL)
+                    .flags(item.flags)
+                    .mode(if item.src.is_some() {
+                        vk::BuildAccelerationStructureModeKHR::UPDATE
+                    } else {
+                        vk::BuildAccelerationStructureModeKHR::BUILD
+                    })
+                    .dst_acceleration_structure(item.dst)
+                    .scratch_data(vk::DeviceOrHostAddressKHR {
+                        device_address: item.scratch_bda,
+                    });
+                if let Some(src) = item.src {
+                    build_info = build_info.src_acceleration_structure(src);
+                }
+                build_info.geometry_count = 1;
+                // SAFETY: `flat_geoms` and `flat_ranges` have length `items.len()` and are not
+                // mutated again until after `cmd_build_acceleration_structures_khr` returns.
+                build_info.p_geometries = unsafe { geoms_base.add(i) };
+                build_infos.push(build_info);
+                range_ptrs.push(unsafe { ranges_base.add(i) });
+            }
+
+            unsafe {
+                (self.ext().fp().cmd_build_acceleration_structures_khr)(
+                    rec.raw(),
+                    scratch.build_infos.len() as u32,
+                    scratch.build_infos.as_ptr(),
+                    scratch.range_ptrs.as_ptr(),
+                );
+            }
+
+            scratch.build_infos.clear();
+            scratch.range_ptrs.clear();
+            scratch.flat_geoms.clear();
+            scratch.flat_ranges.clear();
+        });
     }
 
     /// Clones or compacts an existing acceleration structure on GPU.
@@ -1307,5 +1487,260 @@ mod tests {
             vk::GeometryFlagsKHR::NO_DUPLICATE_ANY_HIT_INVOCATION
         );
         assert_eq!(vk_aabbs[1].flags, vk::GeometryFlagsKHR::OPAQUE);
+    }
+
+    #[test]
+    fn cmd_build_tlas_batch_and_blas_batch_scratch_reuse_on_live_gpu() {
+        let Ok(dev) = VulkanDevice::new() else {
+            return;
+        };
+        if !dev.caps.has_acceleration_structure {
+            return;
+        }
+        let engine = VulkanRtEngine::new(dev.clone()).expect("VulkanRtEngine::new");
+        let mut ring = CommandRing::new(dev.clone()).expect("CommandRing::new");
+        let mut scratch = RtScratchRing::new(dev.clone(), 4 << 20).expect("RtScratchRing::new");
+
+        // Host-visible triangle vertex buffer (2 distinct triangles).
+        let verts: [[f32; 3]; 6] = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [3.0, 0.0, 0.0],
+            [2.0, 1.0, 0.0],
+        ];
+        let vbuf = RtBuffer::new_host_visible(
+            dev.clone(),
+            std::mem::size_of_val(&verts) as u64,
+            vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR,
+        )
+        .expect("vertex RtBuffer");
+        let vbytes = unsafe {
+            std::slice::from_raw_parts(verts.as_ptr().cast::<u8>(), std::mem::size_of_val(&verts))
+        };
+        vbuf.write_bytes(0, vbytes).expect("write verts");
+
+        let tri0 = TriangleGeometryDesc {
+            vertex_format: vk::Format::R32G32B32_SFLOAT,
+            vertex_bda: vbuf.device_address,
+            vertex_stride: 12,
+            max_vertex: 2,
+            index_type: vk::IndexType::NONE_KHR,
+            index_bda: 0,
+            transform_bda: 0,
+            primitive_count: 1,
+            opaque: true,
+            no_duplicate_any_hit: false,
+        };
+        let tri1 = TriangleGeometryDesc {
+            vertex_bda: vbuf.device_address + 36,
+            ..tri0
+        };
+        let blas_flags = vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE
+            | vk::BuildAccelerationStructureFlagsKHR::ALLOW_UPDATE;
+        let blas_sizes = engine
+            .query_blas_triangle_sizes(&[tri0], blas_flags)
+            .expect("query_blas_triangle_sizes");
+        let blas0 = engine
+            .create_blas(blas_sizes.acceleration_structure_size)
+            .expect("create_blas 0");
+        let blas1 = engine
+            .create_blas(blas_sizes.acceleration_structure_size)
+            .expect("create_blas 1");
+
+        let tlas_flags = vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE
+            | vk::BuildAccelerationStructureFlagsKHR::ALLOW_UPDATE;
+        let tlas_sizes = engine
+            .query_tlas_sizes(2, tlas_flags)
+            .expect("query_tlas_sizes");
+        let tlas0 = engine
+            .create_tlas(tlas_sizes.acceleration_structure_size)
+            .expect("create_tlas 0");
+        let tlas1 = engine
+            .create_tlas(tlas_sizes.acceleration_structure_size)
+            .expect("create_tlas 1");
+        let tlas_empty = engine
+            .create_tlas(tlas_sizes.acceleration_structure_size)
+            .expect("create_tlas empty");
+
+        let identity = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ];
+        let inst0 = pack_instance_desc(
+            identity,
+            0,
+            0xFF,
+            0,
+            vk::GeometryInstanceFlagsKHR::empty(),
+            blas0.device_address,
+        );
+        let inst1 = pack_instance_desc(
+            identity,
+            1,
+            0xFF,
+            0,
+            vk::GeometryInstanceFlagsKHR::empty(),
+            blas1.device_address,
+        );
+        let inst_buf = RtBuffer::new_host_visible(
+            dev.clone(),
+            256,
+            vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR,
+        )
+        .expect("instance RtBuffer");
+        let inst0_bytes: [u8; 64] = unsafe { std::mem::transmute(inst0) };
+        let inst1_bytes: [u8; 64] = unsafe { std::mem::transmute(inst1) };
+        inst_buf.write_bytes(0, &inst0_bytes).expect("write inst0");
+        inst_buf.write_bytes(64, &inst1_bytes).expect("write inst1");
+
+        let mut rec = ring.begin().expect("ring.begin");
+
+        // Exercise empty batch no-ops.
+        engine.cmd_build_blas_batch(&mut rec, &[]);
+        engine.cmd_build_tlas_batch(&mut rec, &[]);
+
+        // Build 2 BLASes (plus a 0-geometry item that must be skipped) in one call.
+        let geoms0 = [BlasGeometryInput::Triangles(tri0)];
+        let geoms1 = [BlasGeometryInput::Triangles(tri1)];
+        let blas_s0 = scratch.alloc(blas_sizes.build_scratch_size).expect("s0");
+        let blas_s1 = scratch.alloc(blas_sizes.build_scratch_size).expect("s1");
+        engine.cmd_build_blas_batch(
+            &mut rec,
+            &[
+                BlasBatchItem {
+                    geometries: &geoms0,
+                    flags: blas_flags,
+                    dst: blas0.handle,
+                    src: None,
+                    scratch_bda: blas_s0,
+                },
+                BlasBatchItem {
+                    geometries: &[],
+                    flags: blas_flags,
+                    dst: blas0.handle,
+                    src: None,
+                    scratch_bda: blas_s0,
+                },
+                BlasBatchItem {
+                    geometries: &geoms1,
+                    flags: blas_flags,
+                    dst: blas1.handle,
+                    src: None,
+                    scratch_bda: blas_s1,
+                },
+            ],
+        );
+        VulkanRtEngine::cmd_barrier_as_build_to_as_build(&mut rec);
+
+        // Reuse thread-local scratch with a second batched BLAS update call.
+        scratch.reset();
+        let blas_u0 = scratch.alloc(blas_sizes.update_scratch_size).expect("u0");
+        let blas_u1 = scratch.alloc(blas_sizes.update_scratch_size).expect("u1");
+        engine.cmd_build_blas_batch(
+            &mut rec,
+            &[
+                BlasBatchItem {
+                    geometries: &geoms0,
+                    flags: blas_flags,
+                    dst: blas0.handle,
+                    src: Some(blas0.handle),
+                    scratch_bda: blas_u0,
+                },
+                BlasBatchItem {
+                    geometries: &geoms1,
+                    flags: blas_flags,
+                    dst: blas1.handle,
+                    src: Some(blas1.handle),
+                    scratch_bda: blas_u1,
+                },
+            ],
+        );
+        VulkanRtEngine::cmd_barrier_as_build_to_as_build(&mut rec);
+
+        // Build 3 independent TLASes (1-inst, 2-inst, and 0-inst) in a SINGLE batched call.
+        scratch.reset();
+        let ts0 = scratch.alloc(tlas_sizes.build_scratch_size).expect("ts0");
+        let ts1 = scratch.alloc(tlas_sizes.build_scratch_size).expect("ts1");
+        let ts2 = scratch.alloc(tlas_sizes.build_scratch_size).expect("ts2");
+        engine.cmd_build_tlas_batch(
+            &mut rec,
+            &[
+                TlasBatchItem {
+                    dst: tlas0.handle,
+                    src: None,
+                    instances_bda: inst_buf.device_address,
+                    instance_count: 1,
+                    scratch_bda: ts0,
+                    flags: tlas_flags,
+                },
+                TlasBatchItem {
+                    dst: tlas1.handle,
+                    src: None,
+                    instances_bda: inst_buf.device_address,
+                    instance_count: 2,
+                    scratch_bda: ts1,
+                    flags: tlas_flags,
+                },
+                TlasBatchItem {
+                    dst: tlas_empty.handle,
+                    src: None,
+                    instances_bda: inst_buf.device_address,
+                    instance_count: 0,
+                    scratch_bda: ts2,
+                    flags: tlas_flags,
+                },
+            ],
+        );
+        VulkanRtEngine::cmd_barrier_as_build_to_as_build(&mut rec);
+
+        // Reuse scratch for a batched TLAS update call (`src: Some(...)`) + single-item batch.
+        scratch.reset();
+        let tu0 = scratch.alloc(tlas_sizes.update_scratch_size).expect("tu0");
+        let tu1 = scratch.alloc(tlas_sizes.update_scratch_size).expect("tu1");
+        engine.cmd_build_tlas_batch(
+            &mut rec,
+            &[
+                TlasBatchItem {
+                    dst: tlas0.handle,
+                    src: Some(tlas0.handle),
+                    instances_bda: inst_buf.device_address,
+                    instance_count: 1,
+                    scratch_bda: tu0,
+                    flags: tlas_flags,
+                },
+                TlasBatchItem {
+                    dst: tlas1.handle,
+                    src: Some(tlas1.handle),
+                    instances_bda: inst_buf.device_address,
+                    instance_count: 2,
+                    scratch_bda: tu1,
+                    flags: tlas_flags,
+                },
+            ],
+        );
+        VulkanRtEngine::cmd_barrier_as_build_to_as_build(&mut rec);
+        scratch.reset();
+        let t_single = scratch.alloc(tlas_sizes.build_scratch_size).expect("tsingle");
+        engine.cmd_build_tlas_batch(
+            &mut rec,
+            &[TlasBatchItem {
+                dst: tlas_empty.handle,
+                src: None,
+                instances_bda: inst_buf.device_address,
+                instance_count: 0,
+                scratch_bda: t_single,
+                flags: tlas_flags,
+            }],
+        );
+        VulkanRtEngine::cmd_barrier_build_to_trace(&mut rec);
+
+        rec.submit_and_wait()
+            .expect("batched BLAS + TLAS GPU submission must succeed");
+        assert_ne!(tlas0.device_address, 0);
+        assert_ne!(tlas1.device_address, 0);
+        assert_ne!(tlas_empty.device_address, 0);
     }
 }

@@ -69,6 +69,105 @@ pub struct AcquiredImage {
     pub render_finished: vk::Semaphore,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PresentModeOverride {
+    Auto,
+    Explicit(vk::PresentModeKHR),
+}
+
+fn parse_present_mode_override(raw: Option<&str>) -> PresentModeOverride {
+    let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return PresentModeOverride::Auto;
+    };
+    match val.to_ascii_lowercase().as_str() {
+        "auto" => PresentModeOverride::Auto,
+        "fifo" => PresentModeOverride::Explicit(vk::PresentModeKHR::FIFO),
+        "fifo_relaxed" | "fifo-relaxed" | "fiforelaxed" => {
+            PresentModeOverride::Explicit(vk::PresentModeKHR::FIFO_RELAXED)
+        }
+        "immediate" => PresentModeOverride::Explicit(vk::PresentModeKHR::IMMEDIATE),
+        "mailbox" => PresentModeOverride::Explicit(vk::PresentModeKHR::MAILBOX),
+        other => {
+            tracing::warn!(
+                value = other,
+                "[victory-vulkan] unrecognized VICTORY_VK_PRESENT_MODE; falling back to auto"
+            );
+            PresentModeOverride::Auto
+        }
+    }
+}
+
+fn parse_framegen_active(
+    vk_fg: Option<&str>,
+    fg_alias: Option<&str>,
+    larp_alias: Option<&str>,
+) -> bool {
+    fn non_empty(v: Option<&str>) -> Option<&str> {
+        v.map(str::trim).filter(|s| !s.is_empty())
+    }
+    let Some(val) = non_empty(vk_fg)
+        .or_else(|| non_empty(fg_alias))
+        .or_else(|| non_empty(larp_alias))
+    else {
+        return false;
+    };
+    match val.to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" | "no" | "disabled" => false,
+        "1" | "2" | "2x" | "3" | "3x" | "on" | "true" | "yes" => true,
+        _ => val.parse::<u32>().is_ok_and(|n| n >= 2),
+    }
+}
+
+fn env_present_mode_override() -> PresentModeOverride {
+    let raw = std::env::var("VICTORY_VK_PRESENT_MODE").ok();
+    parse_present_mode_override(raw.as_deref())
+}
+
+fn env_framegen_active() -> bool {
+    let vk = std::env::var("VICTORY_VK_FRAMEGEN").ok();
+    let fg = std::env::var("VICTORY_FRAMEGEN").ok();
+    let larp = std::env::var("LARP_MVFG").ok();
+    parse_framegen_active(vk.as_deref(), fg.as_deref(), larp.as_deref())
+}
+
+fn select_present_mode(
+    modes: &[vk::PresentModeKHR],
+    mode_override: PresentModeOverride,
+    prefer_fifo: bool,
+) -> vk::PresentModeKHR {
+    match mode_override {
+        PresentModeOverride::Explicit(requested) => {
+            if modes.contains(&requested) {
+                requested
+            } else {
+                vk::PresentModeKHR::FIFO
+            }
+        }
+        PresentModeOverride::Auto if prefer_fifo => {
+            for cand in [
+                vk::PresentModeKHR::FIFO_RELAXED,
+                vk::PresentModeKHR::FIFO,
+                vk::PresentModeKHR::MAILBOX,
+                vk::PresentModeKHR::IMMEDIATE,
+            ] {
+                if modes.contains(&cand) {
+                    return cand;
+                }
+            }
+            vk::PresentModeKHR::FIFO
+        }
+        PresentModeOverride::Auto => {
+            if modes.contains(&vk::PresentModeKHR::MAILBOX) {
+                vk::PresentModeKHR::MAILBOX
+            } else if modes.contains(&vk::PresentModeKHR::IMMEDIATE) {
+                vk::PresentModeKHR::IMMEDIATE
+            } else {
+                vk::PresentModeKHR::FIFO
+            }
+        }
+    }
+}
+
 /// Native Vulkan swapchain presenting directly to an X11, Wayland, or Win32 surface,
 /// with optional `VK_NV_low_latency2` (Reflex-class sleep/markers) and `VK_KHR_present_wait`.
 pub struct VulkanSwapchain {
@@ -82,6 +181,8 @@ pub struct VulkanSwapchain {
     pub extent: vk::Extent2D,
     pub images: Vec<vk::Image>,
     pub views: Vec<vk::ImageView>,
+    present_mode: vk::PresentModeKHR,
+    prefer_fifo_for_fg: bool,
     cmd_pool: vk::CommandPool,
     cmd: vk::CommandBuffer,
     image_available: Vec<vk::Semaphore>,
@@ -235,7 +336,7 @@ impl VulkanSwapchain {
         Self::from_surface(dev, surface, width, height)
     }
 
-    #[allow(clippy::type_complexity)]
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     fn create_swapchain_objects(
         dev: &VulkanDevice,
         khr_surface: &ash::khr::surface::Instance,
@@ -245,10 +346,12 @@ impl VulkanSwapchain {
         height: u32,
         old_swapchain: vk::SwapchainKHR,
         enable_low_latency: bool,
+        prefer_fifo_for_fg: bool,
     ) -> Result<(
         vk::SwapchainKHR,
         vk::SurfaceFormatKHR,
         vk::Extent2D,
+        vk::PresentModeKHR,
         Vec<vk::Image>,
         Vec<vk::ImageView>,
     )> {
@@ -278,13 +381,15 @@ impl VulkanSwapchain {
             .or_else(|| formats.first().copied())
             .context("Surface reported no supported formats")?;
 
-        let present_mode = if modes.contains(&vk::PresentModeKHR::MAILBOX) {
-            vk::PresentModeKHR::MAILBOX
-        } else if modes.contains(&vk::PresentModeKHR::IMMEDIATE) {
-            vk::PresentModeKHR::IMMEDIATE
-        } else {
-            vk::PresentModeKHR::FIFO
-        };
+        let mode_override = env_present_mode_override();
+        let present_mode = select_present_mode(&modes, mode_override, prefer_fifo_for_fg);
+        tracing::info!(
+            ?present_mode,
+            ?mode_override,
+            prefer_fifo_for_fg,
+            available_modes = ?modes,
+            "[victory-vulkan] swapchain present mode selected"
+        );
 
         let extent = if surf_caps.current_extent.width != u32::MAX {
             surf_caps.current_extent
@@ -348,7 +453,7 @@ impl VulkanSwapchain {
             let view = unsafe { dev.device.create_image_view(&view_info, None)? };
             views.push(view);
         }
-        Ok((swapchain, surface_format, extent, images, views))
+        Ok((swapchain, surface_format, extent, present_mode, images, views))
     }
 
     /// Number of `image_available` binary semaphores to allocate for a swapchain
@@ -477,23 +582,26 @@ impl VulkanSwapchain {
 
         let low_latency_active =
             dev.supports_low_latency2() && env_flag_default_on("VICTORY_VK_LOW_LATENCY");
+        let prefer_fifo_for_fg = env_framegen_active();
 
-        let (swapchain, surface_format, extent, images, views) = match Self::create_swapchain_objects(
-            &dev,
-            &khr_surface,
-            &khr_swapchain,
-            surface,
-            width,
-            height,
-            vk::SwapchainKHR::null(),
-            low_latency_active,
-        ) {
-            Ok(v) => v,
-            Err(e) => {
-                unsafe { khr_surface.destroy_surface(surface, None) };
-                return Err(e);
-            }
-        };
+        let (swapchain, surface_format, extent, present_mode, images, views) =
+            match Self::create_swapchain_objects(
+                &dev,
+                &khr_surface,
+                &khr_swapchain,
+                surface,
+                width,
+                height,
+                vk::SwapchainKHR::null(),
+                low_latency_active,
+                prefer_fifo_for_fg,
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    unsafe { khr_surface.destroy_surface(surface, None) };
+                    return Err(e);
+                }
+            };
 
         let cleanup_swapchain = || unsafe {
             for &v in &views {
@@ -562,6 +670,8 @@ impl VulkanSwapchain {
             extent,
             images,
             views,
+            present_mode,
+            prefer_fifo_for_fg,
             cmd_pool,
             cmd,
             image_available,
@@ -597,16 +707,18 @@ impl VulkanSwapchain {
                 .context("vkDeviceWaitIdle before swapchain recreate failed")?;
         }
         let old = self.swapchain;
-        let (swapchain, surface_format, extent, images, views) = Self::create_swapchain_objects(
-            &self.dev,
-            &self.khr_surface,
-            &self.khr_swapchain,
-            self.surface,
-            width,
-            height,
-            old,
-            self.low_latency_active,
-        )?;
+        let (swapchain, surface_format, extent, present_mode, images, views) =
+            Self::create_swapchain_objects(
+                &self.dev,
+                &self.khr_surface,
+                &self.khr_swapchain,
+                self.surface,
+                width,
+                height,
+                old,
+                self.low_latency_active,
+                self.prefer_fifo_for_fg,
+            )?;
         let (image_available, render_finished) =
             match Self::create_semaphores(&self.dev, images.len()) {
                 Ok(sems) => sems,
@@ -635,6 +747,7 @@ impl VulkanSwapchain {
         self.format = surface_format.format;
         self.color_space = surface_format.color_space;
         self.extent = extent;
+        self.present_mode = present_mode;
         self.images = images;
         self.views = views;
         self.image_available = image_available;
@@ -658,6 +771,23 @@ impl VulkanSwapchain {
         Ok(())
     }
 
+    /// Returns the active `VkPresentModeKHR` selected for this swapchain.
+    #[inline]
+    pub fn present_mode(&self) -> vk::PresentModeKHR {
+        self.present_mode
+    }
+
+    /// Configures whether auto present-mode selection prefers VBlank-paced FIFO modes
+    /// (`FIFO_RELAXED -> FIFO -> MAILBOX -> IMMEDIATE`) for MVFG frame generation.
+    ///
+    /// Initial swapchain creation already auto-detects `VICTORY_VK_FRAMEGEN` /
+    /// `VICTORY_FRAMEGEN` / `LARP_MVFG`; calling this updates the preference for
+    /// subsequent `recreate()` calls (unless `VICTORY_VK_PRESENT_MODE` overrides).
+    #[inline]
+    pub fn set_prefer_fifo_for_fg(&mut self, prefer: bool) {
+        self.prefer_fifo_for_fg = prefer;
+    }
+
     /// Returns `true` when `VK_NV_low_latency2` is active on this swapchain.
     pub fn is_low_latency_enabled(&self) -> bool {
         self.low_latency_active
@@ -671,6 +801,13 @@ impl VulkanSwapchain {
     /// Returns the monotonic `present_id` assigned to the upcoming frame (starts at `1`).
     pub fn current_present_id(&self) -> u64 {
         self.next_present_id
+    }
+
+    /// Returns the `present_id` just submitted by `present` / `present_out_of_band`
+    /// (`0` before the first present or after `recreate`).
+    #[inline]
+    pub fn last_present_id(&self) -> u64 {
+        self.last_present_id
     }
 
     /// Returns the most recently presented `present_id` (`0` before the first present or after `recreate`).
@@ -797,6 +934,30 @@ impl VulkanSwapchain {
         unsafe { self.dev.wait_for_present(self.swapchain, present_id, timeout_ns) }
     }
 
+    #[inline]
+    fn classify_present_wait_result(res: ash::prelude::VkResult<()>) -> bool {
+        matches!(res, Ok(()) | Err(vk::Result::SUBOPTIMAL_KHR))
+    }
+
+    /// Waits via `VK_KHR_present_wait` (`vkWaitForPresentKHR`) up to `timeout_ns` for `present_id`
+    /// to begin scanout.
+    ///
+    /// Uses `VK_KHR_present_wait` when `self.dev.caps.has_present_wait && present_id > 0`;
+    /// returns `true` on `VK_SUCCESS` or `VK_SUBOPTIMAL_KHR` (both indicate scanout started),
+    /// and `false` on `VK_TIMEOUT`, when unsupported, or on any error without panicking or
+    /// heap-allocating.
+    pub fn wait_for_present_timeout(&self, present_id: u64, timeout_ns: u64) -> bool {
+        if !self.dev.caps.has_present_wait || present_id == 0 {
+            return false;
+        }
+        let Some(ext) = self.dev.ext_present_wait.as_ref() else {
+            return false;
+        };
+        Self::classify_present_wait_result(unsafe {
+            ext.wait_for_present(self.swapchain, present_id, timeout_ns)
+        })
+    }
+
     /// Waits via `VK_KHR_present_wait` for the most recently presented frame (`last_presented_id`).
     pub fn wait_for_last_present(&self, timeout_ns: u64) -> Result<bool> {
         self.wait_for_present(self.last_present_id, timeout_ns)
@@ -842,11 +1003,13 @@ impl VulkanSwapchain {
         })
     }
 
-    /// Presents a previously acquired swapchain image after `render_finished` is signalled.
-    /// Automatically attaches `VkPresentIdKHR` (when `VK_KHR_present_id` / `VK_KHR_present_wait`
-    /// is enabled) and emits `PRESENT_START` / `PRESENT_END` (`VK_NV_low_latency2`) markers.
-    /// Returns `Ok(true)` if the swapchain reported suboptimal (caller should `recreate`).
-    pub fn present(&mut self, image_index: u32, render_finished: vk::Semaphore) -> Result<bool> {
+    fn present_with_markers(
+        &mut self,
+        image_index: u32,
+        render_finished: vk::Semaphore,
+        start_marker: LatencyMarker,
+        end_marker: LatencyMarker,
+    ) -> Result<bool> {
         let pid = self.next_present_id;
         let wait_sems = [render_finished];
         let swapchains = [self.swapchain];
@@ -861,7 +1024,7 @@ impl VulkanSwapchain {
             present_info = present_info.push_next(&mut present_id_info);
         }
 
-        self.set_latency_marker_for_id(pid, LatencyMarker::PresentStart);
+        self.set_latency_marker_for_id(pid, start_marker);
         let res = {
             let _guard = self
                 .dev
@@ -874,11 +1037,43 @@ impl VulkanSwapchain {
                     .context("vkQueuePresentKHR failed")
             }
         };
-        self.set_latency_marker_for_id(pid, LatencyMarker::PresentEnd);
+        self.set_latency_marker_for_id(pid, end_marker);
 
         self.last_present_id = pid;
         self.next_present_id = Self::advance_present_id(pid);
         res
+    }
+
+    /// Presents a previously acquired swapchain image after `render_finished` is signalled.
+    /// Automatically attaches `VkPresentIdKHR` (when `VK_KHR_present_id` / `VK_KHR_present_wait`
+    /// is enabled) and emits `PRESENT_START` / `PRESENT_END` (`VK_NV_low_latency2`) markers.
+    /// Returns `Ok(true)` if the swapchain reported suboptimal (caller should `recreate`).
+    pub fn present(&mut self, image_index: u32, render_finished: vk::Semaphore) -> Result<bool> {
+        self.present_with_markers(
+            image_index,
+            render_finished,
+            LatencyMarker::PresentStart,
+            LatencyMarker::PresentEnd,
+        )
+    }
+
+    /// Presents an out-of-band (e.g. MVFG generated) swapchain image after `render_finished` is
+    /// signalled.
+    ///
+    /// Identical to [`Self::present`] except it emits `OUT_OF_BAND_PRESENT_START` /
+    /// `OUT_OF_BAND_PRESENT_END` (`VK_NV_low_latency2`) instead of `PRESENT_START` /
+    /// `PRESENT_END`, preserving the real game frame's `SimulationStart`/`PresentStart` LL2 tracking.
+    pub fn present_out_of_band(
+        &mut self,
+        image_index: u32,
+        render_finished: vk::Semaphore,
+    ) -> Result<bool> {
+        self.present_with_markers(
+            image_index,
+            render_finished,
+            LatencyMarker::OutOfBandPresentStart,
+            LatencyMarker::OutOfBandPresentEnd,
+        )
     }
 
     /// Acquires the next swapchain image, renders a `VK_EXT_mesh_shader` pass via
@@ -1133,6 +1328,14 @@ mod tests {
             LatencyMarker::PresentEnd.to_vk(),
             vk::LatencyMarkerNV::PRESENT_END
         );
+        assert_eq!(
+            LatencyMarker::OutOfBandPresentStart.to_vk(),
+            vk::LatencyMarkerNV::OUT_OF_BAND_PRESENT_START
+        );
+        assert_eq!(
+            LatencyMarker::OutOfBandPresentEnd.to_vk(),
+            vk::LatencyMarkerNV::OUT_OF_BAND_PRESENT_END
+        );
     }
 
     #[test]
@@ -1140,5 +1343,166 @@ mod tests {
         assert_eq!(VulkanSwapchain::advance_present_id(1), 2);
         assert_eq!(VulkanSwapchain::advance_present_id(42), 43);
         assert_eq!(VulkanSwapchain::advance_present_id(u64::MAX), 1);
+    }
+
+    #[test]
+    fn parse_present_mode_override_handles_all_variants() {
+        assert_eq!(parse_present_mode_override(None), PresentModeOverride::Auto);
+        assert_eq!(parse_present_mode_override(Some("")), PresentModeOverride::Auto);
+        assert_eq!(parse_present_mode_override(Some("  auto ")), PresentModeOverride::Auto);
+        assert_eq!(
+            parse_present_mode_override(Some("FIFO")),
+            PresentModeOverride::Explicit(vk::PresentModeKHR::FIFO)
+        );
+        assert_eq!(
+            parse_present_mode_override(Some("fifo_relaxed")),
+            PresentModeOverride::Explicit(vk::PresentModeKHR::FIFO_RELAXED)
+        );
+        assert_eq!(
+            parse_present_mode_override(Some("FIFO-RELAXED")),
+            PresentModeOverride::Explicit(vk::PresentModeKHR::FIFO_RELAXED)
+        );
+        assert_eq!(
+            parse_present_mode_override(Some("immediate")),
+            PresentModeOverride::Explicit(vk::PresentModeKHR::IMMEDIATE)
+        );
+        assert_eq!(
+            parse_present_mode_override(Some("Mailbox")),
+            PresentModeOverride::Explicit(vk::PresentModeKHR::MAILBOX)
+        );
+        assert_eq!(parse_present_mode_override(Some("bogus")), PresentModeOverride::Auto);
+    }
+
+    #[test]
+    fn parse_framegen_active_respects_precedence_and_values() {
+        assert!(!parse_framegen_active(None, None, None));
+        assert!(!parse_framegen_active(Some("0"), None, None));
+        assert!(!parse_framegen_active(Some("off"), None, None));
+        assert!(!parse_framegen_active(Some("FALSE"), None, None));
+        assert!(parse_framegen_active(Some("1"), None, None));
+        assert!(parse_framegen_active(Some("2"), None, None));
+        assert!(parse_framegen_active(Some("2x"), None, None));
+        assert!(parse_framegen_active(Some("3X"), None, None));
+        assert!(parse_framegen_active(Some("on"), None, None));
+        // Precedence: VICTORY_VK_FRAMEGEN > VICTORY_FRAMEGEN > LARP_MVFG
+        assert!(parse_framegen_active(Some("2"), Some("0"), Some("0")));
+        assert!(!parse_framegen_active(Some("0"), Some("2"), Some("3x")));
+        assert!(parse_framegen_active(Some(""), Some("2x"), Some("0")));
+        assert!(parse_framegen_active(None, Some(""), Some("3")));
+    }
+
+    #[test]
+    fn select_present_mode_covers_auto_fg_legacy_and_explicit_overrides() {
+        let wine_60hz = [
+            vk::PresentModeKHR::FIFO,
+            vk::PresentModeKHR::FIFO_RELAXED,
+            vk::PresentModeKHR::IMMEDIATE,
+        ];
+        let full = [
+            vk::PresentModeKHR::FIFO,
+            vk::PresentModeKHR::FIFO_RELAXED,
+            vk::PresentModeKHR::MAILBOX,
+            vk::PresentModeKHR::IMMEDIATE,
+        ];
+        let no_relaxed = [
+            vk::PresentModeKHR::FIFO,
+            vk::PresentModeKHR::MAILBOX,
+            vk::PresentModeKHR::IMMEDIATE,
+        ];
+
+        // Legacy (MVFG OFF) auto order unchanged: MAILBOX -> IMMEDIATE -> FIFO
+        assert_eq!(
+            select_present_mode(&wine_60hz, PresentModeOverride::Auto, false),
+            vk::PresentModeKHR::IMMEDIATE
+        );
+        assert_eq!(
+            select_present_mode(&full, PresentModeOverride::Auto, false),
+            vk::PresentModeKHR::MAILBOX
+        );
+        assert_eq!(
+            select_present_mode(&[vk::PresentModeKHR::FIFO], PresentModeOverride::Auto, false),
+            vk::PresentModeKHR::FIFO
+        );
+
+        // MVFG ON auto order: FIFO_RELAXED -> FIFO -> MAILBOX -> IMMEDIATE
+        assert_eq!(
+            select_present_mode(&wine_60hz, PresentModeOverride::Auto, true),
+            vk::PresentModeKHR::FIFO_RELAXED
+        );
+        assert_eq!(
+            select_present_mode(&full, PresentModeOverride::Auto, true),
+            vk::PresentModeKHR::FIFO_RELAXED
+        );
+        assert_eq!(
+            select_present_mode(&no_relaxed, PresentModeOverride::Auto, true),
+            vk::PresentModeKHR::FIFO
+        );
+        assert_eq!(
+            select_present_mode(
+                &[vk::PresentModeKHR::MAILBOX, vk::PresentModeKHR::IMMEDIATE],
+                PresentModeOverride::Auto,
+                true
+            ),
+            vk::PresentModeKHR::MAILBOX
+        );
+        assert_eq!(
+            select_present_mode(
+                &[vk::PresentModeKHR::IMMEDIATE],
+                PresentModeOverride::Auto,
+                true
+            ),
+            vk::PresentModeKHR::IMMEDIATE
+        );
+
+        // Explicit overrides win over prefer_fifo, falling back cleanly to FIFO if absent
+        assert_eq!(
+            select_present_mode(
+                &wine_60hz,
+                PresentModeOverride::Explicit(vk::PresentModeKHR::IMMEDIATE),
+                true
+            ),
+            vk::PresentModeKHR::IMMEDIATE
+        );
+        assert_eq!(
+            select_present_mode(
+                &wine_60hz,
+                PresentModeOverride::Explicit(vk::PresentModeKHR::MAILBOX),
+                true
+            ),
+            vk::PresentModeKHR::FIFO
+        );
+        assert_eq!(
+            select_present_mode(
+                &full,
+                PresentModeOverride::Explicit(vk::PresentModeKHR::FIFO),
+                false
+            ),
+            vk::PresentModeKHR::FIFO
+        );
+        assert_eq!(
+            select_present_mode(
+                &no_relaxed,
+                PresentModeOverride::Explicit(vk::PresentModeKHR::FIFO_RELAXED),
+                true
+            ),
+            vk::PresentModeKHR::FIFO
+        );
+    }
+
+    #[test]
+    fn classify_present_wait_result_handles_success_suboptimal_timeout_and_errors() {
+        assert!(VulkanSwapchain::classify_present_wait_result(Ok(())));
+        assert!(VulkanSwapchain::classify_present_wait_result(Err(
+            vk::Result::SUBOPTIMAL_KHR
+        )));
+        assert!(!VulkanSwapchain::classify_present_wait_result(Err(
+            vk::Result::TIMEOUT
+        )));
+        assert!(!VulkanSwapchain::classify_present_wait_result(Err(
+            vk::Result::ERROR_OUT_OF_DATE_KHR
+        )));
+        assert!(!VulkanSwapchain::classify_present_wait_result(Err(
+            vk::Result::ERROR_DEVICE_LOST
+        )));
     }
 }
