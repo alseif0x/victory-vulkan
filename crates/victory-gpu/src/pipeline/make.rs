@@ -97,6 +97,9 @@ pub(crate) struct Pending {
     dropped_draws: AtomicU64,
     /// A pass over the screen whose wait ran out ([`screen_wait_once`]).
     ran_out: AtomicBool,
+    /// Built speculatively on `"victory-vk-spec-cs"` into the Vulkan background PSO queue;
+    /// cleared and promoted to `urgent` on first real use in [`ready`]/[`now`]/[`made_or_start`].
+    was_speculative: AtomicBool,
 }
 
 /// Whether a compute shader of the pipeline carries `name`, a pipeline from
@@ -497,6 +500,7 @@ impl Pending {
             screen_dropped: AtomicU64::new(u64::MAX),
             dropped_draws: AtomicU64::new(0),
             ran_out: AtomicBool::new(false),
+            was_speculative: AtomicBool::new(false),
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
@@ -527,7 +531,7 @@ impl Pending {
         (self.screen || self.character) && screens_first()
     }
 
-    fn make(&self) {
+    fn make(&self) -> bool {
         self.make_with(|| {
             let began = Instant::now();
             // A panic in the translation or in the driver's compile is kept
@@ -537,7 +541,11 @@ impl Pending {
             // `WAITING` and `slow_now` were never given back, so the line was
             // never seen empty. Caught, the pipeline is what a refused one
             // is, and the bookkeeping after `make` runs as for any other.
-            match contained(|| HostPipeline::new(&self.shaders, self.graphics.as_deref())) {
+            match contained(|| {
+                let prev = CURRENT_PENDING_KEY.with(|cell| cell.borrow_mut().replace(self.key.clone()));
+                let _key_guard = CurrentPendingKeyGuard(prev);
+                HostPipeline::new(&self.shaders, self.graphics.as_deref())
+            }) {
                 Ok(made) => {
                     super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
                     // The twin of a program of ours (`VICTORY_OURS=1`) is queued
@@ -561,10 +569,13 @@ impl Pending {
                     None
                 }
             }
-        });
+        })
     }
 
-    fn make_with(&self, build: impl FnOnce() -> Option<HostPipeline>) {
+    /// Populates `self.made` under `self.building` if unset; returns `true` iff this call
+    /// actually settled `self.made`.
+    fn make_with(&self, build: impl FnOnce() -> Option<HostPipeline>) -> bool {
+        let mut populated = false;
         {
             let _one = self.building.lock().unwrap_or_else(|e| e.into_inner());
             if self.made.get().is_none() {
@@ -585,14 +596,30 @@ impl Pending {
                         (None, false)
                     }
                 };
-                if !settle(&self.made, built, deferred) && self.made.get().is_none() {
-                    self.defer();
+                // Mark `was_speculative` strictly under `self.building` BEFORE `settle(&self.made, ...)`
+                // so Release-Acquire synchronization through `OnceLock` guarantees any racing
+                // `ready()`/`now()`/`made_or_start()` observes it cleanly and urgent builders
+                // winning `self.building` first are never mis-tagged as speculative.
+                let speculative_hit = built.is_some() && is_speculative_cs_build();
+                if speculative_hit {
+                    self.was_speculative.store(true, Ordering::Release);
+                }
+                if settle(&self.made, built, deferred) {
+                    populated = true;
+                } else {
+                    if speculative_hit {
+                        self.was_speculative.store(false, Ordering::Release);
+                    }
+                    if self.made.get().is_none() {
+                        self.defer();
+                    }
                 }
             }
         }
         let (lock, done) = &DONE;
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
         done.notify_all();
+        populated
     }
 }
 
@@ -808,7 +835,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.screen && p.screen_dropped.load(Ordering::Relaxed) != u64::MAX {
         screen_drawn(p);
     }
-    p.made.get()?.as_ref()
+    let hp = p.made.get()?.as_ref()?;
+    promote_if_speculative(p, hp);
+    Some(hp)
 }
 
 /// [`crate::host::now_ms`], never 0 (its first call returns 0): 0 stands for
@@ -916,7 +945,12 @@ pub(crate) fn made_or_start(p: &Arc<Pending>) -> Option<&HostPipeline> {
         super::library::note_used(&p.key);
     }
     match p.made.get() {
-        Some(made) => made.as_ref(),
+        Some(made) => {
+            if let Some(hp) = made.as_ref() {
+                promote_if_speculative(p, hp);
+            }
+            made.as_ref()
+        }
         None => {
             start(p, REQUESTED);
             None
@@ -1051,7 +1085,13 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
         return false;
     }
     p.make();
-    p.made.get().is_some_and(|made| made.is_some())
+    match p.made.get().and_then(Option::as_ref) {
+        Some(hp) => {
+            promote_if_speculative(p, hp);
+            true
+        }
+        None => false,
+    }
 }
 
 /// `VICTORY_PIPELINE_PREFETCH=0`: the early list's pipelines are started only
@@ -1083,16 +1123,24 @@ pub(crate) fn adopt(p: Pending) -> Arc<Pending> {
     map.get_or_insert_default().entry(p.key.clone()).or_insert_with(|| Arc::new(p)).clone()
 }
 
+/// Whether the startup `victory-pipeline-prefetch` pass has finished enqueuing `early` recipes
+/// (or was skipped/disabled). Gated before starting idle-time speculative compute pre-warming.
+static PREFETCH_DONE: AtomicBool = AtomicBool::new(false);
+
 /// At the title's first pipeline: the early list's pipelines are described
 /// from the book and started (once, on a thread of their own).
 fn prefetch() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     if !prefetch_on() {
+        PREFETCH_DONE.store(true, Ordering::Release);
         return;
     }
     ONCE.call_once(|| {
-        let Some(dir) = super::library::folder() else { return };
-        let _ = std::thread::Builder::new().name("victory-pipeline-prefetch".into()).spawn(move || {
+        let Some(dir) = super::library::folder() else {
+            PREFETCH_DONE.store(true, Ordering::Release);
+            return;
+        };
+        let spawned = std::thread::Builder::new().name("victory-pipeline-prefetch".into()).spawn(move || {
             let began = Instant::now();
             let wanted = super::library::early_keys();
             let recipes = super::known::recipes(&dir, &wanted);
@@ -1105,6 +1153,7 @@ fn prefetch() {
                 }
                 early_start(&p);
             }
+            PREFETCH_DONE.store(true, Ordering::Release);
             tracing::info!(
                 wanted = wanted.len(),
                 described,
@@ -1113,6 +1162,9 @@ fn prefetch() {
                 "the early list's pipelines started from the book (VICTORY_PIPELINE_PREFETCH=0: not)"
             );
         });
+        if spawned.is_err() {
+            PREFETCH_DONE.store(true, Ordering::Release);
+        }
     });
 }
 
@@ -2383,9 +2435,312 @@ fn drained() {
     super::library::save(false);
 }
 
+// ---------------------------------------------------------------------------
+// Idle-time speculative compute PSO pre-warming (Vulkan bypass only)
+// ---------------------------------------------------------------------------
+
+thread_local! {
+    /// Set to `true` strictly on `"victory-vk-spec-cs"` while building a speculative compute
+    /// `HostPipeline`, directing `pipeline/host.rs` to `vulkan_bridge::on_compute_pipeline_speculative`.
+    static SPECULATIVE_CS_BUILD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The 32-hex-char `Pending::key` currently being built inside `HostPipeline::new` on this thread.
+    static CURRENT_PENDING_KEY: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+struct CurrentPendingKeyGuard(Option<String>);
+impl Drop for CurrentPendingKeyGuard {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        CURRENT_PENDING_KEY.with(|cell| *cell.borrow_mut() = prev);
+    }
+}
+
+/// Returns the 32-hex-char `Pending::key` currently being built on this thread, if any.
+#[cfg_attr(not(feature = "vulkan"), allow(dead_code))]
+pub(super) fn current_key() -> Option<String> {
+    CURRENT_PENDING_KEY.with(|cell| cell.borrow().clone())
+}
+
+/// Whether the current thread is building a speculative background compute pipeline.
+#[inline]
+pub(super) fn is_speculative_cs_build() -> bool {
+    SPECULATIVE_CS_BUILD.get()
+}
+
+struct SpeculativeCsGuard;
+impl Drop for SpeculativeCsGuard {
+    fn drop(&mut self) {
+        SPECULATIVE_CS_BUILD.set(false);
+    }
+}
+
+#[inline]
+fn promote_if_speculative(p: &Pending, hp: &HostPipeline) {
+    if hp.compute && p.was_speculative.swap(false, Ordering::AcqRel) {
+        crate::vulkan_bridge::promote_compute_pipeline(hp.vk_pso_id);
+    }
+}
+
+fn spec_cs_prewarm_on_for(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(str::trim),
+        Some(v)
+            if v == "0"
+                || v.eq_ignore_ascii_case("false")
+                || v.eq_ignore_ascii_case("off")
+    )
+}
+
+fn spec_cs_prewarm_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("VICTORY_VK_SPEC_CS_PREWARM").ok();
+        spec_cs_prewarm_on_for(raw.as_deref())
+    })
+}
+
+fn spec_cs_prewarm_cap() -> usize {
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("VICTORY_VK_SPEC_CS_CAP")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(128)
+    })
+}
+
+struct SpecCsQueue {
+    pending: VecDeque<std::sync::Weak<Pending>>,
+    seen_keys: std::collections::HashSet<String>,
+    capped: bool,
+}
+
+impl SpecCsQueue {
+    fn new() -> Self {
+        Self {
+            pending: VecDeque::new(),
+            seen_keys: std::collections::HashSet::new(),
+            capped: false,
+        }
+    }
+}
+
+static SPEC_CS_QUEUE: OnceLock<(Mutex<SpecCsQueue>, Condvar)> = OnceLock::new();
+
+fn spec_cs_queue() -> &'static (Mutex<SpecCsQueue>, Condvar) {
+    SPEC_CS_QUEUE.get_or_init(|| (Mutex::new(SpecCsQueue::new()), Condvar::new()))
+}
+
+#[inline]
+fn queue_has_urgent(q: &Queue) -> bool {
+    !q.screen.is_empty()
+        || !q.requested.is_empty()
+        || !q.resolves.is_empty()
+        || !q.early.is_empty()
+}
+
+fn has_urgent_make_work() -> bool {
+    if WAITING.load(Ordering::Relaxed) == 0 {
+        return false;
+    }
+    let q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    queue_has_urgent(&q)
+}
+
+/// Registers a boot-created compute pipeline for idle-time speculative pre-warming under
+/// Vulkan bypass (`VICTORY_VK_SPEC_CS_PREWARM`, default on; capped by `VICTORY_VK_SPEC_CS_CAP`,
+/// default 128). Never calls `library::note_used` and skips any pipeline already queued/made.
+pub(super) fn note_speculative_compute(p: &Arc<Pending>) {
+    if !spec_cs_prewarm_on() || spec_cs_prewarm_cap() == 0 {
+        return;
+    }
+    if p.graphics.is_some()
+        || p.left_out.is_some()
+        || p.shaders.is_empty()
+        || p.made.get().is_some()
+        || p.queue_state.load(Ordering::Relaxed) != NOT_QUEUED
+    {
+        return;
+    }
+    let (lock, cv) = spec_cs_queue();
+    {
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if q.capped || !q.seen_keys.insert(p.key.clone()) {
+            return;
+        }
+        q.pending.push_back(Arc::downgrade(p));
+        cv.notify_one();
+    }
+    ensure_spec_cs_thread();
+}
+
+fn ensure_spec_cs_thread() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let cap = spec_cs_prewarm_cap();
+        let mut builder = std::thread::Builder::new().name("victory-vk-spec-cs".into());
+        if let Some(stack) = worker_stack() {
+            builder = builder.stack_size(stack);
+        }
+        let spawned = builder.spawn(move || {
+            #[cfg(windows)]
+            {
+                use windows_sys::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_IDLE,
+                };
+                // SAFETY: plain priority call on our own background thread.
+                unsafe {
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE);
+                }
+            }
+            crate::cores::keep_off_the_frames_cores("victory-vk-spec-cs");
+
+            // Wait until frame >= 30 AND `early` prefetch + initial pipeline queue are idle.
+            while crate::frame::current() < 30
+                || !PREFETCH_DONE.load(Ordering::Acquire)
+                || WAITING.load(Ordering::Relaxed) > 0
+            {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+
+            tracing::info!(
+                cap,
+                frame = crate::frame::current(),
+                "starting idle-time speculative compute PSO pre-warming (VICTORY_VK_SPEC_CS_PREWARM)"
+            );
+
+            let (lock, cv) = spec_cs_queue();
+            let mut built = 0usize;
+            while built < cap {
+                if crate::vulkan_bridge::has_urgent_pso_work() || has_urgent_make_work() {
+                    std::thread::sleep(Duration::from_millis(50));
+                    continue;
+                }
+                // Pop strictly under `spec_cs_queue`'s lock (never nested with `QUEUE`).
+                let next_weak = {
+                    let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while q.pending.is_empty() {
+                        q = cv.wait(q).unwrap_or_else(|e| e.into_inner());
+                    }
+                    q.pending.pop_front()
+                };
+                let Some(weak) = next_weak else {
+                    continue;
+                };
+                let Some(p) = weak.upgrade() else {
+                    continue;
+                };
+                if p.left_out.is_some()
+                    || p.made.get().is_some()
+                    || p.used.load(Ordering::Acquire)
+                    || p.retry_waits()
+                {
+                    continue;
+                }
+                // Atomically verify urgency AND transition `NOT_QUEUED -> MAKING` under
+                // `QUEUE.lock()`, preserving `Queue::push_as`'s locking invariant.
+                enum Claim {
+                    Claimed,
+                    Skip,
+                    UrgentBusy,
+                }
+                let claim = if crate::vulkan_bridge::has_urgent_pso_work() {
+                    Claim::UrgentBusy
+                } else {
+                    let queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                    if queue_has_urgent(&queue) {
+                        Claim::UrgentBusy
+                    } else if p.queue_state.load(Ordering::Acquire) != NOT_QUEUED
+                        || p.made.get().is_some()
+                        || p.used.load(Ordering::Acquire)
+                    {
+                        Claim::Skip
+                    } else {
+                        p.queue_state.store(MAKING, Ordering::Release);
+                        Claim::Claimed
+                    }
+                };
+                match claim {
+                    Claim::Skip => continue,
+                    Claim::UrgentBusy => {
+                        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if !q.capped {
+                            q.pending.push_front(Arc::downgrade(&p));
+                        }
+                        drop(q);
+                        std::thread::sleep(Duration::from_millis(50));
+                        continue;
+                    }
+                    Claim::Claimed => {}
+                }
+                SPECULATIVE_CS_BUILD.set(true);
+                let _tls_guard = SpeculativeCsGuard;
+                let populated = p.make();
+                drop(_tls_guard);
+                if !populated {
+                    if p.made.get().is_none() {
+                        // Build deferred by `memguard`: back off briefly.
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    continue;
+                }
+                built += 1;
+                std::thread::sleep(Duration::from_millis(25));
+            }
+
+            {
+                let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                q.capped = true;
+                q.pending.clear();
+                q.seen_keys.clear();
+            }
+            tracing::info!(
+                built,
+                cap,
+                "speculative compute PSO pre-warming reached session cap (VICTORY_VK_SPEC_CS_CAP)"
+            );
+        });
+        if let Err(e) = spawned {
+            tracing::warn!(error = %e, "failed to spawn victory-vk-spec-cs thread");
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speculative_cs_prewarm_env_and_tls_guard_behave_cleanly() {
+        assert!(spec_cs_prewarm_on_for(None));
+        assert!(spec_cs_prewarm_on_for(Some("")));
+        assert!(spec_cs_prewarm_on_for(Some("1")));
+        assert!(spec_cs_prewarm_on_for(Some("true")));
+        assert!(!spec_cs_prewarm_on_for(Some("0")));
+        assert!(!spec_cs_prewarm_on_for(Some("false")));
+        assert!(!spec_cs_prewarm_on_for(Some("OFF")));
+
+        assert!(!is_speculative_cs_build());
+        {
+            SPECULATIVE_CS_BUILD.set(true);
+            let _guard = SpeculativeCsGuard;
+            assert!(is_speculative_cs_build());
+        }
+        assert!(!is_speculative_cs_build());
+        assert_eq!(current_key(), None);
+        {
+            let prev = CURRENT_PENDING_KEY.with(|c| c.borrow_mut().replace("0123456789abcdef0123456789abcdef".into()));
+            let _outer = CurrentPendingKeyGuard(prev);
+            assert_eq!(current_key().as_deref(), Some("0123456789abcdef0123456789abcdef"));
+            {
+                let prev2 = CURRENT_PENDING_KEY.with(|c| c.borrow_mut().replace("fedcba9876543210fedcba9876543210".into()));
+                let _inner = CurrentPendingKeyGuard(prev2);
+                assert_eq!(current_key().as_deref(), Some("fedcba9876543210fedcba9876543210"));
+            }
+            assert_eq!(current_key().as_deref(), Some("0123456789abcdef0123456789abcdef"));
+        }
+        assert_eq!(current_key(), None);
+    }
 
     /// The slow limit is lifted once a warm library serves the run, unless
     /// forced on (`VICTORY_PIPELINE_SLOW=1`).

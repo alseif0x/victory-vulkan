@@ -12,7 +12,8 @@
 //! or staging-overflow textures automatically fall back to the 4-thread MT CPU LUT detiler.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use victory_formats::texture::{Dimension, Layout, Swizzle};
 
@@ -27,10 +28,13 @@ pub const MIN_GPU_DETILE_DIM: u32 = 64;
 /// Size of each bounded snapshot-staging arena (8 MiB, matching VODKA `SCRATCH_BYTES`).
 pub const STAGING_ARENA_BYTES: u64 = 8 * 1024 * 1024;
 
-/// Maximum number of lazily created snapshot-staging arenas (8 x 8 MiB = 64 MiB hard cap:
-/// zero unbounded allocation, zero idle memory footprint, headroom for `VICTORY_VK_REC_ASYNC=1`
-/// queued batches; overflow cleanly falls back to the MT CPU detiler).
-pub const STAGING_ARENAS: usize = 8;
+/// Maximum number of lazily created snapshot-staging arenas (12 x 8 MiB = 96 MiB hard cap:
+/// zero unbounded allocation, zero idle memory footprint, headroom for Open-World streaming
+/// bursts and `VICTORY_VK_REC_ASYNC=1` queued batches; overflow cleanly falls back to the MT CPU detiler).
+pub const STAGING_ARENAS: usize = 12;
+
+/// Bounded wait when another thread is allocating a staging arena or scratch chunk.
+const CREATING_WAIT_BUDGET: Duration = Duration::from_millis(5);
 
 /// Alignment of every sub-allocation inside a [`StagingArena`] (256 bytes, satisfying
 /// Vulkan BDA / storage buffer alignment and cache-line boundaries).
@@ -369,11 +373,12 @@ struct StagingPoolState<B: StagingBacking> {
     creating: bool,
 }
 
-/// Bounded 8 x 8 MiB (64 MiB max, lazily created) snapshot-staging pool safe across
+/// Bounded 12 x 8 MiB (96 MiB max, lazily created) snapshot-staging pool safe across
 /// concurrent texture upload threads. Drops its `Mutex` before Vulkan buffer allocation
-/// (`creating` guard) and before returning the mapped slice for `safecopy`.
+/// (`creating` guard + bounded `Condvar` wait) and before returning the mapped slice for `safecopy`.
 pub struct StagingPool<B: StagingBacking> {
     state: Mutex<StagingPoolState<B>>,
+    creating_cv: Condvar,
     has_in_flight: AtomicBool,
 }
 
@@ -391,6 +396,7 @@ impl<B: StagingBacking> StagingPool<B> {
                 in_flight: Vec::new(),
                 creating: false,
             }),
+            creating_cv: Condvar::new(),
             has_in_flight: AtomicBool::new(false),
         }
     }
@@ -456,42 +462,65 @@ impl<B: StagingBacking> StagingPool<B> {
         if len == 0 || len > STAGING_ARENA_BYTES {
             return None;
         }
+        let deadline = Instant::now() + CREATING_WAIT_BUDGET;
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        self.recycle_locked(&mut state, done_seq);
-        for arena in &state.arenas {
-            // The pool is the sole owner once every worker/submission holding it has
-            // retired. Only this lock can hand out a new reservation from an idle arena.
-            let at = if Arc::strong_count(arena) == 1 {
-                std::sync::atomic::fence(Ordering::Acquire);
-                0
-            } else {
-                arena.used.load(Ordering::Relaxed)
-            };
-            let cap = arena.backing.capacity().min(STAGING_ARENA_BYTES);
-            if at.checked_add(len).is_some_and(|end| end <= cap) {
-                arena.used.store(at + len, Ordering::Relaxed);
-                let bda = arena.backing.bda() + at;
-                // SAFETY: `at + len <= cap <= backing.capacity()` and this subrange is
-                // disjoint from every other live reservation in `arena`.
-                let dst_ptr = unsafe { arena.backing.mapped_ptr().add(at as usize) };
-                return Some((bda, dst_ptr, Arc::clone(arena)));
+        loop {
+            self.recycle_locked(&mut state, done_seq);
+            for arena in &state.arenas {
+                // The pool is the sole owner once every worker/submission holding it has
+                // retired. Only this lock can hand out a new reservation from an idle arena.
+                let at = if Arc::strong_count(arena) == 1 {
+                    std::sync::atomic::fence(Ordering::Acquire);
+                    0
+                } else {
+                    arena.used.load(Ordering::Relaxed)
+                };
+                let cap = arena.backing.capacity().min(STAGING_ARENA_BYTES);
+                if at.checked_add(len).is_some_and(|end| end <= cap) {
+                    arena.used.store(at + len, Ordering::Relaxed);
+                    let bda = arena.backing.bda() + at;
+                    // SAFETY: `at + len <= cap <= backing.capacity()` and this subrange is
+                    // disjoint from every other live reservation in `arena`.
+                    let dst_ptr = unsafe { arena.backing.mapped_ptr().add(at as usize) };
+                    return Some((bda, dst_ptr, Arc::clone(arena)));
+                }
             }
+            if state.arenas.len() >= STAGING_ARENAS {
+                return None;
+            }
+            if state.creating {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    return None;
+                };
+                if rem.is_zero() {
+                    return None;
+                }
+                let (next_state, wait_res) = self
+                    .creating_cv
+                    .wait_timeout(state, rem)
+                    .unwrap_or_else(|e| e.into_inner());
+                state = next_state;
+                if wait_res.timed_out() && state.creating {
+                    return None;
+                }
+                continue;
+            }
+            state.creating = true;
+            break;
         }
-        if state.creating || state.arenas.len() >= STAGING_ARENAS {
-            return None;
-        }
-        state.creating = true;
         drop(state);
 
-        // Panic-safe guard so `creating` can never get stuck `true` if `make` fails or unwinds.
-        struct CreatingReset<'a, B: StagingBacking>(&'a Mutex<StagingPoolState<B>>);
+        // Panic-safe RAII guard so `creating` is always cleared and waiters notified
+        // even if `make` returns `None`, returns undersized memory, or unwinds.
+        struct CreatingReset<'a, B: StagingBacking>(&'a Mutex<StagingPoolState<B>>, &'a Condvar);
         impl<B: StagingBacking> Drop for CreatingReset<'_, B> {
             fn drop(&mut self) {
                 let mut st = self.0.lock().unwrap_or_else(|e| e.into_inner());
                 st.creating = false;
+                self.1.notify_all();
             }
         }
-        let reset_guard = CreatingReset(&self.state);
+        let reset_guard = CreatingReset(&self.state, &self.creating_cv);
         let backing = make(STAGING_ARENA_BYTES)?;
         if backing.capacity() < len {
             return None;
@@ -503,10 +532,11 @@ impl<B: StagingBacking> StagingPool<B> {
             used: AtomicU64::new(len),
         });
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.creating = false;
-        std::mem::forget(reset_guard);
         let out = Arc::clone(&arena);
         state.arenas.push(arena);
+        state.creating = false;
+        self.creating_cv.notify_all();
+        std::mem::forget(reset_guard);
         Some((bda, dst_ptr, out))
     }
 
@@ -838,10 +868,14 @@ mod vk_impl {
         memory: vk::DeviceMemory,
         pub bda: u64,
         pub capacity: usize,
+        alloc_bytes: u64,
+        live_vram_bytes: Arc<AtomicU64>,
     }
 
     impl Drop for DetileScratchChunk {
         fn drop(&mut self) {
+            self.live_vram_bytes
+                .fetch_sub(self.alloc_bytes, Ordering::Relaxed);
             unsafe {
                 self.dev.device.destroy_buffer(self.buffer, None);
                 self.dev.device.free_memory(self.memory, None);
@@ -852,6 +886,7 @@ mod vk_impl {
     fn alloc_device_local_scratch(
         dev: Arc<VulkanDevice>,
         capacity: usize,
+        live_vram_bytes: Arc<AtomicU64>,
     ) -> Option<Arc<DetileScratchChunk>> {
         let buf_info = vk::BufferCreateInfo::default()
             .size(capacity as u64)
@@ -892,12 +927,15 @@ mod vk_impl {
         }
         let bda_info = vk::BufferDeviceAddressInfo::default().buffer(buffer);
         let bda = unsafe { dev.device.get_buffer_device_address(&bda_info) };
+        live_vram_bytes.fetch_add(req.size, Ordering::Relaxed);
         Some(Arc::new(DetileScratchChunk {
             dev,
             buffer,
             memory,
             bda,
             capacity,
+            alloc_bytes: req.size,
+            live_vram_bytes,
         }))
     }
 
@@ -912,7 +950,7 @@ mod vk_impl {
     impl DetileScratchPool {
         const CHUNK_BYTES: usize = 32 << 20;
         const MAX_SINGLE_BYTES: usize = 64 << 20;
-        const MAX_FREE_CHUNKS: usize = 4;
+        const MAX_FREE_CHUNKS: usize = 2;
 
         fn new() -> Self {
             Self {
@@ -1159,7 +1197,7 @@ mod vk_impl {
     }
 
     /// Vulkan 1.3 snapshot-staged compute detiler (0 descriptor sets, 96-byte push
-    /// constants, bounded lazy 8 x 8 MiB `HOST_COHERENT` snapshot staging pool + `DEVICE_LOCAL`
+    /// constants, bounded lazy 12 x 8 MiB `HOST_COHERENT` snapshot staging pool + `DEVICE_LOCAL`
     /// linear scratch ring).
     pub struct VkGpuDetiler {
         dev: Arc<VulkanDevice>,
@@ -1168,7 +1206,9 @@ mod vk_impl {
         patterns: Mutex<PatternTablePool>,
         staging: DetileStagingPool,
         scratch: Mutex<DetileScratchPool>,
+        scratch_creating_cv: Condvar,
         scratch_has_in_flight: AtomicBool,
+        live_vram_bytes: Arc<AtomicU64>,
     }
 
     // SAFETY: Vulkan pipeline/layout handles are immutable; mutable pools are Mutex-guarded.
@@ -1241,8 +1281,17 @@ mod vk_impl {
                 patterns: Mutex::new(patterns),
                 staging,
                 scratch: Mutex::new(DetileScratchPool::new()),
+                scratch_creating_cv: Condvar::new(),
                 scratch_has_in_flight: AtomicBool::new(false),
+                live_vram_bytes: Arc::new(AtomicU64::new(0)),
             })
+        }
+
+        /// Returns live device-local VRAM bytes currently held by [`DetileScratchChunk`]s.
+        #[inline]
+        #[allow(dead_code)]
+        pub(crate) fn total_vram_bytes(&self) -> u64 {
+            self.live_vram_bytes.load(Ordering::Relaxed)
         }
 
         pub fn intern_pattern(&self, pat: &[[u16; 3]; 16]) -> Option<u64> {
@@ -1272,44 +1321,64 @@ mod vk_impl {
             if bytes == 0 || bytes > DetileScratchPool::MAX_SINGLE_BYTES {
                 return None;
             }
+            let deadline = Instant::now() + CREATING_WAIT_BUDGET;
             let cap = {
                 let mut pool = self.scratch.lock().ok()?;
-                let hit = pool.try_reserve_existing(bytes, done_seq);
-                if pool.in_flight.is_empty() {
-                    self.scratch_has_in_flight.store(false, Ordering::Release);
+                loop {
+                    let hit = pool.try_reserve_existing(bytes, done_seq);
+                    if pool.in_flight.is_empty() {
+                        self.scratch_has_in_flight.store(false, Ordering::Release);
+                    }
+                    if let Some(res) = hit {
+                        return Some(res);
+                    }
+                    if pool.creating {
+                        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                            return None;
+                        };
+                        if rem.is_zero() {
+                            return None;
+                        }
+                        let (next_pool, wait_res) = self
+                            .scratch_creating_cv
+                            .wait_timeout(pool, rem)
+                            .unwrap_or_else(|e| e.into_inner());
+                        pool = next_pool;
+                        if wait_res.timed_out() && pool.creating {
+                            return None;
+                        }
+                        continue;
+                    }
+                    pool.creating = true;
+                    break bytes
+                        .next_multiple_of(65_536)
+                        .max(DetileScratchPool::CHUNK_BYTES);
                 }
-                if let Some(res) = hit {
-                    return Some(res);
-                }
-                if pool.creating {
-                    return None;
-                }
-                pool.creating = true;
-                bytes
-                    .next_multiple_of(65_536)
-                    .max(DetileScratchPool::CHUNK_BYTES)
             };
 
-            // Panic-safe guard so `creating` can never stay stuck `true` if
-            // `alloc_device_local_scratch` returns `None` or unwinds.
-            struct ScratchCreatingReset<'a>(&'a Mutex<DetileScratchPool>);
+            // Panic-safe RAII guard so `creating` is always cleared and waiters notified
+            // even if `alloc_device_local_scratch` returns `None` or unwinds.
+            struct ScratchCreatingReset<'a>(&'a Mutex<DetileScratchPool>, &'a Condvar);
             impl Drop for ScratchCreatingReset<'_> {
                 fn drop(&mut self) {
                     let mut pool = self.0.lock().unwrap_or_else(|e| e.into_inner());
                     pool.creating = false;
+                    self.1.notify_all();
                 }
             }
-            let reset_guard = ScratchCreatingReset(&self.scratch);
+            let reset_guard = ScratchCreatingReset(&self.scratch, &self.scratch_creating_cv);
 
             // ZERO locks held across `vkCreateBuffer` / `vkAllocateMemory`!
-            let chunk = alloc_device_local_scratch(Arc::clone(&self.dev), cap)?;
+            let chunk = alloc_device_local_scratch(
+                Arc::clone(&self.dev),
+                cap,
+                Arc::clone(&self.live_vram_bytes),
+            )?;
             let out = Arc::clone(&chunk);
             let bda = out.bda;
 
             {
                 let mut pool = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
-                pool.creating = false;
-                std::mem::forget(reset_guard);
                 if cap <= DetileScratchPool::CHUNK_BYTES {
                     if let Some(old) = pool.active.replace(chunk)
                         && Arc::strong_count(&old) == 1
@@ -1320,6 +1389,9 @@ mod vk_impl {
                     }
                     pool.cursor = bytes;
                 }
+                pool.creating = false;
+                self.scratch_creating_cv.notify_all();
+                std::mem::forget(reset_guard);
             }
             Some((out, 0, bda))
         }
@@ -1751,8 +1823,8 @@ mod tests {
     }
 
     #[test]
-    fn staging_pool_eight_arena_overflow_and_strong_count_reuse() {
-        assert_eq!(STAGING_ARENAS, 8);
+    fn staging_pool_twelve_arena_overflow_and_strong_count_reuse() {
+        assert_eq!(STAGING_ARENAS, 12);
         let pool = StagingPool::<MockBacking>::new();
         let next_id = AtomicU64::new(0);
         let mk = |cap| make_mock_arena(&next_id, cap);
@@ -1820,7 +1892,7 @@ mod tests {
         let next_id = AtomicU64::new(0);
         let mk = |cap| make_mock_arena(&next_id, cap);
 
-        // Reserve all 8 full 8 MiB arenas and submit them at seq 10, 20, ..., 80.
+        // Reserve all `STAGING_ARENAS` full 8 MiB arenas and submit them at seq 10, 20, ..., 10*N.
         let mut bdas = Vec::with_capacity(STAGING_ARENAS);
         for i in 0..STAGING_ARENAS {
             let (bda, _, arena) = pool.reserve_with(STAGING_ARENA_BYTES, 0, mk).unwrap();
@@ -1830,7 +1902,7 @@ mod tests {
         assert_eq!(pool.arena_count(), STAGING_ARENAS);
         assert_eq!(pool.in_flight_count(), STAGING_ARENAS);
 
-        // While done_seq < 10, all 8 arenas stay pinned -> overflow returns None.
+        // While done_seq < 10, all arenas stay pinned -> overflow returns None.
         assert!(pool.reserve_with(256, 9, mk).is_none());
 
         // Once GPU reaches seq 10, Arena 0 retires automatically inside `reserve_with`!
@@ -1850,8 +1922,8 @@ mod tests {
         let (reused_bda1, _, a1_again) = pool.reserve_with(STAGING_ARENA_BYTES, 40, mk).unwrap();
         assert_eq!(reused_bda1, bdas[1]);
 
-        // Full `recycle(80)` retires all remaining arenas (seqs 50..=80).
-        pool.recycle(80);
+        // Full `recycle(STAGING_ARENAS * 10)` retires all remaining arenas.
+        pool.recycle((STAGING_ARENAS * 10) as u64);
         assert_eq!(pool.in_flight_count(), 0);
         assert_eq!(
             next_id.load(Ordering::Relaxed),
@@ -1869,8 +1941,34 @@ mod tests {
         let pool = Arc::new(StagingPool::<MockBacking>::new());
         let next_id = Arc::new(AtomicU64::new(0));
 
-        // 1. Verify non-blocking `creating` guard: while thread A is inside `make`,
-        //    thread B returns `None` immediately without stalling or exceeding the cap.
+        // 1a. Bounded `creating` Condvar wait: when thread A finishes creating quickly,
+        //     thread B wakes and reuses the newly created arena (no spurious None fallback).
+        let fast_pool = Arc::new(StagingPool::<MockBacking>::new());
+        let fast_id = Arc::new(AtomicU64::new(0));
+        let fast_enter = Arc::new(Barrier::new(2));
+        let fp_a = Arc::clone(&fast_pool);
+        let fid_a = Arc::clone(&fast_id);
+        let fe_a = Arc::clone(&fast_enter);
+        let t_fast = std::thread::spawn(move || {
+            fp_a.reserve_with(4096, 0, |cap| {
+                fe_a.wait();
+                std::thread::sleep(Duration::from_millis(1));
+                make_mock_arena(&fid_a, cap)
+            })
+            .map(|(bda, _ptr, arena)| (bda, arena))
+        });
+        fast_enter.wait();
+        let (bda_b, _ptr_b, hold_b) = fast_pool
+            .reserve_with(4096, 0, |cap| make_mock_arena(&fast_id, cap))
+            .expect("waiter must wake and reuse newly created arena");
+        let (bda_a, hold_a) = t_fast.join().unwrap().expect("creator must succeed");
+        assert!(Arc::ptr_eq(&hold_a, &hold_b), "waiter must share creator's arena");
+        assert_eq!(bda_b, bda_a + 4096);
+        assert_eq!(fast_pool.arena_count(), 1);
+        drop((hold_a, hold_b));
+
+        // 1b. Bounded timeout: if creator stalls longer than CREATING_WAIT_BUDGET, thread B
+        //     returns `None` cleanly instead of blocking indefinitely.
         let enter_make = Arc::new(Barrier::new(2));
         let release_make = Arc::new(Barrier::new(2));
         let p_a = Arc::clone(&pool);
@@ -1889,11 +1987,33 @@ mod tests {
         assert!(
             pool.reserve_with(4096, 0, |cap| make_mock_arena(&next_id, cap))
                 .is_none(),
-            "concurrent reservation while `creating == true` must return None without blocking"
+            "concurrent reservation must time out cleanly if creator exceeds 5 ms budget"
         );
         release_make.wait();
         let (_, first_hold) = t_a.join().unwrap().expect("creator must succeed");
         drop(first_hold);
+
+        // 1c. RAII drop guard on creator failure: `make` returning `None` resets `creating`
+        //     and notifies waiters so the next reservation succeeds cleanly.
+        let err_pool = Arc::new(StagingPool::<MockBacking>::new());
+        let err_id = Arc::new(AtomicU64::new(0));
+        let err_enter = Arc::new(Barrier::new(2));
+        let ep_a = Arc::clone(&err_pool);
+        let ee_a = Arc::clone(&err_enter);
+        let t_err = std::thread::spawn(move || {
+            ep_a.reserve_with(4096, 0, |_| {
+                ee_a.wait();
+                std::thread::sleep(Duration::from_millis(1));
+                None
+            })
+            .is_some()
+        });
+        err_enter.wait();
+        let (_, _, ok_after_err) = err_pool
+            .reserve_with(4096, 0, |cap| make_mock_arena(&err_id, cap))
+            .expect("waiter must wake and allocate after failed creator clears creating");
+        assert!(!t_err.join().unwrap());
+        drop(ok_after_err);
 
         // 2. Concurrent multi-thread reservation stress test: 8 threads hammer the pool,
         //    write unique thread patterns into their reserved slices, verify no corruption,
@@ -2050,9 +2170,15 @@ mod tests {
         too_big_mip.configure_xor(PipeConfig::Pipes32Packers8);
         assert!(!can_fit_in_staging_pool(&too_big_mip));
 
-        // 2048x2048 BC7 13-slice array: ~69.3 MiB > 64 MiB total cap -> rejects cleanly.
-        let mut too_big_array =
+        // 2048x2048 BC7 13-slice array: ~69.3 MiB <= 96 MiB total cap (12 x 8 MiB) -> fits!
+        let mut ok_array13 =
             Layout::new(&desc_2d(2048, 2048, 13, 12, 16, 4, Swizzle::SW_64KB_R_X)).unwrap();
+        ok_array13.configure_xor(PipeConfig::Pipes32Packers8);
+        assert!(can_fit_in_staging_pool(&ok_array13));
+
+        // 2048x2048 BC7 19-slice array: ~101.3 MiB > 96 MiB total cap -> rejects cleanly.
+        let mut too_big_array =
+            Layout::new(&desc_2d(2048, 2048, 19, 12, 16, 4, Swizzle::SW_64KB_R_X)).unwrap();
         too_big_array.configure_xor(PipeConfig::Pipes32Packers8);
         assert!(!can_fit_in_staging_pool(&too_big_array));
     }

@@ -117,6 +117,7 @@ mod imp {
 
     struct PsoSlowGuard {
         pending: Arc<AtomicUsize>,
+        urgent_pending: Option<Arc<AtomicUsize>>,
         notify: Arc<(Mutex<()>, Condvar)>,
         save_on_zero: bool,
         in_flight: Option<(Arc<Mutex<HashSet<usize>>>, usize)>,
@@ -128,6 +129,9 @@ mod imp {
                 let mut guard = set.lock().unwrap_or_else(|e| e.into_inner());
                 guard.remove(&pso_id);
             }
+            if let Some(ref up) = self.urgent_pending {
+                up.fetch_sub(1, Ordering::AcqRel);
+            }
             let prev = self.pending.fetch_sub(1, Ordering::AcqRel);
             {
                 let _lock = self.notify.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -135,6 +139,137 @@ mod imp {
             }
             if prev == 1 && self.save_on_zero {
                 notify_pipeline_cache_save(false);
+            }
+        }
+    }
+
+    struct PsoSlowQueueState {
+        urgent: VecDeque<PsoJob>,
+        bg: VecDeque<PsoJob>,
+        bg_active: usize,
+        closed: bool,
+    }
+
+    /// 2-tier priority queue (`urgent` vs speculative `bg`) for slow/speculative compute PSO
+    /// compilation. At most 1 worker at a time consumes `bg` when `urgent` is empty, and
+    /// `promote(pso_id)` moves a queued speculative job to the front of `urgent` immediately.
+    struct PsoSlowQueue {
+        state: Mutex<PsoSlowQueueState>,
+        cv: Condvar,
+        urgent_pending: Arc<AtomicUsize>,
+    }
+
+    impl PsoSlowQueue {
+        const MAX_URGENT: usize = 2048;
+        const MAX_BG: usize = 2048;
+
+        fn new(urgent_pending: Arc<AtomicUsize>) -> Self {
+            Self {
+                state: Mutex::new(PsoSlowQueueState {
+                    urgent: VecDeque::with_capacity(64),
+                    bg: VecDeque::with_capacity(64),
+                    bg_active: 0,
+                    closed: false,
+                }),
+                cv: Condvar::new(),
+                urgent_pending,
+            }
+        }
+
+        fn try_push_urgent(&self, job: PsoJob) -> Result<(), PsoJob> {
+            let mut q = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if q.closed || q.urgent.len() >= Self::MAX_URGENT {
+                return Err(job);
+            }
+            q.urgent.push_back(job);
+            self.cv.notify_one();
+            Ok(())
+        }
+
+        fn try_push_bg(&self, job: PsoJob) -> Result<(), PsoJob> {
+            let mut q = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if q.closed || q.bg.len() >= Self::MAX_BG {
+                return Err(job);
+            }
+            q.bg.push_back(job);
+            if q.bg_active == 0 && q.urgent.is_empty() {
+                self.cv.notify_one();
+            }
+            Ok(())
+        }
+
+        fn promote(&self, pso_id: usize) -> bool {
+            let mut q = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(pos) = q.bg.iter().position(|j| {
+                matches!(j, PsoJob::Compute { pso_id: id, .. } if *id == pso_id)
+            }) else {
+                return false;
+            };
+            let Some(mut job) = q.bg.remove(pos) else {
+                return false;
+            };
+            if let PsoJob::Compute {
+                slow_guard: Some(ref mut sg),
+                ..
+            } = job
+                && sg.urgent_pending.is_none()
+            {
+                self.urgent_pending.fetch_add(1, Ordering::AcqRel);
+                sg.urgent_pending = Some(Arc::clone(&self.urgent_pending));
+            }
+            q.urgent.push_front(job);
+            self.cv.notify_one();
+            true
+        }
+
+        fn cancel_bg(&self, pso_id: usize) -> Option<PsoJob> {
+            let mut q = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let pos = q.bg.iter().position(|j| {
+                matches!(j, PsoJob::Compute { pso_id: id, .. } if *id == pso_id)
+            })?;
+            q.bg.remove(pos)
+        }
+
+        fn pop(&self) -> Option<(PsoJob, Option<BgActiveGuard<'_>>)> {
+            let mut q = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(job) = q.urgent.pop_front() {
+                    return Some((job, None));
+                }
+                if q.closed {
+                    return None;
+                }
+                if q.bg_active == 0
+                    && let Some(job) = q.bg.pop_front()
+                {
+                    q.bg_active += 1;
+                    return Some((job, Some(BgActiveGuard { queue: self })));
+                }
+                q = self.cv.wait(q).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+
+        fn close(&self) {
+            let dropped_bg = {
+                let mut q = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                q.closed = true;
+                self.cv.notify_all();
+                std::mem::take(&mut q.bg)
+            };
+            drop(dropped_bg);
+        }
+    }
+
+    struct BgActiveGuard<'a> {
+        queue: &'a PsoSlowQueue,
+    }
+
+    impl Drop for BgActiveGuard<'_> {
+        fn drop(&mut self) {
+            let mut q = self.queue.state.lock().unwrap_or_else(|e| e.into_inner());
+            q.bg_active = q.bg_active.saturating_sub(1);
+            if q.bg_active == 0 && !q.bg.is_empty() {
+                self.queue.cv.notify_one();
             }
         }
     }
@@ -149,6 +284,7 @@ mod imp {
         Compute {
             pso_id: usize,
             key: String,
+            lib_key: Option<String>,
             dxil: Vec<u8>,
             spec: VictoryAbiSpec,
             samplers: Vec<StaticSamplerDesc>,
@@ -158,6 +294,7 @@ mod imp {
         Graphics {
             pso_id: usize,
             key: String,
+            lib_key: Option<String>,
             is_mesh: bool,
             first_dxil: Vec<u8>,
             first_spec: VictoryAbiSpec,
@@ -231,6 +368,7 @@ mod imp {
         meta_gen: u64,
         base_mip: u32,
         full_mip_levels: u32,
+        sample_count: u32,
         is_gpu_target: bool,
         is_a8_unorm: bool,
         can_sample: bool,
@@ -2100,9 +2238,12 @@ mod imp {
 
     #[derive(Default)]
     struct WideShadowStore {
-        /// Append-only wide slices; indices `wi` are permanent.
-        entries: Vec<WideShadow>,
-        /// `(va >> 22)` 4 MiB cell -> indices `wi` of every `WideShadow` overlapping that cell.
+        /// Monotonic wide-slice slots (`Option::None` once reclaimed); permanent `wi`
+        /// indices preserve `other_wi < wi` first-match priority and `wide_seen_len` tracking.
+        entries: Vec<Option<WideShadow>>,
+        /// Number of currently live (`Some`) entries.
+        live_count: usize,
+        /// `(va >> 22)` 4 MiB cell -> live indices `wi` of every `WideShadow` overlapping that cell.
         by_cell: HashMap<usize, Vec<usize>>,
         /// Permanent indices `wi` with non-empty `dirty_ranges` for O(dirty) `wsync` drain.
         dirty_indices: Vec<usize>,
@@ -2114,12 +2255,19 @@ mod imp {
             self.entries.len()
         }
 
+        #[inline]
+        #[allow(dead_code)]
+        fn live_len(&self) -> usize {
+            self.live_count
+        }
+
         fn push(&mut self, entry: WideShadow) -> usize {
             let wi = self.entries.len();
             let base = entry.base;
             let cap = entry.cap;
             let has_dirty = !entry.dirty_ranges.is_empty();
-            self.entries.push(entry);
+            self.entries.push(Some(entry));
+            self.live_count += 1;
             if cap > 0 {
                 let first_cell = base >> WIDE_CELL_SHIFT;
                 let last_cell = base.saturating_add(cap).saturating_sub(1) >> WIDE_CELL_SHIFT;
@@ -2133,14 +2281,39 @@ mod imp {
             wi
         }
 
+        /// Detaches live `WideShadow` at `wi`, clearing it from every `by_cell` bucket so
+        /// lookups and `wsync` immediately stop visiting it while preserving monotonic `wi`
+        /// numbering for all remaining entries.
+        fn remove(&mut self, wi: usize) -> Option<WideShadow> {
+            let entry = self.entries.get_mut(wi)?.take()?;
+            self.live_count = self.live_count.saturating_sub(1);
+            if entry.cap > 0 {
+                let first_cell = entry.base >> WIDE_CELL_SHIFT;
+                let last_cell =
+                    entry.base.saturating_add(entry.cap).saturating_sub(1) >> WIDE_CELL_SHIFT;
+                for cell in first_cell..=last_cell {
+                    let empty = if let Some(bucket) = self.by_cell.get_mut(&cell) {
+                        bucket.retain(|&id| id != wi);
+                        bucket.is_empty()
+                    } else {
+                        false
+                    };
+                    if empty {
+                        self.by_cell.remove(&cell);
+                    }
+                }
+            }
+            Some(entry)
+        }
+
         #[inline]
         fn find_covering_with_idx(&self, va: usize, end: usize) -> Option<(usize, &WideShadow)> {
-            if end < va {
+            if end < va || self.live_count == 0 {
                 return None;
             }
             let bucket = self.by_cell.get(&(va >> WIDE_CELL_SHIFT))?;
             bucket.iter().find_map(|&wi| {
-                let e = &self.entries[wi];
+                let e = self.entries.get(wi)?.as_ref()?;
                 (va >= e.base && end <= e.base.saturating_add(e.cap)).then_some((wi, e))
             })
         }
@@ -2152,12 +2325,12 @@ mod imp {
 
         #[inline]
         fn find_covering_clean(&self, va: usize, end: usize) -> Option<&WideShadow> {
-            if end < va {
+            if end < va || self.live_count == 0 {
                 return None;
             }
             let bucket = self.by_cell.get(&(va >> WIDE_CELL_SHIFT))?;
             bucket.iter().find_map(|&wi| {
-                let e = &self.entries[wi];
+                let e = self.entries.get(wi)?.as_ref()?;
                 (va >= e.base
                     && end <= e.base.saturating_add(e.cap)
                     && !ranges_overlap(&e.dirty_ranges, va, end))
@@ -2167,12 +2340,12 @@ mod imp {
 
         #[inline]
         fn find_covering_watched_clean(&self, va: usize, end: usize) -> Option<&WideShadow> {
-            if end < va {
+            if end < va || self.live_count == 0 {
                 return None;
             }
             let bucket = self.by_cell.get(&(va >> WIDE_CELL_SHIFT))?;
             bucket.iter().find_map(|&wi| {
-                let e = &self.entries[wi];
+                let e = self.entries.get(wi)?.as_ref()?;
                 (va >= e.base
                     && end <= e.base.saturating_add(e.cap)
                     && !ranges_overlap(&e.dirty_ranges, va, end)
@@ -2184,7 +2357,7 @@ mod imp {
 
         #[inline]
         fn find_covering_mut(&mut self, va: usize, end: usize) -> Option<&mut WideShadow> {
-            if end < va {
+            if end < va || self.live_count == 0 {
                 return None;
             }
             let wi = self
@@ -2193,14 +2366,16 @@ mod imp {
                 .iter()
                 .copied()
                 .find(|&wi| {
-                    let e = &self.entries[wi];
-                    va >= e.base && end <= e.base.saturating_add(e.cap)
+                    self.entries
+                        .get(wi)
+                        .and_then(|o| o.as_ref())
+                        .is_some_and(|e| va >= e.base && end <= e.base.saturating_add(e.cap))
                 })?;
-            Some(&mut self.entries[wi])
+            self.entries[wi].as_mut()
         }
 
         fn any_overlapping(&self, lo: usize, hi: usize) -> bool {
-            if hi <= lo || self.entries.is_empty() {
+            if hi <= lo || self.live_count == 0 {
                 return false;
             }
             let first_cell = lo >> WIDE_CELL_SHIFT;
@@ -2208,7 +2383,9 @@ mod imp {
             for cell in first_cell..=last_cell {
                 if let Some(bucket) = self.by_cell.get(&cell) {
                     for &wi in bucket {
-                        let e = &self.entries[wi];
+                        let Some(e) = self.entries[wi].as_ref() else {
+                            continue;
+                        };
                         if e.base < hi && e.base.saturating_add(e.cap) > lo {
                             return true;
                         }
@@ -2218,8 +2395,67 @@ mod imp {
             false
         }
 
+        /// Collects live `wi` indices overlapping `[at, end)` under a read lock (zero-alloc dedup).
+        fn collect_overlapping_indices(&self, at: usize, end: usize, out: &mut Vec<usize>) {
+            if end <= at || self.live_count == 0 {
+                return;
+            }
+            let first_cell = at >> WIDE_CELL_SHIFT;
+            let last_cell = end.saturating_sub(1) >> WIDE_CELL_SHIFT;
+            for cell in first_cell..=last_cell {
+                let Some(bucket) = self.by_cell.get(&cell) else {
+                    continue;
+                };
+                for &wi in bucket {
+                    let Some(e) = self.entries[wi].as_ref() else {
+                        continue;
+                    };
+                    if cell > first_cell && (e.base >> WIDE_CELL_SHIFT) < cell {
+                        continue;
+                    }
+                    if e.base < end && e.base.saturating_add(e.cap) > at {
+                        out.push(wi);
+                    }
+                }
+            }
+        }
+
+        /// Clips a candidate non-wide `MappedShadow` window `[lo, hi)` (covering `[va, req_end)`)
+        /// against adjacent `WideShadow` ranges so narrow allocations do not expand into and
+        /// duplicate neighboring `WideShadow` slices.
+        fn clip_bounds_avoiding_wide(
+            &self,
+            va: usize,
+            req_end: usize,
+            lo: &mut usize,
+            hi: &mut usize,
+        ) {
+            if self.live_count == 0 || *hi <= *lo {
+                return;
+            }
+            let first_cell = *lo >> WIDE_CELL_SHIFT;
+            let last_cell = hi.saturating_sub(1) >> WIDE_CELL_SHIFT;
+            for cell in first_cell..=last_cell {
+                let Some(bucket) = self.by_cell.get(&cell) else {
+                    continue;
+                };
+                for &wi in bucket {
+                    let Some(e) = self.entries[wi].as_ref() else {
+                        continue;
+                    };
+                    let w_lo = e.base;
+                    let w_hi = e.base.saturating_add(e.cap);
+                    if w_hi <= va && w_hi > *lo {
+                        *lo = w_hi;
+                    } else if w_lo >= req_end && w_lo < *hi {
+                        *hi = w_lo;
+                    }
+                }
+            }
+        }
+
         fn mark_dirty_overlapping(&mut self, at: usize, end: usize) -> bool {
-            if end <= at || self.entries.is_empty() {
+            if end <= at || self.live_count == 0 {
                 return false;
             }
             let first_cell = at >> WIDE_CELL_SHIFT;
@@ -2230,7 +2466,9 @@ mod imp {
                     continue;
                 };
                 for &wi in bucket {
-                    let e = &mut self.entries[wi];
+                    let Some(e) = self.entries[wi].as_mut() else {
+                        continue;
+                    };
                     // Zero-allocation exact dedup across multi-cell spans: visit each
                     // `WideShadow` only at `max(first_cell, e.base >> WIDE_CELL_SHIFT)`.
                     if cell > first_cell && (e.base >> WIDE_CELL_SHIFT) < cell {
@@ -2256,6 +2494,9 @@ mod imp {
 
         #[inline]
         fn block_overlaps_watched(&self, block: usize) -> bool {
+            if self.live_count == 0 {
+                return false;
+            }
             // `64 KiB` block -> `4 MiB` cell: `block >> 6` (`4 MiB / 64 KiB = 64 = 1 << 6`).
             let Some(bucket) = self.by_cell.get(&(block >> 6)) else {
                 return false;
@@ -2263,14 +2504,15 @@ mod imp {
             let pg_lo = block * crate::watch::PAGE;
             let pg_hi = pg_lo.saturating_add(crate::watch::PAGE);
             bucket.iter().any(|&wi| {
-                let e = &self.entries[wi];
-                e.asking != u64::MAX && pg_hi > e.base && pg_lo < e.base.saturating_add(e.cap)
+                self.entries[wi].as_ref().is_some_and(|e| {
+                    e.asking != u64::MAX && pg_hi > e.base && pg_lo < e.base.saturating_add(e.cap)
+                })
             })
         }
 
         fn collect_overlapping_pages(&self, sorted_pages: &[usize], out_wis: &mut Vec<usize>) {
             out_wis.clear();
-            if sorted_pages.is_empty() || self.entries.is_empty() {
+            if sorted_pages.is_empty() || self.live_count == 0 {
                 return;
             }
             let mut i = 0usize;
@@ -2284,7 +2526,9 @@ mod imp {
                     let lo_va = sorted_pages[i] * crate::watch::PAGE;
                     let hi_va = (sorted_pages[j - 1] + 1) * crate::watch::PAGE;
                     for &wi in bucket {
-                        let e = &self.entries[wi];
+                        let Some(e) = self.entries[wi].as_ref() else {
+                            continue;
+                        };
                         if e.asking != u64::MAX
                             && e.base < hi_va
                             && e.base.saturating_add(e.cap) > lo_va
@@ -2357,6 +2601,168 @@ mod imp {
         ranges.get(idx).is_some_and(|&(lo, _)| pg >= lo)
     }
 
+    #[derive(Clone, Debug)]
+    struct HostSlabChunk {
+        slab_idx: usize,
+        capacity: usize,
+        cursor: usize,
+        /// Sorted, non-overlapping, coalesced free intervals `[off, end)` strictly below
+        /// `cursor` whose GPU retirement (`completed_seq >= ready_seq`) has already finished.
+        free_ranges: Vec<(usize, usize)>,
+    }
+
+    impl HostSlabChunk {
+        fn new(slab_idx: usize, capacity: usize, initial_cursor: usize) -> Self {
+            Self {
+                slab_idx,
+                capacity,
+                cursor: initial_cursor,
+                free_ranges: Vec::new(),
+            }
+        }
+
+        #[inline]
+        fn usable_limit(&self, alloc_bytes: usize) -> usize {
+            let guard = if self.capacity >= (64 << 20)
+                && alloc_bytes.saturating_add(4 << 20) <= self.capacity
+            {
+                4 << 20
+            } else {
+                0
+            };
+            self.capacity.saturating_sub(guard)
+        }
+
+        /// Best-fit search in `free_ranges` honoring `align` and the `>= 4 MiB` guard tail.
+        /// Returns `Some((waste, range_idx, aligned_off))`.
+        fn best_fit_free_range(
+            &self,
+            alloc_bytes: usize,
+            align: usize,
+        ) -> Option<(usize, usize, usize)> {
+            if alloc_bytes == 0 || self.free_ranges.is_empty() {
+                return None;
+            }
+            let align = align.max(1);
+            let usable = self.usable_limit(alloc_bytes);
+            let mut best: Option<(usize, usize, usize)> = None;
+            for (idx, &(f_lo, f_hi)) in self.free_ranges.iter().enumerate() {
+                let Some(aligned_off) = f_lo.checked_next_multiple_of(align) else {
+                    continue;
+                };
+                let Some(aligned_end) = aligned_off.checked_add(alloc_bytes) else {
+                    continue;
+                };
+                if aligned_end <= f_hi && aligned_end <= usable {
+                    let waste = f_hi.saturating_sub(f_lo).saturating_sub(alloc_bytes);
+                    if best.is_none_or(|(bw, _, _)| waste < bw) {
+                        best = Some((waste, idx, aligned_off));
+                        if waste == 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+            best
+        }
+
+        fn carve_free_range(&mut self, idx: usize, aligned_off: usize, alloc_bytes: usize) {
+            let (f_lo, f_hi) = self.free_ranges[idx];
+            let aligned_end = aligned_off + alloc_bytes;
+            debug_assert!(f_lo <= aligned_off && aligned_end <= f_hi);
+            match (aligned_off > f_lo, aligned_end < f_hi) {
+                (false, false) => {
+                    self.free_ranges.remove(idx);
+                }
+                (false, true) => {
+                    self.free_ranges[idx] = (aligned_end, f_hi);
+                }
+                (true, false) => {
+                    self.free_ranges[idx] = (f_lo, aligned_off);
+                }
+                (true, true) => {
+                    self.free_ranges[idx] = (f_lo, aligned_off);
+                    self.free_ranges.insert(idx + 1, (aligned_end, f_hi));
+                }
+            }
+        }
+
+        fn alloc_from_cursor(&mut self, alloc_bytes: usize, align: usize) -> Option<usize> {
+            let align = align.max(1);
+            let off = self.cursor.checked_next_multiple_of(align)?;
+            let end = off.checked_add(alloc_bytes)?;
+            if end > self.usable_limit(alloc_bytes) {
+                return None;
+            }
+            let gap_start = self.cursor;
+            self.cursor = end;
+            if off > gap_start {
+                self.free_range(gap_start, off - gap_start);
+            }
+            Some(off)
+        }
+
+        /// Returns `[off, off + len)` to `free_ranges`, coalescing adjacent intervals and
+        /// rewinding `cursor` whenever the trailing free interval meets `cursor`.
+        fn free_range(&mut self, off: usize, len: usize) {
+            if len == 0 {
+                return;
+            }
+            let Some(end) = off.checked_add(len) else {
+                return;
+            };
+            if end == self.cursor && self.free_ranges.last().is_none_or(|&(_, r_hi)| r_hi < off) {
+                self.cursor = off;
+                return;
+            }
+            let pos = self.free_ranges.partition_point(|&(lo, _)| lo < off);
+            let mut merge_idx = pos;
+            let mut lo = off;
+            let mut hi = end;
+            if pos > 0 && self.free_ranges[pos - 1].1 >= lo {
+                merge_idx = pos - 1;
+                lo = self.free_ranges[merge_idx].0;
+                hi = hi.max(self.free_ranges[merge_idx].1);
+                self.free_ranges[merge_idx] = (lo, hi);
+            } else {
+                self.free_ranges.insert(pos, (lo, hi));
+            }
+            while merge_idx + 1 < self.free_ranges.len()
+                && self.free_ranges[merge_idx + 1].0 <= self.free_ranges[merge_idx].1
+            {
+                let next_hi = self.free_ranges.remove(merge_idx + 1).1;
+                if next_hi > self.free_ranges[merge_idx].1 {
+                    self.free_ranges[merge_idx].1 = next_hi;
+                }
+            }
+            if let Some(&(last_lo, last_hi)) = self.free_ranges.last()
+                && last_hi >= self.cursor
+            {
+                self.free_ranges.pop();
+                self.cursor = last_lo;
+            }
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct RetiredHostSlabSlice {
+        /// `RecQueue` ticket snapshot taken AFTER Phase-1 detach/clear (`0` when `rec_worker`
+        /// is disabled). `ready_seq` stays `None` until `submitted_ticket >= retire_ticket` so
+        /// multi-submit jobs (e.g. `RecJob::Present` with MVFG/OFA) can NEVER undercount seqs.
+        retire_ticket: u64,
+        /// Exact Vulkan timeline semaphore seq latched once `submitted_ticket >= retire_ticket`.
+        ready_seq: Option<u64>,
+        /// Minimum completed `SLAB_DIFF_EPOCH` required so any queued `st.slab_uploads`
+        /// (`SlabHostCopy` / `pending_dev` / `pending_zero_fills`) targeting this slice has
+        /// been drained, submitted, and completed on the GPU before recycling.
+        ready_slab_epoch: u64,
+        slab_idx: usize,
+        slab_off: usize,
+        alloc_bytes: usize,
+        guest_base: usize,
+        guest_cap: usize,
+    }
+
     struct MappedSlabAlloc {
         /// `(slab_idx, cursor, prefer_vram)` for each allocated DEVICE_LOCAL VRAM chunk.
         vram_chunks: Vec<(usize, usize, bool)>,
@@ -2367,8 +2773,14 @@ mod imp {
         /// Circuit breaker set once `create_device_local_bda_buffer` fails with OOM so
         /// subsequent allocations fall straight through to host slabs with 0 driver stalls.
         vram_alloc_failed: bool,
-        host_chunks: Vec<(usize, usize)>,
+        host_chunks: Vec<HostSlabChunk>,
+        /// Live host slice bytes currently in use (decremented upon Phase-2 reclamation).
         host_used: usize,
+        /// Total capacity of all allocated host slab chunks (physical host RAM hard cap).
+        host_allocated_bytes: usize,
+        /// Phase-1 detached host slices awaiting `completed_seq >= ready_seq` before Phase-2
+        /// `aux_memory_dir` cleanup and return to `HostSlabChunk::free_ranges`.
+        retired_host_slab_slices: Vec<RetiredHostSlabSlice>,
         max_bytes: usize,
         chunk_bytes: usize,
     }
@@ -2381,12 +2793,15 @@ mod imp {
         }
 
         #[inline]
+        #[allow(clippy::too_many_arguments)]
         fn vram_total_after(
             &self,
             tex_vram: usize,
             res_vram: usize,
             card_vram: usize,
             rt_vram: usize,
+            detile_vram: usize,
+            mvfg_vram: usize,
             new_cap: usize,
         ) -> usize {
             tex_vram
@@ -2394,7 +2809,100 @@ mod imp {
                 .saturating_add(res_vram)
                 .saturating_add(card_vram)
                 .saturating_add(rt_vram)
+                .saturating_add(detile_vram)
+                .saturating_add(mvfg_vram)
                 .saturating_add(new_cap)
+        }
+
+        /// Allocates `alloc_bytes` (aligned to `align`) from existing `host_chunks`:
+        /// checks coalesced `free_ranges` (global best-fit) FIRST, then bumps `cursor`
+        /// (newest chunk first). Returns `Some((slab_idx, slab_off))`.
+        fn alloc_host_from_existing(
+            &mut self,
+            alloc_bytes: usize,
+            align: usize,
+        ) -> Option<(usize, usize)> {
+            if alloc_bytes == 0 || self.host_chunks.is_empty() {
+                return None;
+            }
+            let mut best: Option<(usize, usize, usize, usize)> = None; // (waste, chunk_pos, range_idx, off)
+            for (cpos, chunk) in self.host_chunks.iter().enumerate() {
+                if let Some((waste, ridx, off)) = chunk.best_fit_free_range(alloc_bytes, align)
+                    && best.is_none_or(|(bw, _, _, _)| waste < bw)
+                {
+                    best = Some((waste, cpos, ridx, off));
+                    if waste == 0 {
+                        break;
+                    }
+                }
+            }
+            if let Some((_, cpos, ridx, off)) = best {
+                let chunk = &mut self.host_chunks[cpos];
+                chunk.carve_free_range(ridx, off, alloc_bytes);
+                let slab_idx = chunk.slab_idx;
+                self.host_used = self.host_used.saturating_add(alloc_bytes);
+                return Some((slab_idx, off));
+            }
+            for chunk in self.host_chunks.iter_mut().rev() {
+                if let Some(off) = chunk.alloc_from_cursor(alloc_bytes, align) {
+                    let slab_idx = chunk.slab_idx;
+                    self.host_used = self.host_used.saturating_add(alloc_bytes);
+                    return Some((slab_idx, off));
+                }
+            }
+            None
+        }
+
+        fn retire_host_slice(&mut self, slice: RetiredHostSlabSlice) {
+            if slice.alloc_bytes == 0 {
+                return;
+            }
+            self.retired_host_slab_slices.push(slice);
+        }
+
+        /// Latches `ready_seq` on any retired slice whose `retire_ticket` has been submitted
+        /// (`submitted_ticket >= slice.retire_ticket`), then extracts ONLY slices whose
+        /// latched `ready_seq <= completed_seq` AND `ready_slab_epoch <= completed_slab_epoch`.
+        fn take_ready_retired_slices(
+            &mut self,
+            submitted_ticket: u64,
+            last_submit_seq: u64,
+            completed_seq: u64,
+            completed_slab_epoch: u64,
+        ) -> Vec<RetiredHostSlabSlice> {
+            if self.retired_host_slab_slices.is_empty() {
+                return Vec::new();
+            }
+            let mut ready = Vec::new();
+            let mut i = 0;
+            while i < self.retired_host_slab_slices.len() {
+                let slice = &mut self.retired_host_slab_slices[i];
+                if slice.ready_seq.is_none() && submitted_ticket >= slice.retire_ticket {
+                    slice.ready_seq = Some(last_submit_seq);
+                }
+                if slice.ready_seq.is_some_and(|seq| seq <= completed_seq)
+                    && slice.ready_slab_epoch <= completed_slab_epoch
+                {
+                    ready.push(self.retired_host_slab_slices.swap_remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+            ready
+        }
+
+        /// Phase-2 recycle: returns `[slab_off, slab_off + alloc_bytes)` to its host chunk's
+        /// `free_ranges` (coalescing adjacent intervals) and decrements `host_used`.
+        fn recycle_host_slice(&mut self, slab_idx: usize, slab_off: usize, alloc_bytes: usize) -> bool {
+            if alloc_bytes == 0 {
+                return false;
+            }
+            let Some(chunk) = self.host_chunks.iter_mut().find(|c| c.slab_idx == slab_idx) else {
+                return false;
+            };
+            chunk.free_range(slab_off, alloc_bytes);
+            self.host_used = self.host_used.saturating_sub(alloc_bytes);
+            true
         }
     }
 
@@ -2943,6 +3451,8 @@ mod imp {
         worker_wake: Condvar,
         client_wake: Condvar,
         unsubmitted_atomic: AtomicU64,
+        next_ticket_atomic: AtomicU64,
+        submitted_ticket_atomic: AtomicU64,
         max_depth: usize,
         depth_sum: AtomicU64,
         depth_samples: AtomicU64,
@@ -2965,6 +3475,8 @@ mod imp {
                 worker_wake: Condvar::new(),
                 client_wake: Condvar::new(),
                 unsubmitted_atomic: AtomicU64::new(0),
+                next_ticket_atomic: AtomicU64::new(0),
+                submitted_ticket_atomic: AtomicU64::new(0),
                 max_depth: max_depth.max(1),
                 depth_sum: AtomicU64::new(0),
                 depth_samples: AtomicU64::new(0),
@@ -2985,6 +3497,16 @@ mod imp {
         #[inline]
         fn unsubmitted_batches(&self) -> u64 {
             self.unsubmitted_atomic.load(Ordering::Acquire)
+        }
+
+        #[inline]
+        fn next_ticket(&self) -> u64 {
+            self.next_ticket_atomic.load(Ordering::Acquire)
+        }
+
+        #[inline]
+        fn submitted_ticket(&self) -> u64 {
+            self.submitted_ticket_atomic.load(Ordering::Acquire)
         }
 
         #[cfg(test)]
@@ -3020,6 +3542,7 @@ mod imp {
             on_push_locked(&mut payload);
             q.next_ticket += 1;
             let ticket = q.next_ticket;
+            self.next_ticket_atomic.store(ticket, Ordering::Release);
             q.in_flight_batches += 1;
             q.unsubmitted_jobs += 1;
             self.unsubmitted_atomic
@@ -3045,6 +3568,7 @@ mod imp {
             let job = build_locked();
             q.next_ticket += 1;
             let ticket = q.next_ticket;
+            self.next_ticket_atomic.store(ticket, Ordering::Release);
             q.unsubmitted_jobs += 1;
             self.unsubmitted_atomic
                 .store(q.unsubmitted_jobs, Ordering::Release);
@@ -3062,6 +3586,7 @@ mod imp {
             }
             q.next_ticket += 1;
             let ticket = q.next_ticket;
+            self.next_ticket_atomic.store(ticket, Ordering::Release);
             q.queue.push_back((
                 ticket,
                 RecJob::Drain {
@@ -3083,6 +3608,7 @@ mod imp {
             }
             q.next_ticket += 1;
             let ticket = q.next_ticket;
+            self.next_ticket_atomic.store(ticket, Ordering::Release);
             q.queue.push_back((ticket, RecJob::Defer(action)));
             self.worker_wake.notify_one();
             Ok(())
@@ -3126,6 +3652,8 @@ mod imp {
                                     inline_run = forward_locked(deferred);
                                 }
                                 q.submitted_ticket = q.submitted_ticket.max(max_ticket);
+                                self.submitted_ticket_atomic
+                                    .store(q.submitted_ticket, Ordering::Release);
                                 self.client_wake.notify_all();
                                 if !inline_run.is_empty() {
                                     break;
@@ -3134,6 +3662,8 @@ mod imp {
                             Some((_, RecJob::Drain { .. })) => {
                                 if let Some((t, RecJob::Drain { reply })) = q.queue.pop_front() {
                                     q.submitted_ticket = q.submitted_ticket.max(t);
+                                    self.submitted_ticket_atomic
+                                        .store(q.submitted_ticket, Ordering::Release);
                                     self.client_wake.notify_all();
                                     drain_reply = Some(reply);
                                 }
@@ -3198,6 +3728,8 @@ mod imp {
                     .store(q.unsubmitted_jobs, Ordering::Release);
                 q.submit_completions = q.submit_completions.wrapping_add(1);
                 q.submitted_ticket = q.submitted_ticket.max(max_ticket);
+                self.submitted_ticket_atomic
+                    .store(q.submitted_ticket, Ordering::Release);
                 self.client_wake.notify_all();
             }
             for action in inline_run {
@@ -3304,6 +3836,7 @@ mod imp {
             let mut q = self.state.lock().unwrap_or_else(|e| e.into_inner());
             q.next_ticket += 1;
             let ticket = q.next_ticket;
+            self.next_ticket_atomic.store(ticket, Ordering::Release);
             q.queue.push_back((ticket, RecJob::Shutdown));
             self.worker_wake.notify_all();
         }
@@ -3315,6 +3848,8 @@ mod imp {
             q.unsubmitted_jobs = 0;
             self.unsubmitted_atomic.store(0, Ordering::Release);
             q.submitted_ticket = q.next_ticket;
+            self.submitted_ticket_atomic
+                .store(q.submitted_ticket, Ordering::Release);
             let leftover: Vec<RecJob> = q.queue.drain(..).map(|(_, j)| j).collect();
             self.client_wake.notify_all();
             leftover
@@ -3450,6 +3985,13 @@ mod imp {
                 }
             });
             if matches!(job, RecJob::Shutdown) {
+                // Cancel & drain `vk-present-pacer` BEFORE dropping `rs` (`CommandRing`'s
+                // timeline semaphore) so `vkWaitSemaphores` never sees a destroyed handle.
+                if let Some(Some(st)) = BRIDGE.get()
+                    && let Some(pp) = st.present_pacer.as_ref()
+                {
+                    pp.cancel_all();
+                }
                 break;
             }
             // Wait briefly if `BRIDGE` `OnceLock` is still completing its store on another CPU.
@@ -3664,6 +4206,18 @@ mod imp {
     }
 
     #[inline]
+    fn rec_next_ticket(st: &BridgeState) -> u64 {
+        st.rec_worker.as_ref().map_or(0, |rw| rw.queue.next_ticket())
+    }
+
+    #[inline]
+    fn rec_submitted_ticket(st: &BridgeState) -> u64 {
+        st.rec_worker
+            .as_ref()
+            .map_or(0, |rw| rw.queue.submitted_ticket())
+    }
+
+    #[inline]
     fn effective_submit_seq(st: &BridgeState) -> u64 {
         // Load `unsubmitted` BEFORE `last_submit_seq` so we never pair a post-decrement
         // `unsubmitted` count with a pre-store `last_submit_seq`.
@@ -3714,7 +4268,7 @@ mod imp {
         AHEAD_WORKER_THREAD.with(|c| c.set(true));
     }
 
-    #[derive(Copy, Clone, PartialEq, Eq)]
+    #[derive(Copy, Clone, PartialEq, Eq, Debug)]
     enum ImportStatus {
         HostZeroCopy,
         MappedWatched,
@@ -3958,6 +4512,65 @@ mod imp {
         val.unwrap_or(0)
     }
 
+    #[derive(Default, Clone, Copy, Debug)]
+    struct DirtyComputeState {
+        gpu_write: bool,
+        sync: bool,
+        dst: u8,
+        wrote_buf: bool,
+        wrote_img: bool,
+    }
+
+    impl DirtyComputeState {
+        #[inline]
+        fn mark_write(&mut self, wrote_buf: bool, wrote_img: bool) {
+            self.gpu_write = true;
+            self.wrote_buf |= wrote_buf;
+            self.wrote_img |= wrote_img;
+            let mut add = COMPUTE_DST_COMPUTE | COMPUTE_DST_GRAPHICS | COMPUTE_DST_TRANSFER;
+            if wrote_buf {
+                add |= COMPUTE_DST_INDIRECT;
+            }
+            self.dst |= add;
+        }
+
+        #[inline]
+        fn mark_conservative(&mut self) {
+            self.mark_write(true, true);
+        }
+
+        #[inline]
+        fn clear(&mut self) {
+            self.gpu_write = false;
+            self.sync = false;
+            self.dst = 0;
+            self.wrote_buf = false;
+            self.wrote_img = false;
+        }
+
+        #[inline]
+        fn clear_dst_bits(&mut self, bits: u8) {
+            self.dst &= !bits;
+            if self.dst == 0 {
+                self.clear();
+            }
+        }
+
+        #[inline]
+        fn has_compute_or_indirect(&self) -> bool {
+            self.gpu_write || (self.dst & (COMPUTE_DST_COMPUTE | COMPUTE_DST_INDIRECT)) != 0
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct PreclampedIndirect {
+        cmd_idx: usize,
+        arg_buf: vk::Buffer,
+        arg_off: u64,
+        stride: u32,
+        count_buf: Option<(vk::Buffer, u64)>,
+    }
+
     struct RingState {
         ring: CommandRing,
         tex_layouts: TexLayoutMap,
@@ -3976,9 +4589,7 @@ mod imp {
         vb_half: usize,
         prev_present_seq: u64,
         in_flight_upload_texs: Vec<(u64, Arc<VulkanTexture>)>,
-        dirty_gpu_write: bool,
-        dirty_compute_sync: bool,
-        dirty_compute_dst: u8,
+        dirty_compute: DirtyComputeState,
         profiler: Option<GpuProfiler>,
         breadcrumbs: Option<GpuBreadcrumbs>,
         mem_bars: Vec<vk::MemoryBarrier2<'static>>,
@@ -4016,7 +4627,7 @@ mod imp {
         draw_uav_handles: Vec<(usize, TexIdx)>,
         dirty_uav_reads: Vec<(usize, TexIdx)>,
         dirty_uav_general: Vec<usize>,
-        preclamped_indirect: Vec<(usize, vk::Buffer, u64, u32)>,
+        preclamped_indirect: Vec<PreclampedIndirect>,
         copy_la_srcs: Vec<usize>,
         copy_la_dsts: Vec<(usize, u32, u32)>,
         copy_la_buf_srcs: Vec<(u64, u64)>,
@@ -4927,10 +5538,19 @@ mod imp {
         neutral_grey: Option<NeutralGreyTex>,
         /// Main merge/save `VkPipelineCache` (externally synchronized; ONLY touched by saver/shutdown).
         pipeline_cache: Option<Mutex<PipelineCache>>,
-        /// Shared `VkPipelineCache` for fast `<96 KB` CS, graphics, and RT helper builds (never `dstCache`).
+        /// Shared `VkPipelineCache` for warm base + startup-merged delta PSOs (never `dstCache` after init).
         fast_pipeline_cache: Option<PipelineCache>,
+        /// Tiny crash-safe delta `VkPipelineCache` (`vk-pipeline-cache-delta.bin`) for newly
+        /// compiled PSOs in `warm_single_cache` mode; persisted periodically with zero 2 GiB spike.
+        delta_pipeline_cache: Option<PipelineCache>,
+        /// Initial `fast_pipeline_cache.data_size()` after startup + delta merge (for unchanged skip).
+        fast_cache_initial_bytes: u64,
         /// Per-worker `VkPipelineCache` handles for `pso_slow` threads (eliminates driver lock contention).
         pso_slow_caches: Vec<Arc<Mutex<PipelineCache>>>,
+        /// Fast check + set of SPIR-V cache hex keys newly compiled during this session so
+        /// repeated PSOs referencing the same new shader also route into `delta_pipeline_cache`.
+        session_new_spvs_flag: AtomicBool,
+        session_new_spvs: Mutex<HashSet<String>>,
         cache_save_lock: Mutex<()>,
         cache_save_signal: Option<Arc<(Mutex<CacheSaveReq>, std::sync::Condvar)>>,
         cmd_ring: Mutex<Option<RingState>>,
@@ -4955,12 +5575,14 @@ mod imp {
         ll2_active: AtomicBool,
         present_wait_active: AtomicBool,
         completions: Option<Arc<CompletionHub>>,
-        swapchain: Mutex<Option<VulkanSwapchain>>,
+        swapchain: Arc<Mutex<Option<VulkanSwapchain>>>,
         compositor: Mutex<Option<PlaneCompositor>>,
         depth_blitter: Mutex<Option<DepthPlaneBlitter>>,
         ambient_filter: Mutex<Option<IndirectLightFilter>>,
         upscaler: Mutex<Option<crate::vk_upscale::VkUpscaler>>,
-        mvfg: Mutex<Option<crate::vk_mvfg::MvfgEngine>>,
+        mvfg: Arc<Mutex<Option<crate::vk_mvfg::MvfgEngine>>>,
+        present_pacer: Option<crate::vk_mvfg::AsyncPresentPacer>,
+        mvfg_vram_cached_bytes: AtomicU64,
         indirect_clamper: Option<IndirectClamper>,
         aux_strides: Option<MappedBdaBuffer>,
         aux_view_shifts: Option<MappedBdaBuffer>,
@@ -4986,8 +5608,11 @@ mod imp {
         pso_fast_tx: Option<SyncSender<PsoJob>>,
         pso_vs_tx: Option<SyncSender<PsoJob>>,
         pso_gfx_tx: Option<SyncSender<PsoJob>>,
-        pso_slow_tx: Option<SyncSender<PsoJob>>,
+        pso_slow_queue: Option<Arc<PsoSlowQueue>>,
+        pso_fast_pending: Arc<AtomicUsize>,
         pso_slow_pending: Arc<AtomicUsize>,
+        pso_slow_urgent_pending: Arc<AtomicUsize>,
+        pso_slow_in_flight: Arc<Mutex<HashSet<usize>>>,
         pso_gfx_pending: Arc<AtomicUsize>,
         pso_gfx_in_flight: Arc<Mutex<HashSet<usize>>>,
         pso_slow_done: Arc<(Mutex<()>, Condvar)>,
@@ -5084,6 +5709,19 @@ mod imp {
         gpu_written_gen: AtomicU64,
         mapped_shadow_bytes: AtomicU64,
         vram_shadow_bytes: AtomicU64,
+        /// Monotonic generation bumped whenever a cached shadow's clean/watched state
+        /// transitions (`asking -> u64::MAX`, `demote_priv`, sparse/alloc `dirty_ranges`),
+        /// invalidating `PREIMP_TLS_CLEAN` in O(1) without flushing `TLS_BDA_RANGE_CACHE`.
+        preimp_state_gen: AtomicU64,
+        /// Candidate `(mapped_shadows base VAs, wide_shadows wi indices)` touched by
+        /// unmap/decommit for lazy reclamation. Single mutex paired with
+        /// `reclaim_candidates_pending` updated strictly under lock (zero lost-flag race).
+        reclaim_candidates: Mutex<(HashSet<usize>, HashSet<usize>)>,
+        reclaim_candidates_pending: AtomicBool,
+        last_reclaim_frame: AtomicU64,
+        retired_host_slices_pending: AtomicBool,
+        slab_reclaimed_count: AtomicU64,
+        slab_reclaimed_bytes: AtomicU64,
         /// Deduplicated `VkSampler` cache keyed by raw D3D12 sampler words (avoids 4K sampler limit).
         sampler_cache: Mutex<HashMap<[u32; 13], vk::Sampler>>,
         /// Lightweight texture metadata registered on `hand_out_resource` (zero VRAM until bound).
@@ -5218,12 +5856,24 @@ mod imp {
         last_cache_save_ms: AtomicU64,
         last_saved_pso_count: AtomicU64,
         last_saved_cache_bytes: AtomicU64,
+        delta_pso_dirty: AtomicU64,
+        last_saved_delta_count: AtomicU64,
+        last_delta_save_ms: AtomicU64,
     }
 
     impl Drop for BridgeState {
         fn drop(&mut self) {
+            if let Some(q) = self.pso_slow_queue.take() {
+                q.close();
+            }
+            if let Some(pp) = self.present_pacer.as_ref() {
+                pp.cancel_all();
+            }
             if let Some(rw) = self.rec_worker.take() {
                 rw.shutdown_and_join();
+            }
+            if let Some(pp) = self.present_pacer.take() {
+                pp.shutdown_and_join();
             }
         }
     }
@@ -5288,11 +5938,15 @@ mod imp {
                             .and_then(|dir| std::fs::read(dir.join("vk-pipeline-cache.bin")).ok());
                         let initial_cache_len =
                             initial_cache_bytes.as_ref().map_or(0u64, |b| b.len() as u64);
-                        // When a warm driver cache (>= 64 MiB, e.g. GTA 6's ~307 MiB cache) is
+                        let initial_delta_bytes = cache_dir.as_ref().and_then(|dir| {
+                            std::fs::read(dir.join("vk-pipeline-cache-delta.bin")).ok()
+                        });
+                        // When a warm driver cache (>= 64 MiB, e.g. GTA 6's ~2 GiB cache) is
                         // already on disk, avoid duplicating it across 10 separate VkPipelineCache
-                        // instances (10 x 307 MiB = 3.07 GiB host commit): seed ONLY
-                        // `fast_pipeline_cache`, share it safely across all PSO workers, and keep
-                        // `pipeline_cache` empty until genuinely new binaries grow `data_size()`.
+                        // instances: seed ONLY `fast_pipeline_cache` (plus any startup delta
+                        // merged into it), route brand-new SPIR-V misses into the tiny
+                        // `delta_pipeline_cache` (`vk-pipeline-cache-delta.bin`), and keep
+                        // `pipeline_cache` empty until clean shutdown folds large deltas.
                         let warm_single_cache = initial_cache_len >= (64 << 20);
                         let pipeline_cache = PipelineCache::new(
                             backend.device.clone(),
@@ -5309,6 +5963,62 @@ mod imp {
                             initial_cache_bytes.as_deref(),
                         )
                         .ok();
+                        let delta_pipeline_cache = if warm_single_cache {
+                            PipelineCache::new(
+                                backend.device.clone(),
+                                initial_delta_bytes.as_deref(),
+                            )
+                            .or_else(|_| PipelineCache::new(backend.device.clone(), None))
+                            .ok()
+                        } else {
+                            None
+                        };
+                        if let Some(delta_bytes) = initial_delta_bytes.as_deref()
+                            && !delta_bytes.is_empty()
+                        {
+                            if let (Some(fast), Some(delta)) =
+                                (&fast_pipeline_cache, &delta_pipeline_cache)
+                            {
+                                let merged = unsafe {
+                                    backend
+                                        .device
+                                        .device
+                                        .merge_pipeline_caches(fast.handle, &[delta.handle])
+                                }
+                                .is_ok();
+                                tracing::info!(
+                                    delta_bytes = delta_bytes.len(),
+                                    merged,
+                                    "[victory-vulkan] merged vk-pipeline-cache-delta.bin into warm base pipeline cache"
+                                );
+                            } else if let Ok(tmp_delta) =
+                                PipelineCache::new(backend.device.clone(), Some(delta_bytes))
+                            {
+                                if let Some(fast) = &fast_pipeline_cache {
+                                    let _ = unsafe {
+                                        backend
+                                            .device
+                                            .device
+                                            .merge_pipeline_caches(fast.handle, &[tmp_delta.handle])
+                                    };
+                                }
+                                if let Some(main_mu) = &pipeline_cache
+                                    && let Ok(main_c) = main_mu.lock()
+                                {
+                                    let _ = unsafe {
+                                        backend.device.device.merge_pipeline_caches(
+                                            main_c.handle,
+                                            &[tmp_delta.handle],
+                                        )
+                                    };
+                                }
+                            }
+                        }
+                        let fast_cache_initial_bytes = fast_pipeline_cache
+                            .as_ref()
+                            .and_then(|f| f.data_size().ok())
+                            .map_or(initial_cache_len, |n| n as u64);
+                        drop(initial_delta_bytes);
                         let max_mb: u64 = std::env::var("VICTORY_VK_MAX_MEM_MB")
                             .ok()
                             .and_then(|s| s.trim().parse().ok())
@@ -5349,7 +6059,27 @@ mod imp {
                             None
                         };
                         let indirect_clamper = if m == Mode::Vulkan {
-                            match IndirectClamper::new(backend.device.clone()) {
+                            let clamper_res = if let (Some(rh), Some(sh)) =
+                                (desc_heap.as_ref(), samp_heap.as_ref())
+                            {
+                                let pc_size =
+                                    backend.device.caps.max_push_constants_size.min(256) & !3;
+                                let pc_stages =
+                                    VulkanPipeline::victory_abi_pc_stages(&backend.device);
+                                if pc_size >= 64 {
+                                    IndirectClamper::new_with_descriptor_layouts(
+                                        backend.device.clone(),
+                                        &[rh.set_layout, sh.set_layout],
+                                        pc_size,
+                                        pc_stages,
+                                    )
+                                } else {
+                                    IndirectClamper::new(backend.device.clone())
+                                }
+                            } else {
+                                IndirectClamper::new(backend.device.clone())
+                            };
+                            match clamper_res {
                                 Ok(c) => Some(c),
                                 Err(e) => {
                                     tracing::warn!(
@@ -5381,9 +6111,7 @@ mod imp {
                                 vb_half: 0,
                                 prev_present_seq: 0,
                                 in_flight_upload_texs: Vec::with_capacity(64),
-                                dirty_gpu_write: false,
-                                dirty_compute_sync: false,
-                                dirty_compute_dst: 0,
+                                dirty_compute: DirtyComputeState::default(),
                                 profiler: GpuProfiler::new_if_enabled(backend.device.clone()),
                                 breadcrumbs: GpuBreadcrumbs::new_if_enabled(backend.device.clone()),
                                 mem_bars: Vec::with_capacity(16),
@@ -5700,13 +6428,19 @@ mod imp {
                         let (pso_fast_tx, pso_fast_rx) = sync_channel::<PsoJob>(2048);
                         let (pso_vs_tx, pso_vs_rx) = sync_channel::<PsoJob>(2048);
                         let (pso_gfx_tx, pso_gfx_rx) = sync_channel::<PsoJob>(4096);
-                        let (pso_slow_tx, pso_slow_rx) = sync_channel::<PsoJob>(2048);
                         let worker_stack = std::env::var("VICTORY_WORKER_STACK_MB")
                             .ok()
                             .and_then(|v| v.trim().parse::<usize>().ok())
                             .unwrap_or(64)
                             .saturating_mul(1 << 20);
-                        let pso_slow_default = if warm_single_cache { 3usize } else { 4usize };
+                        let logical_cpus = std::thread::available_parallelism()
+                            .map(|n| n.get())
+                            .unwrap_or(8);
+                        let pso_slow_default = if warm_single_cache {
+                            logical_cpus.div_ceil(2).clamp(4, 6)
+                        } else {
+                            4usize
+                        };
                         let pso_slow_threads = std::env::var("VICTORY_VK_PSO_SLOW_THREADS")
                             .ok()
                             .and_then(|v| v.trim().parse::<usize>().ok())
@@ -5741,7 +6475,12 @@ mod imp {
                         let spv_cache_enabled = std::env::var("VICTORY_VK_SPV_CACHE")
                             .ok()
                             .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("false"));
+                        let pso_fast_pending = Arc::new(AtomicUsize::new(0));
                         let pso_slow_pending = Arc::new(AtomicUsize::new(0));
+                        let pso_slow_urgent_pending = Arc::new(AtomicUsize::new(0));
+                        let pso_slow_in_flight = Arc::new(Mutex::new(HashSet::new()));
+                        let pso_slow_queue =
+                            Arc::new(PsoSlowQueue::new(Arc::clone(&pso_slow_urgent_pending)));
                         let pso_gfx_pending = Arc::new(AtomicUsize::new(0));
                         let pso_gfx_in_flight = Arc::new(Mutex::new(HashSet::new()));
                         let pso_slow_done = Arc::new((Mutex::new(()), Condvar::new()));
@@ -5793,11 +6532,10 @@ mod imp {
                                 }
                             });
                         }
-                        let pso_slow_rx = Arc::new(Mutex::new(pso_slow_rx));
                         let mut pso_slow_caches: Vec<Arc<Mutex<PipelineCache>>> =
                             Vec::with_capacity(if warm_single_cache { 0 } else { pso_slow_threads });
                         for idx in 0..pso_slow_threads {
-                            let rx = pso_slow_rx.clone();
+                            let q = Arc::clone(&pso_slow_queue);
                             let worker_cache = if warm_single_cache {
                                 None
                             } else {
@@ -5818,14 +6556,17 @@ mod imp {
                             }
                             let _ = b.spawn(move || {
                                 loop {
-                                    let job = rx.lock().ok().and_then(|r| r.recv().ok());
-                                    let Some(job) = job else { break };
+                                    let Some((job, _bg_guard)) = q.pop() else {
+                                        break;
+                                    };
                                     run_pso_job(job, worker_cache.as_deref());
                                 }
                             });
                         }
                         drop(initial_cache_bytes);
-                        let cache_save_signal = if cache_dir.is_some() && pipeline_cache.is_some() {
+                        let cache_save_signal = if cache_dir.is_some()
+                            && (pipeline_cache.is_some() || delta_pipeline_cache.is_some())
+                        {
                             let sig = Arc::new((
                                 Mutex::new(CacheSaveReq::default()),
                                 std::sync::Condvar::new(),
@@ -5856,19 +6597,39 @@ mod imp {
                                         let Some(st) = BRIDGE.get().and_then(|o| o.as_ref()) else {
                                             continue;
                                         };
+                                        let now = crate::host::now_ms();
+                                        let urgent_idle = st
+                                            .pso_slow_urgent_pending
+                                            .load(Ordering::Acquire)
+                                            == 0;
+                                        if st.delta_pipeline_cache.is_some() {
+                                            let d_dirty =
+                                                st.delta_pso_dirty.load(Ordering::Acquire);
+                                            let d_saved =
+                                                st.last_saved_delta_count.load(Ordering::Acquire);
+                                            if d_dirty > d_saved {
+                                                let d_last =
+                                                    st.last_delta_save_ms.load(Ordering::Acquire);
+                                                let should_save_delta = force
+                                                    || d_dirty.saturating_sub(d_saved) >= 4
+                                                    || now >= d_last.saturating_add(30_000)
+                                                    || (urgent_idle
+                                                        && now >= d_last.saturating_add(5_000));
+                                                if should_save_delta {
+                                                    save_delta_pipeline_cache(st, false);
+                                                }
+                                            }
+                                        }
                                         let dirty = st.pso_cache_dirty.load(Ordering::Acquire);
                                         let saved = st.last_saved_pso_count.load(Ordering::Acquire);
                                         if dirty <= saved {
                                             continue;
                                         }
-                                        let now = crate::host::now_ms();
                                         let last = st.last_cache_save_ms.load(Ordering::Acquire);
-                                        let slow_idle =
-                                            st.pso_slow_pending.load(Ordering::Acquire) == 0;
                                         let should_save = force
                                             || (dirty.saturating_sub(saved) >= 16
                                                 && now >= last.saturating_add(10_000))
-                                            || (slow_idle && now >= last.saturating_add(2_000));
+                                            || (urgent_idle && now >= last.saturating_add(2_000));
                                         if should_save {
                                             merge_and_save_pipeline_cache(st, false);
                                         }
@@ -5951,6 +6712,17 @@ mod imp {
                                 "[victory-vulkan] dedicated victory-vk-rec async replay thread active"
                             );
                         }
+                        let swapchain = Arc::new(Mutex::new(None));
+                        let mvfg = Arc::new(Mutex::new(None));
+                        let present_pacer = if m == Mode::Vulkan {
+                            crate::vk_mvfg::spawn_async_present_pacer(
+                                backend.device.clone(),
+                                Arc::clone(&swapchain),
+                                Arc::clone(&mvfg),
+                            )
+                        } else {
+                            None
+                        };
                         Some(BridgeState {
                             backend,
                             desc_heap,
@@ -5958,7 +6730,11 @@ mod imp {
                             neutral_grey,
                             pipeline_cache,
                             fast_pipeline_cache,
+                            delta_pipeline_cache,
+                            fast_cache_initial_bytes,
                             pso_slow_caches,
+                            session_new_spvs_flag: AtomicBool::new(false),
+                            session_new_spvs: Mutex::new(HashSet::new()),
                             cache_save_lock: Mutex::new(()),
                             cache_save_signal,
                             cmd_ring: Mutex::new(cmd_ring),
@@ -5972,12 +6748,14 @@ mod imp {
                             ll2_active: AtomicBool::new(false),
                             present_wait_active: AtomicBool::new(false),
                             completions,
-                            swapchain: Mutex::new(None),
+                            swapchain,
                             compositor: Mutex::new(None),
                             depth_blitter: Mutex::new(None),
                             ambient_filter: Mutex::new(None),
                             upscaler: Mutex::new(None),
-                            mvfg: Mutex::new(None),
+                            mvfg,
+                            present_pacer,
+                            mvfg_vram_cached_bytes: AtomicU64::new(0),
                             indirect_clamper,
                             aux_strides,
                             aux_view_shifts,
@@ -5999,8 +6777,11 @@ mod imp {
                             pso_fast_tx: Some(pso_fast_tx),
                             pso_vs_tx: Some(pso_vs_tx),
                             pso_gfx_tx: Some(pso_gfx_tx),
-                            pso_slow_tx: Some(pso_slow_tx),
+                            pso_slow_queue: Some(pso_slow_queue),
+                            pso_fast_pending,
                             pso_slow_pending,
+                            pso_slow_urgent_pending,
+                            pso_slow_in_flight,
                             pso_gfx_pending,
                             pso_gfx_in_flight,
                             pso_slow_done,
@@ -6057,6 +6838,8 @@ mod imp {
                                 vram_alloc_failed: false,
                                 host_chunks: Vec::new(),
                                 host_used: 0,
+                                host_allocated_bytes: 0,
+                                retired_host_slab_slices: Vec::new(),
                                 max_bytes: slab_max_mb << 20,
                                 chunk_bytes: slab_chunk_mb << 20,
                             }),
@@ -6096,6 +6879,13 @@ mod imp {
                             gpu_written_gen: AtomicU64::new(1),
                             mapped_shadow_bytes: AtomicU64::new(0),
                             vram_shadow_bytes: AtomicU64::new(0),
+                            preimp_state_gen: AtomicU64::new(1),
+                            reclaim_candidates: Mutex::new((HashSet::new(), HashSet::new())),
+                            reclaim_candidates_pending: AtomicBool::new(false),
+                            last_reclaim_frame: AtomicU64::new(0),
+                            retired_host_slices_pending: AtomicBool::new(false),
+                            slab_reclaimed_count: AtomicU64::new(0),
+                            slab_reclaimed_bytes: AtomicU64::new(0),
                             sampler_cache: Mutex::new(HashMap::new()),
                             tex_meta: RwLock::new(HashMap::new()),
                             textures: RwLock::new(HashMap::new()),
@@ -6214,6 +7004,9 @@ mod imp {
                             last_cache_save_ms: AtomicU64::new(0),
                             last_saved_pso_count: AtomicU64::new(0),
                             last_saved_cache_bytes: AtomicU64::new(initial_cache_len),
+                            delta_pso_dirty: AtomicU64::new(0),
+                            last_saved_delta_count: AtomicU64::new(0),
+                            last_delta_save_ms: AtomicU64::new(0),
                         })
                     }
                     Err(e) => {
@@ -6519,13 +7312,50 @@ mod imp {
         }
     }
 
+    /// Live VRAM bytes held by MVFG + Hardware OFA (0 when MVFG is `Off`).
+    /// Uses non-blocking `try_lock()` on `st.mvfg` with an atomic cache fallback so it
+    /// never contends with `present_native_frame_on_ring` or risks lock inversion.
+    fn mvfg_vram_bytes(st: &BridgeState) -> usize {
+        if crate::vk_mvfg::active_mode() == crate::vk_mvfg::MvfgMode::Off {
+            return 0;
+        }
+        const MVFG_FALLBACK_BYTES: usize = 43 << 20;
+        const OFA_ESTIMATE_BYTES: u64 = 16 << 20;
+        if let Ok(guard) = st.mvfg.try_lock() {
+            let bytes = match guard.as_ref() {
+                Some(eng) => eng
+                    .vram_budget()
+                    .map_or(MVFG_FALLBACK_BYTES as u64, |b| {
+                        b.total_bytes().saturating_add(OFA_ESTIMATE_BYTES)
+                    }),
+                None => 0,
+            };
+            st.mvfg_vram_cached_bytes.store(bytes, Ordering::Relaxed);
+            return bytes as usize;
+        }
+        let cached = st.mvfg_vram_cached_bytes.load(Ordering::Relaxed) as usize;
+        if cached > 0 { cached } else { MVFG_FALLBACK_BYTES }
+    }
+
     fn vram_res_external_vram_bytes() -> usize {
         let Some(st) = BRIDGE.get().and_then(|o| o.as_ref()) else {
             return 0;
         };
         let tex_vram = st.backend.device.vram.stats().total_block_bytes as usize;
         let legacy_slab_vram = st.vram_shadow_bytes.load(Ordering::Relaxed) as usize;
-        tex_vram.saturating_add(legacy_slab_vram)
+        let card_vram = card_pool_bytes();
+        let rt_vram = crate::vk_rt::total_vram_bytes() as usize;
+        let detile_vram = st
+            .gpu_detiler
+            .as_ref()
+            .map_or(0, |d| d.total_vram_bytes() as usize);
+        let mvfg_vram = mvfg_vram_bytes(st);
+        tex_vram
+            .saturating_add(legacy_slab_vram)
+            .saturating_add(card_vram)
+            .saturating_add(rt_vram)
+            .saturating_add(detile_vram)
+            .saturating_add(mvfg_vram)
     }
 
     fn vram_res_completed_seq() -> u64 {
@@ -8662,6 +9492,144 @@ mod imp {
         }
     }
 
+    /// Conditionally clears `aux_memory_dir` entries covering full 64 KiB pages of
+    /// `[guest_base, guest_base + guest_cap)` ONLY when an entry still stores the exact
+    /// `(copy_id, expected_byte_off)` belonging to this retired slice (ignoring
+    /// `MEMORY_READ_ONLY`). Any page already overwritten by a newer live region/slice is
+    /// left completely untouched.
+    ///
+    /// # Safety
+    /// `dir_u64` must point to at least `max_pages` aligned `u64` slots.
+    unsafe fn clear_mem_dir_slice_pages_matching(
+        dir_u64: *mut u64,
+        max_pages: usize,
+        guest_base: usize,
+        guest_cap: usize,
+        copy_id: u32,
+        base_off: u64,
+        buf_len: u64,
+    ) -> usize {
+        if guest_cap == 0 || copy_id == 0 || max_pages == 0 {
+            return 0;
+        }
+        let lo = guest_base as u64;
+        let end = lo.saturating_add(guest_cap as u64);
+        let first_pg_addr = lo.next_multiple_of(65_536);
+        let last_pg_end = end & !65_535;
+        if first_pg_addr >= last_pg_end {
+            return 0;
+        }
+        let first_pg = (first_pg_addr >> 16) as usize;
+        let last_pg = ((last_pg_end - 1) >> 16) as usize;
+        let mut cleared = 0usize;
+        for pg in first_pg..=last_pg.min(max_pages.saturating_sub(1)) {
+            let page_start = (pg as u64) << 16;
+            let byte_off = base_off.saturating_add(page_start - lo);
+            if byte_off > u64::from(u32::MAX) || byte_off >= buf_len {
+                break;
+            }
+            let expected_off = byte_off as u32;
+            // SAFETY: aligned entry of the mapped directory (or unit-test backing array).
+            let entry = unsafe { AtomicU64::from_ptr(dir_u64.add(pg)) };
+            let mut cur = entry.load(Ordering::SeqCst);
+            while ((cur as u32) & !victory_shader::emit::MEMORY_READ_ONLY) == copy_id
+                && (cur >> 32) as u32 == expected_off
+            {
+                match entry.compare_exchange(cur, 0, Ordering::SeqCst, Ordering::SeqCst) {
+                    Ok(_) => {
+                        cleared += 1;
+                        break;
+                    }
+                    Err(now) => cur = now,
+                }
+            }
+        }
+        cleared
+    }
+
+    /// Conditionally clears `aux_memory_dir` pages belonging to a detached/retired slab slice
+    /// (called immediately in Phase 1 right after detaching from CPU maps so remapped VAs can
+    /// re-stamp cleanly via `stamp_mem_dir_slab_range_ex(..., only_if_empty: true)`, and
+    /// re-run idempotently in Phase 2 before returning the slice to `free_ranges`).
+    /// Returns the number of directory entries actually cleared.
+    fn clear_mem_dir_slab_slice(
+        st: &BridgeState,
+        guest_base: usize,
+        guest_cap: usize,
+        slab_idx: usize,
+        slab_off: usize,
+        slab_cap: usize,
+    ) -> usize {
+        const CHUNK_BYTES: usize = 1usize << 31;
+        if guest_cap == 0 || slab_off >= slab_cap {
+            return 0;
+        }
+        let Some(dir) = st.aux_memory_dir.as_ref() else {
+            return 0;
+        };
+        let max_pages = (victory_shader::emit::MEMORY_PAGES as usize).saturating_sub(1);
+        let dir_u64 = dir.mapped.cast::<u64>();
+        let end_off = slab_off.saturating_add(guest_cap).min(slab_cap);
+        if slab_cap <= CHUNK_BYTES {
+            let copy_id = st
+                .mem_dir
+                .lock()
+                .ok()
+                .and_then(|md| md.slab_copy_ids.get(slab_idx).copied())
+                .unwrap_or(0);
+            if copy_id != 0 {
+                // SAFETY: `dir.mapped` holds `MEMORY_PAGES` aligned u64 slots.
+                return unsafe {
+                    clear_mem_dir_slice_pages_matching(
+                        dir_u64,
+                        max_pages,
+                        guest_base,
+                        end_off.saturating_sub(slab_off),
+                        copy_id,
+                        slab_off as u64,
+                        slab_cap as u64,
+                    )
+                };
+            }
+            return 0;
+        }
+        let mut total_cleared = 0usize;
+        let mut cur_off = slab_off;
+        while cur_off < end_off {
+            let chunk_idx = (cur_off / CHUNK_BYTES) as u32;
+            let chunk_base = (chunk_idx as usize) * CHUNK_BYTES;
+            let chunk_len = slab_cap.saturating_sub(chunk_base).min(CHUNK_BYTES);
+            let sub_end = end_off.min(chunk_base.saturating_add(chunk_len));
+            let sub_len = sub_end.saturating_sub(cur_off);
+            if sub_len == 0 {
+                break;
+            }
+            let copy_id = st
+                .mem_dir
+                .lock()
+                .ok()
+                .and_then(|md| md.slab_chunk_copy_ids.get(&(slab_idx, chunk_idx)).copied())
+                .unwrap_or(0);
+            if copy_id != 0 {
+                let cur_lo = guest_base.saturating_add(cur_off - slab_off);
+                // SAFETY: `dir.mapped` holds `MEMORY_PAGES` aligned u64 slots.
+                total_cleared += unsafe {
+                    clear_mem_dir_slice_pages_matching(
+                        dir_u64,
+                        max_pages,
+                        cur_lo,
+                        sub_len,
+                        copy_id,
+                        (cur_off - chunk_base) as u64,
+                        chunk_len as u64,
+                    )
+                };
+            }
+            cur_off = sub_end;
+        }
+        total_cleared
+    }
+
     fn mark_mem_dir_writable(st: &BridgeState, start: u64, len: u64) {
         if len == 0 {
             return;
@@ -8822,13 +9790,57 @@ mod imp {
         }
     }
 
+    fn save_delta_pipeline_cache(st: &BridgeState, is_shutdown: bool) -> bool {
+        let (Some(dir), Some(delta)) = (&st.cache_dir, &st.delta_pipeline_cache) else {
+            return false;
+        };
+        let _save_guard = st.cache_save_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let dirty = st.delta_pso_dirty.load(Ordering::Acquire);
+        let prev_saved = st.last_saved_delta_count.load(Ordering::Acquire);
+        if dirty <= prev_saved {
+            return false;
+        }
+        let delta_path = dir.join("vk-pipeline-cache-delta.bin");
+        match delta.save_to_file(&delta_path) {
+            Ok(bytes) => {
+                st.last_saved_delta_count.store(dirty, Ordering::Release);
+                st.last_delta_save_ms
+                    .store(crate::host::now_ms(), Ordering::Release);
+                tracing::info!(
+                    bytes,
+                    delta_psos = dirty,
+                    shutdown = is_shutdown,
+                    "[victory-vulkan] saved vk-pipeline-cache-delta.bin"
+                );
+                true
+            }
+            Err(e) => {
+                tracing::warn!(
+                    error = %format!("{e:#}"),
+                    shutdown = is_shutdown,
+                    "[victory-vulkan] failed to save vk-pipeline-cache-delta.bin"
+                );
+                false
+            }
+        }
+    }
+
     fn merge_and_save_pipeline_cache(st: &BridgeState, is_shutdown: bool) -> bool {
         let (Some(dir), Some(main_mu)) = (&st.cache_dir, &st.pipeline_cache) else {
             return false;
         };
+        if is_shutdown && st.delta_pipeline_cache.is_some() {
+            let _ = save_delta_pipeline_cache(st, true);
+        }
         let _save_guard = st.cache_save_lock.lock().unwrap_or_else(|e| e.into_inner());
         let dirty = st.pso_cache_dirty.load(Ordering::Acquire);
         let prev_saved = st.last_saved_pso_count.load(Ordering::Acquire);
+        let delta_bytes = st
+            .delta_pipeline_cache
+            .as_ref()
+            .and_then(|d| d.data_size().ok())
+            .map_or(0u64, |n| n as u64);
+        let fold_large_delta = is_shutdown && delta_bytes >= (64 << 20);
         if !is_shutdown && dirty <= prev_saved {
             return false;
         }
@@ -8836,21 +9848,24 @@ mod imp {
         let prev_bytes = st.last_saved_cache_bytes.load(Ordering::Acquire);
         // Zero-allocation short-circuit: when running in warm single-cache mode (no slow worker
         // caches), query `vkGetPipelineCacheData(size)` first. If the serialized driver blob size
-        // is unchanged (all PSOs were cache hits), skip the 307 MiB merge/Vec/disk write entirely
-        // so we never trigger a transient host-commit spike (`VK_ERROR_OUT_OF_HOST_MEMORY`).
+        // is unchanged and delta has not grown large enough to fold into the base cache, skip
+        // the ~2 GiB merge/Vec/disk write entirely.
         if st.pso_slow_caches.is_empty()
             && let Some(fast) = &st.fast_pipeline_cache
             && prev_bytes > 0
             && let Ok(cur_bytes) = fast.data_size()
         {
-            if cur_bytes as u64 == prev_bytes && path.exists() {
+            let fast_unchanged =
+                cur_bytes as u64 == prev_bytes || cur_bytes as u64 == st.fast_cache_initial_bytes;
+            if fast_unchanged && !fold_large_delta && path.exists() {
                 st.last_saved_pso_count.store(dirty, Ordering::Release);
                 st.last_cache_save_ms
                     .store(crate::host::now_ms(), Ordering::Release);
                 return false;
             }
             // Defer saving an already-warm >= 64 MiB driver cache until clean shutdown so
-            // mid-gameplay never incurs a ~600 MiB merge + Vec serialization commit spike.
+            // mid-gameplay never incurs a multi-hundred-MiB/2 GiB merge + serialization spike
+            // (brand-new shaders are persisted continuously via `vk-pipeline-cache-delta.bin`).
             if !is_shutdown && prev_bytes >= (64 << 20) && path.exists() {
                 st.last_saved_pso_count.store(dirty, Ordering::Release);
                 st.last_cache_save_ms
@@ -8866,6 +9881,18 @@ mod imp {
                     .device
                     .merge_pipeline_caches(main_cache.handle, &[fast.handle])
             };
+        }
+        let mut merged_delta = false;
+        if let Some(delta) = &st.delta_pipeline_cache
+            && delta_bytes > 0
+        {
+            merged_delta = unsafe {
+                st.backend
+                    .device
+                    .device
+                    .merge_pipeline_caches(main_cache.handle, &[delta.handle])
+            }
+            .is_ok();
         }
         let mut merged_slow = 0usize;
         for wc in &st.pso_slow_caches {
@@ -8883,6 +9910,7 @@ mod imp {
             }
         }
         if prev_bytes > 0
+            && !merged_delta
             && let Ok(cur_bytes) = main_cache.data_size()
             && cur_bytes as u64 == prev_bytes
             && path.exists()
@@ -8911,9 +9939,13 @@ mod imp {
                     .store(bytes as u64, Ordering::Release);
                 st.last_cache_save_ms
                     .store(crate::host::now_ms(), Ordering::Release);
+                if merged_delta {
+                    let _ = std::fs::remove_file(dir.join("vk-pipeline-cache-delta.bin"));
+                }
                 tracing::info!(
                     bytes,
                     psos = dirty,
+                    merged_delta,
                     merged_slow,
                     total_slow = st.pso_slow_caches.len(),
                     shutdown = is_shutdown,
@@ -8936,7 +9968,9 @@ mod imp {
         let Some(st) = BRIDGE.get().and_then(|o| o.as_ref()) else {
             return;
         };
-        if st.pso_cache_dirty.load(Ordering::Acquire) > 0 {
+        if st.pso_cache_dirty.load(Ordering::Acquire) > 0
+            || st.delta_pso_dirty.load(Ordering::Acquire) > 0
+        {
             let _ = merge_and_save_pipeline_cache(st, true);
         }
     }
@@ -9145,6 +10179,125 @@ mod imp {
             }
         }
         out
+    }
+
+    /// Pure zero-allocation helper checking whether `[at, at + len)` maps to a single
+    /// contiguous non-zero `(base_bda, buf_len)` slice in `dir_u64[..max_dir]` + `copy_info`.
+    ///
+    /// # Safety
+    /// `dir_u64` must be valid for volatile reads up to `max_dir` entries.
+    #[inline]
+    unsafe fn is_single_contiguous_dir_range_raw(
+        dir_u64: *const u64,
+        max_dir: usize,
+        copy_info: &[Option<(u64, u64)>],
+        at: u64,
+        len: u64,
+    ) -> bool {
+        if len == 0 {
+            return true;
+        }
+        let Some(end) = at.checked_add(len) else {
+            return false;
+        };
+        let first_pg = at >> 16;
+        let last_pg = (end - 1) >> 16;
+        let needed = last_pg.saturating_sub(first_pg).saturating_add(1);
+        if needed > 4096 || (last_pg as usize) >= max_dir {
+            return false;
+        }
+        // SAFETY: `first_pg <= last_pg < max_dir`.
+        let pair0 = unsafe { dir_u64.add(first_pg as usize).read_volatile() };
+        let copy_id0 = (pair0 as u32) & !victory_shader::emit::MEMORY_READ_ONLY;
+        let off0 = (pair0 >> 32) as u64;
+        if copy_id0 == 0 {
+            return false;
+        }
+        let Some((base_bda0, buf_len0)) = copy_info.get(copy_id0 as usize).copied().flatten() else {
+            return false;
+        };
+        if base_bda0 == 0 {
+            return false;
+        }
+        let intra = at & 0xffff;
+        let Some(end_off) = off0.checked_add(intra).and_then(|o| o.checked_add(len)) else {
+            return false;
+        };
+        if end_off > buf_len0 {
+            return false;
+        }
+        for n in 1..needed {
+            let pg = (first_pg + n) as usize;
+            // SAFETY: `pg <= last_pg < max_dir`.
+            let pair = unsafe { dir_u64.add(pg).read_volatile() };
+            let copy_id = (pair as u32) & !victory_shader::emit::MEMORY_READ_ONLY;
+            let page_off = (pair >> 32) as u64;
+            if copy_id == 0 || off0.checked_add(n << 16) != Some(page_off) {
+                return false;
+            }
+            if copy_id != copy_id0 {
+                let Some((bda, blen)) = copy_info.get(copy_id as usize).copied().flatten() else {
+                    return false;
+                };
+                if bda != base_bda0 || blen != buf_len0 {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Zero-allocation check whether `[at, at + len)` is backed by a single contiguous
+    /// GPU-addressable buffer stamped in `aux_memory_dir` (exact semantics of
+    /// `host.rs::vk_dst_is_gpu_addressable`, zero `Vec` heap allocations, and skips locking
+    /// `st.mem_dir` completely when page 0 is unstamped).
+    pub(crate) fn vk_is_single_contiguous_gpu_range(at: u64, len: u64) -> bool {
+        if len == 0 {
+            return true;
+        }
+        let Some(end) = at.checked_add(len) else {
+            return false;
+        };
+        let Some(st) = get() else {
+            return false;
+        };
+        let Some(dir) = st.aux_memory_dir.as_ref() else {
+            return false;
+        };
+        let first_pg = at >> 16;
+        let last_pg = (end - 1) >> 16;
+        let needed = last_pg.saturating_sub(first_pg).saturating_add(1);
+        let max_dir = (victory_shader::emit::MEMORY_PAGES as usize).saturating_sub(1);
+        if needed > 4096 || (last_pg as usize) >= max_dir {
+            return false;
+        }
+        let dir_u64 = dir.mapped.cast::<u64>();
+        // Fast-reject unstamped page 0 without taking `st.mem_dir.lock()`.
+        // SAFETY: `first_pg <= last_pg < max_dir`.
+        let pair0 = unsafe { dir_u64.add(first_pg as usize).read_volatile() };
+        if ((pair0 as u32) & !victory_shader::emit::MEMORY_READ_ONLY) == 0 {
+            return false;
+        }
+        let Ok(md) = st.mem_dir.lock() else {
+            return false;
+        };
+        // SAFETY: `dir.mapped` holds `MEMORY_PAGES` aligned u64 slots (`max_dir < MEMORY_PAGES`).
+        unsafe { is_single_contiguous_dir_range_raw(dir_u64, max_dir, &md.copy_info, at, len) }
+    }
+
+    /// Lock-free monotonic epoch covering every change that can alter
+    /// `vk_is_single_contiguous_gpu_range` / `vk_dst_is_gpu_addressable` / `vk_copy_is_gpu_only`
+    /// (`mem_map_epoch`, `mem_unmap_epoch`, `freeing_gen`, `vk_vram_residency::residency_gen`).
+    #[inline]
+    pub(crate) fn vk_gpu_addr_epoch() -> u64 {
+        let Some(st) = get() else {
+            return 0;
+        };
+        st.mem_map_epoch
+            .load(Ordering::Acquire)
+            .wrapping_add(st.mem_unmap_epoch.load(Ordering::Acquire))
+            .wrapping_add(st.freeing_gen.load(Ordering::Acquire))
+            .wrapping_add(crate::vk_vram_residency::residency_gen())
     }
 
     pub(crate) fn vk_mark_gpu_written(at: u64, len: u64) {
@@ -9407,12 +10560,450 @@ mod imp {
         unsafe { copy_guest_or_zero(src_va, dst, len) };
     }
 
+    /// Phase-2 recycling of retired host slab slices whose GPU submissions have completed
+    /// (`completed_seq >= ready_seq`). Clears matching `(copy_id, expected_off)` entries in
+    /// Returns the minimum completed `SLAB_DIFF_EPOCH` required before any retired host slab
+    /// slice may be recycled. Acquires `st.slab_uploads` -> `SLAB_DIFF_EPOCH` (exact same lock
+    /// order as `drain_stage_a_slab_uploads` and `flush_slab_uploads`) so pending staged
+    /// `SlabHostCopy` / `pending_dev` / `pending_zero_fills` writes are paired atomically with
+    /// their owning `cur_epoch`.
+    fn current_slab_retire_epoch(st: &BridgeState) -> u64 {
+        if IN_VK_REC.with(|c| c.get()) {
+            // Any mid-batch inline upload flushes inside this exact RecJob::Batch before
+            // `finish_submitting_job` advances `submitted_ticket`; wait for all already-drained
+            // global epochs (`cur_epoch - 1`) in addition to the RecQueue ticket.
+            return slab_diff_current_epoch().saturating_sub(1);
+        }
+        if let Ok(q) = st.slab_uploads.lock() {
+            let has_pending = !q.pending_zero_fills.is_empty()
+                || !q.pending_host.is_empty()
+                || !q.pending_dev.is_empty();
+            let cur_ep = slab_diff_current_epoch();
+            return if has_pending {
+                cur_ep
+            } else {
+                cur_ep.saturating_sub(1)
+            };
+        }
+        slab_diff_current_epoch()
+    }
+
+    /// Captures the exact 2-part GPU-safe retirement fence AFTER Phase-1 detach &
+    /// `aux_memory_dir` clear:
+    /// 1. `retire_ticket` + optional immediate `ready_seq` (when `submitted_ticket >= retire_ticket`,
+    ///    otherwise latched on drain once `submitted_ticket >= retire_ticket`, handling arbitrary
+    ///    multi-submit `RecJob::Present` / MVFG / OFA submissions without undercounting).
+    /// 2. `ready_slab_epoch` so queued `st.slab_uploads` (`SlabHostCopy` / `pending_dev`) cannot
+    ///    overwrite a recycled host slice even across non-batch `Present`/`FlushUploads` submits.
+    fn capture_host_slab_retire_fence(st: &BridgeState) -> (u64, Option<u64>, u64) {
+        let ready_slab_epoch = current_slab_retire_epoch(st);
+        let retire_ticket = rec_next_ticket(st);
+        // Load `submitted_ticket` BEFORE `last_submit_seq`: `RecWorker` stores `last_submit_seq`
+        // (Release) before advancing `submitted_ticket` (Release), so Acquire-Release transitivity
+        // guarantees `last_submit_seq` includes every Vulkan submit from tickets <= `retire_ticket`.
+        let submitted = rec_submitted_ticket(st);
+        let ready_seq = if submitted >= retire_ticket {
+            Some(st.last_submit_seq.load(Ordering::Acquire))
+        } else {
+            None
+        };
+        (retire_ticket, ready_seq, ready_slab_epoch)
+    }
+
+    /// Phase-2 GPU-safe reclamation drain: extracts retired host slices whose 2-part fence
+    /// (`submitted_ticket >= retire_ticket`, `completed_seq >= latched ready_seq`, AND
+    /// `completed_slab_epoch >= ready_slab_epoch`) has completed, re-runs idempotent
+    /// `aux_memory_dir` cleanup and invalidates `SlabInFlightDiff` shadows OUTSIDE
+    /// `mapped_slab_alloc`, then returns `[slab_off, slab_off + alloc_bytes)` to
+    /// `HostSlabChunk::free_ranges`.
+    fn drain_retired_host_slab_slices(st: &BridgeState) -> usize {
+        if !st.retired_host_slices_pending.load(Ordering::Acquire) {
+            return 0;
+        }
+        let submitted_ticket = rec_submitted_ticket(st);
+        let last_submit_seq = st.last_submit_seq.load(Ordering::Acquire);
+        let done = st
+            .completions
+            .as_ref()
+            .map_or(0, |h| h.semaphore_value())
+            .max(st.last_completed_seq.load(Ordering::Acquire));
+        if done > 0 {
+            st.last_completed_seq.fetch_max(done, Ordering::Release);
+        }
+        let (_, completed_slab_epoch) = slab_diff_epoch_snapshot(done);
+        let ready = {
+            let Ok(mut alloc) = st.mapped_slab_alloc.lock() else {
+                return 0;
+            };
+            let ready = alloc.take_ready_retired_slices(
+                submitted_ticket,
+                last_submit_seq,
+                done,
+                completed_slab_epoch,
+            );
+            if alloc.retired_host_slab_slices.is_empty() {
+                st.retired_host_slices_pending.store(false, Ordering::Release);
+            }
+            ready
+        };
+        if ready.is_empty() {
+            return 0;
+        }
+        // Snapshot `(buffer_raw, capacity)` for touched slabs outside `mapped_slab_alloc`.
+        let slab_meta: Vec<(u64, usize, bool)> = {
+            let Ok(slabs) = st.mapped_slabs.read() else {
+                return 0;
+            };
+            ready
+                .iter()
+                .map(|r| {
+                    slabs.get(r.slab_idx).map_or((0, 0, false), |s| {
+                        (
+                            victory_vulkan::vk::Handle::as_raw(s.buffer),
+                            s.capacity,
+                            !s.mapped.is_null(),
+                        )
+                    })
+                })
+                .collect()
+        };
+        // Step 1 (ZERO locks held across dir/diff cleanup, and slices are NOT yet in `free_ranges`):
+        // Idempotently re-clear matching `aux_memory_dir` pages (in case a concurrent stamp raced
+        // Phase 1) and invalidate `SlabInFlightDiff` shadows.
+        let diff_st = slab_in_flight_diff();
+        let mut dir_cleared = 0usize;
+        for (r, &(buf_raw, slab_cap, is_host_mapped)) in ready.iter().zip(slab_meta.iter()) {
+            if r.guest_cap > 0 && slab_cap > 0 {
+                dir_cleared += clear_mem_dir_slab_slice(
+                    st,
+                    r.guest_base,
+                    r.guest_cap,
+                    r.slab_idx,
+                    r.slab_off,
+                    slab_cap,
+                );
+            }
+            if is_host_mapped && buf_raw != 0 && r.alloc_bytes > 0 {
+                diff_st.invalidate_shadows(
+                    buf_raw,
+                    r.slab_off,
+                    r.slab_off.saturating_add(r.alloc_bytes),
+                );
+            }
+        }
+        if dir_cleared > 0 {
+            st.mem_unmap_epoch.fetch_add(1, Ordering::Release);
+        }
+        // Step 2: Return freed ranges to `HostSlabChunk::free_ranges` (coalescing adjacent holes).
+        let mut recycled_count = 0usize;
+        let mut recycled_bytes = 0u64;
+        if let Ok(mut alloc) = st.mapped_slab_alloc.lock() {
+            for r in &ready {
+                if alloc.recycle_host_slice(r.slab_idx, r.slab_off, r.alloc_bytes) {
+                    recycled_count += 1;
+                    recycled_bytes = recycled_bytes.saturating_add(r.alloc_bytes as u64);
+                }
+            }
+            let vram_used = st.vram_shadow_bytes.load(Ordering::Relaxed);
+            st.mapped_shadow_bytes
+                .store(vram_used + alloc.host_used as u64, Ordering::Relaxed);
+        }
+        if recycled_count > 0 {
+            st.slab_reclaimed_count
+                .fetch_add(recycled_count as u64, Ordering::Relaxed);
+            st.slab_reclaimed_bytes
+                .fetch_add(recycled_bytes, Ordering::Relaxed);
+        }
+        recycled_count
+    }
+
+    /// Pure read-only verification that EVERY page of `[base, base + cap)` is uncommitted
+    /// (`MEM_FREE`/`MEM_RESERVE`) and has zero live soft views (`watch::soft`).
+    fn is_guest_range_completely_uncommitted(base: usize, cap: usize) -> bool {
+        if cap == 0 {
+            return false;
+        }
+        let Some(end) = base.checked_add(cap) else {
+            return false;
+        };
+        if crate::watch::soft().is_some_and(|s| !(s.runs)(base, cap).is_empty()) {
+            return false;
+        }
+        if crate::watch::is_range_all_absent(base, cap) {
+            return true;
+        }
+        use windows_sys::Win32::System::Memory::{
+            MEM_FREE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, VirtualQuery,
+        };
+        let mut cur = base;
+        let mut steps = 0usize;
+        while cur < end && steps < 4096 {
+            steps += 1;
+            let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            let q = unsafe {
+                VirtualQuery(
+                    cur as *const c_void,
+                    &mut m,
+                    std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+                )
+            };
+            if q == 0 || m.RegionSize == 0 {
+                return false;
+            }
+            if m.State != MEM_FREE && m.State != MEM_RESERVE {
+                return false;
+            }
+            let seg_end = (m.BaseAddress as usize).saturating_add(m.RegionSize);
+            if seg_end <= cur {
+                return false;
+            }
+            cur = seg_end;
+        }
+        cur >= end
+    }
+
+    /// Phase-1 reclamation pass (run on `victory-submit` with ZERO BridgeState locks held):
+    /// inspects unmap-touched `mapped_shadows` & `wide_shadows`, detaches slices whose entire
+    /// guest range `[base, base + cap)` is now completely uncommitted, clears their matching
+    /// `aux_memory_dir` pages immediately so remapped VAs can re-stamp cleanly, bumps
+    /// `mem_unmap_epoch`, and queues their host slab ranges into `retired_host_slab_slices`
+    /// behind the exact 2-part `(RecQueue ticket -> latched seq, SLAB_DIFF_EPOCH)` fence.
+    fn reclaim_unmapped_host_shadows(st: &BridgeState) {
+        const MAX_CANDIDATES_PER_PASS: usize = 256;
+        let mut mapped_keys: Vec<usize> = Vec::new();
+        let mut wide_keys: Vec<usize> = Vec::new();
+        if let Ok(mut cands) = st.reclaim_candidates.lock() {
+            if !cands.0.is_empty() {
+                mapped_keys = cands.0.iter().copied().take(MAX_CANDIDATES_PER_PASS).collect();
+                for &k in &mapped_keys {
+                    cands.0.remove(&k);
+                }
+            }
+            if !cands.1.is_empty() {
+                wide_keys = cands.1.iter().copied().take(MAX_CANDIDATES_PER_PASS).collect();
+                for &k in &wide_keys {
+                    cands.1.remove(&k);
+                }
+            }
+            st.reclaim_candidates_pending
+                .store(!cands.0.is_empty() || !cands.1.is_empty(), Ordering::Release);
+        }
+        if mapped_keys.is_empty() && wide_keys.is_empty() {
+            let _ = drain_retired_host_slab_slices(st);
+            return;
+        }
+        let slab_info: Vec<(bool, usize)> = match st.mapped_slabs.read() {
+            Ok(slabs) => slabs
+                .iter()
+                .map(|s| (!s.is_device_local && s.sparse.is_none(), s.capacity))
+                .collect(),
+            Err(_) => return,
+        };
+        let mut mapped_snaps: Vec<(usize, usize, usize, usize)> = Vec::new();
+        if !mapped_keys.is_empty()
+            && let Ok(smap) = st.mapped_shadows.read()
+        {
+            for &base in &mapped_keys {
+                if let Some(e) = smap.get(&base)
+                    && e.cap > 0
+                    && !e.is_sparse_mapped
+                    && e.dirty_ranges.is_empty()
+                    && slab_info.get(e.slab_idx).is_some_and(|&(recl, _)| recl)
+                {
+                    mapped_snaps.push((base, e.cap, e.slab_idx, e.slab_off));
+                }
+            }
+        }
+        let mut wide_snaps: Vec<(usize, usize, usize, usize, usize)> = Vec::new();
+        if !wide_keys.is_empty()
+            && let Ok(wide) = st.wide_shadows.read()
+        {
+            for &wi in &wide_keys {
+                if let Some(Some(e)) = wide.entries.get(wi)
+                    && e.cap > 0
+                    && e.dirty_ranges.is_empty()
+                    && slab_info.get(e.slab_idx).is_some_and(|&(recl, _)| recl)
+                {
+                    wide_snaps.push((wi, e.base, e.cap, e.slab_idx, e.slab_off));
+                }
+            }
+        }
+        if mapped_snaps.is_empty() && wide_snaps.is_empty() {
+            let _ = drain_retired_host_slab_slices(st);
+            return;
+        }
+
+        // Verify uncommitted status with ZERO BridgeState locks held; defer cleanly if a
+        // `watch::Remapping` is actively in progress or a remap/alloc raced our probe.
+        let requeue = |m_keys: &[usize], w_keys: &[usize]| {
+            if let Ok(mut cands) = st.reclaim_candidates.lock() {
+                cands.0.extend(m_keys.iter().copied());
+                cands.1.extend(w_keys.iter().copied());
+                st.reclaim_candidates_pending
+                    .store(!cands.0.is_empty() || !cands.1.is_empty(), Ordering::Release);
+            }
+        };
+        let changes_before = crate::watch::changes();
+        if (changes_before & 1) != 0 {
+            requeue(&mapped_keys, &wide_keys);
+            return;
+        }
+        let gen_before = st.freeing_gen.load(Ordering::Acquire);
+        let dead_mapped: Vec<(usize, usize, usize, usize)> = mapped_snaps
+            .into_iter()
+            .filter(|&(base, cap, _, _)| is_guest_range_completely_uncommitted(base, cap))
+            .collect();
+        let dead_wide: Vec<(usize, usize, usize, usize, usize)> = wide_snaps
+            .into_iter()
+            .filter(|&(_, base, cap, _, _)| is_guest_range_completely_uncommitted(base, cap))
+            .collect();
+        if crate::watch::changes() != changes_before
+            || st.freeing_gen.load(Ordering::Acquire) != gen_before
+        {
+            requeue(&mapped_keys, &wide_keys);
+            return;
+        }
+
+        // Phase 1: Detach confirmed-dead slices from CPU maps & bump `mem_unmap_epoch`, then
+        // immediately clear their matching `aux_memory_dir` pages (outside `mapped_shadows` /
+        // `wide_shadows` locks) so remapped VAs can re-stamp cleanly via `only_if_empty: true`.
+        // Backing host slab offsets remain untouched until Phase 2 completes the 2-part GPU fence!
+        let mut detached: Vec<(usize, usize, usize, usize)> = Vec::new(); // (base, cap, slab_idx, slab_off)
+        let mut raced_during_detach = false;
+        if !dead_mapped.is_empty()
+            && let Ok(mut smap) = st.mapped_shadows.write()
+        {
+            if crate::watch::changes() == changes_before
+                && st.freeing_gen.load(Ordering::Acquire) == gen_before
+            {
+                let mut detached_here = false;
+                for (base, cap, slab_idx, slab_off) in dead_mapped {
+                    let still_dead = smap.get(&base).is_some_and(|e| {
+                        e.cap == cap
+                            && e.slab_idx == slab_idx
+                            && e.slab_off == slab_off
+                            && !e.is_sparse_mapped
+                            && e.dirty_ranges.is_empty()
+                    });
+                    if still_dead && smap.remove(&base).is_some() {
+                        detached.push((base, cap, slab_idx, slab_off));
+                        detached_here = true;
+                    }
+                }
+                if detached_here {
+                    st.mem_map_epoch.fetch_add(1, Ordering::Release);
+                    st.mem_unmap_epoch.fetch_add(1, Ordering::Release);
+                }
+            } else {
+                raced_during_detach = true;
+            }
+        }
+        if !dead_wide.is_empty()
+            && let Ok(mut wide) = st.wide_shadows.write()
+        {
+            if crate::watch::changes() == changes_before
+                && st.freeing_gen.load(Ordering::Acquire) == gen_before
+            {
+                let mut detached_here = false;
+                for (wi, base, cap, slab_idx, slab_off) in dead_wide {
+                    let still_dead = wide.entries.get(wi).and_then(|o| o.as_ref()).is_some_and(
+                        |e| {
+                            e.base == base
+                                && e.cap == cap
+                                && e.slab_idx == slab_idx
+                                && e.slab_off == slab_off
+                                && e.dirty_ranges.is_empty()
+                        },
+                    );
+                    if still_dead && wide.remove(wi).is_some() {
+                        detached.push((base, cap, slab_idx, slab_off));
+                        detached_here = true;
+                    }
+                }
+                if detached_here {
+                    st.mem_map_epoch.fetch_add(1, Ordering::Release);
+                    st.mem_unmap_epoch.fetch_add(1, Ordering::Release);
+                }
+            } else {
+                raced_during_detach = true;
+            }
+        }
+        if raced_during_detach {
+            requeue(&mapped_keys, &wide_keys);
+        }
+        if !detached.is_empty() {
+            let mut dir_cleared = 0usize;
+            for &(base, cap, slab_idx, slab_off) in &detached {
+                let slab_cap = slab_info.get(slab_idx).map_or(0, |&(_, c)| c);
+                if cap > 0 && slab_cap > 0 {
+                    dir_cleared +=
+                        clear_mem_dir_slab_slice(st, base, cap, slab_idx, slab_off, slab_cap);
+                }
+            }
+            if dir_cleared > 0 {
+                st.mem_unmap_epoch.fetch_add(1, Ordering::Release);
+            }
+            let (retire_ticket, ready_seq, ready_slab_epoch) = capture_host_slab_retire_fence(st);
+            if let Ok(mut alloc) = st.mapped_slab_alloc.lock() {
+                for (base, cap, slab_idx, slab_off) in detached {
+                    alloc.retire_host_slice(RetiredHostSlabSlice {
+                        retire_ticket,
+                        ready_seq,
+                        ready_slab_epoch,
+                        slab_idx,
+                        slab_off,
+                        alloc_bytes: cap.next_multiple_of(256),
+                        guest_base: base,
+                        guest_cap: cap,
+                    });
+                }
+                st.retired_host_slices_pending.store(true, Ordering::Release);
+            }
+        }
+        let _ = drain_retired_host_slab_slices(st);
+    }
+
+    /// Periodic trigger on `victory-submit`: runs [`reclaim_unmapped_host_shadows`] whenever
+    /// candidates are pending and either >= 15 frames have elapsed or live slab usage exceeds
+    /// 50% of `max_bytes` (every 2 frames under pressure), and drains completed Phase-2 slices.
+    fn reclaim_unmapped_host_shadows_if_due(st: &BridgeState) {
+        if st.retired_host_slices_pending.load(Ordering::Acquire) {
+            let _ = drain_retired_host_slab_slices(st);
+        }
+        if !st.reclaim_candidates_pending.load(Ordering::Acquire) {
+            return;
+        }
+        let frame = crate::frame::current();
+        let last = st.last_reclaim_frame.load(Ordering::Relaxed);
+        let live_bytes = st.mapped_shadow_bytes.load(Ordering::Relaxed);
+        let max_bytes = st
+            .mapped_slab_alloc
+            .try_lock()
+            .map_or(6144u64 << 20, |a| a.max_bytes as u64);
+        let interval = if live_bytes >= max_bytes / 2 { 2 } else { 15 };
+        if frame < last.saturating_add(interval) {
+            return;
+        }
+        if st
+            .last_reclaim_frame
+            .compare_exchange(last, frame, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            reclaim_unmapped_host_shadows(st);
+        }
+    }
+
     fn alloc_mapped_slab_slice_ex(
         st: &BridgeState,
         alloc_bytes: usize,
         prefer_vram: bool,
         vram_only: bool,
     ) -> Option<(usize, usize, Arc<MappedBdaBuffer>)> {
+        // Phase-2 drain BEFORE acquiring `mapped_slab_alloc` so completed retired slices are
+        // immediately returned to `HostSlabChunk::free_ranges` before any new chunk allocation.
+        if !vram_only && st.retired_host_slices_pending.load(Ordering::Acquire) {
+            let _ = drain_retired_host_slab_slices(st);
+        }
         let mut alloc = st.mapped_slab_alloc.lock().unwrap_or_else(|e| e.into_inner());
         // Keep total DEVICE_LOCAL VRAM strictly net-zero when Class-2 `HeapFeed` holds its
         // dedicated 174 MiB graphics-heap buffer (previously hosted inside legacy VRAM slabs).
@@ -9486,9 +11077,21 @@ mod imp {
                         .map_or(0, |m| m.allocated_vram_bytes());
                     let tex_vram = st.backend.device.vram.stats().total_block_bytes as usize;
                     let card_vram = card_pool_bytes();
-                    let rt_vram = if rt_is_working() { 256usize << 20 } else { 0 };
-                    let total_after =
-                        alloc.vram_total_after(tex_vram, res_vram, card_vram, rt_vram, new_cap);
+                    let rt_vram = crate::vk_rt::total_vram_bytes() as usize;
+                    let detile_vram = st
+                        .gpu_detiler
+                        .as_ref()
+                        .map_or(0, |d| d.total_vram_bytes() as usize);
+                    let mvfg_vram = mvfg_vram_bytes(st);
+                    let total_after = alloc.vram_total_after(
+                        tex_vram,
+                        res_vram,
+                        card_vram,
+                        rt_vram,
+                        detile_vram,
+                        mvfg_vram,
+                        new_cap,
+                    );
                     if total_after <= hard_budget {
                         if let Some(new_chunk) =
                             create_device_local_bda_buffer(st.backend.device.clone(), new_cap)
@@ -9545,42 +11148,33 @@ mod imp {
         if vram_only {
             return None;
         }
-        // Check existing host slab chunks (newest first, then earlier slack) before growing.
-        if !alloc.host_chunks.is_empty() {
-            let slabs = st.mapped_slabs.read().unwrap_or_else(|e| e.into_inner());
-            for &mut (hidx, ref mut hcur) in alloc.host_chunks.iter_mut().rev() {
-                let Some(hbuf) = slabs.get(hidx) else {
-                    continue;
-                };
-                let guard = if hbuf.capacity >= (64 << 20)
-                    && alloc_bytes + (4 << 20) <= hbuf.capacity
-                {
-                    4 << 20
-                } else {
-                    0
-                };
-                let usable = hbuf.capacity.saturating_sub(guard);
-                if hcur.saturating_add(alloc_bytes) <= usable {
-                    let off = *hcur;
-                    *hcur = off + alloc_bytes;
-                    let hbuf = Arc::clone(hbuf);
-                    drop(slabs);
-                    alloc.host_used += alloc_bytes;
-                    let vram_used = st.vram_shadow_bytes.load(Ordering::Relaxed);
-                    st.mapped_shadow_bytes
-                        .store(vram_used + alloc.host_used as u64, Ordering::Relaxed);
-                    return Some((hidx, off, hbuf));
-                }
+        // Check existing host slab chunks: coalesced best-fit `free_ranges` FIRST, then cursor
+        // bump (newest chunk first), preserving the >= 4 MiB guard tail before allocating any new chunk.
+        if let Some((hidx, off)) = alloc.alloc_host_from_existing(alloc_bytes, 256) {
+            let hbuf = st
+                .mapped_slabs
+                .read()
+                .ok()
+                .and_then(|s| s.get(hidx).cloned());
+            if let Some(hbuf) = hbuf {
+                let vram_used = st.vram_shadow_bytes.load(Ordering::Relaxed);
+                st.mapped_shadow_bytes
+                    .store(vram_used + alloc.host_used as u64, Ordering::Relaxed);
+                return Some((hidx, off, hbuf));
             }
+            alloc.recycle_host_slice(hidx, off, alloc_bytes);
         }
-        let total_host_and_vram =
-            alloc.host_used + (st.vram_shadow_bytes.load(Ordering::Relaxed) as usize);
+        let total_host_and_vram = alloc
+            .host_allocated_bytes
+            .saturating_add(st.vram_shadow_bytes.load(Ordering::Relaxed) as usize);
         let avail_budget = alloc.max_bytes.saturating_sub(total_host_and_vram);
         if alloc_bytes > avail_budget {
             static FULL_LOG: AtomicU64 = AtomicU64::new(0);
             if FULL_LOG.fetch_add(1, Ordering::Relaxed) < 4 {
                 tracing::warn!(
                     used_mb = total_host_and_vram >> 20,
+                    live_host_mb = alloc.host_used >> 20,
+                    alloc_host_mb = alloc.host_allocated_bytes >> 20,
                     req_bytes = alloc_bytes,
                     max_mb = alloc.max_bytes >> 20,
                     "[victory-vulkan] mapped_slabs max budget reached; refusing unsafe wrap"
@@ -9617,10 +11211,10 @@ mod imp {
                 // If concurrent PSO compiler workers are spiking host commit (`dxil-spirv` +
                 // NVIDIA LLVM), pause briefly until compiler arenas drain instead of spamming
                 // `vkAllocateMemory` and permanently dropping `MEM_MAPPED` buffers.
-                if st.pso_slow_pending.load(Ordering::Acquire) > 0 {
+                if st.pso_slow_urgent_pending.load(Ordering::Acquire) > 0 {
                     for _ in 0..10 {
                         if VK_DEVICE_LOST.load(Ordering::Acquire)
-                            || st.pso_slow_pending.load(Ordering::Acquire) == 0
+                            || st.pso_slow_urgent_pending.load(Ordering::Acquire) == 0
                         {
                             break;
                         }
@@ -9654,8 +11248,11 @@ mod imp {
             slabs.push(Arc::clone(&new_arc));
             idx
         };
-        alloc.host_chunks.push((new_idx, alloc_bytes));
-        alloc.host_used += alloc_bytes;
+        alloc
+            .host_chunks
+            .push(HostSlabChunk::new(new_idx, new_cap, alloc_bytes));
+        alloc.host_used = alloc.host_used.saturating_add(alloc_bytes);
+        alloc.host_allocated_bytes = alloc.host_allocated_bytes.saturating_add(new_cap);
         let vram_used = st.vram_shadow_bytes.load(Ordering::Relaxed);
         st.mapped_shadow_bytes
             .store(vram_used + alloc.host_used as u64, Ordering::Relaxed);
@@ -9663,14 +11260,17 @@ mod imp {
             chunk_idx = new_idx,
             chunk_mb = new_cap >> 20,
             host_used_mb = alloc.host_used >> 20,
+            host_alloc_mb = alloc.host_allocated_bytes >> 20,
             "[victory-vulkan] allocated host mapped_slab chunk"
         );
         Some((new_idx, 0, new_arc))
     }
 
-    /// Rewinds the bump cursor of `slab_idx` if `[slab_off, slab_off + alloc_bytes)` is
-    /// still at the tail of that chunk (defense-in-depth rollback on a lost concurrent
-    /// import race so VRAM/host slab memory is never leaked).
+    /// Rolls back a newly allocated slice on a lost concurrent import race.
+    /// For VRAM chunks, rewinds the tail cursor; for host chunks, retires `[slab_off, +alloc_bytes)`
+    /// behind the exact 2-part `(RecQueue ticket -> latched seq, SLAB_DIFF_EPOCH)` fence so any
+    /// queued `write_slab_from_guest` transfer completes before Phase-2 returns the range to
+    /// `HostSlabChunk::free_ranges`.
     fn rollback_mapped_slab_slice(
         st: &BridgeState,
         slab_idx: usize,
@@ -9680,6 +11280,7 @@ mod imp {
         if alloc_bytes == 0 {
             return;
         }
+        let (retire_ticket, ready_seq, ready_slab_epoch) = capture_host_slab_retire_fence(st);
         let Ok(mut alloc) = st.mapped_slab_alloc.lock() else {
             return;
         };
@@ -9696,15 +11297,18 @@ mod imp {
                 return;
             }
         }
-        for &mut (hidx, ref mut hcur) in &mut alloc.host_chunks {
-            if hidx == slab_idx && *hcur == end_off {
-                *hcur = slab_off;
-                alloc.host_used = alloc.host_used.saturating_sub(alloc_bytes);
-                let vram_used = st.vram_shadow_bytes.load(Ordering::Relaxed);
-                st.mapped_shadow_bytes
-                    .store(vram_used + alloc.host_used as u64, Ordering::Relaxed);
-                return;
-            }
+        if alloc.host_chunks.iter().any(|c| c.slab_idx == slab_idx) {
+            alloc.retire_host_slice(RetiredHostSlabSlice {
+                retire_ticket,
+                ready_seq,
+                ready_slab_epoch,
+                slab_idx,
+                slab_off,
+                alloc_bytes,
+                guest_base: 0,
+                guest_cap: 0,
+            });
+            st.retired_host_slices_pending.store(true, Ordering::Release);
         }
     }
 
@@ -9967,6 +11571,9 @@ mod imp {
                     for &(u_lo, u_hi) in &init_unpub_ranges {
                         add_dirty_range(&mut entry.dirty_ranges, u_lo, u_hi);
                     }
+                }
+                if !entry.dirty_ranges.is_empty() {
+                    st.preimp_state_gen.fetch_add(1, Ordering::Release);
                 }
                 if was_empty
                     && !entry.dirty_ranges.is_empty()
@@ -11170,7 +12777,10 @@ mod imp {
                     wide_len_at_snap = wide.len();
                     if !incremental {
                         wide.dirty_indices.clear();
-                        for (wi, e) in wide.entries.iter_mut().enumerate() {
+                        for (wi, slot) in wide.entries.iter_mut().enumerate() {
+                            let Some(e) = slot.as_mut() else {
+                                continue;
+                            };
                             if !e.dirty_ranges.is_empty() {
                                 let mut ranges = std::mem::take(&mut e.dirty_ranges);
                                 merge_dirty_ranges(&mut ranges);
@@ -11209,7 +12819,7 @@ mod imp {
                             dirty_wis.dedup();
                         }
                         for wi in dirty_wis {
-                            if let Some(e) = wide.entries.get_mut(wi) {
+                            if let Some(Some(e)) = wide.entries.get_mut(wi) {
                                 if !e.dirty_ranges.is_empty() {
                                     let mut ranges = std::mem::take(&mut e.dirty_ranges);
                                     merge_dirty_ranges(&mut ranges);
@@ -11237,7 +12847,9 @@ mod imp {
                             }
                         }
                         for wi in *wide_seen_len..wide_len_at_snap {
-                            let e = &wide.entries[wi];
+                            let Some(e) = wide.entries[wi].as_ref() else {
+                                continue;
+                            };
                             if e.asking != u64::MAX {
                                 new_wide_slices.push((
                                     wi,
@@ -11261,7 +12873,9 @@ mod imp {
                 if let Ok(wide) = st.wide_shadows.read() {
                     wide_len_at_snap = wide.len();
                     for wi in *wide_seen_len..wide_len_at_snap {
-                        let e = &wide.entries[wi];
+                        let Some(e) = wide.entries[wi].as_ref() else {
+                            continue;
+                        };
                         if e.asking != u64::MAX {
                             new_wide_slices.push((
                                 wi,
@@ -13864,7 +15478,9 @@ mod imp {
                         if unwatched_wide.contains(&wi) {
                             continue;
                         }
-                        let e = &wide.entries[wi];
+                        let Some(e) = wide.entries[wi].as_ref() else {
+                            continue;
+                        };
                         if e.asking == u64::MAX {
                             continue;
                         }
@@ -14079,12 +15695,19 @@ mod imp {
         if !wide_asking_updates.is_empty()
             && let Ok(mut wide) = st.wide_shadows.write()
         {
+            let mut unwatched_transition = false;
             for (wi, new_asking) in wide_asking_updates {
-                if let Some(entry) = wide.entries.get_mut(wi)
+                if let Some(Some(entry)) = wide.entries.get_mut(wi)
                     && (new_asking == u64::MAX || new_asking > entry.asking)
                 {
+                    if new_asking == u64::MAX && entry.asking != u64::MAX {
+                        unwatched_transition = true;
+                    }
                     entry.asking = new_asking;
                 }
+            }
+            if unwatched_transition {
+                st.preimp_state_gen.fetch_add(1, Ordering::Release);
             }
         }
 
@@ -14182,12 +15805,16 @@ mod imp {
         if (!asking_updates.is_empty() || !demote_priv.is_empty())
             && let Ok(mut map) = st.mapped_shadows.write()
         {
+            let mut preimp_state_changed = false;
             for &(base, slab_idx, slab_off, new_asking) in asking_updates.iter() {
                 if let Some(entry) = map.get_mut(&base)
                     && entry.slab_idx == slab_idx
                     && entry.slab_off == slab_off
                     && (new_asking == u64::MAX || new_asking > entry.asking)
                 {
+                    if new_asking == u64::MAX && entry.asking != u64::MAX {
+                        preimp_state_changed = true;
+                    }
                     entry.asking = new_asking;
                 }
             }
@@ -14202,7 +15829,11 @@ mod imp {
                     if entry.asking == u64::MAX {
                         entry.asking = 0;
                     }
+                    preimp_state_changed = true;
                 }
+            }
+            if preimp_state_changed {
+                st.preimp_state_gen.fetch_add(1, Ordering::Release);
             }
         }
         if !demote_priv.is_empty()
@@ -14252,7 +15883,9 @@ mod imp {
             && let Some(bucket) = wide.by_cell.get(&(va >> WIDE_CELL_SHIFT))
         {
             for &wi in bucket {
-                let e = &wide.entries[wi];
+                let Some(e) = wide.entries[wi].as_ref() else {
+                    continue;
+                };
                 if va >= e.base
                     && va < e.base.saturating_add(e.cap)
                     && (e.asking == 0 || e.asking == u64::MAX)
@@ -15333,6 +16966,15 @@ mod imp {
                         // A root view's window is always a wide slice: those are the ones
                         // whose blocks not yet mapped are read again as they come.
                         crosses |= effective_cell_window;
+                        if !crosses
+                            && st.wide_shadows_len.load(Ordering::Relaxed) > 0
+                            && let Ok(wide) = st.wide_shadows.read()
+                        {
+                            // Clip non-wide `MappedShadow` expansion against neighboring
+                            // `WideShadow` slices so narrow imports never bleed into and
+                            // duplicate adjacent `WideShadow` ranges (avoiding double `wsync`).
+                            wide.clip_bounds_avoiding_wide(va, req_end, &mut lo, &mut hi);
+                        }
                         if crosses && effective_cell_window {
                             lo = req_lo.next_multiple_of(align).min(va & !(align - 1));
                             hi = req_hi.next_multiple_of(align);
@@ -15714,7 +17356,9 @@ mod imp {
                     for cell in first_cell..=last_cell {
                         if let Some(bucket) = wide.by_cell.get(&cell) {
                             for &wi in bucket {
-                                let e = &wide.entries[wi];
+                                let Some(e) = wide.entries[wi].as_ref() else {
+                                    continue;
+                                };
                                 if e.base < hi && e.base.saturating_add(e.cap) > lo {
                                     wide_idxs.push(wi);
                                 }
@@ -15725,8 +17369,9 @@ mod imp {
                         wide_idxs.sort_unstable();
                         wide_idxs.dedup();
                         for wi in wide_idxs {
-                            let e = &wide.entries[wi];
-                            overlap_src.push((e.base, e.cap, e.slab_idx, e.slab_off));
+                            if let Some(e) = wide.entries[wi].as_ref() {
+                                overlap_src.push((e.base, e.cap, e.slab_idx, e.slab_off));
+                            }
                         }
                     }
                 }
@@ -15941,6 +17586,9 @@ mod imp {
                     slab.bda,
                     slab.capacity,
                 );
+                // NOTE: Do NOT retire/recycle `subsumed` host slices! The guest VA range is still
+                // live, persistent `DescriptorBufferHeap` SRV/CBV/UAV slots can still hold raw
+                // BDAs into the subsumed slice, and queued `dev_copies` read from it.
                 if is_private_ww {
                     st.has_private_shadows.store(true, Ordering::Release);
                 }
@@ -17432,7 +19080,9 @@ mod imp {
                             if other_wi >= wi {
                                 continue;
                             }
-                            let oe = &wide.entries[other_wi];
+                            let Some(oe) = wide.entries[other_wi].as_ref() else {
+                                continue;
+                            };
                             if oe.cap >= len {
                                 let o_start_hi = oe.base.saturating_add(oe.cap).saturating_sub(len);
                                 if o_start_hi < va {
@@ -17866,6 +19516,210 @@ mod imp {
         srv_window_len_no_ext(va)
     }
 
+    const PREIMP_TLS_SLOTS: usize = 256;
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    struct PreimpCleanEpoch {
+        map_epoch: u64,
+        unmap_epoch: u64,
+        freeing_gen: u64,
+        residency_gen: u64,
+        shadow_changes: u64,
+        preimp_state_gen: u64,
+    }
+
+    impl PreimpCleanEpoch {
+        const INVALID: Self = Self {
+            map_epoch: u64::MAX,
+            unmap_epoch: u64::MAX,
+            freeing_gen: u64::MAX,
+            residency_gen: u64::MAX,
+            shadow_changes: u64::MAX,
+            preimp_state_gen: u64::MAX,
+        };
+    }
+
+    #[derive(Clone, Copy)]
+    struct PreimpTlsSlot {
+        slot_gen: u64,
+        base: u64,
+        end: u64,
+        /// Strictly `true` only when `ensure_host_range_imported_window` succeeded with
+        /// `cell_window = true` (never forged by a non-window `GuestSrv`!).
+        wide: bool,
+        root_va_verified: bool,
+        root_srv_verified: bool,
+        status: ImportStatus,
+    }
+
+    /// Epoch-stamped 256-slot thread-local direct-mapped clean-range cache for
+    /// [`preimport_batch_host_ranges`]. Eliminates repeated `mapped_shadows`/`wide_shadows`/
+    /// `regions`/`shadow::extent`/`srv_window_len` lookups across steady-state draws/dispatches
+    /// while invalidating in O(1) whenever any map, unmap, remap, reclamation, residency,
+    /// shadow state transition (`asking -> u64::MAX`, `demote_priv`, `dirty_ranges`), or
+    /// buffer-table epoch advances.
+    struct PreimpTlsCleanCache {
+        epoch: PreimpCleanEpoch,
+        cur_gen: u64,
+        slots: [PreimpTlsSlot; PREIMP_TLS_SLOTS],
+    }
+
+    impl PreimpTlsCleanCache {
+        const EMPTY_SLOT: PreimpTlsSlot = PreimpTlsSlot {
+            slot_gen: 0,
+            base: 0,
+            end: 0,
+            wide: false,
+            root_va_verified: false,
+            root_srv_verified: false,
+            status: ImportStatus::Failed,
+        };
+
+        const fn new() -> Self {
+            Self {
+                epoch: PreimpCleanEpoch::INVALID,
+                cur_gen: 1,
+                slots: [Self::EMPTY_SLOT; PREIMP_TLS_SLOTS],
+            }
+        }
+
+        #[inline]
+        const fn slot_idx(base: u64) -> usize {
+            (((base >> 12) ^ (base >> 20) ^ (base >> 28)) as usize) & (PREIMP_TLS_SLOTS - 1)
+        }
+
+        #[inline]
+        fn sync_epoch(&mut self, epoch: PreimpCleanEpoch) {
+            if self.epoch != epoch {
+                self.epoch = epoch;
+                self.cur_gen = self.cur_gen.wrapping_add(1);
+                if self.cur_gen == 0 {
+                    self.slots = [Self::EMPTY_SLOT; PREIMP_TLS_SLOTS];
+                    self.cur_gen = 1;
+                }
+            }
+        }
+
+        #[inline]
+        fn lookup(
+            &mut self,
+            base: u64,
+            end: u64,
+            wide: bool,
+            epoch: PreimpCleanEpoch,
+        ) -> Option<ImportStatus> {
+            self.sync_epoch(epoch);
+            let s = self.slots[Self::slot_idx(base)];
+            if s.slot_gen == self.cur_gen
+                && s.base == base
+                && end <= s.end
+                && (!wide || s.wide)
+            {
+                Some(s.status)
+            } else {
+                None
+            }
+        }
+
+        #[inline]
+        fn lookup_root(
+            &mut self,
+            base: u64,
+            is_srv: bool,
+            epoch: PreimpCleanEpoch,
+        ) -> Option<ImportStatus> {
+            self.sync_epoch(epoch);
+            let s = self.slots[Self::slot_idx(base)];
+            let root_ok = if is_srv {
+                s.root_srv_verified
+            } else {
+                s.root_va_verified
+            };
+            if s.slot_gen == self.cur_gen && s.base == base && root_ok {
+                Some(s.status)
+            } else {
+                None
+            }
+        }
+
+        /// Caches ONLY confirmed live, non-transient, non-unwatched ranges
+        /// (`HostZeroCopy` or `MappedWatched`). Merges span/flags with an existing entry for
+        /// `base` ONLY when `prev.status == status`; on status mismatch, replaces the slot
+        /// cleanly so a narrower `HostZeroCopy` can NEVER inherit a wider `MappedWatched` span.
+        #[inline]
+        #[allow(clippy::too_many_arguments)]
+        fn insert(
+            &mut self,
+            base: u64,
+            end: u64,
+            wide: bool,
+            root_va_verified: bool,
+            root_srv_verified: bool,
+            status: ImportStatus,
+            epoch: PreimpCleanEpoch,
+        ) {
+            if !matches!(status, ImportStatus::HostZeroCopy | ImportStatus::MappedWatched)
+                || end <= base
+            {
+                return;
+            }
+            self.sync_epoch(epoch);
+            let idx = Self::slot_idx(base);
+            let prev = self.slots[idx];
+            let (merged_end, merged_wide, merged_root_va, merged_root_srv) =
+                if prev.slot_gen == self.cur_gen && prev.base == base && prev.status == status {
+                    (
+                        prev.end.max(end),
+                        prev.wide || wide,
+                        prev.root_va_verified || root_va_verified,
+                        prev.root_srv_verified || root_srv_verified,
+                    )
+                } else {
+                    (end, wide, root_va_verified, root_srv_verified)
+                };
+            self.slots[idx] = PreimpTlsSlot {
+                slot_gen: self.cur_gen,
+                base,
+                end: merged_end,
+                wide: merged_wide,
+                root_va_verified: merged_root_va,
+                root_srv_verified: merged_root_srv,
+                status,
+            };
+        }
+    }
+
+    #[inline]
+    fn current_preimp_epoch(st: &BridgeState) -> PreimpCleanEpoch {
+        PreimpCleanEpoch {
+            map_epoch: st.mem_map_epoch.load(Ordering::Acquire),
+            unmap_epoch: st.mem_unmap_epoch.load(Ordering::Acquire),
+            freeing_gen: st.freeing_gen.load(Ordering::Acquire),
+            residency_gen: crate::vk_vram_residency::residency_gen(),
+            shadow_changes: crate::shadow::changes(),
+            preimp_state_gen: st.preimp_state_gen.load(Ordering::Acquire),
+        }
+    }
+
+    /// Returns `true` if `[va, end)` intersects ANY active `vk_vram_residency` entry (all 5
+    /// classes including `BufObj` `ShaderWrites`/`open_locks`) OR any promotable reservation.
+    /// Such ranges must NEVER enter `PREIMP_TLS_CLEAN` so `mgr.lookup_or_promote` side effects
+    /// always execute.
+    #[inline]
+    fn overlaps_vram_residency_or_reservation(va: usize, end: usize) -> bool {
+        crate::vk_vram_residency::overlaps_promotable_reservation(va, end)
+            || crate::vk_vram_residency::manager().is_some_and(|m| m.overlaps_any(va, end))
+    }
+
+    /// `PREIMP_TLS_CLEAN` is disabled whenever sparse slabs are active so `ensure_sparse_slab_range`
+    /// always binds newly touched sparse tiles.
+    #[inline]
+    fn preimp_tls_clean_allowed(st: &BridgeState) -> bool {
+        !sparse_mapped_enabled()
+            && !st.has_sparse_wc.load(Ordering::Relaxed)
+            && !st.has_sparse_mapped.load(Ordering::Relaxed)
+    }
+
     /// Pre-materializes and imports all host memory ranges referenced by `lists` BEFORE
     /// acquiring `st.cmd_ring` or `st.regions`, guaranteeing zero AB-BA lock inversion with
     /// `watch`/`xmem` -> `title_memory_freeing` -> `on_host_memory_freeing`.
@@ -17874,12 +19728,14 @@ mod imp {
     fn preimport_batch_host_ranges(st: &BridgeState, lists: &[VkCmdList]) -> HashSet<usize> {
         thread_local! {
             static PREIMP_SCRATCH: std::cell::RefCell<(
-                HashSet<(usize, usize, bool)>,
+                HashMap<(usize, usize, bool), ImportStatus>,
                 HashSet<(u64, bool)>,
             )> = std::cell::RefCell::new((
-                HashSet::with_capacity(128),
+                HashMap::with_capacity(128),
                 HashSet::with_capacity(128),
             ));
+            static PREIMP_TLS_CLEAN: std::cell::RefCell<PreimpTlsCleanCache> =
+                const { std::cell::RefCell::new(PreimpTlsCleanCache::new()) };
         }
         let ws_t0 = Instant::now();
         sync_mapped_shadows_from_watch(st);
@@ -17901,22 +19757,74 @@ mod imp {
             let cell_window = std::cell::Cell::new(false);
             let mut ensure_range =
                 |va: usize, req: usize, is_write: bool, sync_cap: usize| -> ImportStatus {
-                    if !seen.insert((va, req, is_write)) {
-                        return ImportStatus::HostZeroCopy;
+                    if let Some(&prev_status) = seen.get(&(va, req, is_write)) {
+                        return prev_status;
                     }
+                    let wide = cell_window.get();
+                    if preimp_tls_clean_allowed(st)
+                        && let Some(end) = va.checked_add(req)
+                    {
+                        let ep = current_preimp_epoch(st);
+                        let hit = PREIMP_TLS_CLEAN.with_borrow_mut(|c| {
+                            c.lookup(va as u64, end as u64, wide, ep)
+                        });
+                        if let Some(status) = hit {
+                            if is_write && status == ImportStatus::MappedWatched {
+                                mark_mapped_gpu_written_known(st, va, sync_cap);
+                            }
+                            seen.insert((va, req, is_write), status);
+                            return status;
+                        }
+                    }
+                    let pre_ep = current_preimp_epoch(st);
                     let status = ensure_host_range_imported_window(
                         st,
                         va,
                         req,
                         true,
                         is_write,
-                        cell_window.get(),
+                        wide,
                     );
                     match status {
-                        ImportStatus::HostZeroCopy => {}
+                        ImportStatus::HostZeroCopy => {
+                            if preimp_tls_clean_allowed(st)
+                                && let Some(end) = va.checked_add(req)
+                                && !overlaps_vram_residency_or_reservation(va, end)
+                                && current_preimp_epoch(st) == pre_ep
+                            {
+                                PREIMP_TLS_CLEAN.with_borrow_mut(|c| {
+                                    c.insert(
+                                        va as u64,
+                                        end as u64,
+                                        wide,
+                                        false,
+                                        false,
+                                        status,
+                                        pre_ep,
+                                    );
+                                });
+                            }
+                        }
                         ImportStatus::MappedWatched => {
                             if is_write {
                                 mark_mapped_gpu_written_known(st, va, sync_cap);
+                            }
+                            if preimp_tls_clean_allowed(st)
+                                && let Some(end) = va.checked_add(req)
+                                && !overlaps_vram_residency_or_reservation(va, end)
+                                && current_preimp_epoch(st) == pre_ep
+                            {
+                                PREIMP_TLS_CLEAN.with_borrow_mut(|c| {
+                                    c.insert(
+                                        va as u64,
+                                        end as u64,
+                                        wide,
+                                        false,
+                                        false,
+                                        status,
+                                        pre_ep,
+                                    );
+                                });
                             }
                         }
                         ImportStatus::MappedUnwatched => {
@@ -17931,6 +19839,7 @@ mod imp {
                         }
                         ImportStatus::Failed => {}
                     }
+                    seen.insert((va, req, is_write), status);
                     status
                 };
             if !drained_extents.is_empty() {
@@ -18116,29 +20025,116 @@ mod imp {
                             let uses_raw_mem = srcs
                                 .iter()
                                 .any(|s| matches!(s, VkRootSource::MemoryDirectory));
-                            for &src in srcs {
-                                match src {
-                                    VkRootSource::GuestVa(va) | VkRootSource::GuestSrv(va) => {
-                                        let ahead = matches!(src, VkRootSource::GuestSrv(_));
-                                        if seen_root.insert((va | (u64::from(ahead) << 63), false)) {
-                                            if uses_raw_mem
-                                                && va >= (1u64 << 32)
-                                                && crate::shadow::extent(va).is_none()
-                                            {
-                                                let ext_or_packed = crate::memory::packed_structure_len(va)
-                                                    .or_else(|| crate::memory::structure_extent_from(va));
-                                                let wlen = ext_or_packed
-                                                    .unwrap_or(256 << 10)
-                                                    .clamp(65_536, 64 << 20);
-                                                mark_mem_dir_writable(st, va, wlen);
-                                                if ahead
-                                                    && ext_or_packed.is_none()
-                                                    && let Some(w) = srv_window_len(va)
+                            // Process `GuestSrv` root views BEFORE `GuestVa`/`GuestUav` so a cell's
+                            // canonical `WideShadow` is established first and subsequent narrow
+                            // `GuestVa`s in the same cell reuse it with zero duplicate `MappedShadow`.
+                            for pass in 0..2 {
+                                for &src in srcs {
+                                    match src {
+                                        VkRootSource::GuestSrv(va) if pass == 0 => {
+                                            if seen_root.insert((va | (1u64 << 63), false)) {
+                                                if uses_raw_mem
+                                                    && va >= (1u64 << 32)
+                                                    && crate::shadow::extent(va).is_none()
                                                 {
-                                                    cell_window.set(true);
-                                                    let _ = ensure_range(va as usize, w, false, 65_536);
-                                                    cell_window.set(false);
+                                                    let ext_or_packed = crate::memory::packed_structure_len(va)
+                                                        .or_else(|| crate::memory::structure_extent_from(va));
+                                                    let wlen = ext_or_packed
+                                                        .unwrap_or(256 << 10)
+                                                        .clamp(65_536, 64 << 20);
+                                                    mark_mem_dir_writable(st, va, wlen);
+                                                    if ext_or_packed.is_none()
+                                                        && let Some(w) = srv_window_len(va)
+                                                    {
+                                                        cell_window.set(true);
+                                                        let _ = ensure_range(va as usize, w, false, 65_536);
+                                                        cell_window.set(false);
+                                                    } else {
+                                                        let want = ext_or_packed
+                                                            .map_or(65_536, |l| (l as usize).clamp(65_536, 64 << 20));
+                                                        let r = ensure_range(va as usize, want, false, 65_536);
+                                                        if want > 65_536
+                                                            && matches!(r, ImportStatus::Unmapped | ImportStatus::Failed)
+                                                        {
+                                                            let _ = ensure_range(va as usize, 65_536, false, 65_536);
+                                                        }
+                                                        if ext_or_packed.is_none() {
+                                                            let req = root_va_req_len(st, va, true);
+                                                            if req > want {
+                                                                let _ = ensure_range(va as usize, req, false, 65_536);
+                                                            }
+                                                        }
+                                                    }
                                                 } else {
+                                                    let allow_tls = preimp_tls_clean_allowed(st);
+                                                    let pre_ep = current_preimp_epoch(st);
+                                                    let root_hit = if allow_tls {
+                                                        PREIMP_TLS_CLEAN.with_borrow_mut(|c| {
+                                                            c.lookup_root(va, true, pre_ep)
+                                                        })
+                                                    } else {
+                                                        None
+                                                    };
+                                                    if root_hit.is_none() {
+                                                        let (req, used_wide, status) =
+                                                            if let Some(w) = srv_window_len(va) {
+                                                                cell_window.set(true);
+                                                                let s = ensure_range(
+                                                                    va as usize,
+                                                                    w,
+                                                                    false,
+                                                                    65_536,
+                                                                );
+                                                                cell_window.set(false);
+                                                                (w, true, s)
+                                                            } else {
+                                                                let req =
+                                                                    root_va_req_len(st, va, true);
+                                                                let s = ensure_range(
+                                                                    va as usize,
+                                                                    req,
+                                                                    false,
+                                                                    req.min(65_536),
+                                                                );
+                                                                (req, false, s)
+                                                            };
+                                                        if preimp_tls_clean_allowed(st)
+                                                            && let Some(end) =
+                                                                (va as usize).checked_add(req)
+                                                            && !overlaps_vram_residency_or_reservation(
+                                                                va as usize,
+                                                                end,
+                                                            )
+                                                            && current_preimp_epoch(st) == pre_ep
+                                                        {
+                                                            PREIMP_TLS_CLEAN.with_borrow_mut(|c| {
+                                                                c.insert(
+                                                                    va,
+                                                                    end as u64,
+                                                                    used_wide,
+                                                                    false,
+                                                                    true,
+                                                                    status,
+                                                                    pre_ep,
+                                                                );
+                                                            });
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        VkRootSource::GuestVa(va) if pass == 1 => {
+                                            if seen_root.insert((va, false)) {
+                                                if uses_raw_mem
+                                                    && va >= (1u64 << 32)
+                                                    && crate::shadow::extent(va).is_none()
+                                                {
+                                                    let ext_or_packed = crate::memory::packed_structure_len(va)
+                                                        .or_else(|| crate::memory::structure_extent_from(va));
+                                                    let wlen = ext_or_packed
+                                                        .unwrap_or(256 << 10)
+                                                        .clamp(65_536, 64 << 20);
+                                                    mark_mem_dir_writable(st, va, wlen);
                                                     let want = ext_or_packed
                                                         .map_or(65_536, |l| (l as usize).clamp(65_536, 64 << 20));
                                                     let r = ensure_range(va as usize, want, false, 65_536);
@@ -18147,56 +20143,83 @@ mod imp {
                                                     {
                                                         let _ = ensure_range(va as usize, 65_536, false, 65_536);
                                                     }
-                                                    if ahead && ext_or_packed.is_none() {
-                                                        let req = root_va_req_len(st, va, true);
-                                                        if req > want {
-                                                            let _ = ensure_range(va as usize, req, false, 65_536);
+                                                } else {
+                                                    let allow_tls = preimp_tls_clean_allowed(st);
+                                                    let pre_ep = current_preimp_epoch(st);
+                                                    let root_hit = if allow_tls {
+                                                        PREIMP_TLS_CLEAN.with_borrow_mut(|c| {
+                                                            c.lookup_root(va, false, pre_ep)
+                                                        })
+                                                    } else {
+                                                        None
+                                                    };
+                                                    if root_hit.is_none() {
+                                                        let req = root_va_req_len(st, va, false);
+                                                        let status = ensure_range(
+                                                            va as usize,
+                                                            req,
+                                                            false,
+                                                            req.min(65_536),
+                                                        );
+                                                        if preimp_tls_clean_allowed(st)
+                                                            && let Some(end) =
+                                                                (va as usize).checked_add(req)
+                                                            && !overlaps_vram_residency_or_reservation(
+                                                                va as usize,
+                                                                end,
+                                                            )
+                                                            && current_preimp_epoch(st) == pre_ep
+                                                        {
+                                                            PREIMP_TLS_CLEAN.with_borrow_mut(|c| {
+                                                                c.insert(
+                                                                    va,
+                                                                    end as u64,
+                                                                    false,
+                                                                    true,
+                                                                    false,
+                                                                    status,
+                                                                    pre_ep,
+                                                                );
+                                                            });
                                                         }
                                                     }
                                                 }
-                                            } else if ahead && let Some(w) = srv_window_len(va) {
-                                                cell_window.set(true);
-                                                let _ = ensure_range(va as usize, w, false, 65_536);
-                                                cell_window.set(false);
-                                            } else {
-                                                let req = root_va_req_len(st, va, ahead);
-                                                let _ = ensure_range(va as usize, req, false, req.min(65_536));
                                             }
                                         }
-                                    }
-                                    VkRootSource::GuestUav(va) => {
-                                        if seen_root.insert((va, true)) {
-                                            if let Some((start, blen)) = crate::shadow::extent(va) {
-                                                // Mirror D3D12 `memory.rs::opens()`: once a buffer is
-                                                // given as a UAV, open its entire range for `SLOT_MEMORY` writes.
-                                                mark_mem_dir_writable(st, start, blen);
-                                                let req = (start + blen)
-                                                    .saturating_sub(va)
-                                                    .clamp(16, 64 << 20)
-                                                    as usize;
-                                                let _ = ensure_range(va as usize, req, true, req.min(1 << 20));
-                                            } else {
-                                                // Plain title memory UAV (BVH dest, scratch, rehydration):
-                                                // mirror D3D12 `memory.rs::ready()` (`structure_extent_from`
-                                                // or `packed_structure_len` or `BUILT = 4 MiB`).
-                                                let ext_or_packed = crate::memory::structure_extent_from(va)
-                                                    .or_else(|| crate::memory::packed_structure_len(va));
-                                                let wlen = ext_or_packed
-                                                    .unwrap_or(4 << 20)
-                                                    .clamp(65_536, 64 << 20);
-                                                mark_mem_dir_writable(st, va, wlen);
-                                                let want = ext_or_packed
-                                                    .map_or(65_536, |l| (l as usize).clamp(65_536, 64 << 20));
-                                                let r = ensure_range(va as usize, want, true, want.min(1 << 20));
-                                                if want > 65_536
-                                                    && matches!(r, ImportStatus::Unmapped | ImportStatus::Failed)
-                                                {
-                                                    let _ = ensure_range(va as usize, 65_536, true, 65_536);
+                                        VkRootSource::GuestUav(va) if pass == 1 => {
+                                            if seen_root.insert((va, true)) {
+                                                if let Some((start, blen)) = crate::shadow::extent(va) {
+                                                    // Mirror D3D12 `memory.rs::opens()`: once a buffer is
+                                                    // given as a UAV, open its entire range for `SLOT_MEMORY` writes.
+                                                    mark_mem_dir_writable(st, start, blen);
+                                                    let req = (start + blen)
+                                                        .saturating_sub(va)
+                                                        .clamp(16, 64 << 20)
+                                                        as usize;
+                                                    let _ = ensure_range(va as usize, req, true, req.min(1 << 20));
+                                                } else {
+                                                    // Plain title memory UAV (BVH dest, scratch, rehydration):
+                                                    // mirror D3D12 `memory.rs::ready()` (`structure_extent_from`
+                                                    // or `packed_structure_len` or `BUILT = 4 MiB`).
+                                                    let ext_or_packed = crate::memory::structure_extent_from(va)
+                                                        .or_else(|| crate::memory::packed_structure_len(va));
+                                                    let wlen = ext_or_packed
+                                                        .unwrap_or(4 << 20)
+                                                        .clamp(65_536, 64 << 20);
+                                                    mark_mem_dir_writable(st, va, wlen);
+                                                    let want = ext_or_packed
+                                                        .map_or(65_536, |l| (l as usize).clamp(65_536, 64 << 20));
+                                                    let r = ensure_range(va as usize, want, true, want.min(1 << 20));
+                                                    if want > 65_536
+                                                        && matches!(r, ImportStatus::Unmapped | ImportStatus::Failed)
+                                                    {
+                                                        let _ = ensure_range(va as usize, 65_536, true, 65_536);
+                                                    }
                                                 }
                                             }
                                         }
+                                        _ => {}
                                     }
-                                    _ => {}
                                 }
                             }
                             if uses_raw_mem {
@@ -18226,28 +20249,121 @@ mod imp {
                             }
                         }
                         VkCmd::Draw(d) => {
-                            for &src in d.root_sources.slice(&arena.root_sources) {
-                                match src {
-                                    VkRootSource::GuestVa(va) | VkRootSource::GuestSrv(va) => {
-                                        let ahead = matches!(src, VkRootSource::GuestSrv(_));
-                                        if seen_root.insert((va | (u64::from(ahead) << 63), false)) {
-                                            if ahead && let Some(w) = srv_window_len(va) {
-                                                cell_window.set(true);
-                                                let _ = ensure_range(va as usize, w, false, 65_536);
-                                                cell_window.set(false);
-                                            } else {
-                                                let req = root_va_req_len(st, va, ahead);
-                                                let _ = ensure_range(va as usize, req, false, req.min(65_536));
+                            let d_srcs = d.root_sources.slice(&arena.root_sources);
+                            // Process `GuestSrv` root views BEFORE `GuestVa`/`GuestUav`/VBs/IBs so
+                            // a cell's canonical `WideShadow` is imported first and narrow views
+                            // reuse it directly with zero duplicate `MappedShadow` allocation.
+                            for pass in 0..2 {
+                                for &src in d_srcs {
+                                    match src {
+                                        VkRootSource::GuestSrv(va) if pass == 0 => {
+                                            if seen_root.insert((va | (1u64 << 63), false)) {
+                                                let allow_tls = preimp_tls_clean_allowed(st);
+                                                let pre_ep = current_preimp_epoch(st);
+                                                let root_hit = if allow_tls {
+                                                    PREIMP_TLS_CLEAN.with_borrow_mut(|c| {
+                                                        c.lookup_root(va, true, pre_ep)
+                                                    })
+                                                } else {
+                                                    None
+                                                };
+                                                if root_hit.is_none() {
+                                                    let (req, used_wide, status) =
+                                                        if let Some(w) = srv_window_len(va) {
+                                                            cell_window.set(true);
+                                                            let s = ensure_range(
+                                                                va as usize,
+                                                                w,
+                                                                false,
+                                                                65_536,
+                                                            );
+                                                            cell_window.set(false);
+                                                            (w, true, s)
+                                                        } else {
+                                                            let req = root_va_req_len(st, va, true);
+                                                            let s = ensure_range(
+                                                                va as usize,
+                                                                req,
+                                                                false,
+                                                                req.min(65_536),
+                                                            );
+                                                            (req, false, s)
+                                                        };
+                                                    if preimp_tls_clean_allowed(st)
+                                                        && let Some(end) =
+                                                            (va as usize).checked_add(req)
+                                                        && !overlaps_vram_residency_or_reservation(
+                                                            va as usize,
+                                                            end,
+                                                        )
+                                                        && current_preimp_epoch(st) == pre_ep
+                                                    {
+                                                        PREIMP_TLS_CLEAN.with_borrow_mut(|c| {
+                                                            c.insert(
+                                                                va,
+                                                                end as u64,
+                                                                used_wide,
+                                                                false,
+                                                                true,
+                                                                status,
+                                                                pre_ep,
+                                                            );
+                                                        });
+                                                    }
+                                                }
                                             }
                                         }
-                                    }
-                                    VkRootSource::GuestUav(va) => {
-                                        if seen_root.insert((va, true)) {
-                                            let req = root_va_req_len(st, va, false);
-                                            let _ = ensure_range(va as usize, req, true, req.min(1 << 20));
+                                        VkRootSource::GuestVa(va) if pass == 1 => {
+                                            if seen_root.insert((va, false)) {
+                                                let allow_tls = preimp_tls_clean_allowed(st);
+                                                let pre_ep = current_preimp_epoch(st);
+                                                let root_hit = if allow_tls {
+                                                    PREIMP_TLS_CLEAN.with_borrow_mut(|c| {
+                                                        c.lookup_root(va, false, pre_ep)
+                                                    })
+                                                } else {
+                                                    None
+                                                };
+                                                if root_hit.is_none() {
+                                                    let req = root_va_req_len(st, va, false);
+                                                    let status = ensure_range(
+                                                        va as usize,
+                                                        req,
+                                                        false,
+                                                        req.min(65_536),
+                                                    );
+                                                    if preimp_tls_clean_allowed(st)
+                                                        && let Some(end) =
+                                                            (va as usize).checked_add(req)
+                                                        && !overlaps_vram_residency_or_reservation(
+                                                            va as usize,
+                                                            end,
+                                                        )
+                                                        && current_preimp_epoch(st) == pre_ep
+                                                    {
+                                                        PREIMP_TLS_CLEAN.with_borrow_mut(|c| {
+                                                            c.insert(
+                                                                va,
+                                                                end as u64,
+                                                                false,
+                                                                true,
+                                                                false,
+                                                                status,
+                                                                pre_ep,
+                                                            );
+                                                        });
+                                                    }
+                                                }
+                                            }
                                         }
+                                        VkRootSource::GuestUav(va) if pass == 1 => {
+                                            if seen_root.insert((va, true)) {
+                                                let req = root_va_req_len(st, va, false);
+                                                let _ = ensure_range(va as usize, req, true, req.min(1 << 20));
+                                            }
+                                        }
+                                        _ => {}
                                     }
-                                    _ => {}
                                 }
                             }
                             for &(_, va, sz, _) in d.vertex_vas.slice(&arena.vertex_vas) {
@@ -21517,6 +23633,9 @@ mod imp {
             owner.0 = now;
             owner.1.push(pg);
         }
+        if !back_at.is_empty() || !slots.is_empty() {
+            st.mem_unmap_epoch.fetch_add(1, Ordering::Release);
+        }
     }
 
     /// The title frees `[at, at + len)`: the pages of it kept on the card are dropped (the
@@ -22718,6 +24837,12 @@ mod imp {
         if let Ok(mut seen) = st.seen_psos.lock() {
             seen.remove(&pso_id);
         }
+        if let Some(ref q) = st.pso_slow_queue {
+            // Cancel if still queued speculatively; drop outside queue lock so `PsoSlowGuard`
+            // removes `pso_id` from `pso_slow_in_flight` cleanly.
+            let cancelled = q.cancel_bg(pso_id);
+            drop(cancelled);
+        }
         let removed = st
             .pipelines
             .write()
@@ -22959,7 +25084,10 @@ mod imp {
 
     /// Loads content-addressed SPIR-V from `vk-spv-cache/{blake3}.spv` when warm, or
     /// compiles DXIL -> SPIR-V (plus optional `rewrite_ssbo_descriptor_indices`) and
-    /// persists it atomically on miss.
+    /// persists it atomically on miss. Returns `(words, entry_point, warm_base_hit)`,
+    /// where `warm_base_hit` is `true` when the SPIR-V was already on disk prior to this run
+    /// (warm in `fast_pipeline_cache`) and `false` for newly compiled shaders (routed to
+    /// `delta_pipeline_cache`).
     #[allow(clippy::too_many_arguments)]
     fn load_or_compile_victory_spirv(
         st: &BridgeState,
@@ -22971,7 +25099,7 @@ mod imp {
         vertex_inputs: Option<&[(String, u32)]>,
         stage_inputs: Option<&HashMap<(String, u32), StageIoSlot>>,
         mut stage_outputs_out: Option<&mut HashMap<(String, u32), StageIoSlot>>,
-    ) -> anyhow::Result<(Vec<u32>, String)> {
+    ) -> anyhow::Result<(Vec<u32>, String, bool)> {
         // Direct precompiled SPIR-V replacement (`<hash>.<stage>.spv` from `shader_replace`):
         // bypass `dxil-spirv` and feed directly into Vulkan pipeline creation.
         if crate::shader_replace::is_spirv_bytes(dxil) {
@@ -22980,7 +25108,7 @@ mod imp {
                 .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                 .collect();
             let entry_point = extract_spirv_entry_point(&words);
-            return Ok((words, entry_point));
+            return Ok((words, entry_point, true));
         }
         let cache_paths = if st.spv_cache_enabled
             && let Some(dir) = &st.cache_dir
@@ -23022,11 +25150,16 @@ mod imp {
                             .collect();
                         let entry_point = extract_spirv_entry_point(&words);
                         st.cache_hits.fetch_add(1, Ordering::Relaxed);
-                        return Ok((words, entry_point));
+                        let new_this_session = st.session_new_spvs_flag.load(Ordering::Acquire)
+                            && st
+                                .session_new_spvs
+                                .lock()
+                                .is_ok_and(|s| s.contains(&hex));
+                        return Ok((words, entry_point, !new_this_session));
                     }
                 }
             }
-            Some((spv_path, io_path))
+            Some((hex, spv_path, io_path))
         } else {
             None
         };
@@ -23051,7 +25184,7 @@ mod imp {
             rewrite_ssbo_descriptor_indices(&mut compiled.words, VK_RAW_TWIN_BASE);
         }
 
-        if let Some((spv_path, io_path)) = cache_paths {
+        let warm_base_hit = if let Some((hex, spv_path, io_path)) = cache_paths {
             // Write `.io` before `.spv` so a concurrent reader that sees `.spv` also sees `.io`.
             if let (Some(iop), Some(out_map)) = (io_path, stage_outputs_out.as_deref()) {
                 write_file_atomic(&iop, &encode_stage_io(out_map));
@@ -23061,10 +25194,20 @@ mod imp {
                 .iter()
                 .flat_map(|w| w.to_le_bytes())
                 .collect();
+            // Record `hex` as a session-new SPIR-V BEFORE writing `.spv` to disk so a racing
+            // PSO worker cannot observe the new file on disk before `session_new_spvs` sees it.
+            if let Ok(mut s) = st.session_new_spvs.lock() {
+                s.insert(hex);
+                st.session_new_spvs_flag.store(true, Ordering::Release);
+            }
             write_file_atomic(&spv_path, &raw);
-        }
+            false
+        } else {
+            // When disk SPIR-V caching is disabled, keep routing through `fast_pipeline_cache`.
+            true
+        };
 
-        Ok((compiled.words, compiled.entry_point))
+        Ok((compiled.words, compiled.entry_point, warm_base_hit))
     }
 
     #[cfg(test)]
@@ -23228,7 +25371,10 @@ mod imp {
             // Multi-cell dirty marking visits the entry exactly once with exact clipped span.
             assert!(store.mark_dirty_overlapping(base + (2 << 20), base + (9 << 20)));
             assert_eq!(store.dirty_indices, vec![0]);
-            assert_eq!(store.entries[0].dirty_ranges, vec![(base + (2 << 20), base + (9 << 20))]);
+            assert_eq!(
+                store.entries[0].as_ref().unwrap().dirty_ranges,
+                vec![(base + (2 << 20), base + (9 << 20))]
+            );
         }
 
         #[test]
@@ -23788,19 +25934,27 @@ mod imp {
                 vram_alloc_failed: false,
                 host_chunks: Vec::new(),
                 host_used: 0,
+                host_allocated_bytes: 0,
+                retired_host_slab_slices: Vec::new(),
                 max_bytes: 4096 << 20,
                 chunk_bytes: 128 << 20,
             };
-            // `total_after` must account for card pool (192M) + RT pool (256M) in addition to
-            // tex_vram + alloc.vram_used + res_vram + new_cap.
+            // `total_after` must account for card pool (192M) + live RT pool (360M) +
+            // GPU detiler scratch (64M) + MVFG/OFA (43M) in addition to tex_vram +
+            // alloc.vram_used + res_vram + new_cap.
             let total = alloc.vram_total_after(
                 2880 << 20,
                 320 << 20,
                 192 << 20,
-                256 << 20,
+                360 << 20,
+                64 << 20,
+                43 << 20,
                 132 << 20,
             );
-            assert_eq!(total, (2880 + 836 + 320 + 192 + 256 + 132) << 20);
+            assert_eq!(
+                total,
+                (2880 + 836 + 320 + 192 + 360 + 64 + 43 + 132) << 20
+            );
             assert!(!alloc.vram_alloc_failed);
 
             // Tripping the circuit breaker on OOM clamps `vram_max_bytes = vram_used` and
@@ -23808,6 +25962,490 @@ mod imp {
             alloc.note_vram_alloc_failed();
             assert!(alloc.vram_alloc_failed);
             assert_eq!(alloc.vram_max_bytes, 836 << 20);
+        }
+
+        #[test]
+        fn host_slab_freelist_coalesces_respects_align_and_reuses_within_single_chunk() {
+            const CHUNK: usize = 128 << 20;
+            const MI: usize = 1 << 20;
+            let mut alloc = MappedSlabAlloc {
+                vram_chunks: Vec::new(),
+                vram_used: 0,
+                non_uav_vram_used: 0,
+                vram_max_bytes: 0,
+                vram_chunk_bytes: 0,
+                vram_alloc_failed: false,
+                host_chunks: vec![HostSlabChunk::new(0, CHUNK, 0)],
+                host_used: 0,
+                host_allocated_bytes: CHUNK,
+                retired_host_slab_slices: Vec::new(),
+                max_bytes: CHUNK,
+                chunk_bytes: CHUNK,
+            };
+
+            // Allocate 20 x 6 MiB = 120 MiB inside 1 x 128 MiB chunk (4 MiB guard tail -> 124 MiB usable).
+            let mut offs = Vec::new();
+            for i in 0..20 {
+                let (idx, off) = alloc
+                    .alloc_host_from_existing(6 * MI, 256)
+                    .expect("slice must fit inside usable 124 MiB");
+                assert_eq!(idx, 0);
+                assert_eq!(off, i * 6 * MI);
+                offs.push(off);
+            }
+            assert_eq!(alloc.host_used, 120 * MI);
+            // Only 4 MiB remains below the 124 MiB usable ceiling -> 6 MiB must NOT fit into guard tail.
+            assert_eq!(alloc.alloc_host_from_existing(6 * MI, 256), None);
+            // 4 MiB fits cleanly at 120 MiB (leaving the top 4 MiB guard tail untouched).
+            assert_eq!(alloc.alloc_host_from_existing(4 * MI, 256), Some((0, 120 * MI)));
+            assert_eq!(alloc.host_used, 124 * MI);
+            assert_eq!(alloc.alloc_host_from_existing(256, 256), None);
+
+            // Free non-adjacent holes (slices 2 and 4), then bridge with slice 3 -> must coalesce into ONE 18 MiB hole!
+            assert!(alloc.recycle_host_slice(0, offs[2], 6 * MI));
+            assert!(alloc.recycle_host_slice(0, offs[4], 6 * MI));
+            assert_eq!(
+                alloc.host_chunks[0].free_ranges,
+                vec![(12 * MI, 18 * MI), (24 * MI, 30 * MI)]
+            );
+            assert!(alloc.recycle_host_slice(0, offs[3], 6 * MI));
+            assert_eq!(alloc.host_chunks[0].free_ranges, vec![(12 * MI, 30 * MI)]);
+            assert_eq!(alloc.host_used, 106 * MI);
+
+            // Allocate a 16 MiB slice with 64 KiB alignment -> reuses coalesced hole at 12 MiB!
+            let (idx, big_off) = alloc
+                .alloc_host_from_existing(16 * MI, 65_536)
+                .expect("coalesced 18 MiB hole must satisfy 16 MiB");
+            assert_eq!((idx, big_off), (0, 12 * MI));
+            assert_eq!(big_off % 65_536, 0);
+            assert_eq!(alloc.host_chunks[0].free_ranges, vec![(28 * MI, 30 * MI)]);
+
+            // Test non-zero alignment carving inside a misaligned free range (256 B start, 4 KiB align).
+            assert!(alloc.recycle_host_slice(0, 12 * MI, 256));
+            // Small hole [12M, 12M + 256) cannot fit a 4 KiB-aligned 4 KiB request, so it carves [28M, 30M).
+            let (_, aligned_off) = alloc
+                .alloc_host_from_existing(4096, 4096)
+                .expect("must align cleanly inside 28 MiB hole");
+            assert_eq!(aligned_off, 28 * MI);
+            assert_eq!(aligned_off % 4096, 0);
+
+            // Free everything back and verify cursor rewinds all the way to 0 with empty free_ranges.
+            let mut full_alloc = MappedSlabAlloc {
+                vram_chunks: Vec::new(),
+                vram_used: 0,
+                non_uav_vram_used: 0,
+                vram_max_bytes: 0,
+                vram_chunk_bytes: 0,
+                vram_alloc_failed: false,
+                host_chunks: vec![HostSlabChunk::new(0, CHUNK, 0)],
+                host_used: 0,
+                host_allocated_bytes: CHUNK,
+                retired_host_slab_slices: Vec::new(),
+                max_bytes: CHUNK,
+                chunk_bytes: CHUNK,
+            };
+            let (_, a) = full_alloc.alloc_host_from_existing(6 * MI, 256).unwrap();
+            let (_, b) = full_alloc.alloc_host_from_existing(6 * MI, 256).unwrap();
+            assert!(full_alloc.recycle_host_slice(0, a, 6 * MI));
+            assert_eq!(full_alloc.host_chunks[0].cursor, 12 * MI);
+            assert!(full_alloc.recycle_host_slice(0, b, 6 * MI));
+            assert_eq!(full_alloc.host_chunks[0].cursor, 0);
+            assert!(full_alloc.host_chunks[0].free_ranges.is_empty());
+            assert_eq!(full_alloc.host_used, 0);
+        }
+
+        #[test]
+        fn host_slab_two_phase_retirement_blocks_reuse_until_completed_seq() {
+            const CHUNK: usize = 16 << 20;
+            const MI: usize = 1 << 20;
+            let mut alloc = MappedSlabAlloc {
+                vram_chunks: Vec::new(),
+                vram_used: 0,
+                non_uav_vram_used: 0,
+                vram_max_bytes: 0,
+                vram_chunk_bytes: 0,
+                vram_alloc_failed: false,
+                host_chunks: vec![HostSlabChunk::new(0, CHUNK, 0)],
+                host_used: 0,
+                host_allocated_bytes: CHUNK,
+                retired_host_slab_slices: Vec::new(),
+                max_bytes: CHUNK,
+                chunk_bytes: CHUNK,
+            };
+            let (_, off_a) = alloc.alloc_host_from_existing(8 * MI, 256).unwrap();
+            let (_, off_b) = alloc.alloc_host_from_existing(8 * MI, 256).unwrap();
+            assert_eq!(alloc.alloc_host_from_existing(4 * MI, 256), None);
+
+            // Phase 1: retire slice A behind latched seq 10 and slice B behind latched seq 15.
+            alloc.retire_host_slice(RetiredHostSlabSlice {
+                retire_ticket: 0,
+                ready_seq: Some(10),
+                ready_slab_epoch: 0,
+                slab_idx: 0,
+                slab_off: off_a,
+                alloc_bytes: 8 * MI,
+                guest_base: 0x2000_0000,
+                guest_cap: 8 * MI,
+            });
+            alloc.retire_host_slice(RetiredHostSlabSlice {
+                retire_ticket: 0,
+                ready_seq: Some(15),
+                ready_slab_epoch: 0,
+                slab_idx: 0,
+                slab_off: off_b,
+                alloc_bytes: 8 * MI,
+                guest_base: 0x2100_0000,
+                guest_cap: 8 * MI,
+            });
+
+            // While completed_seq < 10, NOTHING may be released or reused (ZERO GPU UAF!).
+            assert!(alloc.take_ready_retired_slices(0, 15, 9, 0).is_empty());
+            assert_eq!(alloc.alloc_host_from_existing(8 * MI, 256), None);
+            assert_eq!(alloc.host_used, 16 * MI);
+
+            // At completed_seq == 10, ONLY slice A becomes ready; slice B stays held!
+            let ready_10 = alloc.take_ready_retired_slices(0, 15, 10, 0);
+            assert_eq!(ready_10.len(), 1);
+            assert_eq!(ready_10[0].slab_off, off_a);
+            assert_eq!(alloc.retired_host_slab_slices.len(), 1);
+            // Before Phase 2 calls `recycle_host_slice`, off_a is STILL unavailable to allocators.
+            assert_eq!(alloc.alloc_host_from_existing(8 * MI, 256), None);
+
+            // Phase 2 recycles slice A -> immediate reuse without growing past 1 chunk!
+            assert!(alloc.recycle_host_slice(0, ready_10[0].slab_off, ready_10[0].alloc_bytes));
+            assert_eq!(alloc.host_used, 8 * MI);
+            assert_eq!(alloc.alloc_host_from_existing(8 * MI, 256), Some((0, off_a)));
+            assert_eq!(alloc.host_used, 16 * MI);
+
+            // At completed_seq == 15, slice B releases cleanly too.
+            let ready_15 = alloc.take_ready_retired_slices(0, 15, 15, 0);
+            assert_eq!(ready_15.len(), 1);
+            assert_eq!(ready_15[0].slab_off, off_b);
+            assert!(alloc.retired_host_slab_slices.is_empty());
+        }
+
+        #[test]
+        fn host_slab_retire_two_part_fence_waits_for_rec_ticket_multi_submit_and_slab_epoch() {
+            const CHUNK: usize = 16 << 20;
+            const MI: usize = 1 << 20;
+            let mut alloc = MappedSlabAlloc {
+                vram_chunks: Vec::new(),
+                vram_used: 0,
+                non_uav_vram_used: 0,
+                vram_max_bytes: 0,
+                vram_chunk_bytes: 0,
+                vram_alloc_failed: false,
+                host_chunks: vec![HostSlabChunk::new(0, CHUNK, 0)],
+                host_used: 0,
+                host_allocated_bytes: CHUNK,
+                retired_host_slab_slices: Vec::new(),
+                max_bytes: CHUNK,
+                chunk_bytes: CHUNK,
+            };
+            let (_, off_a) = alloc.alloc_host_from_existing(4 * MI, 256).unwrap();
+
+            // Verify RecQueue atomic ticket monotonicity across push -> pop -> finish.
+            let rq = RecQueue::new(4);
+            assert_eq!((rq.next_ticket(), rq.submitted_ticket()), (0, 0));
+            assert!(rq.push_submitting_job(RecJob::CardPages {
+                updated: Vec::new(),
+                others: Vec::new(),
+            }));
+            let retire_ticket = rq.next_ticket();
+            assert_eq!(retire_ticket, 1);
+            assert_eq!(rq.submitted_ticket(), 0);
+
+            // Phase 1 retires slice A while ticket 1 (e.g. multi-submit Present/MVFG) is still
+            // unsubmitted AND slab diff epoch 7 has queued `SlabHostCopy`s.
+            alloc.retire_host_slice(RetiredHostSlabSlice {
+                retire_ticket,
+                ready_seq: None,
+                ready_slab_epoch: 7,
+                slab_idx: 0,
+                slab_off: off_a,
+                alloc_bytes: 4 * MI,
+                guest_base: 0x3000_0000,
+                guest_cap: 4 * MI,
+            });
+
+            // 1. Mid-Present: ticket 1 submitted 2 of its 4 seqs (101, 102) which even completed
+            //    on GPU, but `submitted_ticket == 0 < retire_ticket (1)` -> `ready_seq` MUST stay
+            //    `None` and slice MUST remain held!
+            assert!(
+                alloc
+                    .take_ready_retired_slices(rq.submitted_ticket(), 102, 102, 7)
+                    .is_empty()
+            );
+            assert_eq!(alloc.retired_host_slab_slices[0].ready_seq, None);
+
+            // 2. Ticket 1 finishes all 4 submits (last_submit_seq == 104) and advances submitted_ticket.
+            let (popped_ticket, _) = rq.pop_next_job_with(|v| v);
+            assert_eq!(popped_ticket, 1);
+            rq.finish_submitting_job(popped_ticket, false, 104, None);
+            assert_eq!(rq.submitted_ticket(), 1);
+
+            //    Drain at completed_seq == 103 latches `ready_seq = Some(104)` and STILL holds!
+            assert!(
+                alloc
+                    .take_ready_retired_slices(rq.submitted_ticket(), 104, 103, 7)
+                    .is_empty()
+            );
+            assert_eq!(alloc.retired_host_slab_slices[0].ready_seq, Some(104));
+
+            // 3. Even once completed_seq reaches 104 (and later submits advance last_submit_seq to 110),
+            //    queued `SLAB_DIFF_EPOCH` 7 has NOT yet completed (`completed_slab_epoch == 6`) ->
+            //    slice MUST STILL remain held (and latched `ready_seq` stays 104)!
+            assert!(
+                alloc
+                    .take_ready_retired_slices(rq.submitted_ticket(), 110, 104, 6)
+                    .is_empty()
+            );
+            assert_eq!(alloc.retired_host_slab_slices[0].ready_seq, Some(104));
+
+            // 4. Once BOTH `completed_seq >= 104` AND `completed_slab_epoch >= 7`, slice releases!
+            let ready = alloc.take_ready_retired_slices(rq.submitted_ticket(), 110, 104, 7);
+            assert_eq!(ready.len(), 1);
+            assert_eq!(ready[0].slab_off, off_a);
+            assert!(alloc.retired_host_slab_slices.is_empty());
+        }
+
+        #[test]
+        fn clear_mem_dir_slice_pages_matching_preserves_overwritten_live_pages() {
+            let ro = u64::from(victory_shader::emit::MEMORY_READ_ONLY);
+            let mut dir = vec![0u64; 16];
+            let guest_base = 4usize << 16; // starts at page 4
+            let guest_cap = 4usize << 16; // pages 4, 5, 6, 7
+            let retired_copy_id: u32 = 7;
+            let retired_slab_off: u64 = 0x10_0000;
+            let slab_cap: u64 = 128 << 20;
+
+            // Page 4: matches retired slice (with MEMORY_READ_ONLY set) -> MUST clear!
+            dir[4] = u64::from(retired_copy_id) | ro | (retired_slab_off << 32);
+            // Page 5: overwritten by a DIFFERENT live copy_id (9) -> MUST preserve!
+            let live_other_copy = u64::from(9u32) | ((retired_slab_off + 0x1_0000) << 32);
+            dir[5] = live_other_copy;
+            // Page 6: overwritten by a NEWER slice inside the SAME slab (copy_id 7) at a different offset -> MUST preserve!
+            let live_same_slab_diff_off = u64::from(retired_copy_id) | ro | (0x50_0000u64 << 32);
+            dir[6] = live_same_slab_diff_off;
+            // Page 7: matches retired slice (writable, ro == 0) -> MUST clear!
+            dir[7] = u64::from(retired_copy_id) | ((retired_slab_off + 0x3_0000) << 32);
+            // Unrelated neighbor page 8 -> MUST stay untouched!
+            let neighbor = u64::from(retired_copy_id) | ((retired_slab_off + 0x4_0000) << 32);
+            dir[8] = neighbor;
+
+            let cleared = unsafe {
+                clear_mem_dir_slice_pages_matching(
+                    dir.as_mut_ptr(),
+                    dir.len(),
+                    guest_base,
+                    guest_cap,
+                    retired_copy_id,
+                    retired_slab_off,
+                    slab_cap,
+                )
+            };
+            assert_eq!(cleared, 2);
+            assert_eq!(dir[4], 0);
+            assert_eq!(dir[5], live_other_copy);
+            assert_eq!(dir[6], live_same_slab_diff_off);
+            assert_eq!(dir[7], 0);
+            assert_eq!(dir[8], neighbor);
+        }
+
+        #[test]
+        fn wide_shadow_store_remove_and_clip_bounds_avoiding_wide() {
+            let mut store = WideShadowStore::default();
+            let base0 = 0x4000_0000usize;
+            let base1 = 0x4100_0000usize;
+            let wi0 = store.push(WideShadow {
+                base: base0,
+                cap: 6 << 20,
+                slab_idx: 0,
+                slab_off: 0,
+                dirty_ranges: Vec::new(),
+                asking: 1,
+                init_written_max: 0,
+            });
+            let wi1 = store.push(WideShadow {
+                base: base1,
+                cap: 6 << 20,
+                slab_idx: 0,
+                slab_off: 6 << 20,
+                dirty_ranges: Vec::new(),
+                asking: 1,
+                init_written_max: 0,
+            });
+            assert_eq!((wi0, wi1), (0, 1));
+            assert_eq!(store.live_len(), 2);
+
+            // Narrow request in gap [base0 + 6M, base1) whose speculative expansion crosses both
+            // WideShadows must clip cleanly to [base0 + 6M, base1) with zero overlap.
+            let va = base0 + (8 << 20);
+            let req_end = va + (64 << 10);
+            let mut lo = base0 + (4 << 20);
+            let mut hi = base1 + (2 << 20);
+            store.clip_bounds_avoiding_wide(va, req_end, &mut lo, &mut hi);
+            assert_eq!(lo, base0 + (6 << 20));
+            assert_eq!(hi, base1);
+
+            // Detaching `wi0` clears its buckets immediately while preserving `wi1` at index 1.
+            let removed = store.remove(wi0).expect("wi0 must remove cleanly");
+            assert_eq!(removed.base, base0);
+            assert_eq!(store.live_len(), 1);
+            assert!(store.find_covering(base0 + 0x1000, base0 + 0x2000).is_none());
+            assert_eq!(
+                store.find_covering_with_idx(base1 + 0x1000, base1 + 0x2000).map(|(i, _)| i),
+                Some(wi1)
+            );
+            assert!(store.remove(wi0).is_none());
+        }
+
+        #[test]
+        fn preimp_tls_clean_cache_hits_and_invalidates_on_epoch_change() {
+            let mut cache = PreimpTlsCleanCache::new();
+            let ep0 = PreimpCleanEpoch {
+                map_epoch: 10,
+                unmap_epoch: 2,
+                freeing_gen: 5,
+                residency_gen: 1,
+                shadow_changes: 3,
+                preimp_state_gen: 7,
+            };
+            let va = 0x1_0000_0000u64;
+            let end_small = va + 4096;
+            let end_large = va + (6 << 20);
+
+            // Unwatched / Unmapped / Failed must NEVER be cached.
+            cache.insert(va, end_small, false, true, false, ImportStatus::MappedUnwatched, ep0);
+            cache.insert(va, end_small, false, true, false, ImportStatus::Unmapped, ep0);
+            cache.insert(va, end_small, false, true, false, ImportStatus::Failed, ep0);
+            assert_eq!(cache.lookup(va, end_small, false, ep0), None);
+            assert_eq!(cache.lookup_root(va, false, ep0), None);
+
+            // Narrow confirmed MappedWatched hits for <= end and wide=false, misses for wide=true or larger end.
+            cache.insert(va, end_small, false, true, false, ImportStatus::MappedWatched, ep0);
+            assert_eq!(
+                cache.lookup(va, va + 16, false, ep0),
+                Some(ImportStatus::MappedWatched)
+            );
+            assert_eq!(
+                cache.lookup_root(va, false, ep0),
+                Some(ImportStatus::MappedWatched)
+            );
+            assert_eq!(cache.lookup(va, end_large, false, ep0), None);
+            assert_eq!(cache.lookup(va, end_small, true, ep0), None);
+            assert_eq!(cache.lookup_root(va, true, ep0), None);
+
+            // Same-status upgrade with wide=true & end_large serves both narrow, wide, and both root kinds.
+            cache.insert(va, end_large, true, false, true, ImportStatus::MappedWatched, ep0);
+            assert_eq!(
+                cache.lookup(va, end_large, true, ep0),
+                Some(ImportStatus::MappedWatched)
+            );
+            assert_eq!(
+                cache.lookup(va, end_small, false, ep0),
+                Some(ImportStatus::MappedWatched)
+            );
+            assert_eq!(
+                cache.lookup_root(va, false, ep0),
+                Some(ImportStatus::MappedWatched)
+            );
+            assert_eq!(
+                cache.lookup_root(va, true, ep0),
+                Some(ImportStatus::MappedWatched)
+            );
+
+            // Bumping ANY epoch field (including `preimp_state_gen`) must immediately invalidate.
+            for bumped in [
+                PreimpCleanEpoch { map_epoch: ep0.map_epoch + 1, ..ep0 },
+                PreimpCleanEpoch { unmap_epoch: ep0.unmap_epoch + 1, ..ep0 },
+                PreimpCleanEpoch { freeing_gen: ep0.freeing_gen + 1, ..ep0 },
+                PreimpCleanEpoch { residency_gen: ep0.residency_gen + 1, ..ep0 },
+                PreimpCleanEpoch { shadow_changes: ep0.shadow_changes + 1, ..ep0 },
+                PreimpCleanEpoch { preimp_state_gen: ep0.preimp_state_gen + 1, ..ep0 },
+            ] {
+                let mut c2 = PreimpTlsCleanCache::new();
+                c2.insert(va, end_large, true, true, true, ImportStatus::HostZeroCopy, ep0);
+                assert_eq!(c2.lookup(va, end_small, false, bumped), None);
+                assert_eq!(c2.lookup_root(va, false, bumped), None);
+                assert_eq!(c2.lookup_root(va, true, bumped), None);
+            }
+        }
+
+        #[test]
+        fn preimp_tls_clean_cache_never_merges_status_mismatch_or_forges_wide() {
+            let mut cache = PreimpTlsCleanCache::new();
+            let ep = PreimpCleanEpoch {
+                map_epoch: 1,
+                unmap_epoch: 1,
+                freeing_gen: 1,
+                residency_gen: 1,
+                shadow_changes: 1,
+                preimp_state_gen: 1,
+            };
+            let va = 0x2_0000_0000u64;
+            let end_4k = va + 4096;
+            let end_6m = va + (6 << 20);
+
+            // 1. Seed a wide 6 MiB MappedWatched slot.
+            cache.insert(va, end_6m, true, true, true, ImportStatus::MappedWatched, ep);
+            assert_eq!(cache.lookup(va, end_6m, true, ep), Some(ImportStatus::MappedWatched));
+
+            // 2. Inserting a narrower HostZeroCopy on the same base MUST replace the slot
+            //    cleanly — NEVER merge `end_6m` / `wide=true` / `root_*` into HostZeroCopy!
+            cache.insert(va, end_4k, false, false, false, ImportStatus::HostZeroCopy, ep);
+            assert_eq!(cache.lookup(va, end_4k, false, ep), Some(ImportStatus::HostZeroCopy));
+            assert_eq!(cache.lookup(va, end_6m, false, ep), None);
+            assert_eq!(cache.lookup(va, end_4k, true, ep), None);
+            assert_eq!(cache.lookup_root(va, false, ep), None);
+            assert_eq!(cache.lookup_root(va, true, ep), None);
+
+            // 3. Non-window GuestSrv (`used_wide = false, root_srv_verified = true`) must allow
+            //    GuestSrv root hits without forging `wide = true` on general `lookup` or GuestVa!
+            let va2 = 0x2_4000_0000u64;
+            let end_64k = va2 + 65_536;
+            cache.insert(va2, end_64k, false, false, true, ImportStatus::MappedWatched, ep);
+            assert_eq!(cache.lookup_root(va2, true, ep), Some(ImportStatus::MappedWatched));
+            assert_eq!(cache.lookup_root(va2, false, ep), None);
+            assert_eq!(cache.lookup(va2, end_64k, false, ep), Some(ImportStatus::MappedWatched));
+            assert_eq!(cache.lookup(va2, end_64k, true, ep), None);
+        }
+
+        #[test]
+        fn single_contiguous_dir_range_raw_matches_exact_semantics_zero_alloc() {
+            let ro = u64::from(victory_shader::emit::MEMORY_READ_ONLY);
+            let mut dir = vec![0u64; 32];
+            let mut copy_info: Vec<Option<(u64, u64)>> = vec![None; 16];
+            copy_info[1] = Some((0xDEAD_0000, 3 * 65_536)); // 3-page buffer
+            copy_info[2] = Some((0xDEAD_0000, 3 * 65_536)); // alias copy_id with identical (bda, len)
+            copy_info[3] = Some((0xBEEF_0000, 3 * 65_536)); // different bda
+            copy_info[4] = Some((0, 65_536)); // zero bda
+
+            // Pages 4, 5, 6 contiguous inside copy_id 1 (with page 5 using alias copy_id 2 + RO bit).
+            dir[4] = 1u64 | (0u64 << 32);
+            dir[5] = 2u64 | ro | (65_536u64 << 32);
+            dir[6] = 1u64 | ((2 * 65_536u64) << 32);
+            // Page 7 has different BDA (copy_id 3).
+            dir[7] = 3u64 | ((3 * 65_536u64) << 32);
+            // Page 10 has base_bda == 0.
+            dir[10] = 4u64 | (0u64 << 32);
+
+            let check = |d: &[u64], at: u64, len: u64| unsafe {
+                is_single_contiguous_dir_range_raw(d.as_ptr(), d.len(), &copy_info, at, len)
+            };
+
+            assert!(check(&dir, 4 << 16, 0)); // zero-length always true
+            assert!(check(&dir, (4 << 16) + 128, 2 * 65_536)); // spans pages 4..6 across alias copy_id + RO
+            assert!(check(&dir, 4 << 16, 3 * 65_536)); // exact full buf_len
+            assert!(!check(&dir, (4 << 16) + 1, 3 * 65_536)); // exceeds buf_len by 1 byte
+            assert!(!check(&dir, 4 << 16, 4 * 65_536)); // crosses into different BDA on page 7
+            assert!(!check(&dir, 3 << 16, 65_536)); // unstamped page 3
+            assert!(!check(&dir, 10 << 16, 64)); // base_bda == 0 rejected
+            assert!(!check(&dir, 4 << 16, 4097 * 65_536)); // > 4096 pages rejected
+
+            // Non-contiguous page offset inside the same copy_id must fail.
+            dir[5] = 1u64 | ((2 * 65_536u64) << 32);
+            assert!(!check(&dir, 4 << 16, 2 * 65_536));
         }
 
         #[test]
@@ -23955,16 +26593,28 @@ mod imp {
             );
 
             let mut v = Vec::new();
-            push_preclamped(&mut v, 5, (vk::Buffer::null(), 100, 20));
-            push_preclamped(&mut v, 9, (vk::Buffer::null(), 200, 20));
-            push_preclamped(&mut v, 7, (vk::Buffer::null(), 150, 16));
+            push_preclamped(&mut v, 5, (vk::Buffer::null(), 100, 20, None));
+            push_preclamped(&mut v, 9, (vk::Buffer::null(), 200, 20, Some((vk::Buffer::null(), 64))));
+            push_preclamped(&mut v, 7, (vk::Buffer::null(), 150, 16, None));
             let mut head = 0usize;
             assert_eq!(lookup_preclamped(&v, &mut head, 4), None);
-            assert_eq!(lookup_preclamped(&v, &mut head, 5), Some((vk::Buffer::null(), 100, 20)));
-            assert_eq!(lookup_preclamped(&v, &mut head, 5), Some((vk::Buffer::null(), 100, 20)));
-            assert_eq!(lookup_preclamped(&v, &mut head, 7), Some((vk::Buffer::null(), 150, 16)));
+            assert_eq!(
+                lookup_preclamped(&v, &mut head, 5),
+                Some((vk::Buffer::null(), 100, 20, None))
+            );
+            assert_eq!(
+                lookup_preclamped(&v, &mut head, 5),
+                Some((vk::Buffer::null(), 100, 20, None))
+            );
+            assert_eq!(
+                lookup_preclamped(&v, &mut head, 7),
+                Some((vk::Buffer::null(), 150, 16, None))
+            );
             assert_eq!(lookup_preclamped(&v, &mut head, 8), None);
-            assert_eq!(lookup_preclamped(&v, &mut head, 9), Some((vk::Buffer::null(), 200, 20)));
+            assert_eq!(
+                lookup_preclamped(&v, &mut head, 9),
+                Some((vk::Buffer::null(), 200, 20, Some((vk::Buffer::null(), 64))))
+            );
             assert_eq!(lookup_preclamped(&v, &mut head, 10), None);
         }
 
@@ -24311,6 +26961,191 @@ mod imp {
             assert!(transient.is_empty());
             assert_eq!(cmd_gens, MemGenPair { unmap: 3, full: 13 });
         }
+
+        #[test]
+        fn dirty_compute_write_class_split_and_narrow_clamp_barrier() {
+            let mut dc = DirtyComputeState::default();
+            let mut mem_bars = Vec::new();
+
+            // Pure image-only compute dispatch: marks `wrote_img`, NOT `wrote_buf`,
+            // and omits `COMPUTE_DST_INDIRECT`.
+            dc.mark_write(false, true);
+            assert!(dc.gpu_write);
+            assert!(!dc.wrote_buf);
+            assert!(dc.wrote_img);
+            assert_eq!(dc.dst & COMPUTE_DST_INDIRECT, 0);
+            assert_ne!(dc.dst & COMPUTE_DST_COMPUTE, 0);
+
+            // Narrow pre-clamp barrier skips image-only compute writes completely.
+            push_dirty_compute_to_clamp(&mut mem_bars, &mut dc);
+            assert!(mem_bars.is_empty());
+            assert!(dc.wrote_img);
+
+            // Buffer-writing compute dispatch adds `wrote_buf` + `COMPUTE_DST_INDIRECT`.
+            dc.mark_write(true, false);
+            assert!(dc.wrote_buf);
+            assert!(dc.wrote_img);
+            assert_ne!(dc.dst & COMPUTE_DST_INDIRECT, 0);
+
+            // Pre-clamp emits narrow `COMPUTE -> COMPUTE` (NOT `ALL_COMMANDS`), clearing
+            // compute write classes while keeping `GRAPHICS | INDIRECT | TRANSFER` domains.
+            push_dirty_compute_to_clamp(&mut mem_bars, &mut dc);
+            assert_eq!(mem_bars.len(), 1);
+            assert_eq!(mem_bars[0].src_stage_mask, vk::PipelineStageFlags2::COMPUTE_SHADER);
+            assert_eq!(mem_bars[0].dst_stage_mask, vk::PipelineStageFlags2::COMPUTE_SHADER);
+            assert!(!dc.wrote_buf);
+            assert!(!dc.wrote_img);
+            assert_eq!(dc.dst & COMPUTE_DST_COMPUTE, 0);
+            assert_ne!(dc.dst & COMPUTE_DST_GRAPHICS, 0);
+            assert_ne!(dc.dst & COMPUTE_DST_INDIRECT, 0);
+
+            // Calling pre-clamp again with no new buffer writes is a no-op.
+            mem_bars.clear();
+            push_dirty_compute_to_clamp(&mut mem_bars, &mut dc);
+            assert!(mem_bars.is_empty());
+        }
+
+        #[test]
+        fn dirty_compute_partial_compute_barrier_preserves_indirect_sync() {
+            let mut dc = DirtyComputeState::default();
+            let mut mem_bars = Vec::new();
+
+            // 1. Dispatch A writes indirect args buffer.
+            dc.mark_write(true, false);
+            dc.sync = true; // VkCmd::Barrier { buf: true }
+
+            // 2. Regular Dispatch B runs `COMPUTE -> COMPUTE`, clearing `sync`/`wrote_buf`/
+            //    `COMPUTE_DST_COMPUTE` while leaving `COMPUTE_DST_INDIRECT` unsynced.
+            assert!(!push_dirty_compute_to_compute_inner(&mut mem_bars, &mut dc));
+            assert_eq!(mem_bars.len(), 1);
+            assert_eq!(mem_bars[0].dst_stage_mask, vk::PipelineStageFlags2::COMPUTE_SHADER);
+            assert!(!dc.sync);
+            assert!(!dc.wrote_buf);
+            assert_eq!(dc.dst & COMPUTE_DST_COMPUTE, 0);
+            assert_ne!(dc.dst & COMPUTE_DST_INDIRECT, 0);
+
+            // 3. Dispatch B writes an image only; `wrote_buf` stays false and `COMPUTE_DST_INDIRECT`
+            //    remains pending even though a later `VkCmd::Barrier { buf: true }` leaves `sync=false`.
+            dc.mark_write(false, true);
+            assert!(!dc.wrote_buf);
+            assert!(dc.wrote_img);
+            assert!(!dc.sync);
+            assert_ne!(dc.dst & COMPUTE_DST_INDIRECT, 0);
+
+            // 4. Unclamped DispatchIndirect C MUST still emit `COMPUTE -> DRAW_INDIRECT` and
+            //    preserve `wrote_img` / `COMPUTE_DST_COMPUTE`.
+            mem_bars.clear();
+            assert!(!push_dirty_compute_to_indirect_compute_inner(
+                &mut mem_bars,
+                &mut dc
+            ));
+            assert_eq!(mem_bars.len(), 1);
+            assert_eq!(mem_bars[0].src_stage_mask, vk::PipelineStageFlags2::COMPUTE_SHADER);
+            assert_eq!(mem_bars[0].dst_stage_mask, vk::PipelineStageFlags2::DRAW_INDIRECT);
+            assert_eq!(
+                mem_bars[0].dst_access_mask,
+                vk::AccessFlags2::INDIRECT_COMMAND_READ
+            );
+            assert_eq!(dc.dst & COMPUTE_DST_INDIRECT, 0);
+            assert!(dc.wrote_img);
+            assert_ne!(dc.dst & COMPUTE_DST_COMPUTE, 0);
+
+            // 5. Subsequent `VkCmd::Barrier { tex_uav: true }` + DispatchIndirect emits only
+            //    `COMPUTE -> COMPUTE` (no redundant `DRAW_INDIRECT`).
+            mem_bars.clear();
+            dc.sync = true;
+            assert!(!push_dirty_compute_to_indirect_compute_inner(
+                &mut mem_bars,
+                &mut dc
+            ));
+            assert_eq!(mem_bars.len(), 1);
+            assert_eq!(mem_bars[0].dst_stage_mask, vk::PipelineStageFlags2::COMPUTE_SHADER);
+            assert!(!dc.sync);
+            assert!(!dc.wrote_img);
+            assert_eq!(dc.dst & (COMPUTE_DST_COMPUTE | COMPUTE_DST_INDIRECT), 0);
+        }
+
+        #[test]
+        fn pso_slow_queue_two_tier_priority_promote_and_guard_cleanup() {
+            let pending = Arc::new(AtomicUsize::new(0));
+            let urgent_pending = Arc::new(AtomicUsize::new(0));
+            let in_flight = Arc::new(Mutex::new(HashSet::new()));
+            let notify = Arc::new((Mutex::new(()), Condvar::new()));
+            let queue = PsoSlowQueue::new(Arc::clone(&urgent_pending));
+
+            let make_job = |id: usize, urgent: bool| -> PsoJob {
+                in_flight.lock().unwrap().insert(id);
+                pending.fetch_add(1, Ordering::AcqRel);
+                let up = if urgent {
+                    urgent_pending.fetch_add(1, Ordering::AcqRel);
+                    Some(Arc::clone(&urgent_pending))
+                } else {
+                    None
+                };
+                PsoJob::Compute {
+                    pso_id: id,
+                    key: format!("cs_{id}"),
+                    lib_key: None,
+                    dxil: Vec::new(),
+                    spec: VictoryAbiSpec::default(),
+                    samplers: Vec::new(),
+                    uses_rt: false,
+                    slow_guard: Some(PsoSlowGuard {
+                        pending: Arc::clone(&pending),
+                        urgent_pending: up,
+                        notify: Arc::clone(&notify),
+                        save_on_zero: false,
+                        in_flight: Some((Arc::clone(&in_flight), id)),
+                    }),
+                }
+            };
+
+            // Enqueue 2 speculative bg jobs and 1 urgent job.
+            assert!(queue.try_push_bg(make_job(10, false)).is_ok());
+            assert!(queue.try_push_bg(make_job(20, false)).is_ok());
+            assert!(queue.try_push_urgent(make_job(30, true)).is_ok());
+            assert_eq!(pending.load(Ordering::Acquire), 3);
+            assert_eq!(urgent_pending.load(Ordering::Acquire), 1);
+
+            // Promote bg job 20 -> moves to front of urgent ahead of 30; double promote is no-op.
+            assert!(queue.promote(20));
+            assert!(!queue.promote(20));
+            assert_eq!(urgent_pending.load(Ordering::Acquire), 2);
+
+            // Pop order must be 20 (promoted urgent), then 30 (urgent), then 10 (bg with guard).
+            let (j1, g1) = queue.pop().unwrap();
+            assert!(g1.is_none());
+            assert!(matches!(j1, PsoJob::Compute { pso_id: 20, .. }));
+            drop(j1);
+            assert!(!in_flight.lock().unwrap().contains(&20));
+            assert_eq!(urgent_pending.load(Ordering::Acquire), 1);
+
+            let (j2, g2) = queue.pop().unwrap();
+            assert!(g2.is_none());
+            assert!(matches!(j2, PsoJob::Compute { pso_id: 30, .. }));
+            drop(j2);
+            assert_eq!(urgent_pending.load(Ordering::Acquire), 0);
+
+            // Enqueue another bg job 40; pop 10 -> sets bg_active == 1.
+            assert!(queue.try_push_bg(make_job(40, false)).is_ok());
+            let (j3, g3) = queue.pop().unwrap();
+            assert!(g3.is_some());
+            assert!(matches!(j3, PsoJob::Compute { pso_id: 10, .. }));
+            assert_eq!(queue.state.lock().unwrap().bg_active, 1);
+
+            // Cancel queued bg job 40 before drop; guard must clean up `in_flight` + `pending`.
+            let cancelled = queue.cancel_bg(40);
+            assert!(cancelled.is_some());
+            drop(cancelled);
+            assert!(!in_flight.lock().unwrap().contains(&40));
+
+            drop(j3);
+            drop(g3);
+            assert_eq!(queue.state.lock().unwrap().bg_active, 0);
+            assert_eq!(pending.load(Ordering::Acquire), 0);
+            assert_eq!(urgent_pending.load(Ordering::Acquire), 0);
+            assert!(in_flight.lock().unwrap().is_empty());
+        }
     }
 
     fn run_pso_job(job: PsoJob, slow_cache: Option<&Mutex<PipelineCache>>) {
@@ -24326,6 +27161,7 @@ mod imp {
             PsoJob::Compute {
                 pso_id,
                 key,
+                lib_key,
                 dxil,
                 spec,
                 samplers,
@@ -24337,7 +27173,7 @@ mod imp {
                 if !st.seen_psos.lock().is_ok_and(|s| s.contains(&pso_id)) {
                     return;
                 }
-                let (compiled_words, compiled_entry) = match load_or_compile_victory_spirv(
+                let (compiled_words, compiled_entry, spv_warm_hit) = match load_or_compile_victory_spirv(
                     st,
                     "cs",
                     &dxil,
@@ -24379,6 +27215,8 @@ mod imp {
                     push_constant_bytes: pc_bytes,
                     static_samplers: &samplers,
                 };
+                let use_delta =
+                    slow_cache.is_none() && !spv_warm_hit && st.delta_pipeline_cache.is_some();
                 let build_res = if let Some(wc_mu) = slow_cache {
                     let wc = wc_mu.lock().unwrap_or_else(|e| e.into_inner());
                     VulkanPipeline::new_compute(
@@ -24389,9 +27227,14 @@ mod imp {
                         &create_info,
                     )
                 } else {
+                    let target_cache = if use_delta {
+                        st.delta_pipeline_cache.as_ref()
+                    } else {
+                        st.fast_pipeline_cache.as_ref()
+                    };
                     VulkanPipeline::new_compute(
                         st.backend.device.clone(),
-                        st.fast_pipeline_cache.as_ref(),
+                        target_cache,
                         res_heap.set_layout,
                         samp_heap.set_layout,
                         &create_info,
@@ -24399,11 +27242,28 @@ mod imp {
                 };
                 match build_res {
                     Ok(pso) => {
+                        let elapsed = t0.elapsed();
+                        let elapsed_ms = elapsed.as_millis() as u64;
                         st.pso_build_us
-                            .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+                            .fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
+                        if elapsed_ms >= 500
+                            && let Some(ref lk) = lib_key
+                        {
+                            crate::pipeline::note_pipeline_time(lk, elapsed_ms);
+                        }
                         st.pso_compute_ok.fetch_add(1, Ordering::Relaxed);
                         let built_total = st.pso_cache_dirty.fetch_add(1, Ordering::AcqRel) + 1;
-                        if built_total.saturating_sub(st.last_saved_pso_count.load(Ordering::Relaxed))
+                        if use_delta {
+                            let delta_total =
+                                st.delta_pso_dirty.fetch_add(1, Ordering::AcqRel) + 1;
+                            if delta_total
+                                .saturating_sub(st.last_saved_delta_count.load(Ordering::Relaxed))
+                                >= 4
+                            {
+                                notify_pipeline_cache_save(false);
+                            }
+                        } else if built_total
+                            .saturating_sub(st.last_saved_pso_count.load(Ordering::Relaxed))
                             >= 16
                         {
                             notify_pipeline_cache_save(false);
@@ -24456,6 +27316,7 @@ mod imp {
             PsoJob::Graphics {
                 pso_id,
                 key,
+                lib_key,
                 is_mesh,
                 first_dxil,
                 first_spec,
@@ -24485,7 +27346,7 @@ mod imp {
                     &st.pso_graphics_ok
                 };
                 let mut first_out_io: HashMap<(String, u32), StageIoSlot> = HashMap::new();
-                let (first_words, first_entry) = match load_or_compile_victory_spirv(
+                let (first_words, first_entry, first_warm_hit) = match load_or_compile_victory_spirv(
                     st,
                     prefix,
                     &first_dxil,
@@ -24506,6 +27367,7 @@ mod imp {
                     }
                 };
                 let mut gs_out_io: HashMap<(String, u32), StageIoSlot> = HashMap::new();
+                let mut gs_warm_hit = true;
                 let gs_spv = if let Some(gs_bytes) = gs_dxil {
                     match load_or_compile_victory_spirv(
                         st,
@@ -24518,7 +27380,10 @@ mod imp {
                         Some(&first_out_io),
                         Some(&mut gs_out_io),
                     ) {
-                        Ok(c) => Some(c),
+                        Ok((w, ep, hit)) => {
+                            gs_warm_hit = hit;
+                            Some((w, ep))
+                        }
                         Err(e) => {
                             let errs = err_counter.fetch_add(1, Ordering::Relaxed);
                             if errs < 10 {
@@ -24547,6 +27412,7 @@ mod imp {
                 } else {
                     &first_out_io
                 };
+                let mut ps_warm_hit = true;
                 let ps_spv = if let Some((ps_dxil, ps_spec)) = ps {
                     match load_or_compile_victory_spirv(
                         st,
@@ -24559,7 +27425,10 @@ mod imp {
                         Some(ps_in_io),
                         None,
                     ) {
-                        Ok(c) => Some(c),
+                        Ok((w, ep, hit)) => {
+                            ps_warm_hit = hit;
+                            Some((w, ep))
+                        }
                         Err(e) => {
                             let errs = err_counter.fetch_add(1, Ordering::Relaxed);
                             if errs < 10 {
@@ -24622,9 +27491,16 @@ mod imp {
                 let pixel = ps_spv
                     .as_ref()
                     .map(|(words, entry)| (words.as_slice(), entry.as_str()));
+                let all_spv_warm = first_warm_hit && gs_warm_hit && ps_warm_hit;
+                let use_delta = !all_spv_warm && st.delta_pipeline_cache.is_some();
+                let target_cache = if use_delta {
+                    st.delta_pipeline_cache.as_ref()
+                } else {
+                    st.fast_pipeline_cache.as_ref()
+                };
                 match VulkanPipeline::new_graphics(
                     st.backend.device.clone(),
-                    st.fast_pipeline_cache.as_ref(),
+                    target_cache,
                     res_heap.set_layout,
                     samp_heap.set_layout,
                     &GraphicsPipelineCreate {
@@ -24636,11 +27512,28 @@ mod imp {
                     },
                 ) {
                     Ok(pso) => {
+                        let elapsed = t0.elapsed();
+                        let elapsed_ms = elapsed.as_millis() as u64;
                         st.pso_build_us
-                            .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+                            .fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
+                        if elapsed_ms >= 500
+                            && let Some(ref lk) = lib_key
+                        {
+                            crate::pipeline::note_pipeline_time(lk, elapsed_ms);
+                        }
                         ok_counter.fetch_add(1, Ordering::Relaxed);
                         let built_total = st.pso_cache_dirty.fetch_add(1, Ordering::AcqRel) + 1;
-                        if built_total.saturating_sub(st.last_saved_pso_count.load(Ordering::Relaxed))
+                        if use_delta {
+                            let delta_total =
+                                st.delta_pso_dirty.fetch_add(1, Ordering::AcqRel) + 1;
+                            if delta_total
+                                .saturating_sub(st.last_saved_delta_count.load(Ordering::Relaxed))
+                                >= 4
+                            {
+                                notify_pipeline_cache_save(false);
+                            }
+                        } else if built_total
+                            .saturating_sub(st.last_saved_pso_count.load(Ordering::Relaxed))
                             >= 16
                         {
                             notify_pipeline_cache_save(false);
@@ -24704,26 +27597,25 @@ mod imp {
         }
     }
 
-    /// Queues a real `victory-shader` Compute pipeline for asynchronous NVIDIA
-    /// driver machine-code `VkComputePipeline` compilation (zero stall on D3D12 workers).
-    pub(crate) fn on_compute_pipeline(pso_id: usize, key: &str, cs: &HostShader) {
+    fn enqueue_compute_pipeline(pso_id: usize, key: &str, cs: &HostShader, speculative: bool) {
         let Some(st) = get() else {
             return;
         };
         let is_slow = cs.dxil.len() >= 96_000;
-        let tx = if is_slow {
-            st.pso_slow_tx.as_ref()
-        } else {
-            st.pso_fast_tx.as_ref()
-        };
-        let Some(tx) = tx else {
-            return;
-        };
-        {
-            let mut seen = st.seen_psos.lock().unwrap_or_else(|e| e.into_inner());
-            if !seen.insert(pso_id) {
+        let use_slow_queue = speculative || is_slow;
+        if use_slow_queue {
+            if st.pso_slow_queue.is_none() {
                 return;
             }
+        } else if st.pso_fast_tx.is_none() {
+            return;
+        }
+        // Fast pre-check before copying DXIL / building ABI metadata.
+        if st.seen_psos.lock().is_ok_and(|s| s.contains(&pso_id)) {
+            if !speculative {
+                promote_compute_pipeline(pso_id);
+            }
+            return;
         }
 
         let rds = collect_root_descriptors(&[cs]);
@@ -24749,32 +27641,134 @@ mod imp {
         };
         let samplers: Vec<StaticSamplerDesc> =
             cs.static_samplers.iter().map(convert_static_sampler).collect();
-        let slow_guard = if is_slow {
-            st.pso_slow_pending.fetch_add(1, Ordering::AcqRel);
-            Some(PsoSlowGuard {
-                pending: Arc::clone(&st.pso_slow_pending),
-                notify: Arc::clone(&st.pso_slow_done),
-                save_on_zero: true,
-                in_flight: None,
-            })
-        } else {
-            None
+        let lib_key = crate::pipeline::current_pipeline_key();
+        let dxil = cs.dxil.clone();
+        let uses_rt = !matches!(cs.ray_tracing, RayTracing::NoWalks);
+
+        // Hold `seen_psos` across `seen.insert`, `pso_slow_in_flight.insert`, pending counter
+        // increments, and the non-blocking queue push (acyclic lock order:
+        // `seen_psos -> pso_slow_in_flight -> pso_slow_queue.state`) so a racing urgent
+        // `on_compute_pipeline` / `wait_for_3d_pso_readiness` never calls `promote_compute_pipeline`
+        // before the job is in `q.bg`, and a `MAX_BG` rejection never drops an urgent request.
+        let mut rejected_job: Option<PsoJob> = None;
+        let mut should_promote = false;
+        let pushed = {
+            let mut seen = st.seen_psos.lock().unwrap_or_else(|e| e.into_inner());
+            if !seen.insert(pso_id) {
+                should_promote = !speculative;
+                false
+            } else {
+                let slow_guard = if use_slow_queue {
+                    {
+                        let mut in_flight = st
+                            .pso_slow_in_flight
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        in_flight.insert(pso_id);
+                    }
+                    st.pso_slow_pending.fetch_add(1, Ordering::AcqRel);
+                    let urgent_pending = if !speculative {
+                        st.pso_slow_urgent_pending.fetch_add(1, Ordering::AcqRel);
+                        Some(Arc::clone(&st.pso_slow_urgent_pending))
+                    } else {
+                        None
+                    };
+                    Some(PsoSlowGuard {
+                        pending: Arc::clone(&st.pso_slow_pending),
+                        urgent_pending,
+                        notify: Arc::clone(&st.pso_slow_done),
+                        save_on_zero: true,
+                        in_flight: Some((Arc::clone(&st.pso_slow_in_flight), pso_id)),
+                    })
+                } else {
+                    st.pso_fast_pending.fetch_add(1, Ordering::AcqRel);
+                    Some(PsoSlowGuard {
+                        pending: Arc::clone(&st.pso_fast_pending),
+                        urgent_pending: None,
+                        notify: Arc::clone(&st.pso_slow_done),
+                        save_on_zero: false,
+                        in_flight: None,
+                    })
+                };
+                let job = PsoJob::Compute {
+                    pso_id,
+                    key: key.to_owned(),
+                    lib_key,
+                    dxil,
+                    spec,
+                    samplers,
+                    uses_rt,
+                    slow_guard,
+                };
+                let push_res = if use_slow_queue {
+                    if let Some(q) = st.pso_slow_queue.as_ref() {
+                        if speculative {
+                            q.try_push_bg(job)
+                        } else {
+                            q.try_push_urgent(job)
+                        }
+                    } else {
+                        Err(job)
+                    }
+                } else if let Some(tx) = st.pso_fast_tx.as_ref() {
+                    tx.try_send(job).map_err(|e| match e {
+                        std::sync::mpsc::TrySendError::Full(j)
+                        | std::sync::mpsc::TrySendError::Disconnected(j) => j,
+                    })
+                } else {
+                    Err(job)
+                };
+                match push_res {
+                    Ok(()) => true,
+                    Err(job) => {
+                        seen.remove(&pso_id);
+                        rejected_job = Some(job);
+                        false
+                    }
+                }
+            }
         };
-        let job = PsoJob::Compute {
-            pso_id,
-            key: key.to_owned(),
-            dxil: cs.dxil.clone(),
-            spec,
-            samplers,
-            uses_rt: !matches!(cs.ray_tracing, RayTracing::NoWalks),
-            slow_guard,
-        };
-        if tx.try_send(job).is_ok() {
+        // Drop any rejected job (and its `PsoSlowGuard`) outside `seen_psos`.
+        drop(rejected_job);
+        if should_promote {
+            promote_compute_pipeline(pso_id);
+        } else if pushed {
             st.pso_compute_queued.fetch_add(1, Ordering::Relaxed);
-        } else if let Ok(mut seen) = st.seen_psos.lock() {
-            // `job` (and any `slow_guard`) was dropped on `Err`, rolling back `pso_slow_pending`.
-            seen.remove(&pso_id);
         }
+    }
+
+    /// Queues a real `victory-shader` Compute pipeline for asynchronous NVIDIA
+    /// driver machine-code `VkComputePipeline` compilation (zero stall on D3D12 workers).
+    pub(crate) fn on_compute_pipeline(pso_id: usize, key: &str, cs: &HostShader) {
+        enqueue_compute_pipeline(pso_id, key, cs, false);
+    }
+
+    /// Queues a speculative compute pipeline onto the low-priority `bg` tier (at most 1 worker
+    /// when `urgent` is empty). Never stalls unrelated 3D submits; promoted immediately to the
+    /// front of `urgent` via [`promote_compute_pipeline`] if actually dispatched.
+    pub(crate) fn on_compute_pipeline_speculative(id: usize, name: &str, shader: &HostShader) {
+        enqueue_compute_pipeline(id, name, shader, true);
+    }
+
+    /// Promotes a queued speculative compute pipeline from `bg` to the front of `urgent`.
+    pub(crate) fn promote_compute_pipeline(id: usize) {
+        let Some(st) = BRIDGE.get().and_then(|o| o.as_ref()) else {
+            return;
+        };
+        if let Some(ref q) = st.pso_slow_queue {
+            q.promote(id);
+        }
+    }
+
+    /// Returns `true` while any urgent (non-speculative) Vulkan compute or graphics PSO build
+    /// is queued or in flight so idle-time speculative pre-warmers yield immediately.
+    pub(crate) fn has_urgent_pso_work() -> bool {
+        let Some(st) = BRIDGE.get().and_then(|o| o.as_ref()) else {
+            return false;
+        };
+        st.pso_slow_urgent_pending.load(Ordering::Acquire) > 0
+            || st.pso_fast_pending.load(Ordering::Acquire) > 0
+            || st.pso_gfx_pending.load(Ordering::Acquire) > 0
     }
 
     /// Compiles a real `victory-shader` Mesh (`VK_EXT_mesh_shader`) + optional Pixel
@@ -24845,6 +27839,7 @@ mod imp {
             st.pso_gfx_pending.fetch_add(1, Ordering::AcqRel);
             PsoSlowGuard {
                 pending: Arc::clone(&st.pso_gfx_pending),
+                urgent_pending: None,
                 notify: Arc::clone(&st.pso_slow_done),
                 save_on_zero: false,
                 in_flight: Some((Arc::clone(&st.pso_gfx_in_flight), pso_id)),
@@ -24937,6 +27932,7 @@ mod imp {
         let job = PsoJob::Graphics {
             pso_id,
             key: key.to_owned(),
+            lib_key: crate::pipeline::current_pipeline_key(),
             is_mesh,
             first_dxil: first_dxil.to_vec(),
             first_spec,
@@ -25019,18 +28015,91 @@ mod imp {
     }
 
     /// Invalidates cached `MEM_RESERVE` negative-import entries overlapping `[at, at + len)`
-    /// when the title allocates or commits pages (hooked from `watch::title_memory_allocated`).
+    /// when the title allocates or commits pages (hooked from `watch::title_memory_allocated`),
+    /// and marks any overlapping live shadow slices dirty so freshly committed pages sync cleanly.
     #[allow(dead_code)]
     pub(crate) fn on_host_memory_allocated(at: usize, len: usize) {
         let Some(st) = get() else {
             return;
         };
         clear_unmapped_host_imports_range(st, at, len);
+        if len == 0 {
+            return;
+        }
+        st.freeing_gen.fetch_add(1, Ordering::AcqRel);
+        let end = at.saturating_add(len);
+        let mapped_overlaps = st.mapped_shadows.read().is_ok_and(|smap| {
+            smap.range(..end)
+                .next_back()
+                .is_some_and(|(&r_at, e)| r_at.saturating_add(e.cap) > at)
+        });
+        if mapped_overlaps {
+            let mut dirty_bases = Vec::new();
+            let mut any_dirtied = false;
+            {
+                let mut smap = st.mapped_shadows.write().unwrap_or_else(|e| e.into_inner());
+                let start_key = smap
+                    .range(..at)
+                    .next_back()
+                    .filter(|(r_at, e)| r_at.saturating_add(e.cap) > at)
+                    .map(|(&r_at, _)| r_at)
+                    .unwrap_or(at);
+                for (&r_at, entry) in smap.range_mut(start_key..end) {
+                    let c_lo = at.max(r_at);
+                    let c_hi = end.min(r_at.saturating_add(entry.cap));
+                    if c_lo < c_hi {
+                        let was_empty = entry.dirty_ranges.is_empty();
+                        add_dirty_range(&mut entry.dirty_ranges, c_lo, c_hi);
+                        any_dirtied = true;
+                        if entry.asking == u64::MAX {
+                            entry.asking = 0;
+                            entry.needs_initial_sync = true;
+                        }
+                        if was_empty {
+                            dirty_bases.push(r_at);
+                        }
+                    }
+                }
+            }
+            if any_dirtied {
+                st.preimp_state_gen.fetch_add(1, Ordering::Release);
+            }
+            if !dirty_bases.is_empty()
+                && let Ok(mut v) = st.new_or_dirty_shadows.lock()
+            {
+                v.extend(dirty_bases);
+                st.new_or_dirty_pending.store(true, Ordering::Release);
+            }
+        }
+        if st.wide_shadows_len.load(Ordering::Relaxed) > 0
+            && st
+                .wide_shadows
+                .read()
+                .is_ok_and(|w| w.any_overlapping(at, end))
+        {
+            let mut wide = st.wide_shadows.write().unwrap_or_else(|e| e.into_inner());
+            if wide.mark_dirty_overlapping(at, end) {
+                st.preimp_state_gen.fetch_add(1, Ordering::Release);
+                st.wide_shadows_dirty.store(true, Ordering::Release);
+            }
+        }
     }
 
     /// Forgets any mirrored Vulkan host-memory imports overlapping `[at, at + len)`
     /// before the title frees, decommits, or changes page protection.
+    #[allow(dead_code)]
     pub(crate) fn on_host_memory_freeing(at: usize, len: usize) {
+        on_host_memory_freeing_kind(at, len, true);
+    }
+
+    /// Like [`on_host_memory_freeing`], distinguishing unmap/decommit (`is_unmap == true`)
+    /// from live view remap (`is_unmap == false`):
+    /// - On `is_unmap == true`: skips zero-syncing `dirty_ranges` on `mapped_shadows` /
+    ///   `wide_shadows` (cutting Open-World unmap bandwidth) and records touched slice keys
+    ///   in `reclaim_candidates_*` under read locks for 2-phase GPU-safe reclamation.
+    /// - On `is_unmap == false`: marks `[c_lo, c_hi)` in `dirty_ranges` on live slices to
+    ///   preserve 100% bindless `SLOT_MEMORY` / descriptor-table coherence.
+    pub(crate) fn on_host_memory_freeing_kind(at: usize, len: usize, is_unmap: bool) {
         crate::vk_vram_residency::on_host_memory_freeing(at, len);
         let Some(st) = get() else {
             return;
@@ -25102,47 +28171,80 @@ mod imp {
             }
         }
         if len > 0 {
-            // Record ONLY the clipped `[c_lo, c_hi)` remapped sub-ranges on overlapping
-            // `mapped_slabs` entries (O(log N) BTreeMap range lookup, zero whole-slice copies).
-            // Note: do NOT invalidate `VramSlabMirrorCache` or `SlabInFlightDiff` shadows here —
-            // remapping guest RAM does not mutate GPU slab contents, so `sync_refresh_dirty_range`
-            // diffs against the still-valid mirror/shadow and stages 0 bytes for identical remaps
-            // and unmapped-hole zero-fills!
-            let mut dirty_bases = Vec::new();
-            {
-                let mut smap = st.mapped_shadows.write().unwrap_or_else(|e| e.into_inner());
-                let start_key = smap
-                    .range(..at)
-                    .next_back()
-                    .filter(|(r_at, e)| r_at.saturating_add(e.cap) > at)
-                    .map(|(&r_at, _)| r_at)
-                    .unwrap_or(at);
-                for (&r_at, entry) in smap.range_mut(start_key..end) {
-                    let c_lo = at.max(r_at);
-                    let c_hi = end.min(r_at.saturating_add(entry.cap));
-                    if c_lo < c_hi {
-                        let was_empty = entry.dirty_ranges.is_empty();
-                        add_dirty_range(&mut entry.dirty_ranges, c_lo, c_hi);
-                        if entry.asking == u64::MAX {
-                            entry.asking = 0;
-                            entry.needs_initial_sync = true;
-                        }
-                        if was_empty {
-                            dirty_bases.push(r_at);
+            if is_unmap {
+                // Skip zero-syncing uncommitted/unmapped holes into `dirty_ranges` (`#504` P0 #1a)
+                // and collect overlapping non-sparse slices under shared READ locks so the
+                // periodic reclamation pass checks ONLY unmap-touched slices.
+                let mut touched_mapped: Vec<usize> = Vec::new();
+                if let Ok(smap) = st.mapped_shadows.read() {
+                    let start_key = smap
+                        .range(..at)
+                        .next_back()
+                        .filter(|(r_at, e)| r_at.saturating_add(e.cap) > at)
+                        .map(|(&r_at, _)| r_at)
+                        .unwrap_or(at);
+                    for (&r_at, entry) in smap.range(start_key..end) {
+                        if !entry.is_sparse_mapped
+                            && at < r_at.saturating_add(entry.cap)
+                            && r_at < end
+                        {
+                            touched_mapped.push(r_at);
                         }
                     }
                 }
-            }
-            if !dirty_bases.is_empty()
-                && let Ok(mut v) = st.new_or_dirty_shadows.lock()
-            {
-                v.extend(dirty_bases);
-                st.new_or_dirty_pending.store(true, Ordering::Release);
-            }
-            if st.wide_shadows_len.load(Ordering::Relaxed) > 0 {
-                let mut wide = st.wide_shadows.write().unwrap_or_else(|e| e.into_inner());
-                if wide.mark_dirty_overlapping(at, end) {
-                    st.wide_shadows_dirty.store(true, Ordering::Release);
+                let mut touched_wide: Vec<usize> = Vec::new();
+                if st.wide_shadows_len.load(Ordering::Relaxed) > 0
+                    && let Ok(wide) = st.wide_shadows.read()
+                {
+                    wide.collect_overlapping_indices(at, end, &mut touched_wide);
+                }
+                if (!touched_mapped.is_empty() || !touched_wide.is_empty())
+                    && let Ok(mut cands) = st.reclaim_candidates.lock()
+                {
+                    cands.0.extend(touched_mapped);
+                    cands.1.extend(touched_wide);
+                    st.reclaim_candidates_pending.store(true, Ordering::Release);
+                }
+            } else {
+                // Live remap (`is_unmap == false`): record clipped `[c_lo, c_hi)` dirty sub-ranges
+                // on overlapping `mapped_shadows` & `wide_shadows` so `wsync` diffs & uploads new
+                // pages (preserving 100% bindless `SLOT_MEMORY` / descriptor-table coherence).
+                let mut dirty_bases = Vec::new();
+                {
+                    let mut smap = st.mapped_shadows.write().unwrap_or_else(|e| e.into_inner());
+                    let start_key = smap
+                        .range(..at)
+                        .next_back()
+                        .filter(|(r_at, e)| r_at.saturating_add(e.cap) > at)
+                        .map(|(&r_at, _)| r_at)
+                        .unwrap_or(at);
+                    for (&r_at, entry) in smap.range_mut(start_key..end) {
+                        let c_lo = at.max(r_at);
+                        let c_hi = end.min(r_at.saturating_add(entry.cap));
+                        if c_lo < c_hi {
+                            let was_empty = entry.dirty_ranges.is_empty();
+                            add_dirty_range(&mut entry.dirty_ranges, c_lo, c_hi);
+                            if entry.asking == u64::MAX {
+                                entry.asking = 0;
+                                entry.needs_initial_sync = true;
+                            }
+                            if was_empty {
+                                dirty_bases.push(r_at);
+                            }
+                        }
+                    }
+                }
+                if !dirty_bases.is_empty()
+                    && let Ok(mut v) = st.new_or_dirty_shadows.lock()
+                {
+                    v.extend(dirty_bases);
+                    st.new_or_dirty_pending.store(true, Ordering::Release);
+                }
+                if st.wide_shadows_len.load(Ordering::Relaxed) > 0 {
+                    let mut wide = st.wide_shadows.write().unwrap_or_else(|e| e.into_inner());
+                    if wide.mark_dirty_overlapping(at, end) {
+                        st.wide_shadows_dirty.store(true, Ordering::Release);
+                    }
                 }
             }
         }
@@ -25237,7 +28339,9 @@ mod imp {
                             continue;
                         };
                         for &wi in bucket {
-                            let e = &wide.entries[wi];
+                            let Some(e) = wide.entries[wi].as_ref() else {
+                                continue;
+                            };
                             if cell > first_cell && (e.base >> WIDE_CELL_SHIFT) < cell {
                                 continue;
                             }
@@ -26832,6 +29936,7 @@ mod imp {
                     meta_gen: meta.meta_gen,
                     base_mip,
                     full_mip_levels: full_mips,
+                    sample_count: meta.sample_count.max(1),
                     is_gpu_target,
                     is_a8_unorm,
                     can_sample,
@@ -27020,6 +30125,7 @@ mod imp {
             meta_gen: 0,
             base_mip: 0,
             full_mip_levels: mip_levels.max(1),
+            sample_count: 1,
             is_gpu_target: true,
             is_a8_unorm: false,
             can_sample: true,
@@ -29624,12 +32730,14 @@ mod imp {
     }
 
     /// Safe 3D PSO readiness gate (`VICTORY_VK_GATE_3D_PSO`, on unless `0`):
-    /// 1. When entering or running 3D compute/RT/draw passes while slow compute PSOs
-    ///    (`>= 96 KiB`) are still compiling in the background (`pso_slow_pending > 0`),
-    ///    drain/wait on `pso_slow_done` with bounded logging and stall/hard timeouts so
-    ///    we never dispatch broken half-frames (preventing NVIDIA `Xid 109`) and never deadlock.
+    /// 1. When any slow or speculative compute PSOs are compiling in the background
+    ///    (`pso_slow_pending > 0`), scan `lists` for referenced `VkCmd::Dispatch` /
+    ///    `VkCmd::DispatchIndirect` `pso_id`s in `pso_slow_in_flight`, immediately promote any
+    ///    queued speculative hit to `urgent`, and wait ONLY until those referenced `pso_id`s
+    ///    leave `pso_slow_in_flight` (zero stalls for unreferenced or speculative PSOs, while
+    ///    preserving `skip_disp_pso = 0` and preventing `Xid 109`).
     /// 2. When any graphics/mesh PSOs are still compiling (`pso_gfx_pending > 0`), wait until
-    ///    all `VkCmd::Draw` PSOs referenced in `lists` enter `st.pipelines` (or `pso_gfx_pending == 0`)
+    ///    all `VkCmd::Draw` PSOs referenced in `lists` leave `pso_gfx_in_flight`
     ///    so fast coalesced submits never drop draws (`skip_draw=pso=0`).
     fn wait_for_3d_pso_readiness(st: &BridgeState, lists: &[VkCmdList]) {
         if !st.gate_3d_pso || VK_DEVICE_LOST.load(Ordering::Acquire) {
@@ -29641,61 +32749,87 @@ mod imp {
                 .saturating_mul(4)
                 .clamp(15_000, 120_000),
         );
-        if st.pso_slow_pending.load(Ordering::Acquire) > 0
-            && st.buf_srv_writes_ok.load(Ordering::Relaxed) > 0
-        {
-            let has_3d_pass = lists.iter().any(|l| {
-                l.cmds.iter().any(|c| {
-                    matches!(
-                        c,
-                        VkCmd::Dispatch { .. } | VkCmd::DispatchIndirect { .. } | VkCmd::Draw(_)
-                    )
-                })
-            });
-            if has_3d_pass {
+        if st.pso_slow_pending.load(Ordering::Acquire) > 0 {
+            let mut missing_cs_psos: Vec<usize> = Vec::new();
+            if let Ok(in_flight) = st.pso_slow_in_flight.lock() {
+                if !in_flight.is_empty() {
+                    for l in lists {
+                        for c in &l.cmds {
+                            let pid = match c {
+                                VkCmd::Dispatch { pso_id, .. }
+                                | VkCmd::DispatchIndirect { pso_id, .. } => Some(*pso_id),
+                                _ => None,
+                            };
+                            if let Some(pid) = pid
+                                && in_flight.contains(&pid)
+                                && !missing_cs_psos.contains(&pid)
+                            {
+                                missing_cs_psos.push(pid);
+                            }
+                        }
+                    }
+                }
+            }
+            if !missing_cs_psos.is_empty() {
+                for &pid in &missing_cs_psos {
+                    promote_compute_pipeline(pid);
+                }
+                let initial_missing = missing_cs_psos.len();
                 let initial_pending = st.pso_slow_pending.load(Ordering::Acquire);
                 if initial_pending > 0 {
                     static GATE_LOG_COUNT: AtomicU64 = AtomicU64::new(0);
                     let should_log = GATE_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 16;
                     if should_log {
                         tracing::info!(
+                            missing = initial_missing,
                             pending = initial_pending,
                             timeout_ms = st.gate_3d_pso_timeout_ms,
-                            "[victory-vulkan] 3D PSO gate: draining pending slow compute PSOs before 3D submit"
+                            "[victory-vulkan] 3D PSO gate: waiting for referenced slow compute PSOs before submit"
                         );
                     }
                     let t0 = Instant::now();
                     let mut last_pending = initial_pending;
+                    let mut last_missing = initial_missing;
                     let mut last_progress = t0;
                     let (lock, cv) = &*st.pso_slow_done;
                     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                     loop {
-                        let cur = st.pso_slow_pending.load(Ordering::Acquire);
-                        if cur == 0 || VK_DEVICE_LOST.load(Ordering::Acquire) {
+                        if VK_DEVICE_LOST.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if let Ok(in_flight) = st.pso_slow_in_flight.lock() {
+                            missing_cs_psos.retain(|id| in_flight.contains(id));
+                        }
+                        let cur_pending = st.pso_slow_pending.load(Ordering::Acquire);
+                        if missing_cs_psos.is_empty() || cur_pending == 0 {
                             if should_log {
                                 tracing::info!(
-                                    drained = initial_pending,
+                                    resolved = initial_missing.saturating_sub(missing_cs_psos.len()),
+                                    initial_missing,
+                                    remaining_pending = cur_pending,
                                     waited_ms = t0.elapsed().as_millis() as u64,
-                                    "[victory-vulkan] 3D PSO gate: slow compute PSOs ready"
+                                    "[victory-vulkan] 3D PSO gate: referenced slow compute PSOs ready"
                                 );
                             }
                             break;
                         }
-                        if cur < last_pending {
-                            last_pending = cur;
+                        if cur_pending < last_pending || missing_cs_psos.len() < last_missing {
+                            last_pending = cur_pending;
+                            last_missing = missing_cs_psos.len();
                             last_progress = Instant::now();
                         }
                         if last_progress.elapsed() >= stall_limit || t0.elapsed() >= hard_limit {
                             tracing::warn!(
-                                initial_pending,
-                                remaining = cur,
+                                initial_missing,
+                                remaining_missing = missing_cs_psos.len(),
+                                remaining_pending = cur_pending,
                                 waited_ms = t0.elapsed().as_millis() as u64,
-                                "[victory-vulkan] 3D PSO gate timed out; proceeding to avoid deadlock"
+                                "[victory-vulkan] 3D PSO gate: slow compute PSO wait timed out; proceeding"
                             );
                             break;
                         }
                         let (g, _) = cv
-                            .wait_timeout(guard, std::time::Duration::from_millis(250))
+                            .wait_timeout(guard, std::time::Duration::from_millis(25))
                             .unwrap_or_else(|e| e.into_inner());
                         guard = g;
                     }
@@ -29802,6 +32936,7 @@ mod imp {
             return;
         };
         reap_freed_regions(st);
+        reclaim_unmapped_host_shadows_if_due(st);
         let slots = st.cmd_lists.take_slots(list_ids);
         let mut lists_out: Vec<VkCmdList> = Vec::with_capacity(list_ids.len());
         let mut mapped_parts: Vec<usize> = Vec::with_capacity(parts.len());
@@ -30268,18 +33403,14 @@ mod imp {
         if pending_clears.is_empty() {
             return;
         }
-        for pc in pending_clears.drain(..) {
-            match pc {
+        // Pass 1: hoist all layout transitions and prior-RT hazards before a SINGLE
+        // `flush_barriers()` call outside the clear execution loop.
+        for idx in 0..pending_clears.len() {
+            match pending_clears[idx] {
                 PendingClear::Color {
-                    res_id,
-                    tex_idx,
-                    view,
-                    mip_w,
-                    mip_h,
-                    color,
+                    res_id, tex_idx, ..
                 } => {
                     let th = tex_cache.get(tex_idx);
-                    let csq = profiler.as_deref_mut().and_then(|p| p.begin_span(rec));
                     let before_len = deferred_color_rts.len();
                     deferred_color_rts.retain(|(id, _, _)| *id != res_id);
                     if deferred_color_rts.len() < before_len {
@@ -30302,49 +33433,12 @@ mod imp {
                         vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
                         st,
                     );
-                    flush_barriers(rec, mem_bars, img_bars, st);
-                    let area = vk::Rect2D {
-                        offset: vk::Offset2D { x: 0, y: 0 },
-                        extent: vk::Extent2D {
-                            width: mip_w,
-                            height: mip_h,
-                        },
-                    };
-                    rec.begin_rendering(area, &[ColorAttachment::clear(view, color)], None);
-                    rec.end_rendering();
-                    if th.can_sample {
-                        deferred_color_rts.push((res_id, view, tex_idx));
-                    } else {
-                        push_mem_barrier(
-                            mem_bars,
-                            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-                            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                            vk::AccessFlags2::COLOR_ATTACHMENT_READ
-                                | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-                        );
-                    }
-                    if let Some(p) = profiler.as_deref_mut() {
-                        p.end_span(rec, csq, "clear", "ClearColor");
-                    }
-                    st.last_rendered_rt.store(res_id, Ordering::Relaxed);
-                    st.vk_clears_ok.fetch_add(1, Ordering::Relaxed);
-                    *recorded_gpu_work = true;
                 }
                 PendingClear::Depth {
-                    res_id,
-                    tex_idx,
-                    view,
-                    mip_w,
-                    mip_h,
-                    depth,
-                    stencil,
-                    clear_depth,
-                    clear_stencil,
+                    res_id, tex_idx, ..
                 } => {
                     let th = tex_cache.get(tex_idx);
-                    let csq = profiler.as_deref_mut().and_then(|p| p.begin_span(rec));
-                    if let Some((prev_id, _, prev_idx)) = deferred_depth_rt.take() {
+                    if let Some((prev_id, prev_view, prev_idx)) = deferred_depth_rt.take() {
                         if prev_id == res_id {
                             push_mem_barrier(
                                 mem_bars,
@@ -30356,6 +33450,11 @@ mod imp {
                                 vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
                                     | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
                             );
+                        } else if pending_clears[idx + 1..]
+                            .iter()
+                            .any(|p| p.res_id() == prev_id)
+                        {
+                            *deferred_depth_rt = Some((prev_id, prev_view, prev_idx));
                         } else {
                             let prev_dh = tex_cache.get(prev_idx);
                             if prev_dh.can_sample {
@@ -30382,56 +33481,224 @@ mod imp {
                         vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
                         st,
                     );
-                    flush_barriers(rec, mem_bars, img_bars, st);
-                    let att = DepthAttachment {
-                        view,
-                        load_op: if clear_depth {
-                            vk::AttachmentLoadOp::CLEAR
-                        } else {
-                            vk::AttachmentLoadOp::LOAD
-                        },
-                        stencil_load_op: if clear_stencil {
-                            vk::AttachmentLoadOp::CLEAR
-                        } else {
-                            vk::AttachmentLoadOp::LOAD
-                        },
-                        store_op: vk::AttachmentStoreOp::STORE,
-                        clear_depth: depth,
-                        clear_stencil: stencil,
-                        has_stencil: th.has_stencil && clear_stencil,
-                        read_only: false,
-                    };
-                    let area = vk::Rect2D {
-                        offset: vk::Offset2D { x: 0, y: 0 },
-                        extent: vk::Extent2D {
-                            width: mip_w,
-                            height: mip_h,
-                        },
-                    };
-                    rec.begin_rendering(area, &[], Some(&att));
-                    rec.end_rendering();
-                    if th.can_sample {
-                        *deferred_depth_rt = Some((res_id, view, tex_idx));
-                    } else {
-                        push_mem_barrier(
-                            mem_bars,
-                            vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
-                                | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
-                            vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
-                            vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
-                                | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
-                            vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
-                                | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
-                        );
-                    }
-                    if let Some(p) = profiler.as_deref_mut() {
-                        p.end_span(rec, csq, "clear", "ClearDepth");
-                    }
-                    st.vk_clears_ok.fetch_add(1, Ordering::Relaxed);
-                    *recorded_gpu_work = true;
                 }
             }
         }
+        flush_barriers(rec, mem_bars, img_bars, st);
+
+        // Pass 2: execute clears, coalescing adjacent matching-extent/sample-count Color (up to 8)
+        // + Depth (at most 1) clears targeting distinct resources into a single `begin_rendering`.
+        let n_clears = pending_clears.len();
+        let mut i = 0usize;
+        while i < n_clears {
+            let pass_start = i;
+            let (mip_w, mip_h, batch_samples) = match pending_clears[i] {
+                PendingClear::Color {
+                    tex_idx,
+                    mip_w,
+                    mip_h,
+                    ..
+                }
+                | PendingClear::Depth {
+                    tex_idx,
+                    mip_w,
+                    mip_h,
+                    ..
+                } => (mip_w, mip_h, tex_cache.get(tex_idx).sample_count),
+            };
+            let mut color_atts = [ColorAttachment::load(vk::ImageView::null()); 8];
+            let mut color_meta = [(0usize, vk::ImageView::null(), TexIdx(0)); 8];
+            let mut color_len = 0usize;
+            let mut depth_att: Option<DepthAttachment> = None;
+            let mut depth_meta: Option<(usize, vk::ImageView, TexIdx)> = None;
+
+            while i < n_clears {
+                match pending_clears[i] {
+                    PendingClear::Color {
+                        res_id,
+                        tex_idx,
+                        view,
+                        mip_w: w,
+                        mip_h: h,
+                        color,
+                    } if w == mip_w
+                        && h == mip_h
+                        && color_len < 8
+                        && tex_cache.get(tex_idx).sample_count == batch_samples
+                        && !color_meta[..color_len].iter().any(|&(id, _, _)| id == res_id)
+                        && depth_meta.is_none_or(|(did, _, _)| did != res_id) =>
+                    {
+                        color_atts[color_len] = ColorAttachment::clear(view, color);
+                        color_meta[color_len] = (res_id, view, tex_idx);
+                        color_len += 1;
+                        i += 1;
+                    }
+                    PendingClear::Depth {
+                        res_id,
+                        tex_idx,
+                        view,
+                        mip_w: w,
+                        mip_h: h,
+                        depth,
+                        stencil,
+                        clear_depth,
+                        clear_stencil,
+                    } if w == mip_w
+                        && h == mip_h
+                        && depth_att.is_none()
+                        && tex_cache.get(tex_idx).sample_count == batch_samples
+                        && !color_meta[..color_len].iter().any(|&(id, _, _)| id == res_id) =>
+                    {
+                        let th = tex_cache.get(tex_idx);
+                        depth_att = Some(DepthAttachment {
+                            view,
+                            load_op: if clear_depth {
+                                vk::AttachmentLoadOp::CLEAR
+                            } else {
+                                vk::AttachmentLoadOp::LOAD
+                            },
+                            stencil_load_op: if clear_stencil {
+                                vk::AttachmentLoadOp::CLEAR
+                            } else {
+                                vk::AttachmentLoadOp::LOAD
+                            },
+                            store_op: vk::AttachmentStoreOp::STORE,
+                            clear_depth: depth,
+                            clear_stencil: stencil,
+                            has_stencil: th.has_stencil && clear_stencil,
+                            read_only: false,
+                        });
+                        depth_meta = Some((res_id, view, tex_idx));
+                        i += 1;
+                    }
+                    _ => break,
+                }
+            }
+
+            if pass_start > 0 {
+                let mut need_flush = false;
+                if color_meta[..color_len].iter().any(|&(cid, _, _)| {
+                    pending_clears[..pass_start]
+                        .iter()
+                        .any(|p| p.res_id() == cid)
+                }) {
+                    push_mem_barrier(
+                        mem_bars,
+                        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                        vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                        vk::AccessFlags2::COLOR_ATTACHMENT_READ
+                            | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                    );
+                    need_flush = true;
+                }
+                if let Some((did, _, _)) = depth_meta
+                    && pending_clears[..pass_start]
+                        .iter()
+                        .any(|p| p.res_id() == did)
+                {
+                    push_mem_barrier(
+                        mem_bars,
+                        vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                            | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+                        vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                        vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                            | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+                        vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
+                            | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                    );
+                    need_flush = true;
+                }
+                if need_flush {
+                    flush_barriers(rec, mem_bars, img_bars, st);
+                }
+            }
+
+            let csq = profiler.as_deref_mut().and_then(|p| p.begin_span(rec));
+            let area = vk::Rect2D {
+                offset: vk::Offset2D { x: 0, y: 0 },
+                extent: vk::Extent2D {
+                    width: mip_w,
+                    height: mip_h,
+                },
+            };
+            rec.begin_rendering(area, &color_atts[..color_len], depth_att.as_ref());
+            rec.end_rendering();
+            if let Some(p) = profiler.as_deref_mut() {
+                let lbl = match (color_len > 0, depth_meta.is_some()) {
+                    (true, true) => "ClearColorDepth",
+                    (true, false) => "ClearColor",
+                    _ => "ClearDepth",
+                };
+                p.end_span(rec, csq, "clear", lbl);
+            }
+
+            let mut any_non_sample_color = false;
+            for &(res_id, view, tex_idx) in &color_meta[..color_len] {
+                let th = tex_cache.get(tex_idx);
+                if th.can_sample {
+                    if let Some(slot) = deferred_color_rts
+                        .iter_mut()
+                        .find(|(id, _, _)| *id == res_id)
+                    {
+                        *slot = (res_id, view, tex_idx);
+                    } else {
+                        deferred_color_rts.push((res_id, view, tex_idx));
+                    }
+                } else {
+                    any_non_sample_color = true;
+                }
+                st.last_rendered_rt.store(res_id, Ordering::Relaxed);
+            }
+            if any_non_sample_color {
+                push_mem_barrier(
+                    mem_bars,
+                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags2::COLOR_ATTACHMENT_READ
+                        | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                );
+            }
+            if let Some((res_id, view, tex_idx)) = depth_meta {
+                let th = tex_cache.get(tex_idx);
+                if th.can_sample {
+                    if let Some((prev_id, _, prev_idx)) = deferred_depth_rt.take()
+                        && prev_id != res_id
+                    {
+                        let prev_dh = tex_cache.get(prev_idx);
+                        if prev_dh.can_sample {
+                            queue_tex_transition(
+                                rec,
+                                layouts,
+                                mem_bars,
+                                img_bars,
+                                prev_id,
+                                &prev_dh.tex,
+                                vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                                st,
+                            );
+                        }
+                    }
+                    *deferred_depth_rt = Some((res_id, view, tex_idx));
+                } else {
+                    push_mem_barrier(
+                        mem_bars,
+                        vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                            | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+                        vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                        vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                            | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+                        vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
+                            | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                    );
+                }
+            }
+            let cleared_n = (color_len + usize::from(depth_meta.is_some())) as u64;
+            st.vk_clears_ok.fetch_add(cleared_n, Ordering::Relaxed);
+            *recorded_gpu_work = true;
+        }
+        pending_clears.clear();
     }
 
     #[inline]
@@ -30444,18 +33711,28 @@ mod imp {
         if last_pso.as_ref().is_some_and(|(id, _)| *id == pso_id) {
             return last_pso.as_ref().map(|(_, c)| c.as_ref());
         }
-        if batch_pso_cache.contains_key(&pso_id) {
-            return batch_pso_cache.get(&pso_id).map(|c| c.as_ref());
+        if batch_pso_cache.len() < 4096 {
+            let entry: &'a Arc<CachedPipeline> = match batch_pso_cache.entry(pso_id) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    let found = st
+                        .pipelines
+                        .read()
+                        .ok()
+                        .and_then(|r| r.get(&pso_id).cloned())?;
+                    v.insert(found)
+                }
+            };
+            return Some(entry.as_ref());
+        }
+        if let Some(c) = batch_pso_cache.get(&pso_id) {
+            return Some(c.as_ref());
         }
         let found = st
             .pipelines
             .read()
             .ok()
             .and_then(|r| r.get(&pso_id).cloned())?;
-        if batch_pso_cache.len() < 4096 {
-            let entry = batch_pso_cache.entry(pso_id).or_insert(found);
-            return Some(&**entry);
-        }
         *last_pso = Some((pso_id, found));
         last_pso.as_ref().map(|(_, c)| c.as_ref())
     }
@@ -30479,17 +33756,25 @@ mod imp {
     }
 
     #[inline]
-    fn sync_batch_bda_cache_only(
+    #[allow(clippy::too_many_arguments)]
+    fn refresh_list_mem_gen(
         st: &BridgeState,
+        list_mem_gen: &mut MemGenPair,
         bda_gen: &mut MemGenPair,
         bda_cache: &mut FxHashMap<u64, u64>,
         bda_transient: &mut Vec<u64>,
-    ) -> MemGenPair {
+        buf_gen: &mut MemGenPair,
+        buf_cache: &mut FxHashMap<(usize, usize), Option<(vk::Buffer, u64)>>,
+        buf_transient: &mut Vec<(usize, usize)>,
+    ) {
         let cur_gens = current_mem_gen_pair(st);
-        if sync_mem_cache(bda_gen, cur_gens, bda_cache, bda_transient) {
-            st.rec_q_bda_inval.fetch_add(1, Ordering::Relaxed);
+        if cur_gens != *list_mem_gen || *bda_gen != cur_gens || *buf_gen != cur_gens {
+            if sync_mem_cache(bda_gen, cur_gens, bda_cache, bda_transient) {
+                st.rec_q_bda_inval.fetch_add(1, Ordering::Relaxed);
+            }
+            let _ = sync_mem_cache(buf_gen, cur_gens, buf_cache, buf_transient);
+            *list_mem_gen = cur_gens;
         }
-        cur_gens
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -30569,6 +33854,11 @@ mod imp {
     ) -> Option<vk::DeviceAddress> {
         match src {
             VkRootSource::GuestVa(va) | VkRootSource::GuestSrv(va) => {
+                if *mem_gen != *cmd_gens
+                    && sync_mem_cache(mem_gen, *cmd_gens, batch_bda_cache, batch_bda_transient)
+                {
+                    st.rec_q_bda_inval.fetch_add(1, Ordering::Relaxed);
+                }
                 debug_assert_eq!(*mem_gen, *cmd_gens);
                 if (va >> 60) != 0 {
                     return None;
@@ -30661,6 +33951,11 @@ mod imp {
                 }
             }
             VkRootSource::GuestUav(va) => {
+                if *mem_gen != *cmd_gens
+                    && sync_mem_cache(mem_gen, *cmd_gens, batch_bda_cache, batch_bda_transient)
+                {
+                    st.rec_q_bda_inval.fetch_add(1, Ordering::Relaxed);
+                }
                 debug_assert_eq!(*mem_gen, *cmd_gens);
                 if (va >> 60) != 0 {
                     return None;
@@ -30757,8 +34052,6 @@ mod imp {
     const COMPUTE_DST_INDIRECT: u8 = 1 << 1;
     const COMPUTE_DST_GRAPHICS: u8 = 1 << 2;
     const COMPUTE_DST_TRANSFER: u8 = 1 << 3;
-    const COMPUTE_DST_ALL: u8 =
-        COMPUTE_DST_COMPUTE | COMPUTE_DST_INDIRECT | COMPUTE_DST_GRAPHICS | COMPUTE_DST_TRANSFER;
 
     /// `VICTORY_VK_SYNC_COMPUTE_ONLY` (default `1`): honor title `VkCmd::Barrier`
     /// (`dirty_compute_sync`) between compute dispatches instead of emitting an
@@ -30774,39 +34067,56 @@ mod imp {
         })
     }
 
+    /// `VICTORY_VK_UAV_GEN_BARRIER_ONLY` (default `1`): when `tex_stays_general` images are
+    /// tracked in `dirty_uav_general`, do NOT arm `dirty_compute_sync` between barrier-free
+    /// `Dispatch`/`DispatchIndirect` waves merely because Dispatch B binds a different UAV
+    /// texture than Dispatch A. Still drains on `VkCmd::Barrier { tex_uav: true, .. }`,
+    /// `ExecuteCommandLists` (`parts`) boundaries, and non-compute consumers.
     #[inline]
-    fn mark_dirty_compute_write(dirty_gpu_write: &mut bool, dirty_compute_dst: &mut u8) {
-        *dirty_gpu_write = true;
-        *dirty_compute_dst = COMPUTE_DST_ALL;
-    }
-
-    #[inline]
-    fn clear_dirty_compute(
-        dirty_gpu_write: &mut bool,
-        dirty_compute_sync: &mut bool,
-        dirty_compute_dst: &mut u8,
-    ) {
-        *dirty_gpu_write = false;
-        *dirty_compute_sync = false;
-        *dirty_compute_dst = 0;
+    fn vk_uav_gen_barrier_only() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var_os("VICTORY_VK_UAV_GEN_BARRIER_ONLY").is_none_or(|v| {
+                v != "0" && !v.eq_ignore_ascii_case("false") && !v.eq_ignore_ascii_case("off")
+            })
+        })
     }
 
     fn flush_dirty_compute(
         rec: &mut CommandRecorder<'_>,
-        dirty_gpu_write: &mut bool,
-        dirty_compute_sync: &mut bool,
-        dirty_compute_dst: &mut u8,
+        dirty_compute: &mut DirtyComputeState,
         st: &BridgeState,
     ) {
-        if *dirty_gpu_write || *dirty_compute_dst != 0 {
+        if dirty_compute.gpu_write || dirty_compute.dst != 0 {
             rec.memory_barrier(
                 vk::PipelineStageFlags2::COMPUTE_SHADER,
                 vk::AccessFlags2::SHADER_WRITE,
                 vk::PipelineStageFlags2::ALL_COMMANDS,
                 vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
             );
-            clear_dirty_compute(dirty_gpu_write, dirty_compute_sync, dirty_compute_dst);
+            dirty_compute.clear();
             record_barrier_stats(st, 1, 0, 0, 1);
+        }
+    }
+
+    /// Flushes `mem_bars` before an `IndirectClamper` compute dispatch ONLY when at least one
+    /// queued memory barrier targets `COMPUTE_SHADER` or `ALL_COMMANDS` (leaving graphics-only
+    /// RT barriers queued to coalesce with the post-clamp `flush_barriers`).
+    #[inline]
+    fn flush_compute_mem_barriers(
+        rec: &mut CommandRecorder<'_>,
+        mem_bars: &mut Vec<vk::MemoryBarrier2<'static>>,
+        st: &BridgeState,
+    ) {
+        let needs_compute_flush = mem_bars.iter().any(|b| {
+            b.dst_stage_mask.intersects(
+                vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::ALL_COMMANDS,
+            )
+        });
+        if needs_compute_flush {
+            rec.pipeline_barriers(mem_bars, &[]);
+            record_barrier_stats(st, mem_bars.len() as u64, 0, 0, 1);
+            mem_bars.clear();
         }
     }
 
@@ -30872,11 +34182,9 @@ mod imp {
     #[inline]
     fn push_dirty_compute_barrier(
         mem_bars: &mut Vec<vk::MemoryBarrier2<'static>>,
-        dirty_gpu_write: &mut bool,
-        dirty_compute_sync: &mut bool,
-        dirty_compute_dst: &mut u8,
+        dirty_compute: &mut DirtyComputeState,
     ) {
-        if *dirty_gpu_write || *dirty_compute_dst != 0 {
+        if dirty_compute.gpu_write || dirty_compute.dst != 0 {
             push_mem_barrier(
                 mem_bars,
                 vk::PipelineStageFlags2::COMPUTE_SHADER,
@@ -30884,28 +34192,20 @@ mod imp {
                 vk::PipelineStageFlags2::ALL_COMMANDS,
                 vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
             );
-            clear_dirty_compute(dirty_gpu_write, dirty_compute_sync, dirty_compute_dst);
+            dirty_compute.clear();
         }
     }
 
     #[inline]
-    fn push_dirty_compute_to_compute(
+    fn push_dirty_compute_to_clamp(
         mem_bars: &mut Vec<vk::MemoryBarrier2<'static>>,
-        dirty_gpu_write: &mut bool,
-        dirty_compute_sync: &mut bool,
-        dirty_compute_dst: &mut u8,
-        st: &BridgeState,
+        dirty_compute: &mut DirtyComputeState,
     ) {
         if !vk_sync_compute_only() {
-            push_dirty_compute_barrier(
-                mem_bars,
-                dirty_gpu_write,
-                dirty_compute_sync,
-                dirty_compute_dst,
-            );
+            push_dirty_compute_barrier(mem_bars, dirty_compute);
             return;
         }
-        if *dirty_compute_sync && (*dirty_compute_dst & COMPUTE_DST_COMPUTE) != 0 {
+        if dirty_compute.wrote_buf && (dirty_compute.dst & COMPUTE_DST_COMPUTE) != 0 {
             push_mem_barrier(
                 mem_bars,
                 vk::PipelineStageFlags2::COMPUTE_SHADER,
@@ -30913,50 +34213,110 @@ mod imp {
                 vk::PipelineStageFlags2::COMPUTE_SHADER,
                 vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
             );
-            *dirty_compute_sync = false;
-            *dirty_compute_dst &= !COMPUTE_DST_COMPUTE;
-            if *dirty_compute_dst == 0 {
-                *dirty_gpu_write = false;
-            }
-        } else if *dirty_gpu_write {
+            dirty_compute.sync = false;
+            dirty_compute.wrote_buf = false;
+            dirty_compute.wrote_img = false;
+            dirty_compute.clear_dst_bits(COMPUTE_DST_COMPUTE);
+        }
+    }
+
+    #[inline]
+    fn push_dirty_compute_to_compute_inner(
+        mem_bars: &mut Vec<vk::MemoryBarrier2<'static>>,
+        dirty_compute: &mut DirtyComputeState,
+    ) -> bool {
+        if !vk_sync_compute_only() {
+            push_dirty_compute_barrier(mem_bars, dirty_compute);
+            return false;
+        }
+        if dirty_compute.sync && (dirty_compute.dst & COMPUTE_DST_COMPUTE) != 0 {
+            push_mem_barrier(
+                mem_bars,
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_WRITE,
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
+            );
+            dirty_compute.sync = false;
+            dirty_compute.wrote_buf = false;
+            dirty_compute.wrote_img = false;
+            dirty_compute.clear_dst_bits(COMPUTE_DST_COMPUTE);
+            false
+        } else {
+            dirty_compute.gpu_write
+        }
+    }
+
+    #[inline]
+    fn push_dirty_compute_to_compute(
+        mem_bars: &mut Vec<vk::MemoryBarrier2<'static>>,
+        dirty_compute: &mut DirtyComputeState,
+        st: &BridgeState,
+    ) {
+        if push_dirty_compute_to_compute_inner(mem_bars, dirty_compute) {
             record_barrier_stats(st, 0, 1, 0, 0);
+        }
+    }
+
+    #[inline]
+    fn push_dirty_compute_to_indirect_compute_inner(
+        mem_bars: &mut Vec<vk::MemoryBarrier2<'static>>,
+        dirty_compute: &mut DirtyComputeState,
+    ) -> bool {
+        if !vk_sync_compute_only() {
+            push_dirty_compute_barrier(mem_bars, dirty_compute);
+            return false;
+        }
+        let need_compute = dirty_compute.sync && (dirty_compute.dst & COMPUTE_DST_COMPUTE) != 0;
+        let need_indirect = (dirty_compute.dst & COMPUTE_DST_INDIRECT) != 0;
+        if need_compute {
+            let (dst_stages, dst_access) = if need_indirect {
+                (
+                    vk::PipelineStageFlags2::DRAW_INDIRECT | vk::PipelineStageFlags2::COMPUTE_SHADER,
+                    vk::AccessFlags2::INDIRECT_COMMAND_READ
+                        | vk::AccessFlags2::SHADER_READ
+                        | vk::AccessFlags2::SHADER_WRITE,
+                )
+            } else {
+                (
+                    vk::PipelineStageFlags2::COMPUTE_SHADER,
+                    vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
+                )
+            };
+            push_mem_barrier(
+                mem_bars,
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_WRITE,
+                dst_stages,
+                dst_access,
+            );
+            dirty_compute.sync = false;
+            dirty_compute.wrote_buf = false;
+            dirty_compute.wrote_img = false;
+            dirty_compute.clear_dst_bits(COMPUTE_DST_COMPUTE | COMPUTE_DST_INDIRECT);
+            false
+        } else if need_indirect {
+            push_mem_barrier(
+                mem_bars,
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_WRITE,
+                vk::PipelineStageFlags2::DRAW_INDIRECT,
+                vk::AccessFlags2::INDIRECT_COMMAND_READ,
+            );
+            dirty_compute.clear_dst_bits(COMPUTE_DST_INDIRECT);
+            false
+        } else {
+            dirty_compute.gpu_write
         }
     }
 
     #[inline]
     fn push_dirty_compute_to_indirect_compute(
         mem_bars: &mut Vec<vk::MemoryBarrier2<'static>>,
-        dirty_gpu_write: &mut bool,
-        dirty_compute_sync: &mut bool,
-        dirty_compute_dst: &mut u8,
+        dirty_compute: &mut DirtyComputeState,
         st: &BridgeState,
     ) {
-        if !vk_sync_compute_only() {
-            push_dirty_compute_barrier(
-                mem_bars,
-                dirty_gpu_write,
-                dirty_compute_sync,
-                dirty_compute_dst,
-            );
-            return;
-        }
-        let mask = COMPUTE_DST_COMPUTE | COMPUTE_DST_INDIRECT;
-        if *dirty_compute_sync && (*dirty_compute_dst & mask) != 0 {
-            push_mem_barrier(
-                mem_bars,
-                vk::PipelineStageFlags2::COMPUTE_SHADER,
-                vk::AccessFlags2::SHADER_WRITE,
-                vk::PipelineStageFlags2::DRAW_INDIRECT | vk::PipelineStageFlags2::COMPUTE_SHADER,
-                vk::AccessFlags2::INDIRECT_COMMAND_READ
-                    | vk::AccessFlags2::SHADER_READ
-                    | vk::AccessFlags2::SHADER_WRITE,
-            );
-            *dirty_compute_sync = false;
-            *dirty_compute_dst &= !mask;
-            if *dirty_compute_dst == 0 {
-                *dirty_gpu_write = false;
-            }
-        } else if *dirty_gpu_write {
+        if push_dirty_compute_to_indirect_compute_inner(mem_bars, dirty_compute) {
             record_barrier_stats(st, 0, 1, 0, 0);
         }
     }
@@ -30964,21 +34324,14 @@ mod imp {
     #[inline]
     fn push_dirty_compute_to_graphics(
         mem_bars: &mut Vec<vk::MemoryBarrier2<'static>>,
-        dirty_gpu_write: &mut bool,
-        dirty_compute_sync: &mut bool,
-        dirty_compute_dst: &mut u8,
+        dirty_compute: &mut DirtyComputeState,
     ) {
         if !vk_sync_compute_only() {
-            push_dirty_compute_barrier(
-                mem_bars,
-                dirty_gpu_write,
-                dirty_compute_sync,
-                dirty_compute_dst,
-            );
+            push_dirty_compute_barrier(mem_bars, dirty_compute);
             return;
         }
         let mask = COMPUTE_DST_GRAPHICS | COMPUTE_DST_INDIRECT;
-        if (*dirty_compute_dst & mask) != 0 {
+        if (dirty_compute.dst & mask) != 0 {
             push_mem_barrier(
                 mem_bars,
                 vk::PipelineStageFlags2::COMPUTE_SHADER,
@@ -30986,30 +34339,20 @@ mod imp {
                 vk::PipelineStageFlags2::ALL_GRAPHICS | vk::PipelineStageFlags2::DRAW_INDIRECT,
                 vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
             );
-            *dirty_compute_dst &= !mask;
-            if *dirty_compute_dst == 0 {
-                *dirty_gpu_write = false;
-            }
+            dirty_compute.clear_dst_bits(mask);
         }
     }
 
     #[inline]
     fn push_dirty_compute_to_transfer(
         mem_bars: &mut Vec<vk::MemoryBarrier2<'static>>,
-        dirty_gpu_write: &mut bool,
-        dirty_compute_sync: &mut bool,
-        dirty_compute_dst: &mut u8,
+        dirty_compute: &mut DirtyComputeState,
     ) {
         if !vk_sync_compute_only() {
-            push_dirty_compute_barrier(
-                mem_bars,
-                dirty_gpu_write,
-                dirty_compute_sync,
-                dirty_compute_dst,
-            );
+            push_dirty_compute_barrier(mem_bars, dirty_compute);
             return;
         }
-        if (*dirty_compute_dst & COMPUTE_DST_TRANSFER) != 0 {
+        if (dirty_compute.dst & COMPUTE_DST_TRANSFER) != 0 {
             push_mem_barrier(
                 mem_bars,
                 vk::PipelineStageFlags2::COMPUTE_SHADER,
@@ -31017,10 +34360,7 @@ mod imp {
                 vk::PipelineStageFlags2::TRANSFER,
                 vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::TRANSFER_WRITE,
             );
-            *dirty_compute_dst &= !COMPUTE_DST_TRANSFER;
-            if *dirty_compute_dst == 0 {
-                *dirty_gpu_write = false;
-            }
+            dirty_compute.clear_dst_bits(COMPUTE_DST_TRANSFER);
         }
     }
 
@@ -31406,8 +34746,7 @@ mod imp {
         img_bars: &mut Vec<vk::ImageMemoryBarrier2<'static>>,
         dirty_transfer_dsts: &mut Vec<(u64, u64)>,
         dirty_transfer_srcs: &mut Vec<(u64, u64)>,
-        dirty_gpu_write: &mut bool,
-        dirty_compute_dst: &mut u8,
+        dirty_compute: &mut DirtyComputeState,
         batch_slab_staging: &mut Vec<Arc<MappedBdaBuffer>>,
         batch_drained_epochs: &mut Vec<u64>,
         slab_flush_regions: &mut Vec<vk::BufferCopy>,
@@ -31454,8 +34793,7 @@ mod imp {
                 img_bars,
                 dirty_transfer_dsts,
                 dirty_transfer_srcs,
-                dirty_gpu_write,
-                dirty_compute_dst,
+                dirty_compute,
                 batch_slab_staging,
                 slab_flush_regions,
                 slab_flush_entries,
@@ -31516,8 +34854,7 @@ mod imp {
             img_bars,
             dirty_transfer_dsts,
             dirty_transfer_srcs,
-            dirty_gpu_write,
-            dirty_compute_dst,
+            dirty_compute,
             batch_slab_staging,
             slab_flush_regions,
             slab_flush_entries,
@@ -31538,8 +34875,7 @@ mod imp {
         img_bars: &mut Vec<vk::ImageMemoryBarrier2<'static>>,
         dirty_transfer_dsts: &mut Vec<(u64, u64)>,
         dirty_transfer_srcs: &mut Vec<(u64, u64)>,
-        dirty_gpu_write: &mut bool,
-        dirty_compute_dst: &mut u8,
+        dirty_compute: &mut DirtyComputeState,
         batch_slab_staging: &mut Vec<Arc<MappedBdaBuffer>>,
         slab_flush_regions: &mut Vec<vk::BufferCopy>,
         slab_flush_entries: &mut Vec<(u64, u64, u64, u64, u64, usize)>,
@@ -31568,10 +34904,7 @@ mod imp {
         );
         dirty_transfer_dsts.clear();
         dirty_transfer_srcs.clear();
-        *dirty_compute_dst &= !COMPUTE_DST_TRANSFER;
-        if *dirty_compute_dst == 0 {
-            *dirty_gpu_write = false;
-        }
+        dirty_compute.clear_dst_bits(COMPUTE_DST_TRANSFER);
         flush_barriers(rec, mem_bars, img_bars, st);
         let dev = &st.backend.device.device;
         let had_fills = !pending_zero_fills.is_empty();
@@ -31809,30 +35142,37 @@ mod imp {
 
     #[inline]
     fn lookup_preclamped(
-        entries: &[(usize, vk::Buffer, u64, u32)],
+        entries: &[PreclampedIndirect],
         head: &mut usize,
         cmd_idx: usize,
-    ) -> Option<(vk::Buffer, u64, u32)> {
-        while *head < entries.len() && entries[*head].0 < cmd_idx {
+    ) -> Option<(vk::Buffer, u64, u32, Option<(vk::Buffer, u64)>)> {
+        while *head < entries.len() && entries[*head].cmd_idx < cmd_idx {
             *head += 1;
         }
-        entries
-            .get(*head)
-            .and_then(|&(idx, buf, off, stride)| (idx == cmd_idx).then_some((buf, off, stride)))
+        entries.get(*head).and_then(|e| {
+            (e.cmd_idx == cmd_idx).then_some((e.arg_buf, e.arg_off, e.stride, e.count_buf))
+        })
     }
 
     #[inline]
     fn push_preclamped(
-        entries: &mut Vec<(usize, vk::Buffer, u64, u32)>,
+        entries: &mut Vec<PreclampedIndirect>,
         cmd_idx: usize,
-        val: (vk::Buffer, u64, u32),
+        val: (vk::Buffer, u64, u32, Option<(vk::Buffer, u64)>),
     ) {
-        if entries.last().is_none_or(|e| e.0 < cmd_idx) {
-            entries.push((cmd_idx, val.0, val.1, val.2));
+        let entry = PreclampedIndirect {
+            cmd_idx,
+            arg_buf: val.0,
+            arg_off: val.1,
+            stride: val.2,
+            count_buf: val.3,
+        };
+        if entries.last().is_none_or(|e| e.cmd_idx < cmd_idx) {
+            entries.push(entry);
         } else {
-            match entries.binary_search_by_key(&cmd_idx, |e| e.0) {
-                Ok(pos) => entries[pos] = (cmd_idx, val.0, val.1, val.2),
-                Err(pos) => entries.insert(pos, (cmd_idx, val.0, val.1, val.2)),
+            match entries.binary_search_by_key(&cmd_idx, |e| e.cmd_idx) {
+                Ok(pos) => entries[pos] = entry,
+                Err(pos) => entries.insert(pos, entry),
             }
         }
     }
@@ -31932,7 +35272,15 @@ mod imp {
             }
         };
 
-        for next_cmd in upcoming.iter().take(32) {
+        let mut non_barrier_seen = 0usize;
+        for next_cmd in upcoming.iter().take(64) {
+            if matches!(next_cmd, VkCmd::Barrier { .. }) {
+                continue;
+            }
+            if non_barrier_seen >= 32 {
+                break;
+            }
+            non_barrier_seen += 1;
             match next_cmd {
                 VkCmd::CopyResource { src_res, dst_res } => {
                     let (src_res, dst_res) = (*src_res, *dst_res);
@@ -32414,9 +35762,7 @@ mod imp {
             (promotes, uploads, cbs, None, None, guard)
         };
         drain_pending_hic_layouts(st, layouts, &pending_promotes);
-        let dirty_gpu_write = &mut rs.dirty_gpu_write;
-        let dirty_compute_sync = &mut rs.dirty_compute_sync;
-        let dirty_compute_dst = &mut rs.dirty_compute_dst;
+        let dirty_compute = &mut rs.dirty_compute;
         let mut profiler = rs.profiler.as_mut();
         let mut breadcrumbs = rs.breadcrumbs.as_mut();
         let frame_num = st.vk_presents_ok.load(Ordering::Relaxed);
@@ -32470,8 +35816,7 @@ mod imp {
                     img_bars,
                     dirty_transfer_dsts,
                     dirty_transfer_srcs,
-                    dirty_gpu_write,
-                    dirty_compute_dst,
+                    dirty_compute,
                     &mut batch_slab_staging,
                     slab_flush_regions,
                     slab_flush_entries,
@@ -32491,8 +35836,7 @@ mod imp {
                 img_bars,
                 dirty_transfer_dsts,
                 dirty_transfer_srcs,
-                dirty_gpu_write,
-                dirty_compute_dst,
+                dirty_compute,
                 &mut batch_slab_staging,
                 batch_drained_epochs,
                 slab_flush_regions,
@@ -32642,6 +35986,7 @@ mod imp {
         let raw_mem_allowed_disp = allow_raw_mem || raw_mem_allowed_draw;
         let skip_sw_bvh = crate::pipeline::vk_skip_sw_bvh() && rt_working;
         let sync_compute_only = vk_sync_compute_only();
+        let uav_gen_barrier_only = vk_uav_gen_barrier_only();
         let zero_new_targets_on = zero_new_targets();
 
         let mut active_pass: Option<ActiveRenderPass> = None;
@@ -32732,21 +36077,15 @@ mod imp {
                                img_bars: &mut Vec<vk::ImageMemoryBarrier2<'static>>,
                                dirty: &mut Vec<(usize, TexIdx)>,
                                dirty_general: &mut Vec<usize>,
-                               dirty_gpu_write: &bool,
-                               dirty_compute_sync: &mut bool,
-                               dirty_compute_dst: &u8,
+                               dirty_compute: &mut DirtyComputeState,
                                tex_cache: &BatchTexCache,
-                               keep: &[usize]| {
-            if !dirty_general.is_empty() {
+                               keep: &[usize],
+                               drain_general: bool| {
+            if drain_general && !dirty_general.is_empty() {
                 let before = dirty_general.len();
                 dirty_general.retain(|tid| keep.contains(tid));
-                if dirty_general.len() < before
-                    && (*dirty_gpu_write
-                        || (*dirty_compute_dst
-                            & (COMPUTE_DST_COMPUTE | COMPUTE_DST_INDIRECT))
-                            != 0)
-                {
-                    *dirty_compute_sync = true;
+                if dirty_general.len() < before && dirty_compute.has_compute_or_indirect() {
+                    dirty_compute.sync = true;
                 }
             }
             if dirty.is_empty() {
@@ -32790,12 +36129,16 @@ mod imp {
                                   bda_gen: &mut MemGenPair,
                                   bda_cache: &mut FxHashMap<u64, u64>,
                                   bda_transient: &mut Vec<u64>,
+                                  buf_gen: &mut MemGenPair,
+                                  buf_cache: &mut FxHashMap<(usize, usize), Option<(vk::Buffer, u64)>>,
+                                  buf_transient: &mut Vec<(usize, usize)>,
+                                  cmd_gens: &mut MemGenPair,
                                   args_va: u64,
                                   count_va: Option<u64>,
                                   kind: IndirectKind,
                                   src_stride: u32,
                                   max_count: u32|
-         -> Option<(vk::Buffer, u64, u32)> {
+         -> Option<(vk::Buffer, u64, u32, Option<(vk::Buffer, u64)>)> {
             if max_count == 0 {
                 return None;
             }
@@ -32807,8 +36150,9 @@ mod imp {
                 if (args_va >> 60) != 0 {
                     return None;
                 }
-                let cur_gens = current_mem_gen_pair(st);
-                if sync_mem_cache(bda_gen, cur_gens, bda_cache, bda_transient) {
+                if *bda_gen != *cmd_gens
+                    && sync_mem_cache(bda_gen, *cmd_gens, bda_cache, bda_transient)
+                {
                     st.rec_q_bda_inval.fetch_add(1, Ordering::Relaxed);
                 }
                 let key = pack_bda_cache_key(args_va, 3);
@@ -32838,30 +36182,35 @@ mod imp {
                                     | crate::vk_vram_residency::ResidencyClass::CopyBack
                             )
                         );
-                    if after_gens.unmap == cur_gens.unmap
-                        && (!is_transient || after_gens.full == cur_gens.full)
-                    {
-                        bda_cache.insert(key, encode_cached_bda(res));
-                        if is_transient {
-                            bda_transient.push(key);
-                        }
+                    if finish_mem_cache_lookup(
+                        bda_gen,
+                        cmd_gens,
+                        after_gens,
+                        bda_cache,
+                        bda_transient,
+                        key,
+                        encode_cached_bda(res),
+                        is_transient,
+                    ) {
+                        st.rec_q_bda_inval.fetch_add(1, Ordering::Relaxed);
                     }
                     res?
                 }
             } else {
                 translate_bda_or_import(st, args_va as usize, src_req)?
             };
-            let count_bda = match count_va {
+            let (count_bda, count_buf) = match count_va {
                 Some(cva) => {
                     if (cva >> 60) != 0 {
                         return None;
                     }
-                    let cur_gens = current_mem_gen_pair(st);
-                    if sync_mem_cache(bda_gen, cur_gens, bda_cache, bda_transient) {
+                    if *bda_gen != *cmd_gens
+                        && sync_mem_cache(bda_gen, *cmd_gens, bda_cache, bda_transient)
+                    {
                         st.rec_q_bda_inval.fetch_add(1, Ordering::Relaxed);
                     }
                     let key = pack_bda_cache_key(cva, 4);
-                    if let Some(&cached) = bda_cache.get(&key) {
+                    let cbda = if let Some(&cached) = bda_cache.get(&key) {
                         decode_cached_bda(cached)?
                     } else if unmapped_vas.contains(&(cva as usize)) {
                         bda_cache.insert(key, 0);
@@ -32887,18 +36236,33 @@ mod imp {
                                         | crate::vk_vram_residency::ResidencyClass::CopyBack
                                 )
                             );
-                        if after_gens.unmap == cur_gens.unmap
-                            && (!is_transient || after_gens.full == cur_gens.full)
-                        {
-                            bda_cache.insert(key, encode_cached_bda(res));
-                            if is_transient {
-                                bda_transient.push(key);
-                            }
+                        if finish_mem_cache_lookup(
+                            bda_gen,
+                            cmd_gens,
+                            after_gens,
+                            bda_cache,
+                            bda_transient,
+                            key,
+                            encode_cached_bda(res),
+                            is_transient,
+                        ) {
+                            st.rec_q_bda_inval.fetch_add(1, Ordering::Relaxed);
                         }
                         res?
-                    }
+                    };
+                    let cbuf = translate_buf_cached_fn(
+                        st,
+                        unmapped_vas,
+                        buf_gen,
+                        Some(cmd_gens),
+                        buf_cache,
+                        buf_transient,
+                        cva as usize,
+                        4,
+                    );
+                    (cbda, cbuf)
                 }
-                None => 0,
+                None => (0, None),
             };
             let dst_bytes = (dst_stride as usize).saturating_mul(max_count as usize);
             let half_cap = scratch.capacity / 2;
@@ -32946,7 +36310,7 @@ mod imp {
                 dst_stride,
                 max_count,
             );
-            Some((scratch.buffer, off as u64, dst_stride))
+            Some((scratch.buffer, off as u64, dst_stride, count_buf))
         };
         let mut rt_submit_tags = crate::vk_rt::VkRtBatchSubmitTags::default();
         if rt_working && crate::vk_rt::has_pending_compactions() {
@@ -32962,12 +36326,21 @@ mod imp {
         }
 
         for (list_idx, list) in lists.iter_mut().enumerate() {
+            let mut list_mem_gen = sync_batch_mem_caches(
+                st,
+                batch_bda_gen,
+                batch_bda_cache,
+                batch_bda_transient,
+                batch_buf_gen,
+                batch_buf_cache,
+                batch_buf_transient,
+            );
             if list_idx > 0 && parts.contains(&list_idx) {
                 // Implicit D3D12 `ExecuteCommandLists` memory-visibility boundary between joined
                 // submission parts: keep deferred RTs (`keep_all = true`) and `pending_clears`
                 // alive across part boundaries so `Clear -> Draw` and RT reuse fuse across
                 // joined parts, while flushing UAV/transfer images and transfer buffers and
-                // arming `dirty_compute_sync`.
+                // arming `dirty_compute.sync`.
                 if active_pass.is_some() {
                     queue_close_active_pass(
                         &mut rec,
@@ -32994,11 +36367,10 @@ mod imp {
                     img_bars,
                     dirty_uav_reads,
                     dirty_uav_general,
-                    dirty_gpu_write,
-                    dirty_compute_sync,
-                    dirty_compute_dst,
+                    dirty_compute,
                     batch_tex_cache,
                     &[],
+                    true,
                 );
                 flush_transfer_imgs(
                     &mut rec,
@@ -33010,10 +36382,8 @@ mod imp {
                     st,
                 );
                 flush_dirty_transfers(mem_bars, dirty_transfer_dsts, dirty_transfer_srcs);
-                if *dirty_gpu_write
-                    || (*dirty_compute_dst & (COMPUTE_DST_COMPUTE | COMPUTE_DST_INDIRECT)) != 0
-                {
-                    *dirty_compute_sync = true;
+                if dirty_compute.has_compute_or_indirect() {
+                    dirty_compute.sync = true;
                 }
             }
             let arena = &list.arena;
@@ -33084,7 +36454,7 @@ mod imp {
                     // targeting graphics/indirect is pending — avoids bouncing 4-6 MRTs + depth.
                     let keep_pass_open = matches!(cmd, VkCmd::Barrier { tex_uav: false, .. })
                         && active_pass.as_ref().is_some_and(|p| !p.wrote_uav)
-                        && (*dirty_compute_dst & (COMPUTE_DST_GRAPHICS | COMPUTE_DST_INDIRECT)) == 0;
+                        && (dirty_compute.dst & (COMPUTE_DST_GRAPHICS | COMPUTE_DST_INDIRECT)) == 0;
                     if active_pass.is_some() && !keep_pass_open {
                         queue_close_active_pass(
                             &mut rec,
@@ -33106,16 +36476,14 @@ mod imp {
                     }
                     if !matches!(cmd, VkCmd::Barrier { .. })
                         && has_pending_slab_uploads(st)
-                    {
-                        flush_slab_uploads(
+                        && flush_slab_uploads(
                             st,
                             &mut rec,
                             mem_bars,
                             img_bars,
                             dirty_transfer_dsts,
                             dirty_transfer_srcs,
-                            dirty_gpu_write,
-                            dirty_compute_dst,
+                            dirty_compute,
                             &mut batch_slab_staging,
                             batch_drained_epochs,
                             slab_flush_regions,
@@ -33125,6 +36493,16 @@ mod imp {
                             &mut recorded_gpu_work,
                             false,
                             profiler.as_deref_mut(),
+                        )
+                    {
+                        list_mem_gen = sync_batch_mem_caches(
+                            st,
+                            batch_bda_gen,
+                            batch_bda_cache,
+                            batch_bda_transient,
+                            batch_buf_gen,
+                            batch_buf_cache,
+                            batch_buf_transient,
                         );
                     }
                 } else if !matches!(cmd, VkCmd::Draw(_)) {
@@ -33184,16 +36562,15 @@ mod imp {
                             diag_ctx.as_mut(),
                         );
                     }
-                    if has_pending_slab_uploads(st) {
-                        flush_slab_uploads(
+                    if has_pending_slab_uploads(st)
+                        && flush_slab_uploads(
                             st,
                             &mut rec,
                             mem_bars,
                             img_bars,
                             dirty_transfer_dsts,
                             dirty_transfer_srcs,
-                            dirty_gpu_write,
-                            dirty_compute_dst,
+                            dirty_compute,
                             &mut batch_slab_staging,
                             batch_drained_epochs,
                             slab_flush_regions,
@@ -33203,6 +36580,16 @@ mod imp {
                             &mut recorded_gpu_work,
                             false,
                             profiler.as_deref_mut(),
+                        )
+                    {
+                        list_mem_gen = sync_batch_mem_caches(
+                            st,
+                            batch_bda_gen,
+                            batch_bda_cache,
+                            batch_bda_transient,
+                            batch_buf_gen,
+                            batch_buf_cache,
+                            batch_buf_transient,
                         );
                     }
                 }
@@ -33224,11 +36611,10 @@ mod imp {
                         img_bars,
                         dirty_uav_reads,
                         dirty_uav_general,
-                        dirty_gpu_write,
-                        dirty_compute_sync,
-                        dirty_compute_dst,
+                        dirty_compute,
                         batch_tex_cache,
                         &[],
+                        true,
                     );
                 }
                 if !matches!(
@@ -33239,6 +36625,7 @@ mod imp {
                         | VkCmd::CopyBuffer { .. }
                         | VkCmd::ClearUavUint { .. }
                         | VkCmd::ClearUavFloat { .. }
+                        | VkCmd::Barrier { .. }
                 ) {
                     flush_transfer_imgs(
                         &mut rec,
@@ -33251,15 +36638,16 @@ mod imp {
                     );
                 }
                 // Narrow buffer-transfer flushes: skip before pure image-to-image copies/clears,
-                // and before `CopyBufferToTexture` whose source VA does not overlap pending buffer
-                // transfer destinations.
+                // no-op `VkCmd::Barrier` markers, and `CopyBufferToTexture` whose source VA does
+                // not overlap pending buffer transfer destinations.
                 match &cmd {
                     VkCmd::CopyBuffer { .. }
                     | VkCmd::CopyResource { .. }
                     | VkCmd::CopyTextureRegion { .. }
                     | VkCmd::ClearUavUint { .. }
                     | VkCmd::ClearUavFloat { .. }
-                    | VkCmd::ClearTextureZeros { .. } => {}
+                    | VkCmd::ClearTextureZeros { .. }
+                    | VkCmd::Barrier { .. } => {}
                     VkCmd::CopyBufferToTexture {
                         src_va, src_bytes, ..
                     } => {
@@ -33284,23 +36672,22 @@ mod imp {
                 }
                 match &cmd {
                     VkCmd::Barrier { buf, tex_uav } => {
-                        if (*buf || *tex_uav)
-                            && (*dirty_gpu_write
-                                || (*dirty_compute_dst
-                                    & (COMPUTE_DST_COMPUTE | COMPUTE_DST_INDIRECT))
-                                    != 0)
+                        let drained_uav_gen = if *tex_uav && !dirty_uav_general.is_empty() {
+                            dirty_uav_general.clear();
+                            true
+                        } else {
+                            false
+                        };
+                        if ((*buf && dirty_compute.wrote_buf)
+                            || (*tex_uav && (dirty_compute.wrote_img || drained_uav_gen)))
+                            && dirty_compute.has_compute_or_indirect()
                         {
-                            *dirty_compute_sync = true;
+                            dirty_compute.sync = true;
                         }
                     }
                     VkCmd::Draw(_) | VkCmd::Dispatch { .. } | VkCmd::DispatchIndirect { .. } => {}
                     VkCmd::ClearColor { .. } | VkCmd::ClearDepth { .. } => {
-                        push_dirty_compute_to_graphics(
-                            mem_bars,
-                            dirty_gpu_write,
-                            dirty_compute_sync,
-                            dirty_compute_dst,
-                        );
+                        push_dirty_compute_to_graphics(mem_bars, dirty_compute);
                     }
                     VkCmd::CopyBuffer { .. }
                     | VkCmd::CopyResource { .. }
@@ -33310,27 +36697,29 @@ mod imp {
                     | VkCmd::ClearUavUint { .. }
                     | VkCmd::ClearUavFloat { .. }
                     | VkCmd::ClearTextureZeros { .. } => {
-                        push_dirty_compute_to_transfer(
-                            mem_bars,
-                            dirty_gpu_write,
-                            dirty_compute_sync,
-                            dirty_compute_dst,
-                        );
+                        push_dirty_compute_to_transfer(mem_bars, dirty_compute);
                     }
                     VkCmd::RtBatch(_) => {
                         last_pc = None;
-                        // `vk_rt::execute_rt_batch` emits its own entry barrier covering
-                        // `COMPUTE|VERTEX|FRAGMENT|MESH|AS_BUILD|AS_COPY|TRANSFER` shader/AS writes
-                        // -> `COMPUTE|AS_BUILD`, so skip pushing the duplicate unconditional
-                        // `dirty_gpu_write` memory barrier when RT is active.
+                        // `vk_rt::execute_rt_batch_with_barriers` emits its own entry barrier
+                        // covering `COMPUTE|VERTEX|FRAGMENT|MESH|AS_BUILD|AS_COPY|TRANSFER`
+                        // shader/AS writes -> `COMPUTE|AS_BUILD`, so skip pushing the duplicate
+                        // unconditional `dirty_gpu_write` memory barrier when RT is active.
                         if !rt_working {
-                            push_dirty_compute_barrier(
-                                mem_bars,
-                                dirty_gpu_write,
-                                dirty_compute_sync,
-                                dirty_compute_dst,
-                            );
+                            push_dirty_compute_barrier(mem_bars, dirty_compute);
                         }
+                    }
+                    VkCmd::RtCopyAs { .. }
+                    | VkCmd::RtLeaves(_)
+                    | VkCmd::RtSeal(_)
+                    | VkCmd::AmbientRadiance { .. }
+                    | VkCmd::AmbientResolve { .. }
+                    | VkCmd::AmbientAir { .. }
+                    | VkCmd::AmbientSpecular { .. } => {
+                        // Compute/AS-only passes: never disturb Vulkan graphics dynamic state
+                        // (`last_raw_vp/sc/blend/stencil/db`).
+                        last_pc = None;
+                        push_dirty_compute_barrier(mem_bars, dirty_compute);
                     }
                     _ => {
                         last_pc = None;
@@ -33339,12 +36728,7 @@ mod imp {
                         last_raw_blend = None;
                         last_raw_stencil = None;
                         last_raw_db = None;
-                        push_dirty_compute_barrier(
-                            mem_bars,
-                            dirty_gpu_write,
-                            dirty_compute_sync,
-                            dirty_compute_dst,
-                        );
+                        push_dirty_compute_barrier(mem_bars, dirty_compute);
                     }
                 }
             match cmd {
@@ -35068,16 +38452,15 @@ mod imp {
                             block,
                         )) = cbt_valid
                         {
-                            if has_pending_slab_uploads(st) {
-                                flush_slab_uploads(
+                            if has_pending_slab_uploads(st)
+                                && flush_slab_uploads(
                                     st,
                                     &mut rec,
                                     mem_bars,
                                     img_bars,
                                     dirty_transfer_dsts,
                                     dirty_transfer_srcs,
-                                    dirty_gpu_write,
-                                    dirty_compute_dst,
+                                    dirty_compute,
                                     &mut batch_slab_staging,
                                     batch_drained_epochs,
                                     slab_flush_regions,
@@ -35087,6 +38470,16 @@ mod imp {
                                     &mut recorded_gpu_work,
                                     false,
                                     profiler.as_deref_mut(),
+                                )
+                            {
+                                list_mem_gen = sync_batch_mem_caches(
+                                    st,
+                                    batch_bda_gen,
+                                    batch_bda_cache,
+                                    batch_bda_transient,
+                                    batch_buf_gen,
+                                    batch_buf_cache,
+                                    batch_buf_transient,
                                 );
                             }
                             let csq = profiler.as_deref_mut().and_then(|p| p.begin_span(&mut rec));
@@ -35470,16 +38863,15 @@ mod imp {
                             dirty_transfer_dsts.clear();
                             dirty_transfer_srcs.clear();
                         }
-                        if has_pending_slab_uploads(st) {
-                            flush_slab_uploads(
+                        if has_pending_slab_uploads(st)
+                            && flush_slab_uploads(
                                 st,
                                 &mut rec,
                                 mem_bars,
                                 img_bars,
                                 dirty_transfer_dsts,
                                 dirty_transfer_srcs,
-                                dirty_gpu_write,
-                                dirty_compute_dst,
+                                dirty_compute,
                                 &mut batch_slab_staging,
                                 batch_drained_epochs,
                                 slab_flush_regions,
@@ -35489,6 +38881,16 @@ mod imp {
                                 &mut recorded_gpu_work,
                                 false,
                                 profiler.as_deref_mut(),
+                            )
+                        {
+                            list_mem_gen = sync_batch_mem_caches(
+                                st,
+                                batch_bda_gen,
+                                batch_bda_cache,
+                                batch_bda_transient,
+                                batch_buf_gen,
+                                batch_buf_cache,
+                                batch_buf_transient,
                             );
                         }
                         if diag_ctx.is_none()
@@ -35571,15 +38973,14 @@ mod imp {
                             )
                         };
                         if staged {
-                            flush_slab_uploads(
+                            if flush_slab_uploads(
                                 st,
                                 &mut rec,
                                 mem_bars,
                                 img_bars,
                                 dirty_transfer_dsts,
                                 dirty_transfer_srcs,
-                                dirty_gpu_write,
-                                dirty_compute_dst,
+                                dirty_compute,
                                 &mut batch_slab_staging,
                                 batch_drained_epochs,
                                 slab_flush_regions,
@@ -35589,7 +38990,17 @@ mod imp {
                                 &mut recorded_gpu_work,
                                 !in_vk_rec,
                                 profiler.as_deref_mut(),
-                            );
+                            ) {
+                                list_mem_gen = sync_batch_mem_caches(
+                                    st,
+                                    batch_bda_gen,
+                                    batch_bda_cache,
+                                    batch_bda_transient,
+                                    batch_buf_gen,
+                                    batch_buf_cache,
+                                    batch_buf_transient,
+                                );
+                            }
                             flush_barriers(&mut rec, mem_bars, img_bars, st);
                             st.vk_copies_ok.fetch_add(1, Ordering::Relaxed);
                         }
@@ -35664,15 +39075,14 @@ mod imp {
                                     };
                                     if let Some((sb, so)) = piece_src {
                                         if staged_ops > 0 {
-                                            flush_slab_uploads(
+                                            if flush_slab_uploads(
                                                 st,
                                                 &mut rec,
                                                 mem_bars,
                                                 img_bars,
                                                 dirty_transfer_dsts,
                                                 dirty_transfer_srcs,
-                                                dirty_gpu_write,
-                                                dirty_compute_dst,
+                                                dirty_compute,
                                                 &mut batch_slab_staging,
                                                 batch_drained_epochs,
                                                 slab_flush_regions,
@@ -35682,7 +39092,17 @@ mod imp {
                                                 &mut recorded_gpu_work,
                                                 false,
                                                 profiler.as_deref_mut(),
-                                            );
+                                            ) {
+                                                list_mem_gen = sync_batch_mem_caches(
+                                                    st,
+                                                    batch_bda_gen,
+                                                    batch_bda_cache,
+                                                    batch_bda_transient,
+                                                    batch_buf_gen,
+                                                    batch_buf_cache,
+                                                    batch_buf_transient,
+                                                );
+                                            }
                                             staged_ops = 0;
                                         }
                                         let p_src_end = cur_src.saturating_add(piece as u64);
@@ -35707,16 +39127,15 @@ mod imp {
                                             dirty_transfer_dsts.clear();
                                             dirty_transfer_srcs.clear();
                                         }
-                                        if has_pending_slab_uploads(st) {
-                                            flush_slab_uploads(
+                                        if has_pending_slab_uploads(st)
+                                            && flush_slab_uploads(
                                                 st,
                                                 &mut rec,
                                                 mem_bars,
                                                 img_bars,
                                                 dirty_transfer_dsts,
                                                 dirty_transfer_srcs,
-                                                dirty_gpu_write,
-                                                dirty_compute_dst,
+                                                dirty_compute,
                                                 &mut batch_slab_staging,
                                                 batch_drained_epochs,
                                                 slab_flush_regions,
@@ -35726,6 +39145,16 @@ mod imp {
                                                 &mut recorded_gpu_work,
                                                 false,
                                                 profiler.as_deref_mut(),
+                                            )
+                                        {
+                                            list_mem_gen = sync_batch_mem_caches(
+                                                st,
+                                                batch_bda_gen,
+                                                batch_bda_cache,
+                                                batch_bda_transient,
+                                                batch_buf_gen,
+                                                batch_buf_cache,
+                                                batch_buf_transient,
                                             );
                                         }
                                         flush_barriers(&mut rec, mem_bars, img_bars, st);
@@ -35786,15 +39215,14 @@ mod imp {
                                 done += piece;
                             }
                             if staged_ops > 0 {
-                                flush_slab_uploads(
+                                if flush_slab_uploads(
                                     st,
                                     &mut rec,
                                     mem_bars,
                                     img_bars,
                                     dirty_transfer_dsts,
                                     dirty_transfer_srcs,
-                                    dirty_gpu_write,
-                                    dirty_compute_dst,
+                                    dirty_compute,
                                     &mut batch_slab_staging,
                                     batch_drained_epochs,
                                     slab_flush_regions,
@@ -35804,7 +39232,17 @@ mod imp {
                                     &mut recorded_gpu_work,
                                     false,
                                     profiler.as_deref_mut(),
-                                );
+                                ) {
+                                    list_mem_gen = sync_batch_mem_caches(
+                                        st,
+                                        batch_bda_gen,
+                                        batch_bda_cache,
+                                        batch_bda_transient,
+                                        batch_buf_gen,
+                                        batch_buf_cache,
+                                        batch_buf_transient,
+                                    );
+                                }
                                 flush_barriers(&mut rec, mem_bars, img_bars, st);
                             }
                             if copied_any {
@@ -35844,7 +39282,7 @@ mod imp {
                     let uses_rt_table = cached.uses_rt_table;
                     if st.gate_rt_on_pso
                         && (uses_rt_table || cached.has_ray_queries)
-                        && st.pso_slow_pending.load(Ordering::Acquire) > 0
+                        && st.pso_slow_urgent_pending.load(Ordering::Acquire) > 0
                     {
                         st.skip_disp_pso.fetch_add(1, Ordering::Relaxed);
                         continue;
@@ -35896,18 +39334,22 @@ mod imp {
                     bdas.clear();
                     let mut all_bdas_ok = root_sources.len() >= req_rds;
                     if all_bdas_ok {
-                        let mut cmd_gens = sync_batch_bda_cache_only(
+                        refresh_list_mem_gen(
                             st,
+                            &mut list_mem_gen,
                             batch_bda_gen,
                             batch_bda_cache,
                             batch_bda_transient,
+                            batch_buf_gen,
+                            batch_buf_cache,
+                            batch_buf_transient,
                         );
                         for &src in root_sources.iter().take(req_rds) {
                             if let Some(bda) = resolve_root_cached_fn(
                                 st,
                                 unmapped_vas,
                                 batch_bda_gen,
-                                &mut cmd_gens,
+                                &mut list_mem_gen,
                                 batch_bda_cache,
                                 batch_bda_transient,
                                 src,
@@ -35968,11 +39410,10 @@ mod imp {
                             img_bars,
                             dirty_uav_reads,
                             dirty_uav_general,
-                            dirty_gpu_write,
-                            dirty_compute_sync,
-                            dirty_compute_dst,
+                            dirty_compute,
                             batch_tex_cache,
                             resolved_uav_ids,
+                            !uav_gen_barrier_only,
                         );
                         uav_handles.clear();
                         depth_uav_syncs.clear();
@@ -36030,16 +39471,15 @@ mod imp {
                                 }
                             }
                         }
-                        if has_pending_slab_uploads(st) {
-                            flush_slab_uploads(
+                        if has_pending_slab_uploads(st)
+                            && flush_slab_uploads(
                                 st,
                                 &mut rec,
                                 mem_bars,
                                 img_bars,
                                 dirty_transfer_dsts,
                                 dirty_transfer_srcs,
-                                dirty_gpu_write,
-                                dirty_compute_dst,
+                                dirty_compute,
                                 &mut batch_slab_staging,
                                 batch_drained_epochs,
                                 slab_flush_regions,
@@ -36049,15 +39489,19 @@ mod imp {
                                 &mut recorded_gpu_work,
                                 false,
                                 profiler.as_deref_mut(),
+                            )
+                        {
+                            list_mem_gen = sync_batch_mem_caches(
+                                st,
+                                batch_bda_gen,
+                                batch_bda_cache,
+                                batch_bda_transient,
+                                batch_buf_gen,
+                                batch_buf_cache,
+                                batch_buf_transient,
                             );
                         }
-                        push_dirty_compute_to_compute(
-                            mem_bars,
-                            dirty_gpu_write,
-                            dirty_compute_sync,
-                            dirty_compute_dst,
-                            st,
-                        );
+                        push_dirty_compute_to_compute(mem_bars, dirty_compute, st);
                         flush_barriers(&mut rec, mem_bars, img_bars, st);
                         if let (Some(diag), Some(dctx)) = (&st.diag, diag_ctx.as_mut())
                             && pso_key.contains("577248728544d74b")
@@ -36177,29 +39621,27 @@ mod imp {
                                     vk::PipelineStageFlags2::ALL_COMMANDS,
                                     vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
                                 );
-                                clear_dirty_compute(
-                                    dirty_gpu_write,
-                                    dirty_compute_sync,
-                                    dirty_compute_dst,
-                                );
+                                dirty_compute.clear();
                                 record_barrier_stats(st, 1, 0, 0, 1);
                             } else {
-                                mark_dirty_compute_write(dirty_gpu_write, dirty_compute_dst);
+                                dirty_compute.mark_write(
+                                    !safe_image_only,
+                                    !uav_handles.is_empty() || !depth_uav_syncs.is_empty(),
+                                );
                             }
                             if !depth_uav_syncs.is_empty() {
-                                last_pc = None;
-                                last_raw_vp = None;
-                                last_raw_sc = None;
-                                last_raw_blend = None;
-                                last_raw_stencil = None;
-                                last_raw_db = None;
-                                flush_dirty_compute(
-                                    &mut rec,
-                                    dirty_gpu_write,
-                                    dirty_compute_sync,
-                                    dirty_compute_dst,
-                                    st,
-                                );
+                                if depth_uav_syncs
+                                    .iter()
+                                    .any(|(_, _, t)| t.depth_uav_bound.load(Ordering::Relaxed))
+                                {
+                                    last_pc = None;
+                                    last_raw_vp = None;
+                                    last_raw_sc = None;
+                                    last_raw_blend = None;
+                                    last_raw_stencil = None;
+                                    last_raw_db = None;
+                                }
+                                flush_dirty_compute(&mut rec, dirty_compute, st);
                                 sync_depth_uav_twins(
                                     st,
                                     &mut rec,
@@ -36247,13 +39689,7 @@ mod imp {
                             }
                         }
                         if let (Some(diag), Some(dctx)) = (&st.diag, diag_ctx.as_mut()) {
-                            flush_dirty_compute(
-                                &mut rec,
-                                dirty_gpu_write,
-                                dirty_compute_sync,
-                                dirty_compute_dst,
-                                st,
-                            );
+                            flush_dirty_compute(&mut rec, dirty_compute, st);
                             if uav_handles.is_empty() {
                                 let seq = diag.seq.fetch_add(1, Ordering::Relaxed);
                                 diag.push_line(format!(
@@ -36325,7 +39761,7 @@ mod imp {
                     let uses_rt_table = cached.uses_rt_table;
                     if st.gate_rt_on_pso
                         && (uses_rt_table || cached.has_ray_queries)
-                        && st.pso_slow_pending.load(Ordering::Acquire) > 0
+                        && st.pso_slow_urgent_pending.load(Ordering::Acquire) > 0
                     {
                         st.skip_disp_pso.fetch_add(1, Ordering::Relaxed);
                         flush_barriers(&mut rec, mem_bars, img_bars, st);
@@ -36378,8 +39814,9 @@ mod imp {
                         }
                     }
                     bdas.clear();
-                    let mut cmd_gens = sync_batch_mem_caches(
+                    refresh_list_mem_gen(
                         st,
+                        &mut list_mem_gen,
                         batch_bda_gen,
                         batch_bda_cache,
                         batch_bda_transient,
@@ -36394,7 +39831,7 @@ mod imp {
                                 st,
                                 unmapped_vas,
                                 batch_bda_gen,
-                                &mut cmd_gens,
+                                &mut list_mem_gen,
                                 batch_bda_cache,
                                 batch_bda_transient,
                                 src,
@@ -36428,7 +39865,7 @@ mod imp {
                         st,
                         unmapped_vas,
                         batch_buf_gen,
-                        Some(&mut cmd_gens),
+                        Some(&mut list_mem_gen),
                         batch_buf_cache,
                         batch_buf_transient,
                         args_va as usize,
@@ -36472,11 +39909,10 @@ mod imp {
                             img_bars,
                             dirty_uav_reads,
                             dirty_uav_general,
-                            dirty_gpu_write,
-                            dirty_compute_sync,
-                            dirty_compute_dst,
+                            dirty_compute,
                             batch_tex_cache,
                             resolved_uav_ids,
+                            !uav_gen_barrier_only,
                         );
                         uav_handles.clear();
                         depth_uav_syncs.clear();
@@ -36534,16 +39970,15 @@ mod imp {
                                 }
                             }
                         }
-                        if has_pending_slab_uploads(st) {
-                            flush_slab_uploads(
+                        if has_pending_slab_uploads(st)
+                            && flush_slab_uploads(
                                 st,
                                 &mut rec,
                                 mem_bars,
                                 img_bars,
                                 dirty_transfer_dsts,
                                 dirty_transfer_srcs,
-                                dirty_gpu_write,
-                                dirty_compute_dst,
+                                dirty_compute,
                                 &mut batch_slab_staging,
                                 batch_drained_epochs,
                                 slab_flush_regions,
@@ -36553,36 +39988,38 @@ mod imp {
                                 &mut recorded_gpu_work,
                                 false,
                                 profiler.as_deref_mut(),
+                            )
+                        {
+                            list_mem_gen = sync_batch_mem_caches(
+                                st,
+                                batch_bda_gen,
+                                batch_bda_cache,
+                                batch_bda_transient,
+                                batch_buf_gen,
+                                batch_buf_cache,
+                                batch_buf_transient,
                             );
                         }
-                        push_dirty_compute_to_indirect_compute(
-                            mem_bars,
-                            dirty_gpu_write,
-                            dirty_compute_sync,
-                            dirty_compute_dst,
-                            st,
-                        );
-                        let (eff_arg_buf, eff_arg_off) = if let Some((cbuf, coff, _)) =
+                        let (eff_arg_buf, eff_arg_off) = if let Some((cbuf, coff, _, _)) =
                             lookup_preclamped(preclamped_indirect, &mut preclamped_head, cmd_idx)
                         {
+                            push_dirty_compute_to_compute(mem_bars, dirty_compute, st);
                             flush_barriers(&mut rec, mem_bars, img_bars, st);
                             (cbuf, coff)
                         } else if let (Some(clamper), Some(ind_scratch)) =
                             (&st.indirect_clamper, indirect_scratch)
                         {
-                            // Clamp BEFORE flushing `img_bars` (flushing only `mem_bars` when
-                            // dirty compute/transfer writes must be visible to `args_va`), then
-                            // fold `barrier_after_clamp_memory_barrier()` into `mem_bars` and
-                            // flush ONCE with `img_bars`.
-                            if !mem_bars.is_empty() {
-                                rec.pipeline_barriers(mem_bars, &[]);
-                                record_barrier_stats(st, mem_bars.len() as u64, 0, 0, 1);
-                                mem_bars.clear();
-                            }
+                            // Clamp BEFORE flushing `img_bars`, using a narrow `COMPUTE -> COMPUTE`
+                            // barrier gated on `dirty_compute.wrote_buf` (skipping the pre-clamp
+                            // `rec.pipeline_barriers` completely when no compute-targeted barrier
+                            // is queued), then coalesce `barrier_after_clamp` + any pending
+                            // compute/image barriers into a SINGLE `flush_barriers` call.
+                            push_dirty_compute_to_clamp(mem_bars, dirty_compute);
+                            flush_compute_mem_barriers(&mut rec, mem_bars, st);
                             let mut clamped_any = false;
                             let strict_stop_on_write =
                                 !sync_compute_only || barrier_per_dispatch;
-                            let cur_writes = has_buf_uav || shader_stores;
+                            let cur_writes = !safe_image_only;
                             if let Some(clamped) = clamp_indirect_one(
                                 &mut rec,
                                 clamper,
@@ -36591,6 +40028,10 @@ mod imp {
                                 batch_bda_gen,
                                 batch_bda_cache,
                                 batch_bda_transient,
+                                batch_buf_gen,
+                                batch_buf_cache,
+                                batch_buf_transient,
+                                &mut list_mem_gen,
                                 args_va,
                                 None,
                                 IndirectKind::Dispatch,
@@ -36608,12 +40049,24 @@ mod imp {
                                             args_va: j_args_va,
                                             has_buf_uav: j_bu,
                                             shader_stores: j_ss,
+                                            root_sources: j_roots,
                                             ..
                                         } => {
-                                            let j_writes = *j_bu || *j_ss;
+                                            let j_writes = *j_bu
+                                                || *j_ss
+                                                || j_roots
+                                                    .slice(&arena.root_sources)
+                                                    .iter()
+                                                    .any(|s| {
+                                                        matches!(
+                                                            s,
+                                                            VkRootSource::GuestUav(_)
+                                                                | VkRootSource::MemoryDirectory
+                                                        )
+                                                    });
                                             if preclamped_indirect
                                                 .last()
-                                                .is_none_or(|e| e.0 < j)
+                                                .is_none_or(|e| e.cmd_idx < j)
                                                 && let Some(clamped) = clamp_indirect_one(
                                                     &mut rec,
                                                     clamper,
@@ -36622,6 +40075,10 @@ mod imp {
                                                     batch_bda_gen,
                                                     batch_bda_cache,
                                                     batch_bda_transient,
+                                                    batch_buf_gen,
+                                                    batch_buf_cache,
+                                                    batch_buf_transient,
+                                                    &mut list_mem_gen,
                                                     *j_args_va,
                                                     None,
                                                     IndirectKind::Dispatch,
@@ -36636,6 +40093,32 @@ mod imp {
                                             if strict_stop_on_write && j_writes {
                                                 break;
                                             }
+                                        }
+                                        VkCmd::Dispatch {
+                                            has_buf_uav: j_bu,
+                                            shader_stores: j_ss,
+                                            root_sources: j_roots,
+                                            ..
+                                        } => {
+                                            let j_writes = *j_bu
+                                                || *j_ss
+                                                || j_roots
+                                                    .slice(&arena.root_sources)
+                                                    .iter()
+                                                    .any(|s| {
+                                                        matches!(
+                                                            s,
+                                                            VkRootSource::GuestUav(_)
+                                                                | VkRootSource::MemoryDirectory
+                                                        )
+                                                    });
+                                            if j_writes {
+                                                break;
+                                            }
+                                            j += 1;
+                                        }
+                                        VkCmd::Barrier { buf: false, .. } => {
+                                            j += 1;
                                         }
                                         _ => break,
                                     }
@@ -36656,10 +40139,28 @@ mod imp {
                                 );
                                 recorded_gpu_work = true;
                             }
+                            push_dirty_compute_to_compute(mem_bars, dirty_compute, st);
+                            let chosen = if let Some((cbuf, coff, _, _)) =
+                                lookup_preclamped(preclamped_indirect, &mut preclamped_head, cmd_idx)
+                            {
+                                (cbuf, coff)
+                            } else {
+                                if (dirty_compute.dst & COMPUTE_DST_INDIRECT) != 0 {
+                                    push_mem_barrier(
+                                        mem_bars,
+                                        vk::PipelineStageFlags2::COMPUTE_SHADER,
+                                        vk::AccessFlags2::SHADER_WRITE,
+                                        vk::PipelineStageFlags2::DRAW_INDIRECT,
+                                        vk::AccessFlags2::INDIRECT_COMMAND_READ,
+                                    );
+                                    dirty_compute.clear_dst_bits(COMPUTE_DST_INDIRECT);
+                                }
+                                (arg_buf, arg_off)
+                            };
                             flush_barriers(&mut rec, mem_bars, img_bars, st);
-                            lookup_preclamped(preclamped_indirect, &mut preclamped_head, cmd_idx)
-                                .map_or((arg_buf, arg_off), |(cbuf, coff, _)| (cbuf, coff))
+                            chosen
                         } else {
+                            push_dirty_compute_to_indirect_compute(mem_bars, dirty_compute, st);
                             flush_barriers(&mut rec, mem_bars, img_bars, st);
                             (arg_buf, arg_off)
                         };
@@ -36707,29 +40208,27 @@ mod imp {
                                     vk::PipelineStageFlags2::ALL_COMMANDS,
                                     vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
                                 );
-                                clear_dirty_compute(
-                                    dirty_gpu_write,
-                                    dirty_compute_sync,
-                                    dirty_compute_dst,
-                                );
+                                dirty_compute.clear();
                                 record_barrier_stats(st, 1, 0, 0, 1);
                             } else {
-                                mark_dirty_compute_write(dirty_gpu_write, dirty_compute_dst);
+                                dirty_compute.mark_write(
+                                    !safe_image_only,
+                                    !uav_handles.is_empty() || !depth_uav_syncs.is_empty(),
+                                );
                             }
                             if !depth_uav_syncs.is_empty() {
-                                last_pc = None;
-                                last_raw_vp = None;
-                                last_raw_sc = None;
-                                last_raw_blend = None;
-                                last_raw_stencil = None;
-                                last_raw_db = None;
-                                flush_dirty_compute(
-                                    &mut rec,
-                                    dirty_gpu_write,
-                                    dirty_compute_sync,
-                                    dirty_compute_dst,
-                                    st,
-                                );
+                                if depth_uav_syncs
+                                    .iter()
+                                    .any(|(_, _, t)| t.depth_uav_bound.load(Ordering::Relaxed))
+                                {
+                                    last_pc = None;
+                                    last_raw_vp = None;
+                                    last_raw_sc = None;
+                                    last_raw_blend = None;
+                                    last_raw_stencil = None;
+                                    last_raw_db = None;
+                                }
+                                flush_dirty_compute(&mut rec, dirty_compute, st);
                                 sync_depth_uav_twins(
                                     st,
                                     &mut rec,
@@ -36755,13 +40254,7 @@ mod imp {
                             recorded_gpu_work = true;
                         }
                         if let (Some(diag), Some(dctx)) = (&st.diag, diag_ctx.as_mut()) {
-                            flush_dirty_compute(
-                                &mut rec,
-                                dirty_gpu_write,
-                                dirty_compute_sync,
-                                dirty_compute_dst,
-                                st,
-                            );
+                            flush_dirty_compute(&mut rec, dirty_compute, st);
                             if uav_handles.is_empty() {
                                 let seq = diag.seq.fetch_add(1, Ordering::Relaxed);
                                 diag.push_line(format!(
@@ -36827,7 +40320,7 @@ mod imp {
                     let uses_rt_table = cached.uses_rt_table;
                     if st.gate_rt_on_pso
                         && (uses_rt_table || cached.has_ray_queries)
-                        && st.pso_slow_pending.load(Ordering::Acquire) > 0
+                        && st.pso_slow_urgent_pending.load(Ordering::Acquire) > 0
                     {
                         st.skip_draw_pso.fetch_add(1, Ordering::Relaxed);
                         continue;
@@ -36876,6 +40369,16 @@ mod imp {
                         st.skip_draw_rt.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
+                    refresh_list_mem_gen(
+                        st,
+                        &mut list_mem_gen,
+                        batch_bda_gen,
+                        batch_bda_cache,
+                        batch_bda_transient,
+                        batch_buf_gen,
+                        batch_buf_cache,
+                        batch_buf_transient,
+                    );
                     let has_draw_uavs = !uav_textures.is_empty();
                     let is_indirect_draw = matches!(
                         d.kind,
@@ -36910,22 +40413,16 @@ mod imp {
                             );
                         }
                         flush_dirty_transfers(mem_bars, dirty_transfer_dsts, dirty_transfer_srcs);
-                        push_dirty_compute_barrier(
-                            mem_bars,
-                            dirty_gpu_write,
-                            dirty_compute_sync,
-                            dirty_compute_dst,
-                        );
-                        if has_pending_slab_uploads(st) {
-                            flush_slab_uploads(
+                        push_dirty_compute_to_clamp(mem_bars, dirty_compute);
+                        if has_pending_slab_uploads(st)
+                            && flush_slab_uploads(
                                 st,
                                 &mut rec,
                                 mem_bars,
                                 img_bars,
                                 dirty_transfer_dsts,
                                 dirty_transfer_srcs,
-                                dirty_gpu_write,
-                                dirty_compute_dst,
+                                dirty_compute,
                                 &mut batch_slab_staging,
                                 batch_drained_epochs,
                                 slab_flush_regions,
@@ -36935,13 +40432,19 @@ mod imp {
                                 &mut recorded_gpu_work,
                                 false,
                                 profiler.as_deref_mut(),
+                            )
+                        {
+                            list_mem_gen = sync_batch_mem_caches(
+                                st,
+                                batch_bda_gen,
+                                batch_bda_cache,
+                                batch_bda_transient,
+                                batch_buf_gen,
+                                batch_buf_cache,
+                                batch_buf_transient,
                             );
                         }
-                        if !mem_bars.is_empty() {
-                            rec.pipeline_barriers(mem_bars, &[]);
-                            record_barrier_stats(st, mem_bars.len() as u64, 0, 0, 1);
-                            mem_bars.clear();
-                        }
+                        flush_compute_mem_barriers(&mut rec, mem_bars, st);
                         let mut clamped_any = false;
                         let cur_spec = match d.kind {
                             VkDrawKind::Indirect {
@@ -36985,6 +40488,10 @@ mod imp {
                                 batch_bda_gen,
                                 batch_bda_cache,
                                 batch_bda_transient,
+                                batch_buf_gen,
+                                batch_buf_cache,
+                                batch_buf_transient,
+                                &mut list_mem_gen,
                                 args_va,
                                 count_va,
                                 kind,
@@ -36995,7 +40502,8 @@ mod imp {
                             push_preclamped(preclamped_indirect, cmd_idx, clamped);
                             clamped_any = true;
                         }
-                        let cur_writes = d.shader_writes || has_root_uav || has_draw_uavs;
+                        let cur_writes =
+                            d.shader_writes || has_root_uav || has_draw_uavs || uses_raw_memory;
                         if !cur_writes && list_has_indirect {
                             let mut j = cmd_idx + 1;
                             while j < num_cmds {
@@ -37007,7 +40515,13 @@ mod imp {
                                                 .root_sources
                                                 .slice(&arena.root_sources)
                                                 .iter()
-                                                .any(|s| matches!(s, VkRootSource::GuestUav(_)));
+                                                .any(|s| {
+                                                    matches!(
+                                                        s,
+                                                        VkRootSource::GuestUav(_)
+                                                            | VkRootSource::MemoryDirectory
+                                                    )
+                                                });
                                         let next_spec = match next_d.kind {
                                             VkDrawKind::Indirect {
                                                 args_va,
@@ -37052,7 +40566,7 @@ mod imp {
                                         {
                                             if preclamped_indirect
                                                 .last()
-                                                .is_none_or(|e| e.0 < j)
+                                                .is_none_or(|e| e.cmd_idx < j)
                                                 && let Some(clamped) = clamp_indirect_one(
                                                     &mut rec,
                                                     clamper,
@@ -37061,6 +40575,10 @@ mod imp {
                                                     batch_bda_gen,
                                                     batch_bda_cache,
                                                     batch_bda_transient,
+                                                    batch_buf_gen,
+                                                    batch_buf_cache,
+                                                    batch_buf_transient,
+                                                    &mut list_mem_gen,
                                                     args_va,
                                                     count_va,
                                                     kind,
@@ -37080,6 +40598,9 @@ mod imp {
                                         } else {
                                             j += 1;
                                         }
+                                    }
+                                    VkCmd::Barrier { tex_uav: false, .. } => {
+                                        j += 1;
                                     }
                                     _ => break,
                                 }
@@ -37216,9 +40737,11 @@ mod imp {
                     }
 
                     // Translate all required root BDAs (auto-importing committed host pages on demand).
-                    bdas.clear();
-                    let mut cmd_gens = sync_batch_mem_caches(
+                    // Re-sync `batch_bda_cache` after any `clamp_indirect_one` host imports or
+                    // `translate_buf_cached_fn` generation advances during indirect pre-clamping.
+                    refresh_list_mem_gen(
                         st,
+                        &mut list_mem_gen,
                         batch_bda_gen,
                         batch_bda_cache,
                         batch_bda_transient,
@@ -37226,6 +40749,7 @@ mod imp {
                         batch_buf_cache,
                         batch_buf_transient,
                     );
+                    bdas.clear();
                     let mut bdas_ok = root_sources.len() >= req_rds;
                     if bdas_ok {
                         for &src in root_sources.iter().take(req_rds) {
@@ -37233,7 +40757,7 @@ mod imp {
                                 st,
                                 unmapped_vas,
                                 batch_bda_gen,
-                                &mut cmd_gens,
+                                &mut list_mem_gen,
                                 batch_bda_cache,
                                 batch_bda_transient,
                                 src,
@@ -37299,7 +40823,7 @@ mod imp {
                                 st,
                                 unmapped_vas,
                                 batch_buf_gen,
-                                Some(&mut cmd_gens),
+                                Some(&mut list_mem_gen),
                                 batch_buf_cache,
                                 batch_buf_transient,
                                 va as usize,
@@ -37338,7 +40862,7 @@ mod imp {
                                 st,
                                 unmapped_vas,
                                 batch_buf_gen,
-                                Some(&mut cmd_gens),
+                                Some(&mut list_mem_gen),
                                 batch_buf_cache,
                                 batch_buf_transient,
                                 va as usize,
@@ -37374,7 +40898,7 @@ mod imp {
 
                     let draw_needs_slab_flush = has_pending_slab_uploads(st)
                         && (THREAD_STAGED_SLAB.with(|c| c.get())
-                            || cmd_gens.full != last_flushed_slab_gens
+                            || list_mem_gen.full != last_flushed_slab_gens
                             || current_slab_gens(st) != last_flushed_slab_gens);
                     let (Some(res_heap), Some(samp_heap)) = (&st.desc_heap, &st.samp_heap) else {
                         continue;
@@ -37422,22 +40946,22 @@ mod imp {
                             area_h,
                         )
                     };
-                    let pass_wrote_uav = d.shader_writes || has_root_uav || has_draw_uavs;
+                    let pass_wrote_uav =
+                        d.shader_writes || has_root_uav || has_draw_uavs || uses_raw_memory;
                     draw_uav_handles.clear();
                     if fast_reuse_pass && active_pass.is_some() {
                         rec_stats.pass_merges += 1;
                         if let Some(ap) = active_pass.as_mut() {
                             if draw_needs_slab_flush {
                                 rec.end_rendering();
-                                flush_slab_uploads(
+                                if flush_slab_uploads(
                                     st,
                                     &mut rec,
                                     mem_bars,
                                     img_bars,
                                     dirty_transfer_dsts,
                                     dirty_transfer_srcs,
-                                    dirty_gpu_write,
-                                    dirty_compute_dst,
+                                    dirty_compute,
                                     &mut batch_slab_staging,
                                     batch_drained_epochs,
                                     slab_flush_regions,
@@ -37447,7 +40971,17 @@ mod imp {
                                     &mut recorded_gpu_work,
                                     false,
                                     profiler.as_deref_mut(),
-                                );
+                                ) {
+                                    list_mem_gen = sync_batch_mem_caches(
+                                        st,
+                                        batch_bda_gen,
+                                        batch_bda_cache,
+                                        batch_bda_transient,
+                                        batch_buf_gen,
+                                        batch_buf_cache,
+                                        batch_buf_transient,
+                                    );
+                                }
                                 flush_barriers(&mut rec, mem_bars, img_bars, st);
                                 rec.begin_rendering(
                                     ap.area,
@@ -37615,16 +41149,15 @@ mod imp {
                                 breadcrumbs.as_deref_mut(),
                                 diag_ctx.as_mut(),
                             );
-                            if has_pending_slab_uploads(st) {
-                                flush_slab_uploads(
+                            if has_pending_slab_uploads(st)
+                                && flush_slab_uploads(
                                     st,
                                     &mut rec,
                                     mem_bars,
                                     img_bars,
                                     dirty_transfer_dsts,
                                     dirty_transfer_srcs,
-                                    dirty_gpu_write,
-                                    dirty_compute_dst,
+                                    dirty_compute,
                                     &mut batch_slab_staging,
                                     batch_drained_epochs,
                                     slab_flush_regions,
@@ -37634,6 +41167,16 @@ mod imp {
                                     &mut recorded_gpu_work,
                                     false,
                                     profiler.as_deref_mut(),
+                                )
+                            {
+                                list_mem_gen = sync_batch_mem_caches(
+                                    st,
+                                    batch_bda_gen,
+                                    batch_bda_cache,
+                                    batch_bda_transient,
+                                    batch_buf_gen,
+                                    batch_buf_cache,
+                                    batch_buf_transient,
                                 );
                             }
                             // Pre-clamp upcoming non-dependent indirect draws BEFORE opening
@@ -37664,7 +41207,11 @@ mod imp {
                                                     .slice(&arena.root_sources)
                                                     .iter()
                                                     .any(|s| {
-                                                        matches!(s, VkRootSource::GuestUav(_))
+                                                        matches!(
+                                                            s,
+                                                            VkRootSource::GuestUav(_)
+                                                                | VkRootSource::MemoryDirectory
+                                                        )
                                                     });
                                             if next_ind {
                                                 has_upcoming_indirect = true;
@@ -37678,6 +41225,9 @@ mod imp {
                                                 stop_j += 1;
                                             }
                                         }
+                                        VkCmd::Barrier { tex_uav: false, .. } => {
+                                            stop_j += 1;
+                                        }
                                         _ => break,
                                     }
                                 }
@@ -37688,23 +41238,8 @@ mod imp {
                                         dirty_transfer_dsts,
                                         dirty_transfer_srcs,
                                     );
-                                    push_dirty_compute_barrier(
-                                        mem_bars,
-                                        dirty_gpu_write,
-                                        dirty_compute_sync,
-                                        dirty_compute_dst,
-                                    );
-                                    if !mem_bars.is_empty() {
-                                        rec.pipeline_barriers(mem_bars, &[]);
-                                        record_barrier_stats(
-                                            st,
-                                            mem_bars.len() as u64,
-                                            0,
-                                            0,
-                                            1,
-                                        );
-                                        mem_bars.clear();
-                                    }
+                                    push_dirty_compute_to_clamp(mem_bars, dirty_compute);
+                                    flush_compute_mem_barriers(&mut rec, mem_bars, st);
                                     let mut clamped_any = false;
                                     for j in (cmd_idx + 1)..stop_j {
                                         if let VkCmd::Draw(next_d) = &list.cmds[j] {
@@ -37756,7 +41291,7 @@ mod imp {
                                             )) = clamp_spec
                                                 && preclamped_indirect
                                                     .last()
-                                                    .is_none_or(|e| e.0 < j)
+                                                    .is_none_or(|e| e.cmd_idx < j)
                                                 && let Some(clamped) = clamp_indirect_one(
                                                     &mut rec,
                                                     clamper,
@@ -37765,6 +41300,10 @@ mod imp {
                                                     batch_bda_gen,
                                                     batch_bda_cache,
                                                     batch_bda_transient,
+                                                    batch_buf_gen,
+                                                    batch_buf_cache,
+                                                    batch_buf_transient,
+                                                    &mut list_mem_gen,
                                                     args_va,
                                                     count_va,
                                                     kind,
@@ -37792,12 +41331,7 @@ mod imp {
                                     }
                                 }
                             }
-                            push_dirty_compute_to_graphics(
-                                mem_bars,
-                                dirty_gpu_write,
-                                dirty_compute_sync,
-                                dirty_compute_dst,
-                            );
+                            push_dirty_compute_to_graphics(mem_bars, dirty_compute);
                             for &raw_tid in uav_textures {
                                 let tid = resolve_alias_cached(raw_tid);
                                 if !color_handles.iter().any(|(c, _, _, _)| *c == tid)
@@ -38178,26 +41712,28 @@ mod imp {
                                         st,
                                         unmapped_vas,
                                         batch_buf_gen,
-                                        Some(&mut cmd_gens),
+                                        Some(&mut list_mem_gen),
                                         batch_buf_cache,
                                         batch_buf_transient,
                                         args_va as usize,
                                         req,
                                     )
-                                    .map(|(ab, ao)| (ab, ao, stride))
+                                    .map(|(ab, ao)| (ab, ao, stride, None))
                                 });
-                                if let Some((ab, ao, eff_stride)) = resolved {
+                                if let Some((ab, ao, eff_stride, pre_count)) = resolved {
                                     if let Some(cva) = count_va {
-                                        if let Some((cb, co)) = translate_buf_cached_fn(
-                                            st,
-                                            unmapped_vas,
-                                            batch_buf_gen,
-                                            Some(&mut cmd_gens),
-                                            batch_buf_cache,
-                                            batch_buf_transient,
-                                            cva as usize,
-                                            4,
-                                        ) {
+                                        if let Some((cb, co)) = pre_count.or_else(|| {
+                                            translate_buf_cached_fn(
+                                                st,
+                                                unmapped_vas,
+                                                batch_buf_gen,
+                                                Some(&mut list_mem_gen),
+                                                batch_buf_cache,
+                                                batch_buf_transient,
+                                                cva as usize,
+                                                4,
+                                            )
+                                        }) {
                                             rec.draw_indirect_count(ab, ao, cb, co, max_count, eff_stride);
                                             rec_stats.draws_ok += 1;
                                             recorded_gpu_work = true;
@@ -38228,26 +41764,28 @@ mod imp {
                                         st,
                                         unmapped_vas,
                                         batch_buf_gen,
-                                        Some(&mut cmd_gens),
+                                        Some(&mut list_mem_gen),
                                         batch_buf_cache,
                                         batch_buf_transient,
                                         args_va as usize,
                                         req,
                                     )
-                                    .map(|(ab, ao)| (ab, ao, stride))
+                                    .map(|(ab, ao)| (ab, ao, stride, None))
                                 });
-                                if let Some((ab, ao, eff_stride)) = resolved {
+                                if let Some((ab, ao, eff_stride, pre_count)) = resolved {
                                     if let Some(cva) = count_va {
-                                        if let Some((cb, co)) = translate_buf_cached_fn(
-                                            st,
-                                            unmapped_vas,
-                                            batch_buf_gen,
-                                            Some(&mut cmd_gens),
-                                            batch_buf_cache,
-                                            batch_buf_transient,
-                                            cva as usize,
-                                            4,
-                                        ) {
+                                        if let Some((cb, co)) = pre_count.or_else(|| {
+                                            translate_buf_cached_fn(
+                                                st,
+                                                unmapped_vas,
+                                                batch_buf_gen,
+                                                Some(&mut list_mem_gen),
+                                                batch_buf_cache,
+                                                batch_buf_transient,
+                                                cva as usize,
+                                                4,
+                                            )
+                                        }) {
                                             rec.draw_indexed_indirect_count(ab, ao, cb, co, max_count, eff_stride);
                                             rec_stats.draws_ok += 1;
                                             recorded_gpu_work = true;
@@ -38278,32 +41816,35 @@ mod imp {
                                         st,
                                         unmapped_vas,
                                         batch_buf_gen,
-                                        Some(&mut cmd_gens),
+                                        Some(&mut list_mem_gen),
                                         batch_buf_cache,
                                         batch_buf_transient,
                                         args_va as usize,
                                         req,
                                     )
-                                    .map(|(ab, ao)| (ab, ao, stride))
+                                    .map(|(ab, ao)| (ab, ao, stride, None))
                                 });
-                                if let Some((ab, ao, eff_stride)) = resolved {
+                                if let Some((ab, ao, eff_stride, pre_count)) = resolved {
                                     let ok = if let Some(cva) = count_va {
-                                        translate_buf_cached_fn(
-                                            st,
-                                            unmapped_vas,
-                                            batch_buf_gen,
-                                            Some(&mut cmd_gens),
-                                            batch_buf_cache,
-                                            batch_buf_transient,
-                                            cva as usize,
-                                            4,
-                                        )
-                                        .is_some_and(|(cb, co)| {
-                                            rec.draw_mesh_tasks_indirect_count(
-                                                ab, ao, cb, co, max_count, eff_stride,
-                                            )
-                                            .is_ok()
-                                        })
+                                        pre_count
+                                            .or_else(|| {
+                                                translate_buf_cached_fn(
+                                                    st,
+                                                    unmapped_vas,
+                                                    batch_buf_gen,
+                                                    Some(&mut list_mem_gen),
+                                                    batch_buf_cache,
+                                                    batch_buf_transient,
+                                                    cva as usize,
+                                                    4,
+                                                )
+                                            })
+                                            .is_some_and(|(cb, co)| {
+                                                rec.draw_mesh_tasks_indirect_count(
+                                                    ab, ao, cb, co, max_count, eff_stride,
+                                                )
+                                                .is_ok()
+                                            })
                                     } else {
                                         rec.draw_mesh_tasks_indirect(ab, ao, max_count, eff_stride).is_ok()
                                     };
@@ -38543,18 +42084,6 @@ mod imp {
                                     "[victory-vulkan] AmbientRadiance first pass"
                                 );
                             });
-                            push_mem_barrier(
-                                mem_bars,
-                                vk::PipelineStageFlags2::COMPUTE_SHADER,
-                                vk::AccessFlags2::SHADER_WRITE,
-                                vk::PipelineStageFlags2::ALL_COMMANDS,
-                                vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
-                            );
-                            clear_dirty_compute(
-                                dirty_gpu_write,
-                                dirty_compute_sync,
-                                dirty_compute_dst,
-                            );
                             queue_tex_transition(
                                 &mut rec,
                                 layouts,
@@ -38595,7 +42124,8 @@ mod imp {
                                     st,
                                 );
                             }
-                            mark_dirty_compute_write(dirty_gpu_write, dirty_compute_dst);
+                            dirty_compute.mark_conservative();
+                            dirty_compute.sync = true;
                             if let (Some(bc), Some(id)) = (breadcrumbs.as_deref_mut(), bc_id) {
                                 bc.end(&mut rec, id);
                             }
@@ -38666,21 +42196,9 @@ mod imp {
                                 .filter(|&idx| batch_tex_cache.get(idx).can_sample);
                             let light_th = batch_tex_cache.get(light_idx);
                             let depth_th = depth_idx.map(|idx| batch_tex_cache.get(idx));
-                            // Explicit UAV barrier: preceding `CS_ScreenProbes_TemporalResolve`
-                            // leaves `light_id` in `GENERAL`, so `queue_tex_transition` alone
-                            // would be a no-op and race on the GPU.
-                            push_mem_barrier(
-                                mem_bars,
-                                vk::PipelineStageFlags2::COMPUTE_SHADER,
-                                vk::AccessFlags2::SHADER_WRITE,
-                                vk::PipelineStageFlags2::ALL_COMMANDS,
-                                vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
-                            );
-                            clear_dirty_compute(
-                                dirty_gpu_write,
-                                dirty_compute_sync,
-                                dirty_compute_dst,
-                            );
+                            // Pre-dispatch `push_dirty_compute_barrier` already queued the UAV
+                            // barrier for preceding `CS_ScreenProbes_TemporalResolve` writes into
+                            // `mem_bars`, so `flush_barriers` below synchronizes in a single call.
                             queue_tex_transition(
                                 &mut rec,
                                 layouts,
@@ -38788,14 +42306,11 @@ mod imp {
                                     st,
                                 );
                             }
-                            mark_dirty_compute_write(dirty_gpu_write, dirty_compute_dst);
-                            // Synthetic pass has no trailing title `VkCmd::Barrier`: when
-                            // `light_th` stays permanently in `GENERAL`, `queue_tex_transition`
-                            // below is a no-op, so arm `dirty_compute_sync` explicitly to
-                            // guarantee `SHADER_WRITE -> SHADER_READ` before any next `Dispatch`.
-                            if tex_stays_general(&light_th.tex) {
-                                *dirty_compute_sync = true;
-                            }
+                            dirty_compute.mark_conservative();
+                            // Synthetic pass has no trailing title `VkCmd::Barrier` (and `ambient.rs`
+                            // defers post-dispatch sync to bridge tracking): arm `dirty_compute.sync`
+                            // unconditionally so subsequent dispatches synchronize cleanly.
+                            dirty_compute.sync = true;
                             if let (Some(bc), Some(id)) = (breadcrumbs.as_deref_mut(), bc_id) {
                                 bc.end(&mut rec, id);
                             }
@@ -38916,21 +42431,8 @@ mod imp {
                                     "[victory-vulkan] AmbientAir first pass"
                                 );
                             });
-                            // Explicit UAV barrier: preceding `CS_AccumulateLocalLightInscatteringVolume`
-                            // leaves `air_id` in `GENERAL`, so `queue_tex_transition` alone would
-                            // skip synchronization and allow the two compute dispatches to overlap!
-                            push_mem_barrier(
-                                mem_bars,
-                                vk::PipelineStageFlags2::COMPUTE_SHADER,
-                                vk::AccessFlags2::SHADER_WRITE,
-                                vk::PipelineStageFlags2::ALL_COMMANDS,
-                                vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
-                            );
-                            clear_dirty_compute(
-                                dirty_gpu_write,
-                                dirty_compute_sync,
-                                dirty_compute_dst,
-                            );
+                            // Pre-dispatch `push_dirty_compute_barrier` already queued any pending
+                            // compute write barrier into `mem_bars` for `air_id`.
                             queue_tex_transition(
                                 &mut rec,
                                 layouts,
@@ -39012,10 +42514,8 @@ mod imp {
                                     st,
                                 );
                             }
-                            mark_dirty_compute_write(dirty_gpu_write, dirty_compute_dst);
-                            if tex_stays_general(&air_th.tex) {
-                                *dirty_compute_sync = true;
-                            }
+                            dirty_compute.mark_conservative();
+                            dirty_compute.sync = true;
                             if let (Some(bc), Some(id)) = (breadcrumbs.as_deref_mut(), bc_id) {
                                 bc.end(&mut rec, id);
                             }
@@ -39112,18 +42612,6 @@ mod imp {
                                 .filter(|&idx| batch_tex_cache.get(idx).can_sample);
                             let refl_th = batch_tex_cache.get(refl_idx);
                             let depth_th = depth_idx.map(|idx| batch_tex_cache.get(idx));
-                            push_mem_barrier(
-                                mem_bars,
-                                vk::PipelineStageFlags2::COMPUTE_SHADER,
-                                vk::AccessFlags2::SHADER_WRITE,
-                                vk::PipelineStageFlags2::ALL_COMMANDS,
-                                vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
-                            );
-                            clear_dirty_compute(
-                                dirty_gpu_write,
-                                dirty_compute_sync,
-                                dirty_compute_dst,
-                            );
                             queue_tex_transition(
                                 &mut rec,
                                 layouts,
@@ -39211,10 +42699,8 @@ mod imp {
                                     st,
                                 );
                             }
-                            mark_dirty_compute_write(dirty_gpu_write, dirty_compute_dst);
-                            if tex_stays_general(&refl_th.tex) {
-                                *dirty_compute_sync = true;
-                            }
+                            dirty_compute.mark_conservative();
+                            dirty_compute.sync = true;
                             if let (Some(bc), Some(id)) = (breadcrumbs.as_deref_mut(), bc_id) {
                                 bc.end(&mut rec, id);
                             }
@@ -39249,14 +42735,18 @@ mod imp {
                     }
                 }
                 VkCmd::RtBatch(mut batch) => {
-                    flush_barriers(&mut rec, mem_bars, img_bars, st);
                     let rt_sq = profiler.as_deref_mut().and_then(|p| p.begin_span(&mut rec));
                     let rt_bc = breadcrumbs.as_deref_mut().map(|bc| {
                         let detail = format!("bottoms={} tops={}", batch.bottoms.len(), batch.tops.len());
                         bc.begin(&mut rec, frame_num, "RtBatch", String::new(), detail, 0, 0)
                     });
-                    crate::vk_rt::execute_rt_batch(
+                    let had_bars = !mem_bars.is_empty() || !img_bars.is_empty();
+                    let mem_n = mem_bars.len() as u64;
+                    let img_n = img_bars.len() as u64;
+                    crate::vk_rt::execute_rt_batch_with_barriers(
                         &mut rec,
+                        mem_bars,
+                        img_bars,
                         &mut batch,
                         frame_num,
                         &mut rt_submit_tags,
@@ -39269,6 +42759,11 @@ mod imp {
                             }
                         },
                     );
+                    mem_bars.clear();
+                    img_bars.clear();
+                    if had_bars || rt_working {
+                        record_barrier_stats(st, mem_n + u64::from(rt_working), 0, img_n, 1);
+                    }
                     if let (Some(bc), Some(id)) = (breadcrumbs.as_deref_mut(), rt_bc) {
                         bc.end(&mut rec, id);
                     }
@@ -39280,9 +42775,9 @@ mod imp {
                             format!("RtBatch(b={},t={})", batch.bottoms.len(), batch.tops.len()),
                         );
                     }
-                    mark_dirty_compute_write(dirty_gpu_write, dirty_compute_dst);
+                    dirty_compute.mark_conservative();
                     if !rt_working {
-                        *dirty_compute_sync = false;
+                        dirty_compute.sync = false;
                     }
                 }
                 VkCmd::RtCopyAs {
@@ -39291,51 +42786,81 @@ mod imp {
                     mode,
                     job,
                 } => {
-                    flush_barriers(&mut rec, mem_bars, img_bars, st);
                     let rt_sq = profiler.as_deref_mut().and_then(|p| p.begin_span(&mut rec));
-                    crate::vk_rt::execute_rt_copy_as(
+                    let had_bars = !mem_bars.is_empty() || !img_bars.is_empty();
+                    let mem_n = mem_bars.len() as u64;
+                    let img_n = img_bars.len() as u64;
+                    crate::vk_rt::execute_rt_copy_as_with_barriers(
                         &mut rec,
+                        mem_bars,
+                        img_bars,
                         &src_as,
                         &dst_as,
                         mode,
                         job,
                         &mut recorded_gpu_work,
                     );
+                    mem_bars.clear();
+                    img_bars.clear();
+                    if had_bars || rt_working {
+                        record_barrier_stats(st, mem_n + u64::from(rt_working), 0, img_n, 1);
+                    }
                     if let Some(p) = profiler.as_deref_mut() {
                         p.end_span(&mut rec, rt_sq, "rt", "RtCopyAs");
                     }
-                    mark_dirty_compute_write(dirty_gpu_write, dirty_compute_dst);
-                    *dirty_compute_sync = false;
+                    dirty_compute.mark_conservative();
+                    dirty_compute.sync = false;
                 }
                 VkCmd::RtLeaves(cmd) => {
-                    flush_barriers(&mut rec, mem_bars, img_bars, st);
                     let rt_sq = profiler.as_deref_mut().and_then(|p| p.begin_span(&mut rec));
-                    crate::vk_rt::execute_rt_leaves(
+                    let had_bars = !mem_bars.is_empty() || !img_bars.is_empty();
+                    let mem_n = mem_bars.len() as u64;
+                    let img_n = img_bars.len() as u64;
+                    crate::vk_rt::execute_rt_leaves_with_barriers(
                         &mut rec,
+                        mem_bars,
+                        img_bars,
                         &cmd,
                         &mut rt_submit_tags,
                         &mut recorded_gpu_work,
                     );
+                    mem_bars.clear();
+                    img_bars.clear();
+                    let rt_emits =
+                        rt_working && (!cmd.fills.is_empty() || !cmd.places.is_empty());
+                    if had_bars || rt_emits {
+                        record_barrier_stats(st, mem_n + u64::from(rt_emits), 0, img_n, 1);
+                    }
                     if let Some(p) = profiler.as_deref_mut() {
                         p.end_span(&mut rec, rt_sq, "rt", "RtLeaves");
                     }
-                    mark_dirty_compute_write(dirty_gpu_write, dirty_compute_dst);
-                    *dirty_compute_sync = false;
+                    dirty_compute.mark_conservative();
+                    dirty_compute.sync = false;
                 }
                 VkCmd::RtSeal(cmd) => {
-                    flush_barriers(&mut rec, mem_bars, img_bars, st);
                     let rt_sq = profiler.as_deref_mut().and_then(|p| p.begin_span(&mut rec));
-                    crate::vk_rt::execute_rt_seal(
+                    let had_bars = !mem_bars.is_empty() || !img_bars.is_empty();
+                    let mem_n = mem_bars.len() as u64;
+                    let img_n = img_bars.len() as u64;
+                    crate::vk_rt::execute_rt_seal_with_barriers(
                         &mut rec,
+                        mem_bars,
+                        img_bars,
                         &cmd,
                         &mut rt_submit_tags,
                         &mut recorded_gpu_work,
                     );
+                    mem_bars.clear();
+                    img_bars.clear();
+                    let rt_emits = rt_working && !cmd.items.is_empty();
+                    if had_bars || rt_emits {
+                        record_barrier_stats(st, mem_n + u64::from(rt_emits), 0, img_n, 1);
+                    }
                     if let Some(p) = profiler.as_deref_mut() {
                         p.end_span(&mut rec, rt_sq, "rt", "RtSeal");
                     }
-                    mark_dirty_compute_write(dirty_gpu_write, dirty_compute_dst);
-                    *dirty_compute_sync = false;
+                    dirty_compute.mark_conservative();
+                    dirty_compute.sync = false;
                 }
                 VkCmd::Upscale(cmd) => {
                     queue_close_active_pass(
@@ -39371,9 +42896,9 @@ mod imp {
                     });
                     flush_barriers(&mut rec, mem_bars, img_bars, st);
                     if crate::vk_upscale::execute_upscale(&st.backend.device, &st.upscaler, &mut rec, &cmd, &texs) {
-                        mark_dirty_compute_write(dirty_gpu_write, dirty_compute_dst);
+                        dirty_compute.mark_conservative();
                         if texs[6].as_ref().is_some_and(|t| tex_stays_general(t)) {
-                            *dirty_compute_sync = true;
+                            dirty_compute.sync = true;
                         }
                         recorded_gpu_work = true;
                     }
@@ -39435,11 +42960,10 @@ mod imp {
             img_bars,
             dirty_uav_reads,
             dirty_uav_general,
-            dirty_gpu_write,
-            dirty_compute_sync,
-            dirty_compute_dst,
+            dirty_compute,
             batch_tex_cache,
             &[],
+            true,
         );
         flush_transfer_imgs(
             &mut rec,
@@ -39452,19 +42976,12 @@ mod imp {
         );
         flush_dirty_transfers(mem_bars, dirty_transfer_dsts, dirty_transfer_srcs);
         if sync_wait {
-            push_dirty_compute_barrier(
-                mem_bars,
-                dirty_gpu_write,
-                dirty_compute_sync,
-                dirty_compute_dst,
-            );
-        } else if *dirty_gpu_write
-            || (*dirty_compute_dst & (COMPUTE_DST_COMPUTE | COMPUTE_DST_INDIRECT)) != 0
-        {
+            push_dirty_compute_barrier(mem_bars, dirty_compute);
+        } else if dirty_compute.has_compute_or_indirect() {
             // D3D12 flushes work at `ExecuteCommandLists` boundaries (which `wait_value`
             // cuts rely on without emitting an explicit `Barrier`): mark the next
             // submission's first compute dispatch as synced against this submission.
-            *dirty_compute_sync = true;
+            dirty_compute.sync = true;
         }
         flush_barriers(&mut rec, mem_bars, img_bars, st);
         wait_sparse_init_idle(st);
@@ -39476,8 +42993,7 @@ mod imp {
                 img_bars,
                 dirty_transfer_dsts,
                 dirty_transfer_srcs,
-                dirty_gpu_write,
-                dirty_compute_dst,
+                dirty_compute,
                 &mut batch_slab_staging,
                 batch_drained_epochs,
                 slab_flush_regions,
@@ -40132,6 +43648,13 @@ mod imp {
         frame: u64,
     ) -> bool {
         let pres_t0 = Instant::now();
+        // MANDATORY SAFETY INVARIANT: drain/flush all pending async presents BEFORE
+        // locking `st.swapchain` or calling `sc.acquire_next()` for Frame N+1.
+        // Guarantees strict `gen[N] -> real[N] -> gen[N+1]` ordering, zero native FPS
+        // throttling when FPS speeds up, and zero WSI / `render_finished` VUID races.
+        if let Some(pp) = st.present_pacer.as_ref() {
+            pp.flush_all();
+        }
         let mut sc_guard = st.swapchain.lock().unwrap_or_else(|e| e.into_inner());
         if sc_guard.is_none() {
             // SAFETY: querying our own module's HINSTANCE.
@@ -40181,6 +43704,18 @@ mod imp {
             flush_pre_tex_on_present_abort(st, rs, pre_tex.take());
             return false;
         };
+        if st
+            .present_pacer
+            .as_ref()
+            .is_some_and(|pp| pp.take_needs_recreate())
+        {
+            // Safe: `flush_all()` already drained the pacer before `st.swapchain` was locked.
+            let _ = sc.recreate(width.max(64), height.max(64));
+            crate::vk_mvfg::record_present_mode(sc.present_mode());
+            if crate::vk_mvfg::active_mode() != crate::vk_mvfg::MvfgMode::Off {
+                crate::vk_mvfg::on_frame_aborted(&st.mvfg);
+            }
+        }
         if sc.is_low_latency_enabled() {
             static LL2_SLEEP: OnceLock<bool> = OnceLock::new();
             if *LL2_SLEEP.get_or_init(|| {
@@ -40193,13 +43728,7 @@ mod imp {
             // frame's `present_id` right before real-frame compose/submit (never on an
             // MVFG out-of-band generated frame's `present_id`).
         }
-        let Ok(mut acq) = sc.acquire_next() else {
-            let _ = sc.recreate(width.max(64), height.max(64));
-            crate::vk_mvfg::record_present_mode(sc.present_mode());
-            drop(sc_guard);
-            flush_pre_tex_on_present_abort(st, rs, pre_tex.take());
-            return false;
-        };
+        let sc_extent = sc.extent;
 
         let src_id = if base_res_id != 0 {
             let prev = st.last_present_base.swap(base_res_id, Ordering::Relaxed);
@@ -40242,8 +43771,8 @@ mod imp {
             vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB
         );
         let mut snap = take_vk_snapshot_path(frame).and_then(|path| {
-            let bytes = (acq.extent.width as usize)
-                .checked_mul(acq.extent.height as usize)?
+            let bytes = (sc_extent.width as usize)
+                .checked_mul(sc_extent.height as usize)?
                 .checked_mul(4)?;
             let sb = create_staging_buffer(
                 &st.backend.device,
@@ -40371,16 +43900,11 @@ mod imp {
                 overlay_res_id = format_args!("{overlay_res_id:#x}"),
                 base_dims = ?base_tex.as_ref().map(|t| (t.width, t.height, t.format)),
                 over_dims = ?over_tex.as_ref().map(|t| (t.width, t.height, t.format)),
-                swap_extent = ?(acq.extent.width, acq.extent.height),
+                swap_extent = ?(sc_extent.width, sc_extent.height),
                 "[victory-vulkan] present_native_frame planes"
             );
         }
-        push_dirty_compute_barrier(
-            &mut rs.mem_bars,
-            &mut rs.dirty_gpu_write,
-            &mut rs.dirty_compute_sync,
-            &mut rs.dirty_compute_dst,
-        );
+        push_dirty_compute_barrier(&mut rs.mem_bars, &mut rs.dirty_compute);
         let sc_sub = vk::ImageSubresourceRange::default()
             .aspect_mask(vk::ImageAspectFlags::COLOR)
             .level_count(1)
@@ -40415,6 +43939,11 @@ mod imp {
         // Optional paired generated-frame snapshot (`<stem>-gen.png`) captured from `gen_seq`
         // whenever `snap` is armed and MVFG emits a generated frame for the same frame pair.
         let mut gen_snap: Option<(PathBuf, StagingBuffer, usize, vk::Extent2D, u64)> = None;
+        let mut ofa_wait_us: u64 = 0;
+        let mut mvfg_gen_emitted = false;
+        let mut mvfg_anchor_seq: u64 = 0;
+        let mut mvfg_any_extra_deferred = false;
+        let mut acq: victory_vulkan::AcquiredImage;
         if let Some(comp) = comp_guard.as_mut()
             && (base_tex.is_some() || over_tex.is_some())
         {
@@ -40587,7 +44116,8 @@ mod imp {
                 let mut copy_seq_submitted: u64 = 0;
 
                 // Phase 0: Hardware Bidirectional OFA (`Fam 0 copy -> Fam 5 OFA -> Fam 0 MVFG`)
-                // with zero CPU wait. On Frame 1 or compute-only fallback, stays on the same CB.
+                // with zero CPU wait. Runs BEFORE `sc.acquire_next()` #1 so WSI acquire never
+                // delays `copy_seq`/`ofa_seq` submission!
                 match crate::vk_mvfg::prepare_ofa_copy(
                     &st.backend.device,
                     &st.mvfg,
@@ -40628,11 +44158,13 @@ mod imp {
                             &mut pres_detile_retain,
                             &mut pres_upload_cbs,
                         );
-                        ofa_wait = crate::vk_mvfg::dispatch_ofa(
+                        let (wait_opt, w_us) = crate::vk_mvfg::dispatch_ofa(
                             &st.mvfg,
                             rs.ring.timeline_semaphore(),
                             copy_seq,
                         );
+                        ofa_wait = wait_opt;
+                        ofa_wait_us = ofa_wait_us.saturating_add(w_us);
                         let Ok(next_rec) = rs.ring.begin() else {
                             crate::vk_mvfg::on_frame_aborted(&st.mvfg);
                             restore_general_on_early_exit(rs, &base_tex, &over_tex, copy_seq);
@@ -40642,6 +44174,96 @@ mod imp {
                         rec = next_rec;
                     }
                 }
+
+                // Acquire swapchain image #1 AFTER `copy_seq`/`ofa_seq` have been kicked off.
+                acq = match sc.acquire_next() {
+                    Ok(a) => a,
+                    Err(_) => {
+                        if copy_seq_submitted > 0 {
+                            drop(rec);
+                            crate::vk_mvfg::on_frame_aborted(&st.mvfg);
+                            restore_general_on_early_exit(
+                                rs,
+                                &base_tex,
+                                &over_tex,
+                                copy_seq_submitted,
+                            );
+                        } else {
+                            if let Some(ref bt) = base_tex
+                                && tex_stays_general(bt)
+                            {
+                                queue_tex_transition(
+                                    &mut rec,
+                                    &mut rs.tex_layouts,
+                                    &mut rs.mem_bars,
+                                    &mut rs.img_bars,
+                                    src_id,
+                                    bt,
+                                    vk::ImageLayout::GENERAL,
+                                    st,
+                                );
+                            }
+                            if let Some(ref ot) = over_tex
+                                && tex_stays_general(ot)
+                            {
+                                queue_tex_transition(
+                                    &mut rec,
+                                    &mut rs.tex_layouts,
+                                    &mut rs.mem_bars,
+                                    &mut rs.img_bars,
+                                    overlay_res_id,
+                                    ot,
+                                    vk::ImageLayout::GENERAL,
+                                    st,
+                                );
+                            }
+                            flush_barriers(&mut rec, &mut rs.mem_bars, &mut rs.img_bars, st);
+                            if let Ok(seq) = rec.submit() {
+                                track_pres_uploads_for_seq(
+                                    rs,
+                                    seq,
+                                    pres_had_tex_uploads,
+                                    &mut pres_tex_up_guard,
+                                    &mut pres_tex_staging,
+                                    &mut pres_upload_texs,
+                                    &mut pres_detile_retain,
+                                    &mut pres_upload_cbs,
+                                );
+                                if let Some(ref bt) = base_tex {
+                                    rs.in_flight_upload_texs.push((seq, Arc::clone(bt)));
+                                }
+                                if let Some(ref ot) = over_tex {
+                                    rs.in_flight_upload_texs.push((seq, Arc::clone(ot)));
+                                }
+                                crate::vk_mvfg::on_real_present(
+                                    &st.mvfg,
+                                    seq,
+                                    sc.present_mode(),
+                                    false,
+                                );
+                            } else {
+                                if let Some(prev) = prev_base_layout {
+                                    rs.tex_layouts.insert(src_id, prev);
+                                }
+                                if let Some(prev) = prev_over_layout {
+                                    rs.tex_layouts.insert(overlay_res_id, prev);
+                                }
+                                if !pres_upload_cbs.is_empty() {
+                                    enqueue_upload_callbacks(
+                                        st,
+                                        0,
+                                        std::mem::take(&mut pres_upload_cbs),
+                                    );
+                                }
+                            }
+                            crate::vk_mvfg::on_frame_aborted(&st.mvfg);
+                        }
+                        let _ = sc.recreate(width.max(64), height.max(64));
+                        crate::vk_mvfg::record_present_mode(sc.present_mode());
+                        cleanup_snaps_on_early_exit(rs, &mut snap, &mut gen_snap);
+                        return false;
+                    }
+                };
 
                 push_img_barrier(
                     &mut rec,
@@ -40684,6 +44306,7 @@ mod imp {
                     },
                 );
                 if gen_count > 0 {
+                    mvfg_gen_emitted = true;
                     // When a snapshot `<name>.png` is armed, also capture `<stem>-gen.png`
                     // from this generated frame's composed swapchain image!
                     let mut pending_gen_snap = snap.as_ref().and_then(|(real_path, _, _)| {
@@ -40759,30 +44382,35 @@ mod imp {
                         gen_snap = Some((gpath, gsb, gbytes, acq.extent, gen_seq));
                     }
                     crate::vk_mvfg::finish_gen_present(&st.mvfg, sc, &acq, gen_seq);
-                    let (extra_ok, extra_seq) = crate::vk_mvfg::present_extra_gen_frames(
-                        &st.mvfg,
-                        sc,
-                        comp,
-                        &mut rs.ring,
-                        b,
-                        base_rect,
-                        over_tex.as_deref(),
-                        over_rect,
-                        sc_sub,
-                        gen_count,
-                        |srec, view, w, h, fmt| {
-                            crate::vk_upscale::maybe_sharpen_image_no_counter(
-                                &st.backend.device,
-                                &st.upscaler,
-                                srec,
-                                view,
-                                w,
-                                h,
-                                fmt,
-                            )
-                        },
-                    );
+                    let (extra_ok, extra_seq, extra_deferred) =
+                        crate::vk_mvfg::present_extra_gen_frames(
+                            &st.mvfg,
+                            sc,
+                            comp,
+                            &mut rs.ring,
+                            b,
+                            base_rect,
+                            over_tex.as_deref(),
+                            over_rect,
+                            sc_sub,
+                            gen_count,
+                            gen_seq,
+                            st.present_pacer.as_ref(),
+                            |srec, view, w, h, fmt| {
+                                crate::vk_upscale::maybe_sharpen_image_no_counter(
+                                    &st.backend.device,
+                                    &st.upscaler,
+                                    srec,
+                                    view,
+                                    w,
+                                    h,
+                                    fmt,
+                                )
+                            },
+                        );
+                    mvfg_any_extra_deferred = extra_deferred;
                     let last_mvfg_seq = gen_seq.max(extra_seq);
+                    mvfg_anchor_seq = last_mvfg_seq;
                     if !extra_ok {
                         crate::vk_mvfg::on_frame_aborted(&st.mvfg);
                         restore_general_on_early_exit(rs, &base_tex, &over_tex, last_mvfg_seq);
@@ -40816,6 +44444,79 @@ mod imp {
                     rec = next_rec;
                 }
             } else {
+                if crate::vk_mvfg::active_mode() != crate::vk_mvfg::MvfgMode::Off {
+                    crate::vk_mvfg::on_real_frame_no_mvfg(&st.mvfg);
+                }
+                acq = match sc.acquire_next() {
+                    Ok(a) => a,
+                    Err(_) => {
+                        if let Some(ref bt) = base_tex
+                            && tex_stays_general(bt)
+                        {
+                            queue_tex_transition(
+                                &mut rec,
+                                &mut rs.tex_layouts,
+                                &mut rs.mem_bars,
+                                &mut rs.img_bars,
+                                src_id,
+                                bt,
+                                vk::ImageLayout::GENERAL,
+                                st,
+                            );
+                        }
+                        if let Some(ref ot) = over_tex
+                            && tex_stays_general(ot)
+                        {
+                            queue_tex_transition(
+                                &mut rec,
+                                &mut rs.tex_layouts,
+                                &mut rs.mem_bars,
+                                &mut rs.img_bars,
+                                overlay_res_id,
+                                ot,
+                                vk::ImageLayout::GENERAL,
+                                st,
+                            );
+                        }
+                        flush_barriers(&mut rec, &mut rs.mem_bars, &mut rs.img_bars, st);
+                        if let Ok(seq) = rec.submit() {
+                            track_pres_uploads_for_seq(
+                                rs,
+                                seq,
+                                pres_had_tex_uploads,
+                                &mut pres_tex_up_guard,
+                                &mut pres_tex_staging,
+                                &mut pres_upload_texs,
+                                &mut pres_detile_retain,
+                                &mut pres_upload_cbs,
+                            );
+                            if let Some(ref bt) = base_tex {
+                                rs.in_flight_upload_texs.push((seq, Arc::clone(bt)));
+                            }
+                            if let Some(ref ot) = over_tex {
+                                rs.in_flight_upload_texs.push((seq, Arc::clone(ot)));
+                            }
+                        } else {
+                            if let Some(prev) = prev_base_layout {
+                                rs.tex_layouts.insert(src_id, prev);
+                            }
+                            if let Some(prev) = prev_over_layout {
+                                rs.tex_layouts.insert(overlay_res_id, prev);
+                            }
+                            if !pres_upload_cbs.is_empty() {
+                                enqueue_upload_callbacks(
+                                    st,
+                                    0,
+                                    std::mem::take(&mut pres_upload_cbs),
+                                );
+                            }
+                        }
+                        let _ = sc.recreate(width.max(64), height.max(64));
+                        crate::vk_mvfg::record_present_mode(sc.present_mode());
+                        cleanup_snaps_on_early_exit(rs, &mut snap, &mut gen_snap);
+                        return false;
+                    }
+                };
                 push_img_barrier(
                     &mut rec,
                     &mut rs.mem_bars,
@@ -40889,6 +44590,71 @@ mod imp {
                 snap.as_ref().map(|(_, sb, _)| sb),
             );
         } else {
+            if crate::vk_mvfg::active_mode() != crate::vk_mvfg::MvfgMode::Off {
+                crate::vk_mvfg::on_real_frame_no_mvfg(&st.mvfg);
+            }
+            acq = match sc.acquire_next() {
+                Ok(a) => a,
+                Err(_) => {
+                    if pres_had_tex_uploads || !pres_upload_cbs.is_empty() {
+                        flush_barriers(&mut rec, &mut rs.mem_bars, &mut rs.img_bars, st);
+                        if let Ok(seq) = rec.submit() {
+                            st.last_submit_seq.fetch_max(seq, Ordering::Release);
+                            if pres_had_tex_uploads {
+                                st.last_tex_upload_seq.fetch_max(seq, Ordering::Release);
+                            }
+                            drop(pres_tex_up_guard.take());
+                            if !pres_tex_staging.is_empty() || !pres_detile_retain.is_empty() {
+                                let done = rs.ring.completed_value().unwrap_or(0);
+                                if !pres_tex_staging.is_empty() {
+                                    track_in_flight_tex_staging(
+                                        st,
+                                        seq,
+                                        std::mem::take(&mut pres_tex_staging),
+                                        done,
+                                    );
+                                }
+                                if !pres_detile_retain.is_empty()
+                                    && let Some(detiler) = st.gpu_detiler.as_ref()
+                                {
+                                    detiler.track_submitted(
+                                        seq,
+                                        std::mem::take(&mut pres_detile_retain),
+                                        done,
+                                    );
+                                }
+                            }
+                            if !pres_upload_texs.is_empty() {
+                                rs.in_flight_upload_texs.extend(
+                                    std::mem::take(&mut pres_upload_texs)
+                                        .into_iter()
+                                        .map(|t| (seq, t)),
+                                );
+                            }
+                            if !pres_upload_cbs.is_empty() {
+                                let cb_seq = if pres_had_tex_uploads {
+                                    seq
+                                } else {
+                                    st.last_tex_upload_seq.load(Ordering::Acquire).min(seq)
+                                };
+                                enqueue_upload_callbacks(
+                                    st,
+                                    cb_seq,
+                                    std::mem::take(&mut pres_upload_cbs),
+                                );
+                            }
+                        } else if !pres_upload_cbs.is_empty() {
+                            enqueue_upload_callbacks(st, 0, std::mem::take(&mut pres_upload_cbs));
+                        }
+                    }
+                    let _ = sc.recreate(width.max(64), height.max(64));
+                    crate::vk_mvfg::record_present_mode(sc.present_mode());
+                    if let Some((_, sb, _)) = snap.take() {
+                        destroy_staging_buffer(&st.backend.device, sb);
+                    }
+                    return false;
+                }
+            };
             if sc.is_low_latency_enabled() {
                 sc.set_latency_marker(LatencyMarker::SimulationStart);
             }
@@ -40964,245 +44730,322 @@ mod imp {
                     detiler.track_submitted(present_seq, pres_detile_retain, done);
                 }
             }
-            match sc.present(acq.image_index, acq.render_finished) {
-                Ok(suboptimal) => {
-                    st.vk_presents_ok.fetch_add(1, Ordering::Relaxed);
-                    crate::vk_mvfg::on_real_present(&st.mvfg, present_seq, sc.present_mode());
-                    if suboptimal {
-                        let _ = sc.recreate(width.max(64), height.max(64));
-                        crate::vk_mvfg::record_present_mode(sc.present_mode());
-                    }
-                    st.vk_present_us
-                        .fetch_add(pres_t0.elapsed().as_micros() as u64, Ordering::Relaxed);
-                    // Wait for either the current frame (single-frame mode in 3D) or the
-                    // previous frame (`VICTORY_VK_PIPELINED=1` 2-frame overlap and 2D/UI)
-                    // before recycling double-buffered per-frame rings (`vb_staging`,
-                    // `indirect_scratch`, `cbv_ring`, and—strictly after `CompletionHub`
-                    // drains—`readback`).
-                    let single_frame = !is_pipelined();
-                    if !pres_upload_texs.is_empty() {
-                        rs.in_flight_upload_texs
-                            .extend(pres_upload_texs.into_iter().map(|t| (present_seq, t)));
-                    }
-                    let wait_target = if single_frame && in_3d && !st.sync_every_batch {
-                        present_seq
-                    } else {
-                        rs.prev_present_seq
-                    };
-                    rs.prev_present_seq = present_seq;
-                    let mut waited_present_seq = false;
-                    let mut wait_ok = wait_target == 0;
-                    let mut drain_hub_target = 0u64;
-                    if wait_target > 0 {
-                        let wt0 = Instant::now();
-                        let wait_res = rs.ring.wait_timeout(wait_target, 20_000_000_000);
-                        let wait_us = wt0.elapsed().as_micros() as u64;
-                        st.vk_wait_us.fetch_add(wait_us, Ordering::Relaxed);
-                        st.vk_wait_present_us.fetch_add(wait_us, Ordering::Relaxed);
-                        if let Err(e) = wait_res {
-                            if let Some(bc) = rs.breadcrumbs.as_mut() {
-                                bc.dump_on_hang(st, "present wait_timeout");
+            let present_mode = sc.present_mode();
+            let swapchain_gen = sc.generation();
+            let use_async_pacer =
+                (mvfg_gen_emitted || mvfg_any_extra_deferred) && st.present_pacer.is_some();
+            let deferred_ok = if use_async_pacer
+                && let Some(pp) = st.present_pacer.as_ref()
+            {
+                let target_delay_us = crate::vk_mvfg::async_target_delay_us(&st.mvfg);
+                pp.enqueue(crate::vk_mvfg::AsyncPresentJob {
+                    image_index: acq.image_index,
+                    render_finished_raw: victory_vulkan::vk::Handle::as_raw(acq.render_finished),
+                    gfx_timeline_sem_raw: victory_vulkan::vk::Handle::as_raw(
+                        rs.ring.timeline_semaphore(),
+                    ),
+                    gen_seq: mvfg_anchor_seq,
+                    swapchain_gen,
+                    target_delay_us,
+                    enqueued_at: Instant::now(),
+                    is_gen: false,
+                })
+            } else {
+                false
+            };
+            let present_ok = if deferred_ok {
+                st.vk_presents_ok.fetch_add(1, Ordering::Relaxed);
+                crate::vk_mvfg::on_real_present(&st.mvfg, present_seq, present_mode, false);
+                // Drop `sc_guard` IMMEDIATELY so `vk-present-pacer` can present on its
+                // target VBlank without ever blocking behind `wait_timeout` / snapshots / diag!
+                drop(sc_guard);
+                true
+            } else {
+                match sc.present(acq.image_index, acq.render_finished) {
+                    Ok(suboptimal) => {
+                        st.vk_presents_ok.fetch_add(1, Ordering::Relaxed);
+                        crate::vk_mvfg::on_real_present(&st.mvfg, present_seq, present_mode, true);
+                        if suboptimal {
+                            if mvfg_any_extra_deferred
+                                && let Some(pp) = st.present_pacer.as_ref()
+                            {
+                                drop(sc_guard);
+                                pp.cancel_all();
+                                let _ = pp.take_needs_recreate();
+                                let mut sg2 =
+                                    st.swapchain.lock().unwrap_or_else(|e| e.into_inner());
+                                if let Some(sc2) = sg2.as_mut() {
+                                    let _ = sc2.recreate(width.max(64), height.max(64));
+                                    crate::vk_mvfg::record_present_mode(sc2.present_mode());
+                                }
+                            } else {
+                                let _ = sc.recreate(width.max(64), height.max(64));
+                                crate::vk_mvfg::record_present_mode(sc.present_mode());
+                                drop(sc_guard);
                             }
+                        } else {
+                            drop(sc_guard);
+                        }
+                        true
+                    }
+                    Err(_) => {
+                        let _ = rs.ring.wait_timeout(present_seq, 20_000_000_000);
+                        rs.prev_present_seq = 0;
+                        if let Some((_, gsb, _, _, gseq)) = gen_snap.take() {
+                            if gseq > present_seq {
+                                let _ = rs.ring.wait_timeout(gseq, 20_000_000_000);
+                            }
+                            destroy_staging_buffer(&st.backend.device, gsb);
+                        }
+                        if let Some((_, sb, _)) = snap.take() {
+                            destroy_staging_buffer(&st.backend.device, sb);
+                        }
+                        if mvfg_any_extra_deferred
+                            && let Some(pp) = st.present_pacer.as_ref()
+                        {
+                            drop(sc_guard);
+                            pp.cancel_all();
+                            let _ = pp.take_needs_recreate();
+                            let mut sg2 = st.swapchain.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(sc2) = sg2.as_mut() {
+                                let _ = sc2.recreate(width.max(64), height.max(64));
+                                crate::vk_mvfg::record_present_mode(sc2.present_mode());
+                            }
+                        } else {
+                            let _ = sc.recreate(width.max(64), height.max(64));
+                            crate::vk_mvfg::record_present_mode(sc.present_mode());
+                            drop(sc_guard);
+                        }
+                        false
+                    }
+                }
+            };
+            if present_ok {
+                // Split `ofa_wait_us` (`OpticalFlowEngine::execute`'s host fence wait) out of
+                // `vk_present_us` into `vk_wait_us` / `vk_wait_present_us` so `ms_f.pres` reflects
+                // true CPU present work while `wait_split.pres` reflects GPU wait time.
+                let total_pres_us = pres_t0.elapsed().as_micros() as u64;
+                let pure_pres_us = total_pres_us.saturating_sub(ofa_wait_us);
+                st.vk_present_us.fetch_add(pure_pres_us, Ordering::Relaxed);
+                if ofa_wait_us > 0 {
+                    st.vk_wait_us.fetch_add(ofa_wait_us, Ordering::Relaxed);
+                    st.vk_wait_present_us
+                        .fetch_add(ofa_wait_us, Ordering::Relaxed);
+                }
+                // Wait for either the current frame (single-frame mode in 3D) or the
+                // previous frame (`VICTORY_VK_PIPELINED=1` 2-frame overlap and 2D/UI)
+                // before recycling double-buffered per-frame rings (`vb_staging`,
+                // `indirect_scratch`, `cbv_ring`, and—strictly after `CompletionHub`
+                // drains—`readback`).
+                let single_frame = !is_pipelined();
+                if !pres_upload_texs.is_empty() {
+                    rs.in_flight_upload_texs
+                        .extend(pres_upload_texs.into_iter().map(|t| (present_seq, t)));
+                }
+                let wait_target = if single_frame && in_3d && !st.sync_every_batch {
+                    present_seq
+                } else {
+                    rs.prev_present_seq
+                };
+                rs.prev_present_seq = present_seq;
+                let mut waited_present_seq = false;
+                let mut wait_ok = wait_target == 0;
+                let mut drain_hub_target = 0u64;
+                if wait_target > 0 {
+                    let wt0 = Instant::now();
+                    let wait_res = rs.ring.wait_timeout(wait_target, 20_000_000_000);
+                    let wait_us = wt0.elapsed().as_micros() as u64;
+                    st.vk_wait_us.fetch_add(wait_us, Ordering::Relaxed);
+                    st.vk_wait_present_us.fetch_add(wait_us, Ordering::Relaxed);
+                    if let Err(e) = wait_res {
+                        if let Some(bc) = rs.breadcrumbs.as_mut() {
+                            bc.dump_on_hang(st, "present wait_timeout");
+                        }
+                        tracing::warn!(
+                            frame,
+                            present_seq,
+                            wait_target,
+                            wait_ms = wait_us / 1000,
+                            error = %format!("{e:#}"),
+                            "[victory-vulkan] present wait_timeout failed"
+                        );
+                        report_device_fault(st, "present wait timed out");
+                    } else {
+                        wait_ok = true;
+                        waited_present_seq = wait_target == present_seq;
+                        drain_hub_target = wait_target;
+                        if wait_us > 2_000_000 {
                             tracing::warn!(
                                 frame,
                                 present_seq,
                                 wait_target,
                                 wait_ms = wait_us / 1000,
-                                error = %format!("{e:#}"),
-                                "[victory-vulkan] present wait_timeout failed"
-                            );
-                            report_device_fault(st, "present wait timed out");
-                        } else {
-                            wait_ok = true;
-                            waited_present_seq = wait_target == present_seq;
-                            drain_hub_target = wait_target;
-                            if wait_us > 2_000_000 {
-                                tracing::warn!(
-                                    frame,
-                                    present_seq,
-                                    wait_target,
-                                    wait_ms = wait_us / 1000,
-                                    "[victory-vulkan] slow present GPU wait"
-                                );
-                            }
-                        }
-                    }
-                    let done_seq = rs.ring.completed_value().unwrap_or(0).max(drain_hub_target);
-                    if done_seq > 0 {
-                        st.last_completed_seq.fetch_max(done_seq, Ordering::Release);
-                        waited_present_seq |= done_seq >= present_seq;
-                        rs.in_flight_upload_texs.retain(|(s, _)| *s > done_seq);
-                        rs.in_flight_vb_overflow.retain(|(s, _)| *s > done_seq);
-                        recycle_slab_staging(st, done_seq);
-                        recycle_tex_staging(st, done_seq);
-                        if let Some(detiler) = st.gpu_detiler.as_ref() {
-                            detiler.recycle(done_seq);
-                        }
-                        if let Ok(mut retire) = st.retire_texs.try_lock()
-                            && !retire.is_empty()
-                        {
-                            retire.retain(|(seq, _)| *seq > done_seq);
-                        }
-                        if let Ok(mut retire_dt) = st.retire_depth_twins.try_lock()
-                            && !retire_dt.is_empty()
-                        {
-                            retire_dt.retain(|(seq, _)| *seq > done_seq);
-                        }
-                        if let Ok(mut retire_reg) = st.retire_regions.try_lock()
-                            && !retire_reg.is_empty()
-                        {
-                            retire_reg.retain(|(seq, _)| *seq > done_seq);
-                        }
-                        if let Ok(mut retire_pso) = st.retire_psos.try_lock()
-                            && !retire_pso.is_empty()
-                        {
-                            retire_pso.retain(|(seq, _)| *seq > done_seq);
-                        }
-                    }
-                    if let Some(p) = rs.profiler.as_mut() {
-                        let now_ms = crate::host::now_ms();
-                        if p.profile_seq > 0 {
-                            p.flush_report(done_seq, now_ms);
-                        } else if !p.active {
-                            p.arm_if_due(in_3d, now_ms);
-                        }
-                    }
-                    let flip_rb_after_drain = wait_ok;
-                    if wait_ok {
-                        rs.vb_half ^= 1;
-                        rs.vb_overflow_active = None;
-                        if let Some(vb) = rs.vb_staging.as_ref() {
-                            rs.vb_cursor = (rs.vb_half & 1) * (vb.capacity / 2);
-                        } else {
-                            rs.vb_cursor = 0;
-                        }
-                        rs.indirect_half ^= 1;
-                        if let Some(ind) = rs.indirect_scratch.as_ref() {
-                            rs.indirect_cursor = (rs.indirect_half & 1) * (ind.capacity / 2);
-                        } else {
-                            rs.indirect_cursor = 0;
-                        }
-                        let next_cbv_slot =
-                            (st.cbv_half.load(Ordering::Relaxed) + 1) % CBV_RING_SLOTS;
-                        st.cbv_cursors[next_cbv_slot].store(0, Ordering::Release);
-                        st.cbv_half.store(next_cbv_slot, Ordering::Release);
-                    }
-                    crate::vk_rt::on_frame_advance(frame, done_seq, present_seq, wait_ok);
-                    if let Some((gpath, gsb, gbytes, gext, gseq)) = gen_snap.take() {
-                        let gen_done = (waited_present_seq && present_seq >= gseq)
-                            || rs.ring.completed_value().unwrap_or(0) >= gseq
-                            || rs.ring.wait_timeout(gseq, 20_000_000_000).is_ok();
-                        if gen_done && !gsb.mapped.is_null() {
-                            // SAFETY: `gseq` completed and `gsb.mapped` covers `gbytes` host-coherent bytes.
-                            let pixels =
-                                unsafe { std::slice::from_raw_parts(gsb.mapped, gbytes) }.to_vec();
-                            spawn_save_swapchain_snapshot(
-                                gpath,
-                                frame,
-                                gext.width,
-                                gext.height,
-                                is_bgra,
-                                pixels,
+                                "[victory-vulkan] slow present GPU wait"
                             );
                         }
-                        destroy_staging_buffer(&st.backend.device, gsb);
                     }
-                    if let Some((path, sb, bytes)) = snap.take() {
-                        if !waited_present_seq {
-                            waited_present_seq = rs.ring.wait_timeout(present_seq, 20_000_000_000).is_ok();
-                        }
-                        if waited_present_seq && !sb.mapped.is_null() {
-                            // SAFETY: `present_seq` completed and `sb.mapped` covers `bytes` host-coherent bytes.
-                            let pixels = unsafe { std::slice::from_raw_parts(sb.mapped, bytes) }.to_vec();
-                            spawn_save_swapchain_snapshot(
-                                path,
-                                frame,
-                                acq.extent.width,
-                                acq.extent.height,
-                                is_bgra,
-                                pixels,
-                            );
-                        }
-                        destroy_staging_buffer(&st.backend.device, sb);
+                }
+                let done_seq = rs.ring.completed_value().unwrap_or(0).max(drain_hub_target);
+                if done_seq > 0 {
+                    st.last_completed_seq.fetch_max(done_seq, Ordering::Release);
+                    waited_present_seq |= done_seq >= present_seq;
+                    rs.in_flight_upload_texs.retain(|(s, _)| *s > done_seq);
+                    rs.in_flight_vb_overflow.retain(|(s, _)| *s > done_seq);
+                    recycle_slab_staging(st, done_seq);
+                    recycle_tex_staging(st, done_seq);
+                    if let Some(detiler) = st.gpu_detiler.as_ref() {
+                        detiler.recycle(done_seq);
                     }
-                    if let Some(diag) = &st.diag {
-                        if diag.active_flag.load(Ordering::Relaxed) {
-                            if !waited_present_seq {
-                                let _ = rs.ring.wait_timeout(present_seq, 20_000_000_000);
-                            }
-                            let tag = diag
-                                .active_tag
-                                .lock()
-                                .ok()
-                                .and_then(|mut g| g.take())
-                                .unwrap_or_else(|| format!("f{frame}"));
-                            diag.active_flag.store(false, Ordering::Release);
-                            diag_dump_end_of_frame(st, rs, diag, &tag, frame);
-                        } else {
-                            let trig = diag.dir.join("diag");
-                            if let Ok(text) = std::fs::read_to_string(&trig) {
-                                let _ = std::fs::remove_file(&trig);
-                                let tag = text
-                                    .lines()
-                                    .next()
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                    .unwrap_or("diag")
-                                    .to_owned();
-                                if let Ok(mut g) = diag.pass_log.lock() {
-                                    g.clear();
-                                }
-                                if let Ok(mut g) = diag.frame_targets.lock() {
-                                    g.clear();
-                                }
-                                diag.seq.store(0, Ordering::Relaxed);
-                                if let Ok(mut g) = diag.active_tag.lock() {
-                                    *g = Some(tag.clone());
-                                }
-                                diag.active_flag.store(true, Ordering::Release);
-                                tracing::info!(tag, frame, "[vk-diag] armed for next full frame");
-                            }
-                        }
-                    }
-                    drop(comp_guard);
-                    drop(sc_guard);
-                    if drain_hub_target > 0
-                        && let Some(hub) = &st.completions
+                    if let Ok(mut retire) = st.retire_texs.try_lock()
+                        && !retire.is_empty()
                     {
-                        let ht0 = Instant::now();
-                        hub.drain_up_to(drain_hub_target);
-                        let hus = ht0.elapsed().as_micros() as u64;
-                        st.vk_wait_us.fetch_add(hus, Ordering::Relaxed);
-                        st.vk_hub_drain_us.fetch_add(hus, Ordering::Relaxed);
+                        retire.retain(|(seq, _)| *seq > done_seq);
                     }
-                    // Flip `rs.readback` half strictly AFTER `hub.drain_up_to(drain_hub_target)`
-                    // confirms `vk-complete` has finished reading all async readbacks from the
-                    // completed half so Frame N+1 can never overwrite unread readback bytes.
-                    if flip_rb_after_drain {
-                        rs.rb_half ^= 1;
-                        if let Some(rb) = rs.readback.as_ref() {
-                            rs.rb_cursor = (rs.rb_half & 1) * (rb.capacity / 2);
-                        } else {
-                            rs.rb_cursor = 0;
+                    if let Ok(mut retire_dt) = st.retire_depth_twins.try_lock()
+                        && !retire_dt.is_empty()
+                    {
+                        retire_dt.retain(|(seq, _)| *seq > done_seq);
+                    }
+                    if let Ok(mut retire_reg) = st.retire_regions.try_lock()
+                        && !retire_reg.is_empty()
+                    {
+                        retire_reg.retain(|(seq, _)| *seq > done_seq);
+                    }
+                    if let Ok(mut retire_pso) = st.retire_psos.try_lock()
+                        && !retire_pso.is_empty()
+                    {
+                        retire_pso.retain(|(seq, _)| *seq > done_seq);
+                    }
+                }
+                if let Some(p) = rs.profiler.as_mut() {
+                    let now_ms = crate::host::now_ms();
+                    if p.profile_seq > 0 {
+                        p.flush_report(done_seq, now_ms);
+                    } else if !p.active {
+                        p.arm_if_due(in_3d, now_ms);
+                    }
+                }
+                let flip_rb_after_drain = wait_ok;
+                if wait_ok {
+                    rs.vb_half ^= 1;
+                    rs.vb_overflow_active = None;
+                    if let Some(vb) = rs.vb_staging.as_ref() {
+                        rs.vb_cursor = (rs.vb_half & 1) * (vb.capacity / 2);
+                    } else {
+                        rs.vb_cursor = 0;
+                    }
+                    rs.indirect_half ^= 1;
+                    if let Some(ind) = rs.indirect_scratch.as_ref() {
+                        rs.indirect_cursor = (rs.indirect_half & 1) * (ind.capacity / 2);
+                    } else {
+                        rs.indirect_cursor = 0;
+                    }
+                    let next_cbv_slot =
+                        (st.cbv_half.load(Ordering::Relaxed) + 1) % CBV_RING_SLOTS;
+                    st.cbv_cursors[next_cbv_slot].store(0, Ordering::Release);
+                    st.cbv_half.store(next_cbv_slot, Ordering::Release);
+                }
+                crate::vk_rt::on_frame_advance(frame, done_seq, present_seq, wait_ok);
+                if let Some((gpath, gsb, gbytes, gext, gseq)) = gen_snap.take() {
+                    let gen_done = (waited_present_seq && present_seq >= gseq)
+                        || rs.ring.completed_value().unwrap_or(0) >= gseq
+                        || rs.ring.wait_timeout(gseq, 20_000_000_000).is_ok();
+                    if gen_done && !gsb.mapped.is_null() {
+                        // SAFETY: `gseq` completed and `gsb.mapped` covers `gbytes` host-coherent bytes.
+                        let pixels =
+                            unsafe { std::slice::from_raw_parts(gsb.mapped, gbytes) }.to_vec();
+                        spawn_save_swapchain_snapshot(
+                            gpath,
+                            frame,
+                            gext.width,
+                            gext.height,
+                            is_bgra,
+                            pixels,
+                        );
+                    }
+                    destroy_staging_buffer(&st.backend.device, gsb);
+                }
+                if let Some((path, sb, bytes)) = snap.take() {
+                    if !waited_present_seq {
+                        waited_present_seq =
+                            rs.ring.wait_timeout(present_seq, 20_000_000_000).is_ok();
+                    }
+                    if waited_present_seq && !sb.mapped.is_null() {
+                        // SAFETY: `present_seq` completed and `sb.mapped` covers `bytes` host-coherent bytes.
+                        let pixels =
+                            unsafe { std::slice::from_raw_parts(sb.mapped, bytes) }.to_vec();
+                        spawn_save_swapchain_snapshot(
+                            path,
+                            frame,
+                            acq.extent.width,
+                            acq.extent.height,
+                            is_bgra,
+                            pixels,
+                        );
+                    }
+                    destroy_staging_buffer(&st.backend.device, sb);
+                }
+                if let Some(diag) = &st.diag {
+                    if diag.active_flag.load(Ordering::Relaxed) {
+                        if !waited_present_seq {
+                            let _ = rs.ring.wait_timeout(present_seq, 20_000_000_000);
+                        }
+                        let tag = diag
+                            .active_tag
+                            .lock()
+                            .ok()
+                            .and_then(|mut g| g.take())
+                            .unwrap_or_else(|| format!("f{frame}"));
+                        diag.active_flag.store(false, Ordering::Release);
+                        diag_dump_end_of_frame(st, rs, diag, &tag, frame);
+                    } else {
+                        let trig = diag.dir.join("diag");
+                        if let Ok(text) = std::fs::read_to_string(&trig) {
+                            let _ = std::fs::remove_file(&trig);
+                            let tag = text
+                                .lines()
+                                .next()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("diag")
+                                .to_owned();
+                            if let Ok(mut g) = diag.pass_log.lock() {
+                                g.clear();
+                            }
+                            if let Ok(mut g) = diag.frame_targets.lock() {
+                                g.clear();
+                            }
+                            diag.seq.store(0, Ordering::Relaxed);
+                            if let Ok(mut g) = diag.active_tag.lock() {
+                                *g = Some(tag.clone());
+                            }
+                            diag.active_flag.store(true, Ordering::Release);
+                            tracing::info!(tag, frame, "[vk-diag] armed for next full frame");
                         }
                     }
-                    return true;
                 }
-                Err(_) => {
-                    let _ = rs.ring.wait_timeout(present_seq, 20_000_000_000);
-                    rs.prev_present_seq = 0;
-                    if let Some((_, gsb, _, _, gseq)) = gen_snap.take() {
-                        if gseq > present_seq {
-                            let _ = rs.ring.wait_timeout(gseq, 20_000_000_000);
-                        }
-                        destroy_staging_buffer(&st.backend.device, gsb);
-                    }
-                    if let Some((_, sb, _)) = snap.take() {
-                        destroy_staging_buffer(&st.backend.device, sb);
-                    }
-                    let _ = sc.recreate(width.max(64), height.max(64));
-                    crate::vk_mvfg::record_present_mode(sc.present_mode());
+                drop(comp_guard);
+                if drain_hub_target > 0
+                    && let Some(hub) = &st.completions
+                {
+                    let ht0 = Instant::now();
+                    hub.drain_up_to(drain_hub_target);
+                    let hus = ht0.elapsed().as_micros() as u64;
+                    st.vk_wait_us.fetch_add(hus, Ordering::Relaxed);
+                    st.vk_hub_drain_us.fetch_add(hus, Ordering::Relaxed);
                 }
+                // Flip `rs.readback` half strictly AFTER `hub.drain_up_to(drain_hub_target)`
+                // confirms `vk-complete` has finished reading all async readbacks from the
+                // completed half so Frame N+1 can never overwrite unread readback bytes.
+                if flip_rb_after_drain {
+                    rs.rb_half ^= 1;
+                    if let Some(rb) = rs.readback.as_ref() {
+                        rs.rb_cursor = (rs.rb_half & 1) * (rb.capacity / 2);
+                    } else {
+                        rs.rb_cursor = 0;
+                    }
+                }
+                return true;
             }
         } else {
             if crate::vk_mvfg::active_mode() != crate::vk_mvfg::MvfgMode::Off {
@@ -41233,8 +45076,12 @@ mod imp {
         // Non-blocking nudge to the background cache-saver thread (never stalls `pres`).
         let dirty_now = st.pso_cache_dirty.load(Ordering::Relaxed);
         let last_save = st.last_cache_save_ms.load(Ordering::Relaxed);
-        if dirty_now > st.last_saved_pso_count.load(Ordering::Relaxed)
-            && now >= last_save.saturating_add(10_000)
+        let delta_dirty = st.delta_pso_dirty.load(Ordering::Relaxed);
+        let delta_last = st.last_delta_save_ms.load(Ordering::Relaxed);
+        if (dirty_now > st.last_saved_pso_count.load(Ordering::Relaxed)
+            && now >= last_save.saturating_add(10_000))
+            || (delta_dirty > st.last_saved_delta_count.load(Ordering::Relaxed)
+                && now >= delta_last.saturating_add(30_000))
         {
             notify_pipeline_cache_save(false);
         }
@@ -41354,6 +45201,8 @@ mod imp {
         let uav_h = st.uav_loc_host.swap(0, Ordering::Relaxed);
         let uav_r = st.uav_loc_reg.swap(0, Ordering::Relaxed);
         let slab_ch = st.mapped_slabs.read().map_or(0, |s| s.len());
+        let slab_recl_cnt = st.slab_reclaimed_count.load(Ordering::Relaxed);
+        let slab_recl_mb = st.slab_reclaimed_bytes.load(Ordering::Relaxed) >> 20;
         let preimp_ms = st.vk_preimport_us.swap(0, Ordering::Relaxed) as f64 / 1000.0;
         let prep_ms = st.vk_submit_prep_us.swap(0, Ordering::Relaxed) as f64 / 1000.0;
         let ws_ms = st.vk_watch_sync_us.swap(0, Ordering::Relaxed) as f64 / 1000.0;
@@ -41503,6 +45352,7 @@ mod imp {
             vram_res_cb = %format!("{}/{}({}K)", vram_res_t.cb_landed, vram_res_t.cb_copies, vram_res_t.cb_landed_kb),
             vram_res_hf = %format!("ev={},lw={},fl={},fr={}", vram_res_t.hf_events, vram_res_t.hf_layer_writes, vram_res_t.hf_flushes, vram_res_t.hf_fed_reads),
             slab_ch,
+            slab_reclaimed = %format!("{slab_recl_cnt}({slab_recl_mb}M)"),
             sparse = %st.sparse_pool.as_ref().map_or_else(
                 || "off".to_owned(),
                 |p| {
@@ -41701,6 +45551,16 @@ mod imp {
     }
     pub(crate) fn on_pipeline_released(_pso_id: usize) {}
     pub(crate) fn on_compute_pipeline(_pso_id: usize, _key: &str, _cs: &HostShader) {}
+    pub(crate) fn on_compute_pipeline_speculative(
+        _id: usize,
+        _name: &str,
+        _shader: &HostShader,
+    ) {
+    }
+    pub(crate) fn promote_compute_pipeline(_id: usize) {}
+    pub(crate) fn has_urgent_pso_work() -> bool {
+        false
+    }
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn on_mesh_pipeline(
         _pso_id: usize,
@@ -41901,7 +45761,16 @@ mod imp {
     #[allow(dead_code)]
     pub(crate) fn on_host_memory_allocated(_at: usize, _len: usize) {}
     pub(crate) fn on_host_memory_placed(_start: u64, _len: u64) {}
+    #[allow(dead_code)]
     pub(crate) fn on_host_memory_freeing(_at: usize, _len: usize) {}
+    pub(crate) fn on_host_memory_freeing_kind(_at: usize, _len: usize, _is_unmap: bool) {}
+    #[allow(dead_code)]
+    pub(crate) fn vk_is_single_contiguous_gpu_range(_at: u64, _len: u64) -> bool {
+        false
+    }
+    pub(crate) fn vk_gpu_addr_epoch() -> u64 {
+        0
+    }
     pub(crate) fn record_clear_color(
         _list_id: usize,
         _res_id: usize,
@@ -42099,24 +45968,25 @@ pub(crate) use imp::{
     note_uploaded_ahead,
     non_rt_tex_bytes_live, vram_blocks_free,
     trim_unshown_textures,
-    flush_pending_uploads_async, flush_pending_uploads_fire_and_forget, flush_pipeline_cache_sync, has_recorded_cmds, init, is_active, is_native_vulkan,
+    flush_pending_uploads_async, flush_pending_uploads_fire_and_forget, flush_pipeline_cache_sync, has_recorded_cmds, has_urgent_pso_work, init, is_active, is_native_vulkan,
     mark_thread_ahead_worker,
-    on_compute_pipeline, on_constant_view_ex, on_descriptor_cleared, on_descriptor_neutral_2d,
+    on_compute_pipeline, on_compute_pipeline_speculative, on_constant_view_ex, on_descriptor_cleared, on_descriptor_neutral_2d,
     on_descriptor_view_ex, on_descriptor_view_cacheable_ex, on_frame_presented,
     on_graphics_pipeline,
-    on_host_memory_allocated, on_host_memory_freeing, on_host_memory_placed, on_list_reset, on_lists_submitted_parts,
+    on_host_memory_allocated, on_host_memory_freeing_kind, on_host_memory_placed, on_list_reset, on_lists_submitted_parts,
     on_mesh_pipeline, on_pipeline_released, on_shader_translated, on_stride_written,
     on_strides_heap_created,
     on_texture_created, on_texture_gpu_detile, on_texture_released, on_texture_uploaded,
     on_texture_uploaded_batch, on_texture_uploaded_with, can_gpu_detile_host_import,
     on_structure_extent, on_view_address_written,
-    on_window_ready, pending_fence_meets, pending_write_meets, present_native_frame, record_clear_color,
+    on_window_ready, pending_fence_meets, pending_write_meets, present_native_frame, promote_compute_pipeline, record_clear_color,
     record_clear_depth, record_clear_texture_zeros, record_clear_uav_float, record_clear_uav_uint,
     record_copy_buffer,
     record_copy_buffer_to_texture, record_copy_resource,
     record_copy_texture_region, record_dispatch, record_dispatch_indirect, record_draw,
     record_ambient_air, record_ambient_radiance, record_ambient_resolve, record_ambient_specular,
     record_barrier, record_barrier_ex, record_read_back_texture, register_code_table, rt_is_working,
+    vk_gpu_addr_epoch,
     vk_memory_views_base, vk_rt_counts_info, vk_rt_views_base, wait_for_completions,
     wait_for_completions_reason, wait_for_value_write,
     write_cached_descriptor_slot_ex,
@@ -42124,8 +45994,8 @@ pub(crate) use imp::{
 #[allow(unused_imports)]
 pub(crate) use imp::{
     has_hardware_rt, on_constant_view, on_descriptor_view, on_descriptor_view_cacheable,
-    on_lists_submitted, vk_rt_table_bda, write_acceleration_structure_slot,
-    write_cached_descriptor_slot,
+    on_host_memory_freeing, on_lists_submitted, vk_is_single_contiguous_gpu_range,
+    vk_rt_table_bda, write_acceleration_structure_slot, write_cached_descriptor_slot,
 };
 #[cfg(feature = "vulkan")]
 pub(crate) use imp::{

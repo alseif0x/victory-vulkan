@@ -195,9 +195,17 @@ pub(crate) fn holds_any() -> bool {
 /// slot that hold it do). Called for memory the runtime maps anew, and
 /// before the title's own `VirtualFree` (`crate::watch::title_memory_freed`).
 pub fn title_memory_freeing(at: usize, len: usize) {
+    title_memory_freeing_kind(at, len, true);
+}
+
+/// Like [`title_memory_freeing`], distinguishing an unmap/decommit (`is_unmap == true`)
+/// from a live view remap (`is_unmap == false`) so the Vulkan bridge can skip zero-syncing
+/// uncommitted holes and queue dead slices for GPU-safe reclamation while keeping live
+/// remaps coherent.
+pub(crate) fn title_memory_freeing_kind(at: usize, len: usize, is_unmap: bool) {
     // Renderer port 1's regions there: no longer what the title shows.
     crate::port::forget(at, len);
-    crate::vulkan_bridge::on_host_memory_freeing(at, len);
+    crate::vulkan_bridge::on_host_memory_freeing_kind(at, len, is_unmap);
     if STATS[0].load(Ordering::Relaxed) + STATS[2].load(Ordering::Relaxed) == 0 {
         return;
     }

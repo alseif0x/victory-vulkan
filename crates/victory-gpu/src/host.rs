@@ -4440,6 +4440,9 @@ struct Deferred {
     /// Indices into `copies` of `Step::Host` steps that read `Staging` after `Step::Texture`
     /// and therefore require flushing `batch.due` before running.
     host_needs_textures: Vec<usize>,
+    /// Monotonic reset counter incremented on every [`Deferred::clear`] so cached
+    /// Vulkan join summaries can never match a recycled `HostList`.
+    reset_gen: u64,
 }
 
 impl Deferred {
@@ -4500,6 +4503,7 @@ impl Deferred {
         self.run_touches_heap_any = false;
         self.run_dsts.clear();
         self.host_needs_textures.clear();
+        self.reset_gen = self.reset_gen.wrapping_add(1);
     }
 
     /// Brings `[address, address + len)` of `shadow`'s host copy up to date
@@ -6041,41 +6045,383 @@ fn vk_dst_is_gpu_addressable(dst: usize, len: usize) -> bool {
     }
     #[cfg(feature = "vulkan")]
     {
-        let first_pg = dst >> 16;
-        let last_pg = (dst + len - 1) >> 16;
-        let needed = last_pg.saturating_sub(first_pg).saturating_add(1);
-        if needed <= 4096 {
-            let pages =
-                crate::vulkan_bridge::vk_card_pages_readonly(dst as u64, len as u64, needed);
-            if pages.len() != needed {
-                return false;
-            }
-            let Some((ref r0, off0)) = pages[0] else {
-                return false;
-            };
-            if r0.base_bda == 0 {
-                return false;
-            }
-            let intra = (dst & 0xffff) as u64;
-            let Some(end_off) = off0.checked_add(intra).and_then(|o| o.checked_add(len as u64))
-            else {
-                return false;
-            };
-            if end_off > r0.buf_len {
-                return false;
-            }
-            return pages.iter().enumerate().all(|(i, p)| {
-                matches!(
-                    p,
-                    Some((r, off))
-                        if r.base_bda == r0.base_bda
-                            && r.buf_len == r0.buf_len
-                            && off0.checked_add((i as u64) << 16) == Some(*off)
-                )
-            });
+        crate::vulkan_bridge::vk_is_single_contiguous_gpu_range(dst as u64, len as u64)
+    }
+    #[cfg(not(feature = "vulkan"))]
+    {
+        false
+    }
+}
+
+/// Identity key for a closed `HostList`'s recorded `Deferred` state so incremental
+/// `VkJoinCache` summaries never alias a reset or mutated list.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct VkListKey {
+    ptr: usize,
+    reset_gen: u64,
+    copies_len: usize,
+    writes_len: usize,
+    backs_len: usize,
+    tex_backs_len: usize,
+}
+
+impl VkListKey {
+    #[inline]
+    fn from_ptr_and_deferred(ptr: usize, d: &Deferred) -> Self {
+        Self {
+            ptr,
+            reset_gen: d.reset_gen,
+            copies_len: d.copies.len(),
+            writes_len: d.writes.len(),
+            backs_len: d.backs.len(),
+            tex_backs_len: d.texture_backs.len(),
         }
     }
-    false
+
+    #[inline]
+    fn from_deferred(list: &HostList, d: &Deferred) -> Self {
+        Self::from_ptr_and_deferred(list as *const HostList as usize, d)
+    }
+}
+
+/// Per-`HostList` Vulkan join summary computed ONCE per list and reused across
+/// incremental `joinable_vk` steps and `submit_vulkan_bypass`.
+#[derive(Clone)]
+struct VkListSummary {
+    has_backs: bool,
+    has_cpu_copy_or_closure: bool,
+    cpu_written: Vec<(usize, usize)>,
+    all_written: Vec<(usize, usize)>,
+    /// Per-step base `copy_is_gpu_only` decision indexed by `d.copies` step index.
+    base_gpu_only_steps: Vec<bool>,
+}
+
+impl VkListSummary {
+    fn build_from_deferred(
+        ptr: usize,
+        d: &Deferred,
+        copy_is_gpu_only: &impl Fn(usize, usize, usize) -> bool,
+    ) -> (VkListKey, Self) {
+        let key = VkListKey::from_ptr_and_deferred(ptr, d);
+        let has_backs = !d.backs.is_empty() || !d.texture_backs.is_empty();
+        let mut cpu_raw: Vec<(usize, usize)> =
+            Vec::with_capacity(d.writes.len() + d.backs.len() + d.texture_backs.len());
+        cpu_raw.extend(d.writes.iter().map(|&(at, _, bytes)| (at, at + bytes)));
+        cpu_raw.extend(
+            d.backs
+                .iter()
+                .map(|&(_, at, [row, rows, pitch])| (at, at + rows.saturating_sub(1) * pitch + row)),
+        );
+        cpu_raw.extend(d.texture_backs.iter().map(crate::texback::Back::range));
+        let mut cpu_written = Vec::new();
+        if !cpu_raw.is_empty() {
+            join_ranges(&mut cpu_written, cpu_raw);
+        }
+
+        let mut all_raw: Vec<(usize, usize)> = Vec::new();
+        let mut base_gpu_only_steps: Vec<bool> = Vec::with_capacity(d.copies.len());
+        let mut has_cpu_copy_or_closure = false;
+        for step in &d.copies {
+            let mut is_gpu_only = false;
+            match step {
+                Step::Run(RunStep::Closure(_)) => {
+                    has_cpu_copy_or_closure = true;
+                }
+                &Step::Run(RunStep::CopyMem { dst, src, len }) => {
+                    let d_addr = dst as usize;
+                    if copy_is_gpu_only(d_addr, src as usize, len) {
+                        is_gpu_only = true;
+                        if len > 0 {
+                            all_raw.push((d_addr, d_addr.saturating_add(len)));
+                        }
+                    } else {
+                        has_cpu_copy_or_closure = true;
+                    }
+                }
+                &Step::Copy(dst, src, len) => {
+                    if copy_is_gpu_only(dst, src, len) {
+                        is_gpu_only = true;
+                        if len > 0 {
+                            all_raw.push((dst, dst.saturating_add(len)));
+                        }
+                    } else {
+                        has_cpu_copy_or_closure = true;
+                    }
+                }
+                Step::Placed(p) => {
+                    if copy_is_gpu_only(p.dst, p.src, p.len) {
+                        is_gpu_only = true;
+                        if p.len > 0 {
+                            all_raw.push((p.dst, p.dst.saturating_add(p.len)));
+                        }
+                    } else {
+                        has_cpu_copy_or_closure = true;
+                    }
+                }
+                &Step::GpuWrite(_, address, len) => {
+                    all_raw.push((address, address.saturating_add(len)));
+                }
+                _ => {}
+            }
+            base_gpu_only_steps.push(is_gpu_only);
+        }
+
+        let mut all_written = Vec::new();
+        if all_raw.is_empty() {
+            all_written = cpu_written.clone();
+        } else {
+            all_raw.extend_from_slice(&cpu_written);
+            join_ranges(&mut all_written, all_raw);
+        }
+
+        (
+            key,
+            Self {
+                has_backs,
+                has_cpu_copy_or_closure,
+                cpu_written,
+                all_written,
+                base_gpu_only_steps,
+            },
+        )
+    }
+}
+
+/// Incremental O(N) prefix accumulator for consecutive `joinable` calls on `victory-submit`
+/// and `base_gpu_only_steps` reuse in `submit_vulkan_bypass`.
+#[derive(Default)]
+struct VkJoinCache {
+    addr_epoch: u64,
+    prefix_keys: Vec<VkListKey>,
+    prefix_has_backs: bool,
+    prefix_cpu_written: Vec<(usize, usize)>,
+    prefix_all_written: Vec<(usize, usize)>,
+    summaries: Vec<(VkListKey, VkListSummary)>,
+}
+
+impl VkJoinCache {
+    fn clear(&mut self, addr_epoch: u64) {
+        self.addr_epoch = addr_epoch;
+        self.prefix_keys.clear();
+        self.prefix_has_backs = false;
+        self.prefix_cpu_written.clear();
+        self.prefix_all_written.clear();
+        self.summaries.clear();
+    }
+
+    fn reset_prefix(&mut self) {
+        self.prefix_keys.clear();
+        self.prefix_has_backs = false;
+        self.prefix_cpu_written.clear();
+        self.prefix_all_written.clear();
+    }
+
+    fn merge_into(dst: &mut Vec<(usize, usize)>, extra: &[(usize, usize)]) {
+        if extra.is_empty() {
+            return;
+        }
+        if dst.is_empty() {
+            dst.extend_from_slice(extra);
+            return;
+        }
+        let mut combined = Vec::with_capacity(dst.len() + extra.len());
+        combined.extend_from_slice(dst);
+        combined.extend_from_slice(extra);
+        join_ranges(dst, combined);
+    }
+
+    fn get_or_build_idx(
+        &mut self,
+        ptr: usize,
+        d: &Deferred,
+        key: VkListKey,
+        copy_is_gpu_only: &impl Fn(usize, usize, usize) -> bool,
+    ) -> usize {
+        if let Some(pos) = self.summaries.iter().position(|(k, _)| *k == key) {
+            return pos;
+        }
+        let (built_key, summary) = VkListSummary::build_from_deferred(ptr, d, copy_is_gpu_only);
+        // Evict stale non-prefix summaries if cache grows large without ever disturbing
+        // active `prefix_*` state mid-join (`submit_vulkan_bypass` also clears on submit).
+        if self.summaries.len() >= 64 {
+            self.summaries
+                .retain(|(k, _)| self.prefix_keys.contains(k));
+        }
+        let idx = self.summaries.len();
+        self.summaries.push((built_key, summary));
+        idx
+    }
+
+    fn fold_summary_at(&mut self, idx: usize) {
+        let has_backs = self.summaries[idx].1.has_backs;
+        self.prefix_has_backs |= has_backs;
+        if !self.summaries[idx].1.cpu_written.is_empty() {
+            let extra = self.summaries[idx].1.cpu_written.clone();
+            Self::merge_into(&mut self.prefix_cpu_written, &extra);
+        }
+        if !self.summaries[idx].1.all_written.is_empty() {
+            let extra = self.summaries[idx].1.all_written.clone();
+            Self::merge_into(&mut self.prefix_all_written, &extra);
+        }
+    }
+
+    fn joinable_vk_core<T, F>(
+        &mut self,
+        addr_epoch: u64,
+        ahead: &[T],
+        next: &[T],
+        with_deferred: F,
+        copy_is_gpu_only: impl Fn(usize, usize, usize) -> bool,
+    ) -> bool
+    where
+        F: Fn(&T, &mut dyn FnMut(usize, &Deferred)),
+    {
+        if self.addr_epoch != addr_epoch {
+            self.clear(addr_epoch);
+        }
+        let mut ahead_keys: Vec<VkListKey> = Vec::with_capacity(ahead.len());
+        for item in ahead {
+            with_deferred(item, &mut |ptr, d| {
+                ahead_keys.push(VkListKey::from_ptr_and_deferred(ptr, d));
+            });
+        }
+        let prefix_matches = ahead_keys.len() >= self.prefix_keys.len()
+            && self
+                .prefix_keys
+                .iter()
+                .zip(ahead_keys.iter())
+                .all(|(a, b)| a == b);
+        if !prefix_matches {
+            self.reset_prefix();
+        }
+        let start = self.prefix_keys.len();
+        for (item, &key) in ahead[start..].iter().zip(ahead_keys[start..].iter()) {
+            let mut idx = 0usize;
+            with_deferred(item, &mut |ptr, d| {
+                idx = self.get_or_build_idx(ptr, d, key, &copy_is_gpu_only);
+            });
+            self.fold_summary_at(idx);
+            self.prefix_keys.push(key);
+        }
+        if self.prefix_has_backs {
+            JOIN_NO[1].fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let mut next_has_blocking_copy = false;
+        for item in next {
+            with_deferred(item, &mut |ptr, d| {
+                let key = VkListKey::from_ptr_and_deferred(ptr, d);
+                let idx = self.get_or_build_idx(ptr, d, key, &copy_is_gpu_only);
+                if self.summaries[idx].1.has_cpu_copy_or_closure {
+                    next_has_blocking_copy = true;
+                }
+            });
+        }
+        if next_has_blocking_copy {
+            JOIN_NO[0].fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let cpu_written = &self.prefix_cpu_written;
+        let all_written = &self.prefix_all_written;
+        let mut any_blocked = false;
+        for item in next {
+            with_deferred(item, &mut |_, d| {
+                for step in &d.copies {
+                    let blocked = match step {
+                        &Step::Copy(dst, src, len) => {
+                            !cpu_written.is_empty()
+                                && copy_blocked(cpu_written, dst, src, len).is_some()
+                        }
+                        &Step::Run(RunStep::CopyMem { dst, src, len }) => {
+                            !cpu_written.is_empty()
+                                && copy_blocked(cpu_written, dst as usize, src as usize, len)
+                                    .is_some()
+                        }
+                        Step::Placed(p) => {
+                            !cpu_written.is_empty()
+                                && copy_blocked(cpu_written, p.dst, p.src, p.len).is_some()
+                        }
+                        Step::Texture(staging) => {
+                            let (at, len) = staging.memory();
+                            !all_written.is_empty()
+                                && touches(all_written, at, at.saturating_add(len))
+                        }
+                        &Step::Plane((at, len), _) => {
+                            !all_written.is_empty()
+                                && touches(all_written, at, at.saturating_add(len))
+                        }
+                        &Step::Host(_, (from, to)) => {
+                            from < to && !all_written.is_empty() && touches(all_written, from, to)
+                        }
+                        &Step::Fill(_, src, len, _) => {
+                            !cpu_written.is_empty()
+                                && touches(cpu_written, src, src.saturating_add(len))
+                        }
+                        Step::Run(RunStep::Closure(_)) => true,
+                        Step::Refresh(..) | Step::RefreshSet(_) | Step::GpuWrite(..) => false,
+                    };
+                    if blocked {
+                        any_blocked = true;
+                        break;
+                    }
+                }
+            });
+            if any_blocked {
+                JOIN_NO[1].fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+        }
+        true
+    }
+
+    #[cfg(test)]
+    fn joinable_vk_deferred(
+        &mut self,
+        addr_epoch: u64,
+        ahead: &[(usize, &Deferred)],
+        next: &[(usize, &Deferred)],
+        copy_is_gpu_only: impl Fn(usize, usize, usize) -> bool,
+    ) -> bool {
+        self.joinable_vk_core(
+            addr_epoch,
+            ahead,
+            next,
+            |&(ptr, d), f| f(ptr, d),
+            copy_is_gpu_only,
+        )
+    }
+
+    fn joinable_vk_with(
+        &mut self,
+        addr_epoch: u64,
+        ahead: &[&HostList],
+        next: &[&HostList],
+        copy_is_gpu_only: impl Fn(usize, usize, usize) -> bool,
+    ) -> bool {
+        self.joinable_vk_core(
+            addr_epoch,
+            ahead,
+            next,
+            |&l, f| {
+                let d = l.deferred();
+                f(l as *const HostList as usize, &d);
+            },
+            copy_is_gpu_only,
+        )
+    }
+
+    fn take_base_gpu_only(&mut self, addr_epoch: u64, key: VkListKey) -> Option<Vec<bool>> {
+        if self.addr_epoch != addr_epoch {
+            return None;
+        }
+        let pos = self.summaries.iter().position(|(k, _)| *k == key)?;
+        Some(std::mem::take(&mut self.summaries[pos].1.base_gpu_only_steps))
+    }
+}
+
+thread_local! {
+    static VK_JOIN_CACHE: std::cell::RefCell<VkJoinCache> =
+        std::cell::RefCell::new(VkJoinCache::default());
 }
 
 /// Whether `submit_vulkan_bypass` executes a `Step::Copy` / `Step::Placed` / `CopyMem`
@@ -6117,115 +6463,14 @@ fn vk_copy_is_gpu_only(dst: usize, src: usize, len: usize) -> bool {
 /// (`!copy_is_gpu_only`), opaque `Step::Run`, `ahead` readbacks
 /// (`backs`/`texture_backs`), and any CPU-read step overlapping `ahead`'s
 /// writes still split cleanly.
+#[cfg_attr(not(test), allow(dead_code))]
 fn joinable_vk(
     ahead: &[&HostList],
     next: &[&HostList],
     copy_is_gpu_only: impl Fn(usize, usize, usize) -> bool,
 ) -> bool {
-    if ahead.iter().any(|l| {
-        let d = l.deferred();
-        !d.backs.is_empty() || !d.texture_backs.is_empty()
-    }) {
-        JOIN_NO[1].fetch_add(1, Ordering::Relaxed);
-        return false;
-    }
-    if next.iter().any(|l| {
-        l.deferred().copies.iter().any(|s| match s {
-            Step::Run(RunStep::Closure(_)) => true,
-            &Step::Run(RunStep::CopyMem { dst, src, len }) => {
-                !copy_is_gpu_only(dst as usize, src as usize, len)
-            }
-            &Step::Copy(dst, src, len) => !copy_is_gpu_only(dst, src, len),
-            Step::Placed(p) => !copy_is_gpu_only(p.dst, p.src, p.len),
-            _ => false,
-        })
-    }) {
-        JOIN_NO[0].fetch_add(1, Ordering::Relaxed);
-        return false;
-    }
-    let mut cpu_raw: Vec<(usize, usize)> = Vec::new();
-    for list in ahead {
-        let deferred = list.deferred();
-        cpu_raw.extend(deferred.writes.iter().map(|&(at, _, bytes)| (at, at + bytes)));
-        cpu_raw.extend(
-            deferred
-                .backs
-                .iter()
-                .map(|&(_, at, [row, rows, pitch])| (at, at + rows.saturating_sub(1) * pitch + row)),
-        );
-        cpu_raw.extend(deferred.texture_backs.iter().map(crate::texback::Back::range));
-    }
-    let mut cpu_written = Vec::new();
-    join_ranges(&mut cpu_written, cpu_raw);
-
-    let mut all_raw: Vec<(usize, usize)> = declared_writes(ahead)
-        .into_iter()
-        .flat_map(|(_, ranges)| ranges)
-        .collect();
-    // GPU-only `Step::Copy` / `Step::CopyMem` / `Step::Placed` in `ahead` skip CPU Phase-1
-    // execution and run on the GPU during `on_lists_submitted_parts`; include their destination
-    // ranges in `all_written` so `next`'s Phase-1 CPU reads (`Texture`/`Plane`/`Host`) never run
-    // before `ahead`'s GPU copy has executed.
-    for list in ahead {
-        for step in &list.deferred().copies {
-            match step {
-                &Step::Copy(dst, src, len) if len > 0 && copy_is_gpu_only(dst, src, len) => {
-                    all_raw.push((dst, dst.saturating_add(len)));
-                }
-                &Step::Run(RunStep::CopyMem { dst, src, len })
-                    if len > 0 && copy_is_gpu_only(dst as usize, src as usize, len) =>
-                {
-                    let d = dst as usize;
-                    all_raw.push((d, d.saturating_add(len)));
-                }
-                Step::Placed(p) if p.len > 0 && copy_is_gpu_only(p.dst, p.src, p.len) => {
-                    all_raw.push((p.dst, p.dst.saturating_add(p.len)));
-                }
-                _ => {}
-            }
-        }
-    }
-    all_raw.extend_from_slice(&cpu_written);
-    let mut all_written = Vec::new();
-    join_ranges(&mut all_written, all_raw);
-
-    for list in next {
-        for step in &list.deferred().copies {
-            let blocked = match step {
-                &Step::Copy(dst, src, len) => {
-                    !cpu_written.is_empty() && copy_blocked(&cpu_written, dst, src, len).is_some()
-                }
-                &Step::Run(RunStep::CopyMem { dst, src, len }) => {
-                    !cpu_written.is_empty()
-                        && copy_blocked(&cpu_written, dst as usize, src as usize, len).is_some()
-                }
-                Step::Placed(p) => {
-                    !cpu_written.is_empty()
-                        && copy_blocked(&cpu_written, p.dst, p.src, p.len).is_some()
-                }
-                Step::Texture(staging) => {
-                    let (at, len) = staging.memory();
-                    !all_written.is_empty() && touches(&all_written, at, at.saturating_add(len))
-                }
-                &Step::Plane((at, len), _) => {
-                    !all_written.is_empty() && touches(&all_written, at, at.saturating_add(len))
-                }
-                &Step::Host(_, (from, to)) => {
-                    from < to && !all_written.is_empty() && touches(&all_written, from, to)
-                }
-                &Step::Fill(_, src, len, _) => {
-                    !cpu_written.is_empty() && touches(&cpu_written, src, src.saturating_add(len))
-                }
-                Step::Run(RunStep::Closure(_)) => true,
-                Step::Refresh(..) | Step::RefreshSet(_) | Step::GpuWrite(..) => false,
-            };
-            if blocked {
-                JOIN_NO[1].fetch_add(1, Ordering::Relaxed);
-                return false;
-            }
-        }
-    }
-    true
+    let mut scratch = VkJoinCache::default();
+    scratch.joinable_vk_with(0, ahead, next, copy_is_gpu_only)
 }
 
 /// Whether the part `next` can be prepared together with `ahead`, which goes
@@ -6236,7 +6481,10 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
     let _walk = lean::walking(lean::Walk::Joinable);
     if vk_bypass_active() {
         let ahead: Vec<&HostList> = ahead.collect();
-        return joinable_vk(&ahead, next, vk_copy_is_gpu_only);
+        let addr_epoch = crate::vulkan_bridge::vk_gpu_addr_epoch();
+        return VK_JOIN_CACHE.with_borrow_mut(|c| {
+            c.joinable_vk_with(addr_epoch, &ahead, next, vk_copy_is_gpu_only)
+        });
     }
     if next.iter().any(|l| {
         l.deferred()
@@ -9564,16 +9812,24 @@ impl Host {
         let mut future_opaque = false;
         // Flat per-step GPU-only decision computed ONCE in reverse order and reversed into
         // forward `(list_idx, step_idx)` order to avoid TOCTOU races and redundant
-        // `vk_copy_is_gpu_only` residency/mem_dir lookups during Phase-1 prep.
+        // `vk_copy_is_gpu_only` residency/mem_dir lookups during Phase-1 prep. Reuses
+        // per-list `base_gpu_only_steps` already evaluated by `VK_JOIN_CACHE` when
+        // `vk_gpu_addr_epoch()` has not changed, while ALWAYS running the full reverse
+        // `future_cpu_reads` / `future_opaque` intra-batch RAW protection (`#474`).
+        let addr_epoch = crate::vulkan_bridge::vk_gpu_addr_epoch();
         let mut gpu_only_steps: Vec<bool> = Vec::new();
         let mut list_step_counts: Vec<usize> = vec![0; runs.len()];
         for (list_idx, list) in runs.iter().enumerate().rev() {
             let d = list.deferred();
+            let list_key = VkListKey::from_deferred(list, &d);
+            let cached_base = VK_JOIN_CACHE
+                .with_borrow_mut(|c| c.take_base_gpu_only(addr_epoch, list_key))
+                .filter(|v| v.len() == d.copies.len());
             list_step_counts[list_idx] = d.copies.len();
             if d.run_touches_heap_any {
                 runs_touch_heap = true;
             }
-            for step in d.copies.iter().rev() {
+            for (step_idx, step) in d.copies.iter().enumerate().rev() {
                 let mut is_gpu_only = false;
                 match step {
                     &Step::Copy(dst, src, len) => {
@@ -9586,7 +9842,10 @@ impl Host {
                                 && future_cpu_reads
                                     .iter()
                                     .any(|&(lo, hi)| dst < hi && lo < dst_end));
-                        let base_gpu_only = vk_copy_is_gpu_only(dst, src, len);
+                        let base_gpu_only = cached_base
+                            .as_deref()
+                            .and_then(|v| v.get(step_idx).copied())
+                            .unwrap_or_else(|| vk_copy_is_gpu_only(dst, src, len));
                         is_gpu_only = base_gpu_only && !read_later;
                         if !is_gpu_only && len > 0 {
                             future_cpu_reads.push((src, src.saturating_add(len)));
@@ -9603,7 +9862,10 @@ impl Host {
                                 && future_cpu_reads
                                     .iter()
                                     .any(|&(lo, hi)| dst < hi && lo < dst_end));
-                        let base_gpu_only = vk_copy_is_gpu_only(dst, src, len);
+                        let base_gpu_only = cached_base
+                            .as_deref()
+                            .and_then(|v| v.get(step_idx).copied())
+                            .unwrap_or_else(|| vk_copy_is_gpu_only(dst, src, len));
                         is_gpu_only = base_gpu_only && !read_later;
                         if !is_gpu_only && len > 0 {
                             future_cpu_reads.push((src, src.saturating_add(len)));
@@ -9619,7 +9881,10 @@ impl Host {
                                 && future_cpu_reads
                                     .iter()
                                     .any(|&(lo, hi)| p.dst < hi && lo < dst_end));
-                        let base_gpu_only = vk_copy_is_gpu_only(p.dst, p.src, p.len);
+                        let base_gpu_only = cached_base
+                            .as_deref()
+                            .and_then(|v| v.get(step_idx).copied())
+                            .unwrap_or_else(|| vk_copy_is_gpu_only(p.dst, p.src, p.len));
                         is_gpu_only = base_gpu_only && !read_later;
                         if !is_gpu_only && p.len > 0 {
                             future_cpu_reads.push((p.src, p.src.saturating_add(p.len)));
@@ -9648,6 +9913,8 @@ impl Host {
                 gpu_only_steps.push(is_gpu_only);
             }
         }
+        // Clear prefix state for the next submission wave so recycled `HostList`s never match.
+        VK_JOIN_CACHE.with_borrow_mut(|c| c.clear(addr_epoch));
         gpu_only_steps.reverse();
         let mut list_step_offsets: Vec<usize> = Vec::with_capacity(runs.len());
         let mut step_cursor = 0usize;
@@ -21075,6 +21342,76 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
             list.close();
             list.reset();
         }
+    }
+
+    #[test]
+    fn vk_join_cache_incremental_prefix_avoids_quadratic_rescan_and_reuses_steps() {
+        // Pure device-less unit test (runs unconditionally under wine64 without D3D12!).
+        let mut lists: Vec<super::Deferred> = (0..4).map(|_| super::Deferred::default()).collect();
+        for (i, d) in lists.iter_mut().enumerate() {
+            let dst = 0x100_0000 + i * 0x1_0000;
+            let src = 0x200_0000 + i * 0x1_0000;
+            d.copies.push(super::Step::Copy(dst, src, 0x1000));
+        }
+
+        let calls = std::cell::Cell::new(0usize);
+        let predicate = |_, _, _| {
+            calls.set(calls.get() + 1);
+            true
+        };
+        let mut cache = super::VkJoinCache::default();
+        assert!(cache.joinable_vk_deferred(7, &[(1, &lists[0])], &[(2, &lists[1])], &predicate));
+        assert_eq!(calls.get(), 2, "step 1 builds L0 and L1 once each");
+        assert!(cache.joinable_vk_deferred(
+            7,
+            &[(1, &lists[0]), (2, &lists[1])],
+            &[(3, &lists[2])],
+            &predicate,
+        ));
+        assert_eq!(calls.get(), 3, "step 2 must NOT rescan L0 or L1");
+        assert!(cache.joinable_vk_deferred(
+            7,
+            &[(1, &lists[0]), (2, &lists[1]), (3, &lists[2])],
+            &[(4, &lists[3])],
+            &predicate,
+        ));
+        assert_eq!(calls.get(), 4, "step 3 must NOT rescan L0, L1, or L2 (strictly O(N))");
+
+        // A later list whose CPU `Step::Host` reads L0's GPU copy destination MUST still be blocked
+        // by the accumulated `prefix_all_written` even though L0 was folded 3 steps ago!
+        let mut conflicting = super::Deferred::default();
+        conflicting
+            .copies
+            .push(super::Step::Host(Box::new(|| {}), (0x100_0000, 0x100_0800)));
+        assert!(!cache.joinable_vk_deferred(
+            7,
+            &[(1, &lists[0]), (2, &lists[1]), (3, &lists[2]), (4, &lists[3])],
+            &[(5, &conflicting)],
+            &predicate,
+        ));
+        assert_eq!(calls.get(), 4, "conflicting list has no copies and prefix L0..L3 stayed cached");
+
+        // Non-GPU-only copy in `next` must split cleanly.
+        let mut cpu_copy = super::Deferred::default();
+        cpu_copy.copies.push(super::Step::Copy(0x900_0000, 0x910_0000, 0x1000));
+        assert!(!cache.joinable_vk_deferred(
+            7,
+            &[(1, &lists[0])],
+            &[(6, &cpu_copy)],
+            |_, _, _| false,
+        ));
+
+        // `take_base_gpu_only` returns cached per-step decisions when epoch matches, None on mismatch.
+        let key0 = super::VkListKey::from_ptr_and_deferred(1, &lists[0]);
+        assert_eq!(cache.take_base_gpu_only(8, key0), None);
+        assert_eq!(cache.take_base_gpu_only(7, key0), Some(vec![true]));
+
+        // `Deferred::clear()` bumps `reset_gen` and invalidates its key cleanly.
+        let key1_before = super::VkListKey::from_ptr_and_deferred(2, &lists[1]);
+        lists[1].clear();
+        let key1_after = super::VkListKey::from_ptr_and_deferred(2, &lists[1]);
+        assert_ne!(key1_before, key1_after);
+        assert_eq!(cache.take_base_gpu_only(7, key1_after), None);
     }
 
     #[test]

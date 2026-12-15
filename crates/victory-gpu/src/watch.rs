@@ -2678,6 +2678,24 @@ pub(crate) fn is_absent_block(block: usize) -> bool {
     ABSENT.any(block, block + 1)
 }
 
+/// Lock-free check whether every 64 KiB block overlapping `[at, at + len)` is currently
+/// marked absent in [`ABSENT`] (`Guards::absent` mirror). Returns `false` for empty or
+/// overflowing ranges, or if any overlapping block is not known absent (never returns
+/// `true` for committed, allocated, remapped, or soft-view blocks).
+#[cfg_attr(not(feature = "vulkan"), allow(dead_code))]
+#[inline]
+pub(crate) fn is_range_all_absent(at: usize, len: usize) -> bool {
+    if len == 0 {
+        return false;
+    }
+    let Some(end) = at.checked_add(len) else {
+        return false;
+    };
+    let first = at / BLOCK;
+    let last = end.div_ceil(BLOCK);
+    first < last && ABSENT.all(first, last)
+}
+
 /// Lock-free conservative bitset of 64 KiB blocks confirmed to be in `g.clean`
 /// AND `g.protected`, covered across all aliases, and NOT in `BESIDE`,
 /// `OPENING`, or `TOLD`.
@@ -3930,7 +3948,7 @@ thread_local! {
 }
 
 /// How long a block the title writes again and again is left open
-/// (`VICTORY_GUARD_HOT=<milliseconds>`; 4 under Wine + Vulkan bypass, 20 under
+/// (`VICTORY_GUARD_HOT=<milliseconds>`; 12 under Wine + Vulkan bypass, 20 under
 /// Wine D3D12 unless set, off elsewhere, `0`: off, 50 when only `VICTORY_AB`
 /// names it, which turns it on and off): a block that a write fault opens within
 /// that time after its last rest ended rests that long.
@@ -4022,13 +4040,13 @@ fn hot() -> Option<std::time::Duration> {
                 if crate::vulkan_bridge::bypass_d3d12() {
                     LOGGED_VK_HOT.call_once(|| {
                         tracing::info!(
-                            ms = 4.0,
+                            ms = 12.0,
                             wine = true,
                             vulkan_bypass = true,
                             "guards: hot blocks rest unguarded (Vulkan bypass default)"
                         );
                     });
-                    std::time::Duration::from_millis(4)
+                    std::time::Duration::from_millis(12)
                 } else {
                     std::time::Duration::from_millis(20)
                 }
@@ -4593,6 +4611,7 @@ fn guard_batch(ranges: &[(usize, usize)]) -> Vec<Option<Vec<usize>>> {
     crate::heap_hooks::tell_watch();
     static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let ask = *ASK.get_or_init(|| std::env::var_os("VICTORY_GUARD_ASK").is_some_and(|v| v == "1"));
+    let later = guard_later();
     let mut is_known = vec![false; ranges.len()];
     let mut need_lock_known: Vec<usize> = Vec::new();
     for (i, &(start, _)) in ranges.iter().enumerate() {
@@ -4600,7 +4619,8 @@ fn guard_batch(ranges: &[(usize, usize)]) -> Vec<Option<Vec<usize>>> {
         if !ask
             && (PROTECTED.any(first, first + 1)
                 || KNOWN_VIEW.any(first, first + 1)
-                || ABSENT.any(first, first + 1))
+                || ABSENT.any(first, first + 1)
+                || (later && PENDING_GUARD.any(first, first + 1)))
         {
             is_known[i] = true;
         } else if !ask {
@@ -4625,10 +4645,39 @@ fn guard_batch(ranges: &[(usize, usize)]) -> Vec<Option<Vec<usize>>> {
         return out;
     }
     install();
+    // Lock-free fast-path when `VICTORY_GUARD_LATER` is active: ranges whose blocks are
+    // ALL already queued in `PENDING_GUARD` (and not absent/beside) stay conservatively
+    // reported as written (preserving 100% of writes while `"victory-guard"` protects them)
+    // without blocking on `GUARDS` or re-queuing them into `LATER`.
+    let mut need_guards_lock: Vec<usize> = Vec::with_capacity(view_indices.len());
+    let mut fast_written = 0u64;
+    if later {
+        for &i in &view_indices {
+            let (start, end) = ranges[i];
+            let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
+            if PENDING_GUARD.all(first, last)
+                && !ABSENT.any(first, last)
+                && !BESIDE.any(first, last)
+            {
+                let written: Vec<usize> = (first..last).collect();
+                fast_written += written.len() as u64;
+                out[i] = Some(written);
+            } else {
+                need_guards_lock.push(i);
+            }
+        }
+    } else {
+        need_guards_lock.extend_from_slice(&view_indices);
+    }
+    if need_guards_lock.is_empty() {
+        GUARD_STATS[0].fetch_add(view_indices.len() as u64, Ordering::Relaxed);
+        GUARD_STATS[1].fetch_add(fast_written, Ordering::Relaxed);
+        return out;
+    }
     let mut g = guards_timed();
     let mut pending_indices: Vec<usize> = Vec::new();
     let mut unsure_blocks: Vec<(usize, usize)> = Vec::new();
-    for &i in &view_indices {
+    for &i in &need_guards_lock {
         let (start, end) = ranges[i];
         let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
         if g.clean.all(first, last) && !BESIDE.any(first, last) && !unsettled(first, last) {
@@ -4644,6 +4693,7 @@ fn guard_batch(ranges: &[(usize, usize)]) -> Vec<Option<Vec<usize>>> {
     }
     if pending_indices.is_empty() {
         GUARD_STATS[0].fetch_add(view_indices.len() as u64, Ordering::Relaxed);
+        GUARD_STATS[1].fetch_add(fast_written, Ordering::Relaxed);
         return out;
     }
     let mut unsure_cnt = 0u64;
@@ -4677,7 +4727,6 @@ fn guard_batch(ranges: &[(usize, usize)]) -> Vec<Option<Vec<usize>>> {
         }
     }
     let rest = rest();
-    let later = guard_later();
     let has_soft = soft().is_some();
     let mut all_dirty: Vec<usize> = Vec::new();
     let mut total_written = 0u64;
@@ -4889,7 +4938,7 @@ fn guard_batch(ranges: &[(usize, usize)]) -> Vec<Option<Vec<usize>>> {
         protect_later_batch(&later_runs);
     }
     GUARD_STATS[0].fetch_add(view_indices.len() as u64, Ordering::Relaxed);
-    GUARD_STATS[1].fetch_add(total_written, Ordering::Relaxed);
+    GUARD_STATS[1].fetch_add(total_written + fast_written, Ordering::Relaxed);
     GUARD_STATS[2].fetch_add(total_resting, Ordering::Relaxed);
     GUARD_STATS[3].fetch_add(total_runs, Ordering::Relaxed);
     VK_BATCH_STATS[5].fetch_add(total_resting, Ordering::Relaxed);
@@ -4953,13 +5002,58 @@ fn is_view(start: usize, end: usize) -> bool {
 /// `VirtualProtect` syscalls off the hot `guard()` / `wsync` path while
 /// guaranteeing any write between copy and guard is re-detected on the next
 /// asking.
+fn parse_guard_later_override(raw: &str) -> Option<bool> {
+    let v = raw.trim();
+    if v.is_empty() {
+        None
+    } else if v == "0"
+        || v.eq_ignore_ascii_case("false")
+        || v.eq_ignore_ascii_case("off")
+    {
+        Some(false)
+    } else if v == "1"
+        || v.eq_ignore_ascii_case("true")
+        || v.eq_ignore_ascii_case("on")
+    {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+fn guard_later_for(env: Option<&str>, vk_bypass: bool) -> bool {
+    env.and_then(parse_guard_later_override).unwrap_or(vk_bypass)
+}
+
 fn guard_later() -> bool {
     #[cfg(test)]
     if LATER_IN_TEST.get() {
         return true;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_GUARD_LATER").is_some_and(|v| v == "1"))
+    static ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    static LOGGED_VK_LATER: std::sync::Once = std::sync::Once::new();
+    let explicit = *ENV.get_or_init(|| {
+        std::env::var("VICTORY_GUARD_LATER")
+            .ok()
+            .as_deref()
+            .and_then(parse_guard_later_override)
+    });
+    match explicit {
+        Some(on) => on,
+        None => {
+            let on = crate::vulkan_bridge::bypass_d3d12();
+            if on {
+                LOGGED_VK_LATER.call_once(|| {
+                    tracing::info!(
+                        vulkan_bypass = true,
+                        "guards: async re-protection enabled (VICTORY_GUARD_LATER Vulkan bypass default)"
+                    );
+                });
+            }
+            on
+        }
+    }
 }
 
 #[cfg(test)]
@@ -6484,7 +6578,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     // Preserve `KNOWN_VIEW` across remaps: `title_memory_remapped` is only
     // called for newly mapped `MEM_MAPPED` views, so previously confirmed view
     // blocks remain views and avoid redundant `VirtualQuery` in `guard_batch`.
-    open(&mut title_memory_changed(at, len, false), at, at.saturating_add(len));
+    open(&mut title_memory_changed(at, len, false, false), at, at.saturating_add(len));
 }
 
 /// The runtime is about to unmap title memory `[at, at + len)`: it is
@@ -6495,7 +6589,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 pub fn title_memory_unmapping(at: usize, len: usize) {
     crate::texback::remapped(at, len);
     crate::heap_hooks::note_unguarded(at, len);
-    let mut g = title_memory_changed(at, len, true);
+    let mut g = title_memory_changed(at, len, true, true);
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     let in_remapping = CHANGING.get().0 && len != 0;
     if in_remapping {
@@ -6661,6 +6755,7 @@ fn title_memory_changed(
     at: usize,
     len: usize,
     clear_known_view: bool,
+    is_unmap: bool,
 ) -> std::sync::MutexGuard<'static, Guards> {
     // A placed texture there arrives, goes or changes with no descriptor
     // written.
@@ -6668,7 +6763,7 @@ fn title_memory_changed(
     // The views the runtime told us of there are no longer what it shows.
     crate::inplace::views_gone(at, len);
     // And nothing stays in place over it.
-    crate::inplace::title_memory_freeing(at, len);
+    crate::inplace::title_memory_freeing_kind(at, len, is_unmap);
     let mut g = guards();
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     if first >= last {
@@ -10373,6 +10468,92 @@ mod ask_holds {
         let res3 = guard_batch(&[(start, start + SIZE)]);
         assert_eq!(res3[0].as_deref(), Some(&[][..]));
     }
+
+    #[test]
+    fn guard_later_defaults_on_for_vulkan_bypass_and_honors_explicit_overrides() {
+        assert!(super::guard_later_for(None, true));
+        assert!(!super::guard_later_for(None, false));
+        assert!(super::guard_later_for(Some(""), true));
+        assert!(!super::guard_later_for(Some("0"), true));
+        assert!(!super::guard_later_for(Some("false"), true));
+        assert!(!super::guard_later_for(Some("OFF"), true));
+        assert!(super::guard_later_for(Some("1"), false));
+        assert!(super::guard_later_for(Some("true"), false));
+        assert!(super::guard_later_for(Some("on"), false));
+    }
+
+    #[test]
+    fn guard_batch_pending_guard_fast_path_skips_guards_lock_and_dedups() {
+        let _one = crate::watch::one_view_test();
+        use std::sync::atomic::Ordering;
+        use super::{BLOCK, LATER_IN_TEST, guard_batch, guards, title_memory_unmapping};
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
+            PAGE_READWRITE, UnmapViewOfFile,
+        };
+
+        const BLOCKS: usize = 8;
+        const SIZE: usize = BLOCKS * BLOCK;
+        struct View(MEMORY_MAPPED_VIEW_ADDRESS);
+        impl Drop for View {
+            fn drop(&mut self) {
+                title_memory_unmapping(self.0.Value as usize, SIZE);
+                unsafe { UnmapViewOfFile(self.0) };
+            }
+        }
+        let view = unsafe {
+            let section = CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                SIZE as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            let mapped = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, SIZE);
+            CloseHandle(section);
+            assert!(!mapped.Value.is_null());
+            View(mapped)
+        };
+        let start = view.0.Value as usize;
+        let first = start / BLOCK;
+        let last = first + BLOCKS;
+        let expected: Vec<usize> = (first..last).collect();
+
+        struct ResetLater {
+            first: usize,
+            last: usize,
+        }
+        impl Drop for ResetLater {
+            fn drop(&mut self) {
+                super::PENDING_GUARD.clear_all(self.first, self.last);
+                LATER_IN_TEST.set(false);
+            }
+        }
+        let _reset = ResetLater { first, last };
+        LATER_IN_TEST.set(true);
+        for b in first..last {
+            super::PENDING_GUARD.set(b);
+        }
+
+        // Hold `GUARDS` on THIS thread while calling `guard_batch`: if `guard_batch`
+        // attempted to acquire `GUARDS`, this would deadlock; instead it takes the
+        // lock-free `PENDING_GUARD` fast-path, preserves every block as written, and
+        // enqueues 0 duplicate runs to `LATER`.
+        let before_queued = super::LATER_DONE[0].load(Ordering::Relaxed);
+        let _held = guards();
+        let res = guard_batch(&[(start, start + SIZE)]);
+        drop(_held);
+
+        assert_eq!(res[0].as_deref(), Some(expected.as_slice()));
+        assert_eq!(
+            super::LATER_DONE[0].load(Ordering::Relaxed),
+            before_queued,
+            "blocks already in PENDING_GUARD must not be re-queued"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -10519,5 +10700,36 @@ mod blocks_all_tests {
         // Cleanup synthetic bits.
         CLEAN_BITS.clear_all(b0, b0 + 4);
         PUBLISHED.clear_all(b0, b0 + 4);
+    }
+
+    #[test]
+    fn is_range_all_absent_checks_all_overlapping_blocks_and_bounds() {
+        use super::{ABSENT, BLOCK};
+
+        assert!(!super::is_range_all_absent(0x2000_0000, 0));
+        assert!(!super::is_range_all_absent(usize::MAX - 16, 64));
+
+        // Synthetic high-VA block span isolated from real allocations and other tests.
+        let b0 = 0x10_0100usize;
+        let va0 = b0 * BLOCK;
+        ABSENT.clear_all(b0, b0 + 4);
+
+        assert!(!super::is_range_all_absent(va0, 3 * BLOCK));
+        ABSENT.set(b0);
+        ABSENT.set(b0 + 1);
+        assert!(!super::is_range_all_absent(va0, 3 * BLOCK));
+        assert!(super::is_range_all_absent(va0, 2 * BLOCK));
+        assert!(super::is_range_all_absent(va0 + 123, 2 * BLOCK - 200));
+
+        ABSENT.set(b0 + 2);
+        assert!(super::is_range_all_absent(va0, 3 * BLOCK));
+        // Extending 1 byte into non-absent block b0+3 MUST return false.
+        assert!(!super::is_range_all_absent(va0, 3 * BLOCK + 1));
+
+        // Clearing any interior block immediately flips to false.
+        ABSENT.clear(b0 + 1);
+        assert!(!super::is_range_all_absent(va0, 3 * BLOCK));
+
+        ABSENT.clear_all(b0, b0 + 4);
     }
 }

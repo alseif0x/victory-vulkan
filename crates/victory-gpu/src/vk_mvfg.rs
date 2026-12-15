@@ -33,12 +33,16 @@
 //! ### Environment Toggles
 //! - `VICTORY_VK_FRAMEGEN` (aliases `VICTORY_FRAMEGEN`, `LARP_MVFG`):
 //!   `0` (default safe OFF), `2` (2× FG: `alpha = 0.5`), `3` (3× FG: `alpha = 1/3, 2/3`).
-//! - `VICTORY_VK_MVFG_CUT_THRESH`: scene-cut reset threshold (default `0.18`).
+//! - `VICTORY_VK_MVFG_CUT_THRESH`: scene-cut reset threshold (default `0.14`).
 //! - `VICTORY_VK_MVFG_PACE`: `1` (default paced presentation) or `0` (uncapped).
+//! - `VICTORY_VK_MVFG_ASYNC_PACER`: `1` (default non-blocking `vk-present-pacer` thread) or `0`/`false`/`off`.
+//! - `VICTORY_VK_MVFG_MIN_FPS`: hybrid adaptive gate threshold (default `16.0`, `0.0` disables).
 //! - `LARP_MVFG_OFF`: optional comma-separated debug flags (`nogap,noedge,noshade,nocore,noboth`).
 
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{AcqRel, Acquire, Relaxed, Release}};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// Number of pyramid levels in the MVFG luma / flow / scatter-fill hierarchy.
@@ -51,6 +55,19 @@ pub const MVFG_GROUP_SIZE: u32 = 8;
 /// Default scene-cut detection threshold (`VICTORY_VK_MVFG_CUT_THRESH`).
 /// Lowered from `0.18` -> `0.14` to cleanly catch same-room shot/reverse-shot cuts.
 pub const DEFAULT_CUT_THRESH: f32 = 0.14;
+
+/// Default native FPS threshold for the hybrid adaptive MVFG gate (`VICTORY_VK_MVFG_MIN_FPS`).
+/// `0.0` disables the adaptive gate completely.
+pub const DEFAULT_MIN_FPS: f32 = 16.0;
+
+/// Consecutive boot/warmup frames before the adaptive gate may enter hard bypass.
+pub const ADAPTIVE_GATE_WARMUP_FRAMES: u32 = 8;
+
+/// Consecutive frames below `min_fps - 2.0` required to enter hard bypass.
+pub const ADAPTIVE_GATE_ENTER_CONSEC: u32 = 3;
+
+/// Consecutive frames above `min_fps + 2.5` required to exit hard bypass.
+pub const ADAPTIVE_GATE_EXIT_CONSEC: u32 = 4;
 
 /// Default blend weight for photometrically-verified external `VK_NV_optical_flow` vectors.
 pub const DEFAULT_OFA_BLEND: f32 = 0.85;
@@ -186,6 +203,8 @@ pub fn active_mode() -> MvfgMode {
                 mode = m.as_str(),
                 cut_thresh = cut_threshold(),
                 pace = pacing_enabled(),
+                async_pacer = async_pacer_enabled(),
+                min_fps = min_fps_threshold(),
                 "[victory-vulkan] native MVFG frame generation enabled"
             );
         }
@@ -193,7 +212,7 @@ pub fn active_mode() -> MvfgMode {
     })
 }
 
-/// Parses `VICTORY_VK_MVFG_CUT_THRESH` (clamped to `[0.01, 1.0]`, default `0.18`).
+/// Parses `VICTORY_VK_MVFG_CUT_THRESH` (clamped to `[0.01, 1.0]`, default `0.14`).
 pub fn parse_cut_threshold(raw: Option<&str>) -> f32 {
     raw.map(str::trim)
         .and_then(|s| s.parse::<f32>().ok())
@@ -211,6 +230,36 @@ pub fn cut_threshold() -> f32 {
     })
 }
 
+/// Parses `VICTORY_VK_MVFG_MIN_FPS` (default `16.0`; `0.0` / `"off"` / `"false"` disables gate).
+pub fn parse_min_fps(raw: Option<&str>) -> f32 {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return DEFAULT_MIN_FPS;
+    };
+    if matches!(s.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no" | "disabled") {
+        return 0.0;
+    }
+    match s.parse::<f32>() {
+        Ok(v) if v.is_finite() => {
+            if v <= 0.0 {
+                0.0
+            } else {
+                v.clamp(6.5, 240.0)
+            }
+        }
+        _ => DEFAULT_MIN_FPS,
+    }
+}
+
+/// Active adaptive gate minimum native FPS threshold cached from `VICTORY_VK_MVFG_MIN_FPS`.
+#[inline]
+pub fn min_fps_threshold() -> f32 {
+    static MIN_FPS: OnceLock<f32> = OnceLock::new();
+    *MIN_FPS.get_or_init(|| {
+        let raw = std::env::var("VICTORY_VK_MVFG_MIN_FPS").ok();
+        parse_min_fps(raw.as_deref())
+    })
+}
+
 /// Whether paced sub-frame presentation timing is enabled (`VICTORY_VK_MVFG_PACE`, default true).
 #[inline]
 pub fn pacing_enabled() -> bool {
@@ -218,6 +267,27 @@ pub fn pacing_enabled() -> bool {
     *PACE.get_or_init(|| {
         !std::env::var("VICTORY_VK_MVFG_PACE")
             .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+/// Parses `VICTORY_VK_MVFG_ASYNC_PACER` (default `true` unless set to `0`/`false`/`off`/`no`).
+pub fn parse_async_pacer_enabled(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no" | "disabled"
+        )
+    })
+}
+
+/// Whether the non-blocking `vk-present-pacer` thread is enabled
+/// (`VICTORY_VK_MVFG_ASYNC_PACER`, default `true`).
+#[inline]
+pub fn async_pacer_enabled() -> bool {
+    static ASYNC_PACER: OnceLock<bool> = OnceLock::new();
+    *ASYNC_PACER.get_or_init(|| {
+        let raw = std::env::var("VICTORY_VK_MVFG_ASYNC_PACER").ok();
+        parse_async_pacer_enabled(raw.as_deref())
     })
 }
 
@@ -512,11 +582,11 @@ impl MvfgPacer {
     }
 
     /// Records the arrival of a new real title frame and updates the smoothed
-    /// frame interval EMA (clamped to `[2 ms .. 100 ms]`).
+    /// frame interval EMA (clamped to `[2 ms .. 250 ms]`, 4 FPS floor).
     pub fn on_real_frame(&mut self, now: Instant) {
         if let Some(prev) = self.last_real_present {
             let dt_us = now.saturating_duration_since(prev).as_micros() as f64;
-            let clamped = dt_us.clamp(2_000.0, 100_000.0);
+            let clamped = dt_us.clamp(2_000.0, 250_000.0);
             self.ema_interval_us = self.ema_interval_us * 0.8 + clamped * 0.2;
         }
         self.last_real_present = Some(now);
@@ -564,9 +634,467 @@ impl MvfgPacer {
         Duration::from_micros(target_us as u64)
     }
 
+    /// Target async pacing delay (in µs) anchored after `t_gen_gpu_done` for the
+    /// non-blocking `vk-present-pacer` thread:
+    /// - 2×: `clamp(0.5 * ema_interval_us, 4_000, 33_333)` (even 1:1 split across VBlanks)
+    /// - 3×: `clamp(ema_interval_us / 3.0, 4_000, 22_222)` (even 1/3, 2/3, 3/3 split)
+    #[inline]
+    pub fn async_target_delay_us(&self, mode: MvfgMode) -> u64 {
+        match mode {
+            MvfgMode::Off => 0,
+            MvfgMode::X2 => (0.5 * self.ema_interval_us).clamp(4_000.0, 33_333.0) as u64,
+            MvfgMode::X3 => (self.ema_interval_us / 3.0).clamp(4_000.0, 22_222.0) as u64,
+        }
+    }
+
+    /// Current smoothed native frame rate derived from `ema_interval_us`.
+    #[inline]
+    pub fn native_fps(&self) -> f32 {
+        (1_000_000.0 / self.ema_interval_us.max(1.0)) as f32
+    }
+
     #[inline]
     pub fn ema_interval_us(&self) -> f64 {
         self.ema_interval_us
+    }
+}
+
+/// Computes effective interpolation timestamp `eff_alpha = mix(1.0, alpha, clamp(fps_quality, 0, 1))`,
+/// matching `mvfg_resolve.comp` so `mvfg_scatter.comp` and `mvfg_resolve.comp` align pixel-for-pixel
+/// across the `[min_fps - 2 .. min_fps + 2]` soft ramp zone.
+#[inline]
+pub fn effective_alpha(alpha: f32, fps_quality: f32) -> f32 {
+    let a = alpha.clamp(0.0, 1.0);
+    let q = fps_quality.clamp(0.0, 1.0);
+    1.0 + (a - 1.0) * q
+}
+
+/// Output of [`MvfgAdaptiveGate::update`] for the current real title frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AdaptiveGateDecision {
+    /// True when OFA + MVFG + extra present should be skipped (crisp 1× native delivery).
+    pub bypassed: bool,
+    /// True on the exact frame the gate entered or exited bypass (caller MUST reset
+    /// `history_valid`, set `ofa.disable_hints_next = true`, and retire live OFA cleanly).
+    pub transitioned: bool,
+    /// Soft-ramp interpolation quality in `0.0..=1.0` passed to `ResolveParams.fps_quality`.
+    pub fps_quality: f32,
+}
+
+/// Hybrid adaptive MVFG gate (`VICTORY_VK_MVFG_MIN_FPS`, default `16.0`):
+/// - Soft ramp `[min_fps - 2.0 .. min_fps + 2.0]` (`14.0 .. 18.0 FPS`): smoothly scales
+///   `fps_quality` `1.0 -> 0.0` so `eff_alpha` pulls toward Frame B with zero visual pop.
+/// - Hard bypass with hysteresis: enters below `min_fps - 2.0` (`< 14.0 FPS`) after 3
+///   consecutive frames (post-warmup), exits above `min_fps + 2.5` (`> 18.5 FPS`) after 4
+///   consecutive frames.
+#[derive(Clone, Debug)]
+pub struct MvfgAdaptiveGate {
+    min_fps: f32,
+    warmup_seen: u32,
+    bypassed: bool,
+    low_streak: u32,
+    high_streak: u32,
+    bypass_frames: u64,
+}
+
+impl MvfgAdaptiveGate {
+    pub fn new(min_fps: f32) -> Self {
+        Self {
+            min_fps: if min_fps.is_finite() && min_fps > 0.0 {
+                min_fps
+            } else {
+                0.0
+            },
+            warmup_seen: 0,
+            bypassed: false,
+            low_streak: 0,
+            high_streak: 0,
+            bypass_frames: 0,
+        }
+    }
+
+    #[inline]
+    pub fn min_fps(&self) -> f32 {
+        self.min_fps
+    }
+
+    #[inline]
+    pub fn is_bypassed(&self) -> bool {
+        self.bypassed
+    }
+
+    #[inline]
+    pub fn bypass_frames(&self) -> u64 {
+        self.bypass_frames
+    }
+
+    /// Evaluates the hybrid gate for the latest smoothed `native_fps`.
+    /// Must be called unconditionally on every real frame (including while bypassed).
+    pub fn update(&mut self, native_fps: f32) -> AdaptiveGateDecision {
+        if self.min_fps <= 0.0 || !native_fps.is_finite() {
+            return AdaptiveGateDecision {
+                bypassed: false,
+                transitioned: false,
+                fps_quality: 1.0,
+            };
+        }
+
+        let enter_thresh = self.min_fps - 2.0;
+        let exit_thresh = self.min_fps + 2.5;
+        let fps_quality = ((native_fps - enter_thresh) / 4.0).clamp(0.0, 1.0);
+
+        if self.warmup_seen < ADAPTIVE_GATE_WARMUP_FRAMES {
+            self.warmup_seen += 1;
+            return AdaptiveGateDecision {
+                bypassed: false,
+                transitioned: false,
+                fps_quality: 1.0,
+            };
+        }
+
+        if !self.bypassed {
+            if native_fps < enter_thresh {
+                self.low_streak += 1;
+                self.high_streak = 0;
+                if self.low_streak >= ADAPTIVE_GATE_ENTER_CONSEC {
+                    self.bypassed = true;
+                    self.low_streak = 0;
+                    self.bypass_frames += 1;
+                    return AdaptiveGateDecision {
+                        bypassed: true,
+                        transitioned: true,
+                        fps_quality: 0.0,
+                    };
+                }
+            } else {
+                self.low_streak = 0;
+            }
+            AdaptiveGateDecision {
+                bypassed: false,
+                transitioned: false,
+                fps_quality,
+            }
+        } else {
+            if native_fps > exit_thresh {
+                self.high_streak += 1;
+                self.low_streak = 0;
+                if self.high_streak >= ADAPTIVE_GATE_EXIT_CONSEC {
+                    self.bypassed = false;
+                    self.high_streak = 0;
+                    return AdaptiveGateDecision {
+                        bypassed: false,
+                        transitioned: true,
+                        fps_quality,
+                    };
+                }
+            } else {
+                self.high_streak = 0;
+            }
+            self.bypass_frames += 1;
+            AdaptiveGateDecision {
+                bypassed: true,
+                transitioned: false,
+                fps_quality: 0.0,
+            }
+        }
+    }
+}
+
+// ===========================================================================
+// Non-Blocking Async Present Pacer (`vk-present-pacer` thread)
+// ===========================================================================
+
+/// Deferred swapchain present job executed by [`AsyncPresentPacer`].
+#[derive(Clone, Copy, Debug)]
+pub struct AsyncPresentJob {
+    pub image_index: u32,
+    /// Raw `VkSemaphore` handle (`render_finished`), 0 in unit tests.
+    pub render_finished_raw: u64,
+    /// Raw `VkSemaphore` handle for the Graphics timeline semaphore (`gen_seq` anchor).
+    pub gfx_timeline_sem_raw: u64,
+    /// Graphics timeline sequence of the preceding generated frame (`gen_seq`).
+    pub gen_seq: u64,
+    /// Monotonic `Swapchain::generation()` captured when `image_index` was acquired.
+    pub swapchain_gen: u64,
+    /// Target pacing delay after `t_gen_gpu_done` (in microseconds).
+    pub target_delay_us: u64,
+    pub enqueued_at: Instant,
+    /// True for deferred generated frames (e.g. 3× middle `gen1` -> `present_out_of_band`),
+    /// false for the real frame (`present`).
+    pub is_gen: bool,
+}
+
+/// Result of executing one [`AsyncPresentJob`] on the `vk-present-pacer` thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AsyncPresentOutcome {
+    /// Presented cleanly (`suboptimal == false`).
+    Ok,
+    /// Presented, swapchain reported suboptimal -> caller recreates on next frame.
+    Suboptimal,
+    /// Swapchain generation changed or swapchain absent -> safely dropped without presenting!
+    StaleDropped,
+    /// `vkQueuePresentKHR` failed -> caller recreates on next frame.
+    Error,
+}
+
+/// Platform/mock hooks driving [`AsyncPresentPacer`] without locking the swapchain during waits.
+pub trait PresentPacerHooks: Send + 'static {
+    /// Non-blocking check whether `timeline_sem_raw` has already reached `seq`.
+    fn is_timeline_reached(&self, timeline_sem_raw: u64, seq: u64) -> bool;
+    /// Waits up to `timeout_ns` for `timeline_sem_raw` to reach `seq`. Returns true if reached.
+    fn wait_timeline_chunk(&self, timeline_sem_raw: u64, seq: u64, timeout_ns: u64) -> bool;
+    /// Acquires swapchain lock, checks `sc.generation() == job.swapchain_gen`, presents, and
+    /// releases swapchain lock.
+    fn execute_present(&self, job: &AsyncPresentJob) -> AsyncPresentOutcome;
+    /// Records output cadence telemetry (`on_any_present`) after a successful present with NO
+    /// swapchain lock held.
+    fn on_presented(&self, now: Instant);
+}
+
+struct AsyncPacerQueueState {
+    queue: VecDeque<AsyncPresentJob>,
+    in_flight: bool,
+    flush_now: bool,
+    cancel_now: bool,
+    shutdown: bool,
+}
+
+struct AsyncPacerInner {
+    state: Mutex<AsyncPacerQueueState>,
+    wake_cv: Condvar,
+    drained_cv: Condvar,
+    fast_interrupt: AtomicBool,
+    needs_recreate: AtomicBool,
+}
+
+/// Dedicated non-blocking `"vk-present-pacer"` worker thread that spaces `gen[N]` and `real[N]`
+/// `vkQueuePresentKHR` calls evenly across 240 Hz / 60 Hz VBlanks with ZERO `st.swapchain`
+/// lock held during waits and ZERO native FPS cost (instantly flushed if Frame `N+1` arrives early).
+pub struct AsyncPresentPacer {
+    inner: Arc<AsyncPacerInner>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl AsyncPresentPacer {
+    /// Spawns a dedicated `"vk-present-pacer"` worker thread using `hooks`.
+    pub fn spawn_with_hooks<H: PresentPacerHooks>(hooks: H) -> std::io::Result<Self> {
+        let inner = Arc::new(AsyncPacerInner {
+            state: Mutex::new(AsyncPacerQueueState {
+                queue: VecDeque::with_capacity(4),
+                in_flight: false,
+                flush_now: false,
+                cancel_now: false,
+                shutdown: false,
+            }),
+            wake_cv: Condvar::new(),
+            drained_cv: Condvar::new(),
+            fast_interrupt: AtomicBool::new(false),
+            needs_recreate: AtomicBool::new(false),
+        });
+        let worker_inner = Arc::clone(&inner);
+        let worker = std::thread::Builder::new()
+            .name("vk-present-pacer".into())
+            .spawn(move || Self::worker_loop(worker_inner, hooks))?;
+        Ok(Self {
+            inner,
+            worker: Some(worker),
+        })
+    }
+
+    fn worker_loop<H: PresentPacerHooks>(inner: Arc<AsyncPacerInner>, hooks: H) {
+        const GEN_WAIT_CAP: Duration = Duration::from_millis(50);
+        const GEN_WAIT_CHUNK_NS: u64 = 1_000_000; // 1 ms interruptible chunk
+
+        loop {
+            let (job, immediate_flush, immediate_cancel) = {
+                let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if st.shutdown {
+                        st.queue.clear();
+                        st.in_flight = false;
+                        st.flush_now = false;
+                        st.cancel_now = false;
+                        inner.drained_cv.notify_all();
+                        return;
+                    }
+                    if let Some(j) = st.queue.pop_front() {
+                        st.in_flight = true;
+                        break (j, st.flush_now, st.cancel_now);
+                    }
+                    st.flush_now = false;
+                    st.cancel_now = false;
+                    inner.fast_interrupt.store(false, Release);
+                    inner.drained_cv.notify_all();
+                    st = inner.wake_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+
+            let mut cancelled = immediate_cancel;
+
+            if !cancelled && !immediate_flush && !inner.fast_interrupt.load(Acquire) {
+                // Step 1: Anchor pacing timer to `t_gen_gpu_done` (NO `st.swapchain` lock held!).
+                // If Frame N+1 triggers `flush_now` during this wait, break immediately —
+                // `vkQueuePresentKHR` already waits on `render_finished` in GPU hardware!
+                if job.gen_seq > 0 && job.gfx_timeline_sem_raw != 0 {
+                    let wait_t0 = Instant::now();
+                    while !inner.fast_interrupt.load(Acquire)
+                        && !hooks.is_timeline_reached(job.gfx_timeline_sem_raw, job.gen_seq)
+                        && wait_t0.elapsed() < GEN_WAIT_CAP
+                    {
+                        if hooks.wait_timeline_chunk(
+                            job.gfx_timeline_sem_raw,
+                            job.gen_seq,
+                            GEN_WAIT_CHUNK_NS,
+                        ) {
+                            break;
+                        }
+                    }
+                }
+
+                // Step 2: Interruptible pacing sleep until `t_gen_done + target_delay_us`.
+                if !inner.fast_interrupt.load(Acquire) && job.target_delay_us > 0 {
+                    let deadline = Instant::now() + Duration::from_micros(job.target_delay_us);
+                    let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                    while !st.flush_now && !st.cancel_now && !st.shutdown {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            break;
+                        }
+                        let rem = deadline - now;
+                        let (next_st, _) = inner
+                            .wake_cv
+                            .wait_timeout(st, rem)
+                            .unwrap_or_else(|e| e.into_inner());
+                        st = next_st;
+                    }
+                    cancelled = st.cancel_now || st.shutdown;
+                }
+            }
+            if !cancelled && inner.fast_interrupt.load(Acquire) {
+                let st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                cancelled = st.cancel_now || st.shutdown;
+            }
+
+            // Step 3: Present (locks swapchain briefly, verifies `sc.generation() == swapchain_gen`,
+            // unlocks swapchain, then records cadence telemetry).
+            if !cancelled {
+                match hooks.execute_present(&job) {
+                    AsyncPresentOutcome::Ok => {
+                        hooks.on_presented(Instant::now());
+                    }
+                    AsyncPresentOutcome::Suboptimal => {
+                        inner.needs_recreate.store(true, Release);
+                        hooks.on_presented(Instant::now());
+                    }
+                    AsyncPresentOutcome::Error => {
+                        inner.needs_recreate.store(true, Release);
+                    }
+                    AsyncPresentOutcome::StaleDropped => {}
+                }
+            }
+
+            // Step 4: Complete in-flight slot and wake any `flush_all` / `cancel_all` waiter.
+            {
+                let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.in_flight = false;
+                if st.queue.is_empty() {
+                    st.flush_now = false;
+                    st.cancel_now = false;
+                    inner.fast_interrupt.store(st.shutdown, Release);
+                    inner.drained_cv.notify_all();
+                }
+            }
+        }
+    }
+
+    /// Enqueues a deferred present job (strict FIFO order, non-blocking).
+    /// Returns `false` if the pacer has already been shut down.
+    pub fn enqueue(&self, job: AsyncPresentJob) -> bool {
+        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.shutdown {
+            return false;
+        }
+        st.queue.push_back(job);
+        self.inner.wake_cv.notify_one();
+        true
+    }
+
+    /// Immediately wakes the worker, skips any remaining wait/sleep, and blocks until all
+    /// pending presents have completed in strict FIFO order.
+    ///
+    /// **MUST be called with NO `st.swapchain` or `st.mvfg` lock held!**
+    pub fn flush_all(&self) {
+        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.queue.is_empty() && !st.in_flight {
+            return;
+        }
+        st.flush_now = true;
+        self.inner.fast_interrupt.store(true, Release);
+        self.inner.wake_cv.notify_all();
+        while !st.queue.is_empty() || st.in_flight {
+            st = self
+                .inner
+                .drained_cv
+                .wait(st)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Drops all un-presented queued jobs and cancels any sleeping in-flight job without
+    /// presenting it, blocking until the worker is idle.
+    ///
+    /// **MUST be called with NO `st.swapchain` or `st.mvfg` lock held!**
+    pub fn cancel_all(&self) {
+        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.queue.clear();
+        if !st.in_flight {
+            st.cancel_now = false;
+            st.flush_now = false;
+            self.inner.fast_interrupt.store(st.shutdown, Release);
+            return;
+        }
+        st.cancel_now = true;
+        self.inner.fast_interrupt.store(true, Release);
+        self.inner.wake_cv.notify_all();
+        while !st.queue.is_empty() || st.in_flight {
+            st = self
+                .inner
+                .drained_cv
+                .wait(st)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Returns and clears the atomic recreate flag set when an async present returned
+    /// `Suboptimal` or `Err`.
+    #[inline]
+    pub fn take_needs_recreate(&self) -> bool {
+        self.inner.needs_recreate.swap(false, AcqRel)
+    }
+
+    /// Cancels all pending jobs, signals shutdown, and joins the `"vk-present-pacer"` thread.
+    pub fn shutdown_and_join(mut self) {
+        self.shutdown_inner();
+    }
+
+    fn shutdown_inner(&mut self) {
+        {
+            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.shutdown = true;
+            st.cancel_now = true;
+            st.queue.clear();
+            self.inner.fast_interrupt.store(true, Release);
+            self.inner.wake_cv.notify_all();
+        }
+        if let Some(h) = self.worker.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for AsyncPresentPacer {
+    fn drop(&mut self) {
+        self.shutdown_inner();
     }
 }
 
@@ -630,15 +1158,30 @@ pub struct PyrFillParams {
 const _: () = assert!(std::mem::size_of::<PyrFillParams>() == 32);
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct ResolveParams {
     pub osz: [u32; 2],
     pub fsz: [u32; 2],
     pub alpha: f32,
     pub flags: u32,
-    pub _pad: [u32; 6],
+    /// Adaptive FPS soft-ramp quality in `0.0..=1.0` (`1.0` = full `alpha`, `0.0` = Frame B).
+    pub fps_quality: f32,
+    pub _pad: [u32; 5],
+}
+impl Default for ResolveParams {
+    fn default() -> Self {
+        Self {
+            osz: [0; 2],
+            fsz: [0; 2],
+            alpha: 0.5,
+            flags: 0,
+            fps_quality: 1.0,
+            _pad: [0; 5],
+        }
+    }
 }
 const _: () = assert!(std::mem::size_of::<ResolveParams>() == 48);
+const _: () = assert!(std::mem::offset_of!(ResolveParams, fps_quality) == 24);
 
 #[cfg(feature = "vulkan")]
 #[inline]
@@ -663,6 +1206,8 @@ const PM_OTHER: u32 = 5;
 static MVFG_GEN_FRAMES: AtomicU64 = AtomicU64::new(0);
 static MVFG_SCENE_CUTS: AtomicU64 = AtomicU64::new(0);
 static MVFG_OFA_FRAMES: AtomicU64 = AtomicU64::new(0);
+static MVFG_BYPASS_FRAMES: AtomicU64 = AtomicU64::new(0);
+static MVFG_GATE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static MVFG_PRESENT_MODE_CODE: AtomicU32 = AtomicU32::new(PM_UNKNOWN);
 static MVFG_PACE_P50_US: AtomicU64 = AtomicU64::new(0);
 static MVFG_PACE_P95_US: AtomicU64 = AtomicU64::new(0);
@@ -711,6 +1256,8 @@ pub struct MvfgTelemetry {
     pub generated_frames: u64,
     pub scene_cuts: u64,
     pub ofa_frames: u64,
+    pub bypass_frames: u64,
+    pub gate_active: bool,
     pub present_mode: &'static str,
     pub pace_p50_ms: f64,
     pub pace_p95_ms: f64,
@@ -723,6 +1270,8 @@ pub fn telemetry_snapshot() -> MvfgTelemetry {
         generated_frames: MVFG_GEN_FRAMES.load(Relaxed),
         scene_cuts: MVFG_SCENE_CUTS.load(Relaxed),
         ofa_frames: MVFG_OFA_FRAMES.load(Relaxed),
+        bypass_frames: MVFG_BYPASS_FRAMES.load(Relaxed),
+        gate_active: MVFG_GATE_ACTIVE.load(Relaxed),
         present_mode: present_mode_name(),
         pace_p50_ms: MVFG_PACE_P50_US.load(Relaxed) as f64 / 1000.0,
         pace_p95_ms: MVFG_PACE_P95_US.load(Relaxed) as f64 / 1000.0,
@@ -731,29 +1280,35 @@ pub fn telemetry_snapshot() -> MvfgTelemetry {
 
 /// Formats the compact telemetry field:
 /// - When disabled: `off,gen=0,cuts=0`
-/// - When active: `2x,gen=N,ofa=K,cuts=M,pm=<present_mode>` (with `,pace_ms=p50/p95` when live).
+/// - When active: `2x,gen=N,ofa=K,cuts=M,bypass=B[(active)],pm=<present_mode>`
+///   (with `,pace_ms=p50/p95` when live).
 pub fn format_telemetry(t: MvfgTelemetry) -> String {
     if t.mode == MvfgMode::Off {
         return format!("off,gen={},cuts={}", t.generated_frames, t.scene_cuts);
     }
+    let gate_suffix = if t.gate_active { "(active)" } else { "" };
     if t.pace_p50_ms > 0.0 {
         format!(
-            "{},gen={},ofa={},cuts={},pm={},pace_ms={:.1}/{:.1}",
+            "{},gen={},ofa={},cuts={},bypass={}{},pm={},pace_ms={:.1}/{:.1}",
             t.mode.as_str(),
             t.generated_frames,
             t.ofa_frames,
             t.scene_cuts,
+            t.bypass_frames,
+            gate_suffix,
             t.present_mode,
             t.pace_p50_ms,
             t.pace_p95_ms,
         )
     } else {
         format!(
-            "{},gen={},ofa={},cuts={},pm={}",
+            "{},gen={},ofa={},cuts={},bypass={}{},pm={}",
             t.mode.as_str(),
             t.generated_frames,
             t.ofa_frames,
             t.scene_cuts,
+            t.bypass_frames,
+            gate_suffix,
             t.present_mode,
         )
     }
@@ -775,6 +1330,7 @@ mod vk_impl {
     use std::sync::{Arc, Mutex};
 
     use anyhow::{Context, Result, bail};
+    use victory_vulkan::vk::Handle as _;
     use victory_vulkan::{
         AcquiredImage, CommandRecorder, CommandRing, OpticalFlowConfig, OpticalFlowEngine,
         OpticalFlowImage, PlaneCompositor, TextureDesc, TextureKind, TimelineWait, VulkanDevice,
@@ -782,6 +1338,108 @@ mod vk_impl {
     };
 
     use super::*;
+
+    /// Vulkan backend driving [`AsyncPresentPacer`] on the dedicated `"vk-present-pacer"`
+    /// thread with ZERO `swapchain` lock held during `vkWaitSemaphores` / `Condvar` sleeps.
+    struct VkPresentPacerHooks {
+        dev: Arc<VulkanDevice>,
+        swapchain: Arc<Mutex<Option<VulkanSwapchain>>>,
+        mvfg: Arc<Mutex<Option<MvfgEngine>>>,
+    }
+
+    impl PresentPacerHooks for VkPresentPacerHooks {
+        fn is_timeline_reached(&self, timeline_sem_raw: u64, seq: u64) -> bool {
+            if timeline_sem_raw == 0 || seq == 0 {
+                return true;
+            }
+            let sem = vk::Semaphore::from_raw(timeline_sem_raw);
+            // SAFETY: caller guarantees `timeline_sem_raw` outlives queued jobs (`cancel_all`
+            // runs before `CommandRing` drop).
+            unsafe {
+                self.dev
+                    .device
+                    .get_semaphore_counter_value(sem)
+                    .unwrap_or(seq)
+                    >= seq
+            }
+        }
+
+        fn wait_timeline_chunk(&self, timeline_sem_raw: u64, seq: u64, timeout_ns: u64) -> bool {
+            if timeline_sem_raw == 0 || seq == 0 {
+                return true;
+            }
+            let sems = [vk::Semaphore::from_raw(timeline_sem_raw)];
+            let vals = [seq];
+            let wait_info = vk::SemaphoreWaitInfo::default()
+                .semaphores(&sems)
+                .values(&vals);
+            // SAFETY: valid device & live timeline semaphore (`cancel_all` precedes drop).
+            match unsafe { self.dev.device.wait_semaphores(&wait_info, timeout_ns) } {
+                Ok(()) => true,
+                Err(vk::Result::TIMEOUT) => false,
+                Err(_) => true,
+            }
+        }
+
+        fn execute_present(&self, job: &AsyncPresentJob) -> AsyncPresentOutcome {
+            let mut sc_guard = self.swapchain.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(sc) = sc_guard.as_mut() else {
+                return AsyncPresentOutcome::StaleDropped;
+            };
+            if sc.generation() != job.swapchain_gen {
+                return AsyncPresentOutcome::StaleDropped;
+            }
+            let render_finished = vk::Semaphore::from_raw(job.render_finished_raw);
+            let res = if job.is_gen {
+                sc.present_out_of_band(job.image_index, render_finished)
+            } else {
+                sc.present(job.image_index, render_finished)
+            };
+            drop(sc_guard);
+            match res {
+                Ok(false) => AsyncPresentOutcome::Ok,
+                Ok(true) => AsyncPresentOutcome::Suboptimal,
+                Err(_) => AsyncPresentOutcome::Error,
+            }
+        }
+
+        fn on_presented(&self, now: Instant) {
+            let mut guard = self.mvfg.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(eng) = guard.as_mut() {
+                eng.pacer.on_any_present(now);
+                publish_pace_telemetry(&eng.pacer);
+            }
+        }
+    }
+
+    /// Spawns the dedicated `"vk-present-pacer"` worker thread when MVFG + async pacing are
+    /// enabled; returns `None` when disabled or if thread creation fails.
+    pub(crate) fn spawn_async_present_pacer(
+        dev: Arc<VulkanDevice>,
+        swapchain: Arc<Mutex<Option<VulkanSwapchain>>>,
+        mvfg: Arc<Mutex<Option<MvfgEngine>>>,
+    ) -> Option<AsyncPresentPacer> {
+        if active_mode() == MvfgMode::Off || !pacing_enabled() || !async_pacer_enabled() {
+            return None;
+        }
+        match AsyncPresentPacer::spawn_with_hooks(VkPresentPacerHooks {
+            dev,
+            swapchain,
+            mvfg,
+        }) {
+            Ok(pacer) => {
+                tracing::info!("[victory-vulkan] vk-present-pacer async pacing thread live");
+                Some(pacer)
+            }
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "[victory-vulkan] failed to spawn vk-present-pacer thread; using sync present"
+                );
+                None
+            }
+        }
+    }
 
     /// Ring of pre-allocated descriptor sets per layout (supports multi-pass 3× FG
     /// across multiple in-flight frames with zero runtime pool contention).
@@ -848,6 +1506,40 @@ mod vk_impl {
             .layer_count(1)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn make_image_barrier(
+        image: vk::Image,
+        old_layout: vk::ImageLayout,
+        new_layout: vk::ImageLayout,
+        src_stage: vk::PipelineStageFlags2,
+        src_access: vk::AccessFlags2,
+        dst_stage: vk::PipelineStageFlags2,
+        dst_access: vk::AccessFlags2,
+    ) -> vk::ImageMemoryBarrier2<'static> {
+        vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(src_stage)
+            .src_access_mask(src_access)
+            .dst_stage_mask(dst_stage)
+            .dst_access_mask(dst_access)
+            .old_layout(old_layout)
+            .new_layout(new_layout)
+            .image(image)
+            .subresource_range(color_subresource())
+    }
+
+    fn cmd_image_barriers(
+        dev: &VulkanDevice,
+        cmd: vk::CommandBuffer,
+        bars: &[vk::ImageMemoryBarrier2<'_>],
+    ) {
+        if bars.is_empty() {
+            return;
+        }
+        let dep = vk::DependencyInfo::default().image_memory_barriers(bars);
+        unsafe { dev.device.cmd_pipeline_barrier2(cmd, &dep) };
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn cmd_image_barrier(
         dev: &VulkanDevice,
         cmd: vk::CommandBuffer,
@@ -859,17 +1551,16 @@ mod vk_impl {
         dst_stage: vk::PipelineStageFlags2,
         dst_access: vk::AccessFlags2,
     ) {
-        let bar = [vk::ImageMemoryBarrier2::default()
-            .src_stage_mask(src_stage)
-            .src_access_mask(src_access)
-            .dst_stage_mask(dst_stage)
-            .dst_access_mask(dst_access)
-            .old_layout(old_layout)
-            .new_layout(new_layout)
-            .image(image)
-            .subresource_range(color_subresource())];
-        let dep = vk::DependencyInfo::default().image_memory_barriers(&bar);
-        unsafe { dev.device.cmd_pipeline_barrier2(cmd, &dep) };
+        let bar = [make_image_barrier(
+            image,
+            old_layout,
+            new_layout,
+            src_stage,
+            src_access,
+            dst_stage,
+            dst_access,
+        )];
+        cmd_image_barriers(dev, cmd, &bar);
     }
 
     struct DescriptorRing {
@@ -1297,6 +1988,11 @@ mod vk_impl {
         pending_cut_slot: Option<usize>,
         ofa_config: OfaFlowConfig,
         pacer: MvfgPacer,
+        gate: MvfgAdaptiveGate,
+        /// Latched per real frame by `prepare_ofa_copy` / `on_real_frame_no_mvfg`.
+        frame_bypassed: bool,
+        /// Latched soft-ramp `fps_quality` in `0.0..=1.0` for the current frame pair.
+        frame_fps_quality: f32,
     }
 
     // SAFETY: All Vulkan handles are synchronized behind `BridgeState::mvfg` Mutex.
@@ -1520,6 +2216,9 @@ mod vk_impl {
                 pending_cut_slot: None,
                 ofa_config: OfaFlowConfig::default(),
                 pacer: MvfgPacer::new(),
+                gate: MvfgAdaptiveGate::new(min_fps_threshold()),
+                frame_bypassed: false,
+                frame_fps_quality: 1.0,
             })
         }
 
@@ -1667,17 +2366,6 @@ mod vk_impl {
                 && curr_scene.width == dst.width
                 && curr_scene.height == dst.height;
 
-            cmd_image_barrier(
-                dev,
-                cmd,
-                curr_scene.image,
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::FRAGMENT_SHADER,
-                vk::AccessFlags2::SHADER_READ,
-                vk::PipelineStageFlags2::TRANSFER,
-                vk::AccessFlags2::TRANSFER_READ,
-            );
             // Under Vulkan Sync2, chain with `prev_ofa_wait` (`stage_mask = TRANSFER`) by
             // using `src_stage = TRANSFER` when transitioning an already-initialized OFA input
             // out of `GENERAL` (a `TOP_OF_PIPE` barrier does not order against a `TRANSFER` wait).
@@ -1686,21 +2374,31 @@ mod vk_impl {
             } else {
                 vk::PipelineStageFlags2::TOP_OF_PIPE
             };
-            cmd_image_barrier(
-                dev,
-                cmd,
-                dst.image,
-                if dst_was_initialized {
-                    vk::ImageLayout::GENERAL
-                } else {
-                    vk::ImageLayout::UNDEFINED
-                },
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                dst_src_stage,
-                vk::AccessFlags2::NONE,
-                vk::PipelineStageFlags2::TRANSFER,
-                vk::AccessFlags2::TRANSFER_WRITE,
-            );
+            let pre_bars = [
+                make_image_barrier(
+                    curr_scene.image,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                    vk::AccessFlags2::SHADER_READ,
+                    vk::PipelineStageFlags2::TRANSFER,
+                    vk::AccessFlags2::TRANSFER_READ,
+                ),
+                make_image_barrier(
+                    dst.image,
+                    if dst_was_initialized {
+                        vk::ImageLayout::GENERAL
+                    } else {
+                        vk::ImageLayout::UNDEFINED
+                    },
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    dst_src_stage,
+                    vk::AccessFlags2::NONE,
+                    vk::PipelineStageFlags2::TRANSFER,
+                    vk::AccessFlags2::TRANSFER_WRITE,
+                ),
+            ];
+            cmd_image_barriers(dev, cmd, &pre_bars);
 
             if same_fmt_dims {
                 let copy = [vk::ImageCopy::default()
@@ -1776,30 +2474,29 @@ mod vk_impl {
                 }
             }
 
-            cmd_image_barrier(
-                dev,
-                cmd,
-                curr_scene.image,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                vk::PipelineStageFlags2::TRANSFER,
-                vk::AccessFlags2::TRANSFER_READ,
-                vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::FRAGMENT_SHADER,
-                vk::AccessFlags2::SHADER_READ,
-            );
             // Cross-queue handoff to Fam 5 via timeline semaphore: flush TRANSFER_WRITE in GENERAL
             // with dst_stage = NONE (OPTICAL_FLOW_NV stage is invalid on Graphics Fam 0).
-            cmd_image_barrier(
-                dev,
-                cmd,
-                dst.image,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                vk::ImageLayout::GENERAL,
-                vk::PipelineStageFlags2::TRANSFER,
-                vk::AccessFlags2::TRANSFER_WRITE,
-                vk::PipelineStageFlags2::NONE,
-                vk::AccessFlags2::NONE,
-            );
+            let post_bars = [
+                make_image_barrier(
+                    curr_scene.image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::PipelineStageFlags2::TRANSFER,
+                    vk::AccessFlags2::TRANSFER_READ,
+                    vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                    vk::AccessFlags2::SHADER_READ,
+                ),
+                make_image_barrier(
+                    dst.image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::ImageLayout::GENERAL,
+                    vk::PipelineStageFlags2::TRANSFER,
+                    vk::AccessFlags2::TRANSFER_WRITE,
+                    vk::PipelineStageFlags2::NONE,
+                    vk::AccessFlags2::NONE,
+                ),
+            ];
+            cmd_image_barriers(dev, cmd, &post_bars);
         }
 
         fn build_luma_pyramid(
@@ -2306,8 +3003,10 @@ mod vk_impl {
             None
         }
 
-        /// Records scatter + pyramid hole-fill + resolve for one timestamp `alpha` in `(0, 1)`.
+        /// Records scatter + pyramid hole-fill + resolve for one timestamp `alpha` in `(0, 1)`
+        /// modulated by `fps_quality` in `0.0..=1.0`.
         /// Assumes `prev_luma`, `curr_luma`, `cut_tex`, `flow_bwd`, and `flow_fwd` are ready.
+        #[allow(clippy::too_many_arguments)]
         fn record_warp_and_resolve(
             &mut self,
             cmd: vk::CommandBuffer,
@@ -2317,6 +3016,7 @@ mod vk_impl {
             out_scene_view: vk::ImageView,
             out_old_layout: vk::ImageLayout,
             alpha: f32,
+            fps_quality: f32,
             force_show_b: bool,
         ) {
             self.ensure_dummy_textures(cmd);
@@ -2325,6 +3025,9 @@ mod vk_impl {
             let pyr_sizes = res.pyr_sizes;
             let fsz = pyr_sizes[0];
             let osz = [res.width, res.height];
+            let alpha_clamped = alpha.clamp(0.0, 1.0);
+            let quality_clamped = fps_quality.clamp(0.0, 1.0);
+            let eff_alpha = effective_alpha(alpha_clamped, quality_clamped);
             let mut flags = debug_flags();
             if res.hdr {
                 flags |= MVFG_FLAG_HDR;
@@ -2334,10 +3037,10 @@ mod vk_impl {
             }
 
             if !force_show_b {
-                // Transition `scatter_keys` and all `warp_pyr[0..5]` to GENERAL.
-                cmd_image_barrier(
-                    &self.device,
-                    cmd,
+                // Batch all 6 image transitions (`scatter_keys` + `warp_pyr[0..5]` -> GENERAL)
+                // into a single `vkCmdPipelineBarrier2` call.
+                let mut gen_bars = [vk::ImageMemoryBarrier2::default(); 1 + MVFG_PYR_LEVELS];
+                gen_bars[0] = make_image_barrier(
                     res.scatter_keys.image,
                     res.scatter_keys_layout,
                     vk::ImageLayout::GENERAL,
@@ -2347,11 +3050,8 @@ mod vk_impl {
                     vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
                 );
                 res.scatter_keys_layout = vk::ImageLayout::GENERAL;
-
                 for l in 0..MVFG_PYR_LEVELS {
-                    cmd_image_barrier(
-                        &self.device,
-                        cmd,
+                    gen_bars[1 + l] = make_image_barrier(
                         res.warp_pyr[l].image,
                         res.warp_pyr_layouts[l],
                         vk::ImageLayout::GENERAL,
@@ -2362,6 +3062,7 @@ mod vk_impl {
                     );
                     res.warp_pyr_layouts[l] = vk::ImageLayout::GENERAL;
                 }
+                cmd_image_barriers(&self.device, cmd, &gen_bars);
 
                 // Scatter passes: 0 = CLEAR, 1 = KEYS (atomicMax), 2 = SCATTER (write winners).
                 let set_scatter = self.ring_scatter.next();
@@ -2435,7 +3136,7 @@ mod vk_impl {
                 for pass_mode in 0..3u32 {
                     let pc = ScatterParams {
                         flow_size: fsz,
-                        alpha,
+                        alpha: eff_alpha,
                         pass_mode,
                         flags,
                         _pad: [0; 3],
@@ -2563,33 +3264,43 @@ mod vk_impl {
                     unsafe { raw.cmd_pipeline_barrier2(cmd, &dep) };
                 }
 
-                // Transition `warp_pyr[0]` to SHADER_READ_ONLY_OPTIMAL for resolve.
+                // Batch `warp_pyr[0]` -> SHADER_READ_ONLY_OPTIMAL + `out_scene` -> GENERAL.
+                let pre_resolve_bars = [
+                    make_image_barrier(
+                        res.warp_pyr[0].image,
+                        vk::ImageLayout::GENERAL,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        vk::PipelineStageFlags2::COMPUTE_SHADER,
+                        vk::AccessFlags2::SHADER_WRITE,
+                        vk::PipelineStageFlags2::COMPUTE_SHADER,
+                        vk::AccessFlags2::SHADER_READ,
+                    ),
+                    make_image_barrier(
+                        out_scene_image,
+                        out_old_layout,
+                        vk::ImageLayout::GENERAL,
+                        vk::PipelineStageFlags2::FRAGMENT_SHADER | vk::PipelineStageFlags2::COMPUTE_SHADER,
+                        vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
+                        vk::PipelineStageFlags2::COMPUTE_SHADER,
+                        vk::AccessFlags2::SHADER_WRITE,
+                    ),
+                ];
+                cmd_image_barriers(&self.device, cmd, &pre_resolve_bars);
+                res.warp_pyr_layouts[0] = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+            } else {
+                // Transition `out_scene` to GENERAL for resolve write.
                 cmd_image_barrier(
                     &self.device,
                     cmd,
-                    res.warp_pyr[0].image,
+                    out_scene_image,
+                    out_old_layout,
                     vk::ImageLayout::GENERAL,
-                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::PipelineStageFlags2::FRAGMENT_SHADER | vk::PipelineStageFlags2::COMPUTE_SHADER,
+                    vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
                     vk::PipelineStageFlags2::COMPUTE_SHADER,
                     vk::AccessFlags2::SHADER_WRITE,
-                    vk::PipelineStageFlags2::COMPUTE_SHADER,
-                    vk::AccessFlags2::SHADER_READ,
                 );
-                res.warp_pyr_layouts[0] = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
             }
-
-            // Transition `out_scene` to GENERAL for resolve write.
-            cmd_image_barrier(
-                &self.device,
-                cmd,
-                out_scene_image,
-                out_old_layout,
-                vk::ImageLayout::GENERAL,
-                vk::PipelineStageFlags2::FRAGMENT_SHADER | vk::PipelineStageFlags2::COMPUTE_SHADER,
-                vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
-                vk::PipelineStageFlags2::COMPUTE_SHADER,
-                vk::AccessFlags2::SHADER_WRITE,
-            );
 
             // Resolve pass at full output resolution.
             let set_res = self.ring_resolve.next();
@@ -2682,9 +3393,10 @@ mod vk_impl {
             let pc = ResolveParams {
                 osz,
                 fsz,
-                alpha: alpha.clamp(0.0, 1.0),
+                alpha: alpha_clamped,
                 flags,
-                _pad: [0; 6],
+                fps_quality: quality_clamped,
+                _pad: [0; 5],
             };
             unsafe {
                 raw.update_descriptor_sets(&writes, &[]);
@@ -2775,6 +3487,7 @@ mod vk_impl {
                 out_scene.view,
                 vk::ImageLayout::UNDEFINED,
                 alpha,
+                1.0,
                 false,
             );
             MVFG_GEN_FRAMES.fetch_add(1, Relaxed);
@@ -2799,28 +3512,27 @@ mod vk_impl {
                 && curr_scene.width == w
                 && curr_scene.height == h;
 
-            cmd_image_barrier(
-                &self.device,
-                cmd,
-                curr_scene.image,
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::FRAGMENT_SHADER,
-                vk::AccessFlags2::SHADER_READ,
-                vk::PipelineStageFlags2::TRANSFER,
-                vk::AccessFlags2::TRANSFER_READ,
-            );
-            cmd_image_barrier(
-                &self.device,
-                cmd,
-                res.prev_scene.image,
-                res.prev_scene_layout,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                vk::PipelineStageFlags2::COMPUTE_SHADER,
-                vk::AccessFlags2::SHADER_READ,
-                vk::PipelineStageFlags2::TRANSFER,
-                vk::AccessFlags2::TRANSFER_WRITE,
-            );
+            let pre_bars = [
+                make_image_barrier(
+                    curr_scene.image,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                    vk::AccessFlags2::SHADER_READ,
+                    vk::PipelineStageFlags2::TRANSFER,
+                    vk::AccessFlags2::TRANSFER_READ,
+                ),
+                make_image_barrier(
+                    res.prev_scene.image,
+                    res.prev_scene_layout,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::PipelineStageFlags2::COMPUTE_SHADER,
+                    vk::AccessFlags2::SHADER_READ,
+                    vk::PipelineStageFlags2::TRANSFER,
+                    vk::AccessFlags2::TRANSFER_WRITE,
+                ),
+            ];
+            cmd_image_barriers(&self.device, cmd, &pre_bars);
 
             if same_format {
                 let copy = [vk::ImageCopy::default()
@@ -2890,28 +3602,27 @@ mod vk_impl {
                 }
             }
 
-            cmd_image_barrier(
-                &self.device,
-                cmd,
-                curr_scene.image,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                vk::PipelineStageFlags2::TRANSFER,
-                vk::AccessFlags2::TRANSFER_READ,
-                vk::PipelineStageFlags2::FRAGMENT_SHADER | vk::PipelineStageFlags2::COMPUTE_SHADER,
-                vk::AccessFlags2::SHADER_READ,
-            );
-            cmd_image_barrier(
-                &self.device,
-                cmd,
-                res.prev_scene.image,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                vk::PipelineStageFlags2::TRANSFER,
-                vk::AccessFlags2::TRANSFER_WRITE,
-                vk::PipelineStageFlags2::COMPUTE_SHADER,
-                vk::AccessFlags2::SHADER_READ,
-            );
+            let post_bars = [
+                make_image_barrier(
+                    curr_scene.image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::PipelineStageFlags2::TRANSFER,
+                    vk::AccessFlags2::TRANSFER_READ,
+                    vk::PipelineStageFlags2::FRAGMENT_SHADER | vk::PipelineStageFlags2::COMPUTE_SHADER,
+                    vk::AccessFlags2::SHADER_READ,
+                ),
+                make_image_barrier(
+                    res.prev_scene.image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::PipelineStageFlags2::TRANSFER,
+                    vk::AccessFlags2::TRANSFER_WRITE,
+                    vk::PipelineStageFlags2::COMPUTE_SHADER,
+                    vk::AccessFlags2::SHADER_READ,
+                ),
+            ];
+            cmd_image_barriers(&self.device, cmd, &post_bars);
             res.prev_scene_layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
 
             if curr_luma_already_built {
@@ -3003,9 +3714,56 @@ mod vk_impl {
         },
     }
 
+    fn apply_adaptive_gate_tick(eng: &mut MvfgEngine) -> AdaptiveGateDecision {
+        // CRITICAL: always update real-frame cadence EMA even while bypassed or on scene cut,
+        // else `ema_interval_us` freezes below `min_fps` and the adaptive gate never re-opens.
+        eng.pacer.on_real_frame(Instant::now());
+        let dec = eng.gate.update(eng.pacer.native_fps());
+        eng.frame_bypassed = dec.bypassed;
+        eng.frame_fps_quality = dec.fps_quality;
+        MVFG_GATE_ACTIVE.store(dec.bypassed, Relaxed);
+        if dec.transitioned {
+            eng.ofa_frame_ready = false;
+            eng.last_pair_used_ofa = false;
+            eng.pending_cut_slot = None;
+            if let Some(r) = eng.res.as_mut() {
+                r.history_valid = false;
+                r.pair_prepared = false;
+            }
+            if let Some(ofa) = eng.ofa.as_mut() {
+                ofa.disable_hints_next = true;
+            }
+            eng.retire_ofa();
+            tracing::info!(
+                bypassed = dec.bypassed,
+                native_fps = format_args!("{:.1}", eng.pacer.native_fps()),
+                min_fps = eng.gate.min_fps(),
+                "[victory-vulkan] MVFG adaptive gate transition"
+            );
+        }
+        if dec.bypassed {
+            MVFG_BYPASS_FRAMES.fetch_add(1, Relaxed);
+        }
+        dec
+    }
+
+    /// Updates real-frame EMA cadence & adaptive gate on real presents that have no 3D
+    /// `base_tex` (e.g. pure overlay / clear frames) so `ema_interval_us` never stalls.
+    pub(crate) fn on_real_frame_no_mvfg(mvfg_mu: &Mutex<Option<MvfgEngine>>) {
+        if active_mode() == MvfgMode::Off || MVFG_GIVEN_UP.load(Relaxed) {
+            return;
+        }
+        let mut guard = mvfg_mu.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(eng) = guard.as_mut() {
+            let _ = apply_adaptive_gate_tick(eng);
+        }
+    }
+
     /// Step 0 of the HUD-less present hook (Hardware Bidirectional OFA `Fam 5` chaining):
     /// - Reclaims completed retired resources & OFA sessions (`done_seq >= retire_seq`).
     /// - Harvests completed 4-slot async scene-cut telemetry (arming OFA hint reset on cuts).
+    /// - Unconditionally updates `MvfgPacer::on_real_frame` and evaluates the hybrid adaptive
+    ///   low-FPS gate (`VICTORY_VK_MVFG_MIN_FPS`).
     /// - Lazy-initializes `MvfgResources` and `OfaState`.
     /// - On Frame 1 (`!history_valid`), populates `ofa.inputs[0]` inline on `rec` and returns
     ///   `OfaCopyPlan::NotNeeded` (zero extra submission!).
@@ -3023,13 +3781,6 @@ mod vk_impl {
         if mode == MvfgMode::Off || MVFG_GIVEN_UP.load(Relaxed) {
             return OfaCopyPlan::NotNeeded;
         }
-        if curr_scene.kind != TextureKind::Tex2D
-            || curr_scene.width < 32
-            || curr_scene.height < 32
-            || !curr_scene.usage.contains(vk::ImageUsageFlags::TRANSFER_SRC)
-        {
-            return OfaCopyPlan::NotNeeded;
-        }
 
         let mut guard = mvfg_mu.lock().unwrap_or_else(|e| e.into_inner());
         let Some(eng) = ensure_engine(dev, &mut guard) else {
@@ -3043,6 +3794,19 @@ mod vk_impl {
             .cut_readback
             .as_mut()
             .is_some_and(|rb| rb.harvest(completed_seq));
+
+        let dec = apply_adaptive_gate_tick(eng);
+        if dec.bypassed {
+            return OfaCopyPlan::NotNeeded;
+        }
+
+        if curr_scene.kind != TextureKind::Tex2D
+            || curr_scene.width < 32
+            || curr_scene.height < 32
+            || !curr_scene.usage.contains(vk::ImageUsageFlags::TRANSFER_SRC)
+        {
+            return OfaCopyPlan::NotNeeded;
+        }
 
         let w = curr_scene.width;
         let h = curr_scene.height;
@@ -3115,18 +3879,23 @@ mod vk_impl {
 
     /// Dispatches hardware bidirectional `VK_NV_optical_flow` on dedicated `Fam 5` waiting
     /// in hardware on `copy_seq` (and prior `last_gen_seq`) with ZERO CPU stall.
-    /// Returns a `TimelineWait` for Graphics `Fam 0`'s `COMPUTE_SHADER` stage to wait on.
+    /// Returns `(Option<TimelineWait>, ofa_host_wait_us)` where `ofa_host_wait_us` is the
+    /// elapsed host wait inside `ofa.execute` (split out of `vk_present_us` into `vk_wait_present_us`).
     /// On error, retires OFA cleanly and returns `None` so `begin_frame_gen` falls back
     /// transparently to the software compute pyramid on the very same frame.
     pub(crate) fn dispatch_ofa(
         mvfg_mu: &Mutex<Option<MvfgEngine>>,
         gfx_timeline_sem: vk::Semaphore,
         copy_seq: u64,
-    ) -> Option<TimelineWait> {
+    ) -> (Option<TimelineWait>, u64) {
         let mut guard = mvfg_mu.lock().unwrap_or_else(|e| e.into_inner());
-        let eng = guard.as_mut()?;
+        let Some(eng) = guard.as_mut() else {
+            return (None, 0);
+        };
         eng.last_used_seq = eng.last_used_seq.max(copy_seq);
-        let ofa = eng.ofa.as_mut()?;
+        let Some(ofa) = eng.ofa.as_mut() else {
+            return (None, 0);
+        };
 
         let curr_idx = ofa.curr_idx;
         let prev_idx = curr_idx ^ 1;
@@ -3144,15 +3913,20 @@ mod vk_impl {
             vk::PipelineStageFlags2::OPTICAL_FLOW_NV,
         )];
 
-        match ofa.engine.execute(prev_view, curr_view, &waits, disable_hints) {
+        let exec_res = ofa.engine.execute(prev_view, curr_view, &waits, disable_hints);
+        let host_wait_us = ofa.engine.take_last_host_wait_us();
+        match exec_res {
             Ok(ofa_seq) => {
                 ofa.last_ofa_seq = ofa_seq;
                 ofa.disable_hints_next = false;
                 ofa.curr_idx ^= 1;
                 eng.ofa_frame_ready = true;
-                Some(
-                    ofa.engine
-                        .timeline_wait(ofa_seq, vk::PipelineStageFlags2::COMPUTE_SHADER),
+                (
+                    Some(
+                        ofa.engine
+                            .timeline_wait(ofa_seq, vk::PipelineStageFlags2::COMPUTE_SHADER),
+                    ),
+                    host_wait_us,
                 )
             }
             Err(e) => {
@@ -3163,7 +3937,7 @@ mod vk_impl {
                 eng.ofa_frame_ready = false;
                 eng.ofa_disabled = true;
                 eng.retire_ofa();
-                None
+                (None, host_wait_us)
             }
         }
     }
@@ -3207,6 +3981,10 @@ mod vk_impl {
                 return 0;
             };
 
+            if eng.frame_bypassed {
+                return 0;
+            }
+
             eng.reclaim_retired(completed_seq);
 
             // Harvest any completed async scene-cut telemetry without stalling.
@@ -3225,9 +4003,8 @@ mod vk_impl {
                 return 0;
             }
 
-            eng.pacer.on_real_frame(Instant::now());
-
-            // First frame (or resolution change): seed history from curr_scene and present real frame.
+            // First frame (or resolution change / post-bypass re-entry): seed history from
+            // curr_scene and present real frame. (`on_real_frame` already ran in `prepare_ofa_copy`.)
             let has_history = eng.res.as_ref().is_some_and(|r| r.history_valid);
             if !has_history {
                 let cmd = rec.raw();
@@ -3281,6 +4058,7 @@ mod vk_impl {
                     r.out_scene.format,
                 )
             };
+            let fps_quality = eng.frame_fps_quality;
             {
                 let cmd = rec.raw();
                 eng.record_warp_and_resolve(
@@ -3291,6 +4069,7 @@ mod vk_impl {
                     out_view,
                     out_old_layout,
                     alpha0,
+                    fps_quality,
                     false,
                 );
             }
@@ -3361,8 +4140,9 @@ mod vk_impl {
     /// Step 3 of the HUD-less present hook (3× mode only): generates, NIS-sharpens, HUD-less
     /// composites, and presents out-of-band remaining interpolated frames (`k = 1..gen_count`,
     /// e.g. `alpha = 2/3`) reusing the already-computed bidirectional optical flow with ZERO sleep.
-    /// Returns `(ok, last_extra_seq)` where `last_extra_seq` is the highest timeline sequence
-    /// submitted by extra frames (`0` if none were submitted).
+    /// When `async_pacer` is `Some` and the swapchain has `>= 5` images, defers `gen1`'s
+    /// `present_out_of_band` to `vk-present-pacer` at `+1/3` of the real-frame EMA interval.
+    /// Returns `(ok, last_extra_seq, any_deferred)`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn present_extra_gen_frames(
         mvfg_mu: &Mutex<Option<MvfgEngine>>,
@@ -3375,20 +4155,26 @@ mod vk_impl {
         over_rect: [f32; 4],
         sc_sub: vk::ImageSubresourceRange,
         gen_count: usize,
+        prev_gen_seq: u64,
+        async_pacer: Option<&AsyncPresentPacer>,
         mut sharpen: impl FnMut(&mut CommandRecorder<'_>, vk::ImageView, u32, u32, vk::Format) -> Option<vk::ImageView>,
-    ) -> (bool, u64) {
+    ) -> (bool, u64, bool) {
         if gen_count <= 1 {
-            return (true, 0);
+            return (true, 0, false);
         }
-        let alphas = active_mode().alpha_schedule();
+        let mode = active_mode();
+        let alphas = mode.alpha_schedule();
         let over_view = over_tex.map(|t| t.view);
+        let timeline_raw = ring.timeline_semaphore().as_raw();
         let mut last_extra_seq = 0u64;
+        let mut anchor_seq = prev_gen_seq;
+        let mut any_deferred = false;
         for &alpha in alphas.iter().skip(1) {
             let Ok(acq_k) = sc.acquire_next() else {
-                return (false, last_extra_seq);
+                return (false, last_extra_seq, any_deferred);
             };
             let Ok(mut rec_k) = ring.begin() else {
-                return (false, last_extra_seq);
+                return (false, last_extra_seq, any_deferred);
             };
             rec_k.image_barrier(
                 acq_k.image,
@@ -3400,14 +4186,16 @@ mod vk_impl {
                 vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
                 vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
             );
-            let (out_view, out_w, out_h, out_fmt, used_ofa) = {
+            let (out_view, out_w, out_h, out_fmt, used_ofa, target_delay_us) = {
                 let mut guard = mvfg_mu.lock().unwrap_or_else(|e| e.into_inner());
                 let Some(eng) = guard.as_mut() else {
-                    return (false, last_extra_seq);
+                    return (false, last_extra_seq, any_deferred);
                 };
                 let Some(r) = eng.res.as_ref() else {
-                    return (false, last_extra_seq);
+                    return (false, last_extra_seq, any_deferred);
                 };
+                let fps_quality = eng.frame_fps_quality;
+                let delay_us = eng.pacer.async_target_delay_us(mode);
                 let (prev_view, out_img, out_view, out_old_layout, out_w, out_h, out_fmt) = (
                     r.prev_scene.view,
                     r.out_scene.image,
@@ -3427,13 +4215,14 @@ mod vk_impl {
                         out_view,
                         out_old_layout,
                         alpha,
+                        fps_quality,
                         false,
                     );
                 }
                 if let Some(r) = eng.res.as_mut() {
                     r.out_scene_layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
                 }
-                (out_view, out_w, out_h, out_fmt, eng.last_pair_used_ofa)
+                (out_view, out_w, out_h, out_fmt, eng.last_pair_used_ofa, delay_us)
             };
             rec_k.invalidate_external_bindings();
             let sharp_out_view = sharpen(&mut rec_k, out_view, out_w, out_h, out_fmt);
@@ -3464,10 +4253,31 @@ mod vk_impl {
                 )),
                 Some((acq_k.render_finished, vk::PipelineStageFlags2::ALL_COMMANDS)),
             ) else {
-                return (false, last_extra_seq);
+                return (false, last_extra_seq, any_deferred);
             };
             last_extra_seq = last_extra_seq.max(extra_seq);
-            let _ = sc.present_out_of_band(acq_k.image_index, acq_k.render_finished);
+            let deferred_ok = if let Some(pacer) = async_pacer
+                && sc.images.len() >= 5
+            {
+                pacer.enqueue(AsyncPresentJob {
+                    image_index: acq_k.image_index,
+                    render_finished_raw: acq_k.render_finished.as_raw(),
+                    gfx_timeline_sem_raw: timeline_raw,
+                    gen_seq: anchor_seq,
+                    swapchain_gen: sc.generation(),
+                    target_delay_us,
+                    enqueued_at: Instant::now(),
+                    is_gen: true,
+                })
+            } else {
+                false
+            };
+            if deferred_ok {
+                any_deferred = true;
+            } else {
+                let _ = sc.present_out_of_band(acq_k.image_index, acq_k.render_finished);
+            }
+            anchor_seq = extra_seq;
             MVFG_GEN_FRAMES.fetch_add(1, Relaxed);
             if used_ofa {
                 MVFG_OFA_FRAMES.fetch_add(1, Relaxed);
@@ -3478,11 +4288,26 @@ mod vk_impl {
                 if let Some(ofa) = eng.ofa.as_mut() {
                     ofa.last_gen_seq = ofa.last_gen_seq.max(extra_seq);
                 }
-                eng.pacer.on_any_present(Instant::now());
-                publish_pace_telemetry(&eng.pacer);
+                if !deferred_ok {
+                    eng.pacer.on_any_present(Instant::now());
+                    publish_pace_telemetry(&eng.pacer);
+                }
             }
         }
-        (true, last_extra_seq)
+        (true, last_extra_seq, any_deferred)
+    }
+
+    /// Returns the target async pacing delay (in µs) for the active MVFG mode based on the
+    /// smoothed real-frame interval EMA.
+    pub(crate) fn async_target_delay_us(mvfg_mu: &Mutex<Option<MvfgEngine>>) -> u64 {
+        let mode = active_mode();
+        if mode == MvfgMode::Off {
+            return 0;
+        }
+        let guard = mvfg_mu.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_ref()
+            .map_or(8_333, |eng| eng.pacer.async_target_delay_us(mode))
     }
 
     /// Step 4 of the HUD-less present hook: transitions the freshly acquired real-frame
@@ -3516,12 +4341,15 @@ mod vk_impl {
     }
 
     /// Records completion metadata for the real-frame present: updates `last_used_seq` (and
-    /// initial OFA `last_gen_seq` on Frame 1), cadence telemetry (`pace_ms`), and active
-    /// swapchain present mode.
+    /// initial OFA `last_gen_seq` on Frame 1), active swapchain present mode, and — when
+    /// `record_pace_now == true` (synchronous present) — cadence telemetry (`pace_ms`).
+    /// When deferred to `AsyncPresentPacer`, pass `record_pace_now = false` so `on_any_present`
+    /// is recorded at the exact moment `vk-present-pacer` invokes `vkQueuePresentKHR`.
     pub(crate) fn on_real_present(
         mvfg_mu: &Mutex<Option<MvfgEngine>>,
         present_seq: u64,
         present_mode: vk::PresentModeKHR,
+        record_pace_now: bool,
     ) {
         record_present_mode(present_mode);
         if active_mode() == MvfgMode::Off {
@@ -3536,8 +4364,10 @@ mod vk_impl {
                 // Frame 1 populated `ofa.inputs[0]` inline in `present_seq`.
                 ofa.last_gen_seq = present_seq;
             }
-            eng.pacer.on_any_present(Instant::now());
-            publish_pace_telemetry(&eng.pacer);
+            if record_pace_now {
+                eng.pacer.on_any_present(Instant::now());
+                publish_pace_telemetry(&eng.pacer);
+            }
         }
     }
 
@@ -3563,8 +4393,9 @@ mod vk_impl {
 pub use vk_impl::MvfgEngine;
 #[cfg(feature = "vulkan")]
 pub(crate) use vk_impl::{
-    OfaCopyPlan, begin_frame_gen, dispatch_ofa, finish_gen_present, on_frame_aborted,
-    on_real_present, prepare_ofa_copy, prepare_real_frame, present_extra_gen_frames,
+    OfaCopyPlan, async_target_delay_us, begin_frame_gen, dispatch_ofa, finish_gen_present,
+    on_frame_aborted, on_real_frame_no_mvfg, on_real_present, prepare_ofa_copy, prepare_real_frame,
+    present_extra_gen_frames, spawn_async_present_pacer,
 };
 
 // ===========================================================================
@@ -3828,28 +4659,53 @@ mod tests {
             generated_frames: 42,
             scene_cuts: 3,
             ofa_frames: 42,
+            bypass_frames: 0,
+            gate_active: false,
             present_mode: "fifo_relaxed",
             pace_p50_ms: 0.0,
             pace_p95_ms: 0.0,
         });
-        assert_eq!(s, "2x,gen=42,ofa=42,cuts=3,pm=fifo_relaxed");
+        assert_eq!(s, "2x,gen=42,ofa=42,cuts=3,bypass=0,pm=fifo_relaxed");
 
         let s_paced = format_telemetry(MvfgTelemetry {
             mode: MvfgMode::X2,
             generated_frames: 42,
             scene_cuts: 3,
             ofa_frames: 42,
+            bypass_frames: 5,
+            gate_active: false,
             present_mode: "fifo_relaxed",
             pace_p50_ms: 16.7,
             pace_p95_ms: 17.4,
         });
-        assert_eq!(s_paced, "2x,gen=42,ofa=42,cuts=3,pm=fifo_relaxed,pace_ms=16.7/17.4");
+        assert_eq!(
+            s_paced,
+            "2x,gen=42,ofa=42,cuts=3,bypass=5,pm=fifo_relaxed,pace_ms=16.7/17.4"
+        );
+
+        let s_bypass = format_telemetry(MvfgTelemetry {
+            mode: MvfgMode::X2,
+            generated_frames: 42,
+            scene_cuts: 3,
+            ofa_frames: 42,
+            bypass_frames: 12,
+            gate_active: true,
+            present_mode: "fifo",
+            pace_p50_ms: 75.0,
+            pace_p95_ms: 82.0,
+        });
+        assert_eq!(
+            s_bypass,
+            "2x,gen=42,ofa=42,cuts=3,bypass=12(active),pm=fifo,pace_ms=75.0/82.0"
+        );
 
         let off = format_telemetry(MvfgTelemetry {
             mode: MvfgMode::Off,
             generated_frames: 0,
             scene_cuts: 0,
             ofa_frames: 0,
+            bypass_frames: 0,
+            gate_active: false,
             present_mode: "immediate",
             pace_p50_ms: 0.0,
             pace_p95_ms: 0.0,
@@ -3864,5 +4720,303 @@ mod tests {
             parse_debug_flags(Some("nogap, noedge, noshade")),
             MVFG_FLAG_NOGAP | MVFG_FLAG_NOEDGE | MVFG_FLAG_NOSHADE
         );
+    }
+
+    #[test]
+    fn adaptive_gate_soft_ramp_hysteresis_and_pacer_recovery() {
+        assert!((parse_min_fps(None) - DEFAULT_MIN_FPS).abs() < 1e-6);
+        assert_eq!(parse_min_fps(Some("0")), 0.0);
+        assert_eq!(parse_min_fps(Some("off")), 0.0);
+        assert_eq!(parse_min_fps(Some("false")), 0.0);
+        assert!((parse_min_fps(Some("18.5")) - 18.5).abs() < 1e-6);
+        assert!((parse_min_fps(Some("3.0")) - 6.5).abs() < 1e-6);
+        assert!((parse_min_fps(Some("bogus")) - DEFAULT_MIN_FPS).abs() < 1e-6);
+
+        assert!(parse_async_pacer_enabled(None));
+        assert!(parse_async_pacer_enabled(Some("1")));
+        assert!(parse_async_pacer_enabled(Some("true")));
+        assert!(!parse_async_pacer_enabled(Some("0")));
+        assert!(!parse_async_pacer_enabled(Some("false")));
+        assert!(!parse_async_pacer_enabled(Some("off")));
+
+        // `min_fps = 0.0` completely disables gate even at extreme low FPS.
+        let mut disabled = MvfgAdaptiveGate::new(0.0);
+        for _ in 0..32 {
+            let d = disabled.update(5.0);
+            assert!(!d.bypassed);
+            assert!(!d.transitioned);
+            assert!((d.fps_quality - 1.0).abs() < 1e-6);
+        }
+
+        // Default gate (`min_fps = 16.0`): warmup frames never prematurely lock out.
+        let mut gate = MvfgAdaptiveGate::new(DEFAULT_MIN_FPS);
+        for _ in 0..ADAPTIVE_GATE_WARMUP_FRAMES {
+            let d = gate.update(10.0);
+            assert!(!d.bypassed);
+            assert!(!d.transitioned);
+            assert!((d.fps_quality - 1.0).abs() < 1e-6);
+        }
+
+        // Soft ramp across `[14.0 .. 18.0]` FPS (`effective_alpha` pulls smoothly to 1.0).
+        let d18 = gate.update(18.0);
+        assert!(!d18.bypassed && (d18.fps_quality - 1.0).abs() < 1e-6);
+        assert!((effective_alpha(0.5, d18.fps_quality) - 0.5).abs() < 1e-6);
+
+        let d16 = gate.update(16.0);
+        assert!(!d16.bypassed && (d16.fps_quality - 0.5).abs() < 1e-6);
+        assert!((effective_alpha(0.5, d16.fps_quality) - 0.75).abs() < 1e-6);
+
+        let d15 = gate.update(15.0);
+        assert!(!d15.bypassed && (d15.fps_quality - 0.25).abs() < 1e-6);
+        assert!((effective_alpha(0.5, d15.fps_quality) - 0.875).abs() < 1e-6);
+
+        let d14 = gate.update(14.0);
+        assert!(!d14.bypassed && d14.fps_quality.abs() < 1e-6);
+        assert!((effective_alpha(0.5, d14.fps_quality) - 1.0).abs() < 1e-6);
+
+        // Hysteresis enter: 2 frames < 14.0 do NOT bypass, and a >= 14.0 frame resets streak.
+        assert!(!gate.update(13.0).bypassed);
+        assert!(!gate.update(13.0).bypassed);
+        assert!(!gate.update(14.5).bypassed);
+        assert!(!gate.update(13.2).bypassed);
+        assert!(!gate.update(13.2).bypassed);
+        // 3rd consecutive frame < 14.0 enters bypass!
+        let enter = gate.update(13.2);
+        assert!(enter.bypassed);
+        assert!(enter.transitioned);
+        assert_eq!(enter.fps_quality, 0.0);
+        assert!(gate.is_bypassed());
+        assert_eq!(gate.bypass_frames(), 1);
+
+        // Stay bypassed below exit threshold (`18.5`) and for first 3 frames above `18.5`.
+        let still = gate.update(18.2);
+        assert!(still.bypassed && !still.transitioned);
+        for _ in 0..3 {
+            let d = gate.update(19.0);
+            assert!(d.bypassed && !d.transitioned);
+        }
+        // Dip below 18.5 resets high_streak.
+        assert!(gate.update(18.0).bypassed);
+        for _ in 0..3 {
+            assert!(gate.update(20.0).bypassed);
+        }
+        // 4th consecutive frame > 18.5 exits bypass!
+        let exit = gate.update(20.0);
+        assert!(!exit.bypassed);
+        assert!(exit.transitioned);
+        assert!((exit.fps_quality - 1.0).abs() < 1e-6);
+        assert!(!gate.is_bypassed());
+
+        // Coupled with `MvfgPacer::on_real_frame`: verify continuing to tick `on_real_frame`
+        // while bypassed lets EMA climb back above 18.5 FPS and re-open the gate!
+        let mut pacer = MvfgPacer::new();
+        let mut gate2 = MvfgAdaptiveGate::new(16.0);
+        let mut t = Instant::now();
+        pacer.on_real_frame(t);
+        for _ in 0..25 {
+            t += Duration::from_micros(83_333); // 12 FPS
+            pacer.on_real_frame(t);
+            let _ = gate2.update(pacer.native_fps());
+        }
+        assert!(gate2.is_bypassed(), "12 FPS sustained dip must engage bypass");
+        assert!(gate2.bypass_frames() > 0);
+        // Recover to 25 FPS while bypassed (pacer MUST keep updating!).
+        let mut reopened = false;
+        for _ in 0..25 {
+            t += Duration::from_micros(40_000); // 25 FPS
+            pacer.on_real_frame(t);
+            let d = gate2.update(pacer.native_fps());
+            if d.transitioned && !d.bypassed {
+                reopened = true;
+                break;
+            }
+        }
+        assert!(reopened, "gate must reopen once native FPS recovers to 25 FPS");
+        assert!(!gate2.is_bypassed());
+    }
+
+    #[test]
+    fn resolve_params_layout_and_fps_quality_encoding() {
+        assert_eq!(std::mem::size_of::<ResolveParams>(), 48);
+        assert_eq!(std::mem::offset_of!(ResolveParams, osz), 0);
+        assert_eq!(std::mem::offset_of!(ResolveParams, fsz), 8);
+        assert_eq!(std::mem::offset_of!(ResolveParams, alpha), 16);
+        assert_eq!(std::mem::offset_of!(ResolveParams, flags), 20);
+        assert_eq!(std::mem::offset_of!(ResolveParams, fps_quality), 24);
+        assert_eq!(std::mem::offset_of!(ResolveParams, _pad), 28);
+
+        let def = ResolveParams::default();
+        assert!((def.fps_quality - 1.0).abs() < 1e-6);
+
+        let pc = ResolveParams {
+            osz: [1920, 1080],
+            fsz: [480, 270],
+            alpha: 0.5,
+            flags: MVFG_FLAG_HDR,
+            fps_quality: 0.625,
+            _pad: [0; 5],
+        };
+        let bytes: [u8; 48] = unsafe { std::mem::transmute(pc) };
+        assert_eq!(&bytes[24..28], &0.625f32.to_le_bytes());
+        assert_eq!(&bytes[16..20], &0.5f32.to_le_bytes());
+        assert_eq!(&bytes[20..24], &MVFG_FLAG_HDR.to_le_bytes());
+    }
+
+    #[test]
+    fn async_present_pacer_flush_ordering_and_generation_guard() {
+        struct MockState {
+            live_gen: AtomicU64,
+            timeline_val: AtomicU64,
+            next_outcome: Mutex<AsyncPresentOutcome>,
+            presented: Mutex<Vec<(u32, u64, bool)>>,
+            pace_callbacks: AtomicU64,
+        }
+        struct MockHooks(Arc<MockState>);
+        impl PresentPacerHooks for MockHooks {
+            fn is_timeline_reached(&self, _sem: u64, seq: u64) -> bool {
+                self.0.timeline_val.load(Acquire) >= seq
+            }
+            fn wait_timeline_chunk(&self, _sem: u64, seq: u64, timeout_ns: u64) -> bool {
+                let cap = Duration::from_nanos(timeout_ns).min(Duration::from_millis(2));
+                std::thread::sleep(cap);
+                self.0.timeline_val.load(Acquire) >= seq
+            }
+            fn execute_present(&self, job: &AsyncPresentJob) -> AsyncPresentOutcome {
+                if self.0.live_gen.load(Acquire) != job.swapchain_gen {
+                    return AsyncPresentOutcome::StaleDropped;
+                }
+                let out = *self.0.next_outcome.lock().unwrap();
+                if matches!(out, AsyncPresentOutcome::Ok | AsyncPresentOutcome::Suboptimal) {
+                    self.0
+                        .presented
+                        .lock()
+                        .unwrap()
+                        .push((job.image_index, job.swapchain_gen, job.is_gen));
+                }
+                out
+            }
+            fn on_presented(&self, _now: Instant) {
+                self.0.pace_callbacks.fetch_add(1, Relaxed);
+            }
+        }
+
+        let state = Arc::new(MockState {
+            live_gen: AtomicU64::new(1),
+            timeline_val: AtomicU64::new(100),
+            next_outcome: Mutex::new(AsyncPresentOutcome::Ok),
+            presented: Mutex::new(Vec::new()),
+            pace_callbacks: AtomicU64::new(0),
+        });
+        let pacer = AsyncPresentPacer::spawn_with_hooks(MockHooks(Arc::clone(&state)))
+            .expect("spawn mock vk-present-pacer");
+
+        // 1. Strict FIFO ordering (`gen1` -> `real`) + instant `flush_all()` interruption!
+        let t0 = Instant::now();
+        assert!(pacer.enqueue(AsyncPresentJob {
+            image_index: 1,
+            render_finished_raw: 11,
+            gfx_timeline_sem_raw: 1,
+            gen_seq: 10,
+            swapchain_gen: 1,
+            target_delay_us: 250_000,
+            enqueued_at: t0,
+            is_gen: true,
+        }));
+        assert!(pacer.enqueue(AsyncPresentJob {
+            image_index: 2,
+            render_finished_raw: 22,
+            gfx_timeline_sem_raw: 1,
+            gen_seq: 11,
+            swapchain_gen: 1,
+            target_delay_us: 250_000,
+            enqueued_at: t0,
+            is_gen: false,
+        }));
+        pacer.flush_all();
+        assert!(
+            t0.elapsed() < Duration::from_millis(120),
+            "flush_all must interrupt pacing sleep immediately"
+        );
+        assert_eq!(
+            *state.presented.lock().unwrap(),
+            vec![(1, 1, true), (2, 1, false)]
+        );
+        assert_eq!(state.pace_callbacks.load(Relaxed), 2);
+        assert!(!pacer.take_needs_recreate());
+
+        // 2. Stale `swapchain_gen` mismatch safely drops job without presenting!
+        state.live_gen.store(2, Release);
+        assert!(pacer.enqueue(AsyncPresentJob {
+            image_index: 3,
+            render_finished_raw: 33,
+            gfx_timeline_sem_raw: 1,
+            gen_seq: 12,
+            swapchain_gen: 1, // stale!
+            target_delay_us: 0,
+            enqueued_at: Instant::now(),
+            is_gen: false,
+        }));
+        pacer.flush_all();
+        assert_eq!(
+            *state.presented.lock().unwrap(),
+            vec![(1, 1, true), (2, 1, false)],
+            "stale swapchain_gen job must NEVER be presented"
+        );
+        assert_eq!(state.pace_callbacks.load(Relaxed), 2);
+        assert!(!pacer.take_needs_recreate());
+
+        // 3. `Suboptimal` sets `needs_recreate` and clears on read.
+        *state.next_outcome.lock().unwrap() = AsyncPresentOutcome::Suboptimal;
+        assert!(pacer.enqueue(AsyncPresentJob {
+            image_index: 4,
+            render_finished_raw: 44,
+            gfx_timeline_sem_raw: 1,
+            gen_seq: 13,
+            swapchain_gen: 2,
+            target_delay_us: 0,
+            enqueued_at: Instant::now(),
+            is_gen: false,
+        }));
+        pacer.flush_all();
+        assert!(pacer.take_needs_recreate());
+        assert!(!pacer.take_needs_recreate());
+        assert_eq!(state.presented.lock().unwrap().last(), Some(&(4, 2, false)));
+
+        // 4. `flush_all()` interrupts a slow `gen_seq` wait without stalling Frame N+1!
+        *state.next_outcome.lock().unwrap() = AsyncPresentOutcome::Ok;
+        let t_slow = Instant::now();
+        assert!(pacer.enqueue(AsyncPresentJob {
+            image_index: 5,
+            render_finished_raw: 55,
+            gfx_timeline_sem_raw: 1,
+            gen_seq: 999_999, // never reached on mock timeline
+            swapchain_gen: 2,
+            target_delay_us: 250_000,
+            enqueued_at: t_slow,
+            is_gen: false,
+        }));
+        pacer.flush_all();
+        assert!(
+            t_slow.elapsed() < Duration::from_millis(120),
+            "flush_all must interrupt gen_seq wait + sleep"
+        );
+        assert_eq!(state.presented.lock().unwrap().last(), Some(&(5, 2, false)));
+
+        // 5. `cancel_all()` drops pending/sleeping job without presenting!
+        let prev_len = state.presented.lock().unwrap().len();
+        assert!(pacer.enqueue(AsyncPresentJob {
+            image_index: 6,
+            render_finished_raw: 66,
+            gfx_timeline_sem_raw: 1,
+            gen_seq: 999_999,
+            swapchain_gen: 2,
+            target_delay_us: 250_000,
+            enqueued_at: Instant::now(),
+            is_gen: false,
+        }));
+        pacer.cancel_all();
+        assert_eq!(state.presented.lock().unwrap().len(), prev_len);
+
+        pacer.shutdown_and_join();
     }
 }

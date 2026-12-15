@@ -55,6 +55,13 @@ vec3 dilate_flow(ivec2 o, ivec2 max_p) {
         return center.xyz;
     }
 
+    // Open-World third-person protagonist silhouette guard: when camera orbit keeps a
+    // foreground character near-static (`center_speed < 0.75 && luma_diff < 0.04`) against
+    // fast-panning water/bridge/sky (`|v| > 2.5` cells = >10 px/f), block fast background
+    // vectors from dilating onto the character's silhouette while still allowing moving
+    // foreground edges (`luma_diff >= 0.04`) and gentle local motion (`|v| <= 2.5`).
+    bool near_static_fg = (center_speed < 0.75 && luma_diff < 0.04);
+
     float best_score = center.z * (1.0 + 0.15 * center_speed);
     vec3 best = center.xyz;
     float center_grad = curr_lg.g;
@@ -65,7 +72,11 @@ vec3 dilate_flow(ivec2 o, ivec2 max_p) {
                 if (dx == 0 && dy == 0) continue;
                 ivec2 q = clamp(o + ivec2(dx, dy), ivec2(0), max_p);
                 vec4 v = texelFetch(flow_bwd, q, 0);
-                float score = v.z * (1.0 + 0.15 * length(v.xy));
+                float v_speed = length(v.xy);
+                if (near_static_fg && v_speed > 2.5) {
+                    continue;
+                }
+                float score = v.z * (1.0 + 0.15 * v_speed);
                 if (score > best_score && v.z > 0.35) {
                     best_score = score;
                     best = v.xyz;

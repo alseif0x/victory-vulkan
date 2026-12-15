@@ -3794,11 +3794,13 @@ fn layout_is_uav_or_common(layout: u32) -> bool {
 
 /// Fast zero-allocation classifier for enhanced `Barrier()` groups on the Vulkan backend:
 /// returns `(buf, tex_uav)` where pure buffer barriers set `(true, false)`, texture
-/// UAV/`COMMON`/layout-transition/split barriers set `tex_uav = true`, and
-/// global/unknown/null barriers conservatively set `(true, true)`.
+/// UAV/`COMMON`/`UNDEFINED` barriers set `tex_uav = true`, pure non-UAV texture transitions
+/// (`RT->SRV`, `SRV->COPY_SRC`, `COPY_DEST->SRV`, `DEPTH_WRITE->DEPTH_READ`, already tracked
+/// per-image by Vulkan layout transitions) return `(false, false)`, and global/unknown/null
+/// barriers conservatively set `(true, true)`.
 fn enhanced_groups_need_vk_barrier(count: u32, groups: *const u8) -> (bool, bool) {
     const TEX_UAV_ACCESS: u32 = 0x10;
-    const NO_ACCESS: u32 = 0x8000_0000;
+    const CLEAR_UAV_SYNC: u32 = 0x8000;
     if count == 0 {
         return (false, false);
     }
@@ -3833,21 +3835,20 @@ fn enhanced_groups_need_vk_barrier(count: u32, groups: *const u8) -> (bool, bool
                 for i in 0..group.num as usize {
                     // SAFETY: title passed `group.num` texture barriers (`<= 4096`, non-null).
                     let b = unsafe { p.add(i).read_unaligned() };
-                    // Do NOT require `sync_before != 0 && sync_after != 0`: split and
-                    // layout-only enhanced barriers (`SYNC_NONE = 0` on either side)
-                    // still transition GI/UAV textures between `GENERAL` and SRV!
-                    let needs_tex_uav = b.layout_before != b.layout_after
-                        || layout_is_uav_or_common(b.layout_before)
+                    if b.resource.is_null() {
+                        return (true, true);
+                    }
+                    // Narrow to true UAV / COMMON / UNDEFINED layout or UAV / COMMON access
+                    // (plus ClearUAV sync). Non-UAV transitions (`RT->SRV`, `SRV->COPY_SRC`,
+                    // `COPY_DEST->SRV`, `DEPTH_WRITE->DEPTH_READ`, including `NO_ACCESS`)
+                    // are already tracked per-image by Vulkan layout transitions.
+                    let needs_tex_uav = layout_is_uav_or_common(b.layout_before)
                         || layout_is_uav_or_common(b.layout_after)
                         || ((b.access_before | b.access_after) & TEX_UAV_ACCESS) != 0
                         || b.access_before == 0
                         || b.access_after == 0
-                        || b.access_before == NO_ACCESS
-                        || b.access_after == NO_ACCESS;
+                        || ((b.sync_before | b.sync_after) & CLEAR_UAV_SYNC) != 0;
                     if needs_tex_uav {
-                        if b.resource.is_null() {
-                            return (true, true);
-                        }
                         tex_uav = true;
                         if buf {
                             return (true, true);
@@ -5078,8 +5079,8 @@ mod tests {
             sync_after: 0,
             access_before: 0x80,
             access_after: 0x80,
-            layout_before: 2, // RENDER_TARGET
-            layout_after: 6,  // SHADER_RESOURCE
+            layout_before: 6, // SHADER_RESOURCE
+            layout_after: 3,  // UNORDERED_ACCESS
             ..tex_split_layout
         };
         let tex_split_after_group = TitleBarrierGroup {
@@ -5091,6 +5092,71 @@ mod tests {
             enhanced_groups_need_vk_barrier(1, (&raw const tex_split_after_group).cast()),
             (false, true)
         );
+
+        // Non-UAV texture transitions (RT->SRV, SRV->COPY_SRC, COPY_DEST->SRV,
+        // DEPTH_WRITE->DEPTH_READ, including NO_ACCESS=0x8000_0000) return `(false, false)`.
+        for (name, lb, la, ab, aa) in [
+            ("RT->SRV", 2u32, 6u32, 0x8u32, 0x80u32),
+            ("RT->SRV (NO_ACCESS)", 2, 6, 0x8000_0000, 0x80),
+            ("SRV->COPY_SRC", 6, 7, 0x80, 0x800),
+            ("COPY_DEST->SRV", 8, 6, 0x400, 0x80),
+            ("DEPTH_WRITE->DEPTH_READ", 4, 5, 0x20, 0x40),
+            ("DEPTH_WRITE->DEPTH_READ (NO_ACCESS)", 4, 5, 0x20, 0x8000_0000),
+        ] {
+            let b = TitleTextureBarrier {
+                sync_before: 0x40,
+                sync_after: 0x80,
+                access_before: ab,
+                access_after: aa,
+                layout_before: lb,
+                layout_after: la,
+                resource: fake_res,
+                subresources: [0; 6],
+                flags: 0,
+            };
+            let grp = TitleBarrierGroup {
+                kind: 1,
+                num: 1,
+                ptr: (&raw const b).cast(),
+            };
+            assert_eq!(
+                enhanced_groups_need_vk_barrier(1, (&raw const grp).cast()),
+                (false, false),
+                "{name} must not set tex_uav"
+            );
+        }
+
+        // True UAV/COMMON transitions and null texture resources MUST set `tex_uav = true`.
+        for (name, lb, la, res, want) in [
+            ("UAV->SRV", 3u32, 6u32, fake_res, (false, true)),
+            ("SRV->UAV", 6, 3, fake_res, (false, true)),
+            ("COMMON->SRV", 0, 6, fake_res, (false, true)),
+            ("DIRECT_QUEUE_UNORDERED_ACCESS->SRV", 20, 6, fake_res, (false, true)),
+            ("COMPUTE_QUEUE_UNORDERED_ACCESS->SRV", 26, 6, fake_res, (false, true)),
+            ("null resource on RT->SRV", 2, 6, std::ptr::null(), (true, true)),
+        ] {
+            let b = TitleTextureBarrier {
+                sync_before: 0x80,
+                sync_after: 0x80,
+                access_before: 0x80,
+                access_after: 0x80,
+                layout_before: lb,
+                layout_after: la,
+                resource: res,
+                subresources: [0; 6],
+                flags: 0,
+            };
+            let grp = TitleBarrierGroup {
+                kind: 1,
+                num: 1,
+                ptr: (&raw const b).cast(),
+            };
+            assert_eq!(
+                enhanced_groups_need_vk_barrier(1, (&raw const grp).cast()),
+                want,
+                "{name} expected {want:?}"
+            );
+        }
 
         // Queue-specific UAV / COMMON layouts with `sync_before == 0` still set `tex_uav = true`.
         for layout in [0u32, 3, 18, 20, 24, 26, u32::MAX] {

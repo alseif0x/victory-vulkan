@@ -59,7 +59,38 @@ use crate::vulkan_bridge::{self, VkCopyRef};
 // ---------------------------------------------------------------------------
 
 const INITIAL_POOL_CHUNKS: usize = 4; // 4 × 64 MiB = 256 MiB startup
-const DEFAULT_POOL_CAP_MB: u64 = 1024; // 1024 MiB hard cap
+const DEFAULT_POOL_CAP_MB: u64 = 1024; // 1024 MiB hard cap (> 8 GiB GPUs)
+const DEFAULT_POOL_CAP_MB_8GB: u64 = 512; // 512 MiB hard cap (<= 8 GiB GPUs)
+
+/// Live device-local VRAM bytes owned by the Vulkan RT bridge (BLAS pools + TLAS pool +
+/// scratch/decode/card-instance rings + leaves/seal buffer), updated lock-free for
+/// `vram_res_external_vram_bytes`.
+static RT_TOTAL_VRAM_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Returns live RT device-local VRAM bytes (lock-free).
+#[allow(dead_code)]
+pub(crate) fn total_vram_bytes() -> u64 {
+    RT_TOTAL_VRAM_BYTES.load(Relaxed)
+}
+
+fn device_local_vram_total_bytes(dev: &VulkanDevice) -> u64 {
+    let props = &dev.memory_properties;
+    let count = (props.memory_heap_count as usize).min(props.memory_heaps.len());
+    props.memory_heaps[..count]
+        .iter()
+        .filter(|h| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+        .map(|h| h.size)
+        .fold(0u64, u64::saturating_add)
+}
+
+fn default_pool_cap_mb_for_vram(vram_bytes: u64) -> u64 {
+    const EIGHT_GIB_PLUS_SLACK: u64 = (8u64 << 30) + (512u64 << 20);
+    if vram_bytes == 0 || vram_bytes <= EIGHT_GIB_PLUS_SLACK {
+        DEFAULT_POOL_CAP_MB_8GB
+    } else {
+        DEFAULT_POOL_CAP_MB
+    }
+}
 const SCRATCH_HALF_BYTES: u64 = 32 << 20; // 2 × 32 MiB = 64 MiB VRAM
 const DECODE_HALF_BYTES: u64 = 8 << 20; // 2 × 8 MiB = 16 MiB VRAM
 const UPLOAD_INST_HALF_BYTES: u64 = 2 << 20; // 2 × 2 MiB = 4 MiB host RAM
@@ -597,43 +628,26 @@ struct BlasPoolState {
 }
 
 impl BlasPoolState {
-    fn alloc_blas(
+    #[inline]
+    fn soft_cap_bytes(&self) -> u64 {
+        (self.cap_bytes / 2)
+            .clamp(256 << 20, 384 << 20)
+            .min(self.cap_bytes)
+    }
+
+    #[inline]
+    fn chunk_bytes_for_short(short: crate::rt::Short) -> u64 {
+        match short {
+            crate::rt::Short::Pool => POOL_BYTES,
+            crate::rt::Short::Dedicated(b) => b.next_multiple_of(AS_STORAGE_ALIGN),
+        }
+    }
+
+    fn finalize_blas_alloc(
         &mut self,
         engine: &VulkanRtEngine,
-        dev: &Arc<VulkanDevice>,
-        size: u64,
-        frame: u64,
+        mut alloc: Alloc,
     ) -> Result<(Alloc, Arc<PooledAccelerationStructure>), Refused> {
-        let mut alloc = match self.sub.alloc(size, frame) {
-            Ok(a) => a,
-            Err(short) => {
-                let chunk_bytes = match short {
-                    crate::rt::Short::Pool => POOL_BYTES,
-                    crate::rt::Short::Dedicated(b) => b.next_multiple_of(AS_STORAGE_ALIGN),
-                };
-                if self.made_bytes.saturating_add(chunk_bytes) > self.cap_bytes {
-                    return Err(Refused::NoRoom);
-                }
-                let buf = RtBuffer::new_as_pool(dev.clone(), chunk_bytes)
-                    .map_err(|_| Refused::NoRoom)?;
-                let bda = buf.device_address;
-                let cap = buf.size;
-                let Some(idx) = self.sub.add_pool(bda, cap) else {
-                    return Err(Refused::NoRoom);
-                };
-                debug_assert_eq!(idx as usize, self.pools.len());
-                self.pools.push(buf);
-                self.made_bytes = self.made_bytes.saturating_add(cap);
-                tracing::info!(
-                    pool_idx = idx,
-                    chunk_mb = cap >> 20,
-                    total_mb = self.made_bytes >> 20,
-                    cap_mb = self.cap_bytes >> 20,
-                    "[victory-vulkan][rt] grew BLAS pool"
-                );
-                self.sub.alloc(size, frame).map_err(|_| Refused::NoRoom)?
-            }
-        };
         let Some(pool_buf) = self.pools.get(alloc.pool as usize) else {
             self.sub.free(alloc, 0);
             return Err(Refused::NoRoom);
@@ -663,6 +677,80 @@ impl BlasPoolState {
         self.as_by_slot
             .insert((alloc.pool, alloc.offset), Arc::clone(&pooled));
         Ok((alloc, pooled))
+    }
+
+    fn grow_and_alloc_blas(
+        &mut self,
+        engine: &VulkanRtEngine,
+        dev: &Arc<VulkanDevice>,
+        size: u64,
+        chunk_bytes: u64,
+        frame: u64,
+    ) -> Result<(Alloc, Arc<PooledAccelerationStructure>), Refused> {
+        if self.made_bytes.saturating_add(chunk_bytes) > self.cap_bytes {
+            return Err(Refused::NoRoom);
+        }
+        let buf = RtBuffer::new_as_pool(dev.clone(), chunk_bytes)
+            .map_err(|_| Refused::NoRoom)?;
+        let bda = buf.device_address;
+        let cap = buf.size;
+        let Some(idx) = self.sub.add_pool(bda, cap) else {
+            return Err(Refused::NoRoom);
+        };
+        debug_assert_eq!(idx as usize, self.pools.len());
+        self.pools.push(buf);
+        self.made_bytes = self.made_bytes.saturating_add(cap);
+        RT_TOTAL_VRAM_BYTES.fetch_add(cap, Relaxed);
+        tracing::info!(
+            pool_idx = idx,
+            chunk_mb = cap >> 20,
+            total_mb = self.made_bytes >> 20,
+            soft_cap_mb = self.soft_cap_bytes() >> 20,
+            cap_mb = self.cap_bytes >> 20,
+            "[victory-vulkan][rt] grew BLAS pool"
+        );
+        let alloc = self.sub.alloc(size, frame).map_err(|_| Refused::NoRoom)?;
+        self.finalize_blas_alloc(engine, alloc)
+    }
+
+    /// Tries to satisfy `size` from existing BLAS pools, or grows immediately while staying
+    /// within `soft_cap_bytes`. Returns `Err(Some(chunk_bytes))` when growth would cross
+    /// `soft_cap_bytes` so the caller can release `blas_pool`, evict stale BLASes via
+    /// `make_room()`, and retry before allocating a new VRAM chunk.
+    fn try_alloc_blas_below_soft_cap(
+        &mut self,
+        engine: &VulkanRtEngine,
+        dev: &Arc<VulkanDevice>,
+        size: u64,
+        frame: u64,
+    ) -> Result<(Alloc, Arc<PooledAccelerationStructure>), Option<u64>> {
+        match self.sub.alloc(size, frame) {
+            Ok(alloc) => self.finalize_blas_alloc(engine, alloc).map_err(|_| None),
+            Err(short) => {
+                let chunk_bytes = Self::chunk_bytes_for_short(short);
+                if self.made_bytes.saturating_add(chunk_bytes) > self.soft_cap_bytes() {
+                    return Err(Some(chunk_bytes));
+                }
+                self.grow_and_alloc_blas(engine, dev, size, chunk_bytes, frame)
+                    .map_err(|_| None)
+            }
+        }
+    }
+
+    fn alloc_blas(
+        &mut self,
+        engine: &VulkanRtEngine,
+        dev: &Arc<VulkanDevice>,
+        size: u64,
+        frame: u64,
+    ) -> Result<(Alloc, Arc<PooledAccelerationStructure>), Refused> {
+        match self.sub.alloc(size, frame) {
+            Ok(alloc) => self.finalize_blas_alloc(engine, alloc),
+            Err(short) => {
+                let chunk_bytes = Self::chunk_bytes_for_short(short);
+                self.grow_and_alloc_blas(engine, dev, size, chunk_bytes, frame)
+            }
+        }
     }
 
     fn alloc_blas_existing_only(
@@ -736,6 +824,20 @@ impl BlasPoolState {
             }
             // Both `HOLD` frames and GPU timeline fence have passed: safe to destroy handle
             // and return pool slice immediately (reclaimed on next `alloc`).
+            item._as = None;
+            sub.free(item.alloc, 0);
+            false
+        });
+    }
+
+    /// Reclaims only retired entries that already received their GPU submission sequence
+    /// from `on_frame_advance` and whose `HOLD` frame window + timeline fence have completed.
+    fn drain_retired_completed_only(&mut self, cur_frame: u64, done_seq: u64) {
+        let sub = &mut self.sub;
+        self.retired.retain_mut(|item| {
+            if cur_frame < item.ready_frame || item.ready_seq == 0 || done_seq < item.ready_seq {
+                return true;
+            }
             item._as = None;
             sub.free(item.alloc, 0);
             false
@@ -1681,10 +1783,11 @@ pub(crate) fn init(rt_mode: crate::rt::Mode, places: bool) -> bool {
         }
     };
 
+    let default_pool_cap_mb = default_pool_cap_mb_for_vram(device_local_vram_total_bytes(&dev));
     let pool_cap_mb: u64 = std::env::var("VICTORY_VK_RT_POOL_MB")
         .ok()
         .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(DEFAULT_POOL_CAP_MB)
+        .unwrap_or(default_pool_cap_mb)
         .clamp(64, 4096);
     let pool_cap_bytes = pool_cap_mb << 20;
     let init_chunks = INITIAL_POOL_CHUNKS.min((pool_cap_bytes / POOL_BYTES).max(1) as usize);
@@ -1980,13 +2083,18 @@ pub(crate) fn init(rt_mode: crate::rt::Mode, places: bool) -> bool {
     // Zero-publish slot table (all 16 slots inactive until first top-level build).
     let _ = vulkan_bridge::vk_write_rt_table(&[[0u32; 4]; TOP_SLOTS]);
 
-    let leaves_mb = leaves_seal_buf.as_ref().map_or(0, |b| b.size >> 20);
-    let total_vram_mb = (made_bytes >> 20)
-        + ((SCRATCH_HALF_BYTES * 2) >> 20)
-        + ((DECODE_HALF_BYTES * 2) >> 20)
-        + ((CARD_INST_HALF_BYTES * 2) >> 20)
-        + (tlas_pool.size >> 20)
-        + leaves_mb;
+    let leaves_bytes = leaves_seal_buf.as_ref().map_or(0, |b| b.size);
+    let initial_vram_bytes = made_bytes
+        .saturating_add(exec_rings.rings.scratch[0].size)
+        .saturating_add(exec_rings.rings.scratch[1].size)
+        .saturating_add(exec_rings.rings.decode[0].size)
+        .saturating_add(exec_rings.rings.decode[1].size)
+        .saturating_add(exec_rings.rings.card_inst[0].size)
+        .saturating_add(exec_rings.rings.card_inst[1].size)
+        .saturating_add(tlas_pool.size)
+        .saturating_add(leaves_bytes);
+    let leaves_mb = leaves_bytes >> 20;
+    let total_vram_mb = initial_vram_bytes >> 20;
 
     tracing::info!(
         mode = ?rt_mode,
@@ -2050,7 +2158,9 @@ pub(crate) fn init(rt_mode: crate::rt::Mode, places: bool) -> bool {
         records_veto_count: AtomicU64::new(0),
         rt_views_bound: AtomicU64::new(0),
     };
-    let _ = VK_RT.set(state);
+    if VK_RT.set(state).is_ok() {
+        RT_TOTAL_VRAM_BYTES.store(initial_vram_bytes, Relaxed);
+    }
     is_working()
 }
 
@@ -2262,6 +2372,39 @@ fn make_room(rt: &VkRtState, frame: u64, need: u64) {
     }
     MIRRORED.evicted.fetch_add(gone.len() as u64, Relaxed);
     let_go(rt, gone);
+}
+
+/// Allocates a BLAS slot, reclaiming completed retired entries first and triggering
+/// `make_room()` LRU eviction BEFORE growing `BlasPoolState` past `soft_cap_bytes`
+/// (`256–384 MiB`), only allocating a new 64 MiB VRAM chunk if eviction still couldn't fit
+/// the allocation (and never exceeding `cap_bytes`).
+fn alloc_blas_with_soft_eviction(
+    rt: &VkRtState,
+    size: u64,
+    frame: u64,
+) -> Result<(Alloc, Arc<PooledAccelerationStructure>), Refused> {
+    let done_seq = vulkan_bridge::vk_completed_seq();
+    let need_evict = {
+        let mut bp = rt.blas_pool.lock().unwrap_or_else(|e| e.into_inner());
+        bp.drain_retired_completed_only(frame, done_seq);
+        match bp.try_alloc_blas_below_soft_cap(&rt.engine, &rt.dev, size, frame) {
+            Ok(got) => return Ok(got),
+            Err(Some(_chunk_bytes)) => true,
+            Err(None) => false,
+        }
+    };
+    if !need_evict {
+        return Err(Refused::NoRoom);
+    }
+    // Soft cap reached: evict stale BLAS entries outside `blas_pool` lock first.
+    make_room(rt, frame, size.max(POOL_BYTES / 4));
+    let mut bp = rt.blas_pool.lock().unwrap_or_else(|e| e.into_inner());
+    let done_seq = vulkan_bridge::vk_completed_seq();
+    bp.drain_retired_completed_only(frame, done_seq);
+    if let Some(got) = bp.alloc_blas_existing_only(&rt.engine, size, frame) {
+        return Ok(got);
+    }
+    bp.alloc_blas(&rt.engine, &rt.dev, size, frame)
 }
 
 fn slots_now(rt: &VkRtState) {
@@ -2652,12 +2795,7 @@ fn built_vk_bottom(
         }
         None => {
             let_go(rt, held);
-            let allocated = rt
-                .blas_pool
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .alloc_blas(&rt.engine, &rt.dev, sizes.result, frame);
-            match allocated {
+            match alloc_blas_with_soft_eviction(rt, sizes.result, frame) {
                 Ok((alloc, as_obj)) => (alloc, as_obj, None),
                 Err(why) => {
                     make_room(rt, frame, sizes.result);
@@ -3614,12 +3752,7 @@ pub(crate) fn structure_copied_hw(
                 dropped_any(&[dest]);
                 return;
             };
-            let allocated = rt
-                .blas_pool
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .alloc_blas(&rt.engine, &rt.dev, from.alloc.size, frame);
-            let (alloc, dst_as) = match allocated {
+            let (alloc, dst_as) = match alloc_blas_with_soft_eviction(rt, from.alloc.size, frame) {
                 Ok(got) => got,
                 Err(why) => {
                     make_room(rt, frame, from.alloc.size);
@@ -4099,6 +4232,43 @@ pub(crate) fn execute_pending_compactions(
     }
 }
 
+#[inline]
+fn flush_extra_barriers(
+    rec: &mut CommandRecorder<'_>,
+    extra_mem_bars: &[vk::MemoryBarrier2<'_>],
+    extra_img_bars: &[vk::ImageMemoryBarrier2<'_>],
+) {
+    if !extra_mem_bars.is_empty() || !extra_img_bars.is_empty() {
+        rec.pipeline_barriers(extra_mem_bars, extra_img_bars);
+    }
+}
+
+#[inline]
+fn emit_folded_entry_barrier(
+    rec: &mut CommandRecorder<'_>,
+    extra_mem_bars: &[vk::MemoryBarrier2<'_>],
+    extra_img_bars: &[vk::ImageMemoryBarrier2<'_>],
+    entry: vk::MemoryBarrier2<'static>,
+) {
+    if extra_mem_bars.is_empty() && extra_img_bars.is_empty() {
+        rec.pipeline_barriers(std::slice::from_ref(&entry), &[]);
+        return;
+    }
+    if extra_mem_bars.len() < 8 {
+        let mut buf: [vk::MemoryBarrier2<'_>; 8] = [vk::MemoryBarrier2::default(); 8];
+        let n = extra_mem_bars.len();
+        buf[..n].copy_from_slice(extra_mem_bars);
+        buf[n] = entry;
+        rec.pipeline_barriers(&buf[..=n], extra_img_bars);
+    } else {
+        let mut combined = Vec::with_capacity(extra_mem_bars.len() + 1);
+        combined.extend_from_slice(extra_mem_bars);
+        combined.push(entry);
+        rec.pipeline_barriers(&combined, extra_img_bars);
+    }
+}
+
+#[allow(dead_code)]
 pub(crate) fn execute_rt_batch(
     rec: &mut CommandRecorder<'_>,
     batch: &mut VkRtBatchCmd,
@@ -4109,10 +4279,28 @@ pub(crate) fn execute_rt_batch(
     // the step says of itself (asked only when the breadcrumb is left).
     mark: &mut dyn FnMut(&mut CommandRecorder<'_>, &'static str, &dyn Fn() -> String),
 ) {
+    execute_rt_batch_with_barriers(rec, &[], &[], batch, frame, tags, recorded_gpu_work, mark);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_rt_batch_with_barriers(
+    rec: &mut CommandRecorder<'_>,
+    extra_mem_bars: &[vk::MemoryBarrier2<'_>],
+    extra_img_bars: &[vk::ImageMemoryBarrier2<'_>],
+    batch: &mut VkRtBatchCmd,
+    frame: u64,
+    tags: &mut VkRtBatchSubmitTags,
+    recorded_gpu_work: &mut bool,
+    // Leaves a breadcrumb at a step of the batch (`VICTORY_VK_BREADCRUMBS=3`), with what
+    // the step says of itself (asked only when the breadcrumb is left).
+    mark: &mut dyn FnMut(&mut CommandRecorder<'_>, &'static str, &dyn Fn() -> String),
+) {
     let Some(rt) = rt_state() else {
+        flush_extra_barriers(rec, extra_mem_bars, extra_img_bars);
         return;
     };
     let Ok(mut exec) = rt.exec.lock() else {
+        flush_extra_barriers(rec, extra_mem_bars, extra_img_bars);
         return;
     };
     let verdicts_bda = rt
@@ -4133,22 +4321,28 @@ pub(crate) fn execute_rt_batch(
     if rec.device().caps.has_mesh_shader {
         entry_src_stage |= vk::PipelineStageFlags2::MESH_SHADER_EXT;
     }
-    rec.memory_barrier(
-        entry_src_stage,
-        vk::AccessFlags2::SHADER_READ
-            | vk::AccessFlags2::SHADER_WRITE
-            | vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR
-            | vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR
-            | vk::AccessFlags2::TRANSFER_READ
-            | vk::AccessFlags2::TRANSFER_WRITE,
-        vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR
-            | vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_COPY_KHR
-            | vk::PipelineStageFlags2::COMPUTE_SHADER,
-        vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR
-            | vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR
-            | vk::AccessFlags2::SHADER_READ
-            | vk::AccessFlags2::SHADER_WRITE,
-    );
+    let entry_barrier = vk::MemoryBarrier2::default()
+        .src_stage_mask(entry_src_stage)
+        .src_access_mask(
+            vk::AccessFlags2::SHADER_READ
+                | vk::AccessFlags2::SHADER_WRITE
+                | vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR
+                | vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR
+                | vk::AccessFlags2::TRANSFER_READ
+                | vk::AccessFlags2::TRANSFER_WRITE,
+        )
+        .dst_stage_mask(
+            vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR
+                | vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_COPY_KHR
+                | vk::PipelineStageFlags2::COMPUTE_SHADER,
+        )
+        .dst_access_mask(
+            vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR
+                | vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR
+                | vk::AccessFlags2::SHADER_READ
+                | vk::AccessFlags2::SHADER_WRITE,
+        );
+    emit_folded_entry_barrier(rec, extra_mem_bars, extra_img_bars, entry_barrier);
     // Entry barrier guarantees all prior GPU AS builds and decode reads have completed,
     // so this batch gets the full 32 MiB device-local scratch + 8 MiB device-local decode
     // rings (host-visible `job_staging` and `upload_inst` stay double-buffered until `flip()`).
@@ -5047,6 +5241,7 @@ pub(crate) fn execute_rt_batch(
     let _ = (frame, blas_needs_as_barrier);
 }
 
+#[allow(dead_code)]
 pub(crate) fn execute_rt_copy_as(
     rec: &mut CommandRecorder<'_>,
     src: &PooledAccelerationStructure,
@@ -5055,10 +5250,39 @@ pub(crate) fn execute_rt_copy_as(
     job: u64,
     recorded_gpu_work: &mut bool,
 ) {
+    execute_rt_copy_as_with_barriers(rec, &[], &[], src, dst, mode, job, recorded_gpu_work);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_rt_copy_as_with_barriers(
+    rec: &mut CommandRecorder<'_>,
+    extra_mem_bars: &[vk::MemoryBarrier2<'_>],
+    extra_img_bars: &[vk::ImageMemoryBarrier2<'_>],
+    src: &PooledAccelerationStructure,
+    dst: &PooledAccelerationStructure,
+    mode: vk::CopyAccelerationStructureModeKHR,
+    job: u64,
+    recorded_gpu_work: &mut bool,
+) {
     let Some(rt) = rt_state() else {
+        flush_extra_barriers(rec, extra_mem_bars, extra_img_bars);
         return;
     };
-    VulkanRtEngine::cmd_barrier_build_to_build(rec);
+    let entry_barrier = vk::MemoryBarrier2::default()
+        .src_stage_mask(
+            vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR
+                | vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_COPY_KHR,
+        )
+        .src_access_mask(vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR)
+        .dst_stage_mask(
+            vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR
+                | vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_COPY_KHR,
+        )
+        .dst_access_mask(
+            vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR
+                | vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR,
+        );
+    emit_folded_entry_barrier(rec, extra_mem_bars, extra_img_bars, entry_barrier);
     rt.engine.cmd_copy_handle(rec, src.handle, dst.handle, mode);
     VulkanRtEngine::cmd_barrier_build_to_trace(rec);
     if let Ok(mut comp) = rt.compaction.lock() {
@@ -5068,26 +5292,44 @@ pub(crate) fn execute_rt_copy_as(
     *recorded_gpu_work = true;
 }
 
+#[allow(dead_code)]
 pub(crate) fn execute_rt_leaves(
     rec: &mut CommandRecorder<'_>,
     cmd: &VkRtLeavesCmd,
     tags: &mut VkRtBatchSubmitTags,
     recorded_gpu_work: &mut bool,
 ) {
+    execute_rt_leaves_with_barriers(rec, &[], &[], cmd, tags, recorded_gpu_work);
+}
+
+pub(crate) fn execute_rt_leaves_with_barriers(
+    rec: &mut CommandRecorder<'_>,
+    extra_mem_bars: &[vk::MemoryBarrier2<'_>],
+    extra_img_bars: &[vk::ImageMemoryBarrier2<'_>],
+    cmd: &VkRtLeavesCmd,
+    tags: &mut VkRtBatchSubmitTags,
+    recorded_gpu_work: &mut bool,
+) {
     let Some(rt) = rt_state() else {
+        flush_extra_barriers(rec, extra_mem_bars, extra_img_bars);
         return;
     };
+    if cmd.fills.is_empty() && cmd.places.is_empty() {
+        flush_extra_barriers(rec, extra_mem_bars, extra_img_bars);
+        return;
+    }
     let Ok(mut exec) = rt.exec.lock() else {
+        flush_extra_barriers(rec, extra_mem_bars, extra_img_bars);
         return;
     };
     // WAR + RAW barrier: wait for any prior ray-query reads of `leaves_seal_buf`
     // and any preceding `XboxBvhBuilder` writes before overwriting leaf entries.
-    rec.memory_barrier(
-        vk::PipelineStageFlags2::ALL_COMMANDS,
-        vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
-        vk::PipelineStageFlags2::COMPUTE_SHADER,
-        vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
-    );
+    let entry_barrier = vk::MemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        .src_access_mask(vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE)
+        .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+        .dst_access_mask(vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE);
+    emit_folded_entry_barrier(rec, extra_mem_bars, extra_img_bars, entry_barrier);
     let fills: Vec<&Fill> = cmd.fills.iter().collect();
     if record_leaves_pass(
         rt,
@@ -5102,16 +5344,34 @@ pub(crate) fn execute_rt_leaves(
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn execute_rt_seal(
     rec: &mut CommandRecorder<'_>,
     cmd: &VkRtSealCmd,
     tags: &mut VkRtBatchSubmitTags,
     recorded_gpu_work: &mut bool,
 ) {
+    execute_rt_seal_with_barriers(rec, &[], &[], cmd, tags, recorded_gpu_work);
+}
+
+pub(crate) fn execute_rt_seal_with_barriers(
+    rec: &mut CommandRecorder<'_>,
+    extra_mem_bars: &[vk::MemoryBarrier2<'_>],
+    extra_img_bars: &[vk::ImageMemoryBarrier2<'_>],
+    cmd: &VkRtSealCmd,
+    tags: &mut VkRtBatchSubmitTags,
+    recorded_gpu_work: &mut bool,
+) {
     let Some(rt) = rt_state() else {
+        flush_extra_barriers(rec, extra_mem_bars, extra_img_bars);
         return;
     };
+    if cmd.items.is_empty() {
+        flush_extra_barriers(rec, extra_mem_bars, extra_img_bars);
+        return;
+    }
     let Ok(mut exec) = rt.exec.lock() else {
+        flush_extra_barriers(rec, extra_mem_bars, extra_img_bars);
         return;
     };
     let verdicts_bda = rt
@@ -5121,12 +5381,12 @@ pub(crate) fn execute_rt_seal(
         .bda();
     // WAR + RAW barrier: wait for any prior ray-query reads of `leaves_seal_buf`
     // and any preceding `rt_decode` writes before overwriting seal entries.
-    rec.memory_barrier(
-        vk::PipelineStageFlags2::ALL_COMMANDS,
-        vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
-        vk::PipelineStageFlags2::COMPUTE_SHADER,
-        vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
-    );
+    let entry_barrier = vk::MemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        .src_access_mask(vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE)
+        .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+        .dst_access_mask(vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE);
+    emit_folded_entry_barrier(rec, extra_mem_bars, extra_img_bars, entry_barrier);
     if record_seal_pass(
         rt,
         &mut exec,
@@ -5356,5 +5616,36 @@ pub(crate) fn telemetry_snapshot() -> VkRtTelemetry {
         rt_views_bound: rt.rt_views_bound.load(Relaxed),
         rt_heap_slots,
         rt_positions_copies,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_pool_cap_scales_for_8gb_and_larger_gpus() {
+        assert_eq!(default_pool_cap_mb_for_vram(0), 512);
+        assert_eq!(default_pool_cap_mb_for_vram(6 << 30), 512);
+        assert_eq!(default_pool_cap_mb_for_vram(8 << 30), 512);
+        assert_eq!(default_pool_cap_mb_for_vram(12 << 30), 1024);
+        assert_eq!(default_pool_cap_mb_for_vram(16 << 30), 1024);
+    }
+
+    #[test]
+    fn blas_soft_cap_clamps_to_256_384_mib_and_respects_small_caps() {
+        let mk = |cap_mb: u64| BlasPoolState {
+            sub: Suballocator::default(),
+            pools: Vec::new(),
+            as_by_slot: HashMap::new(),
+            made_bytes: 0,
+            cap_bytes: cap_mb << 20,
+            retired: Vec::new(),
+        };
+        assert_eq!(mk(128).soft_cap_bytes(), 128 << 20);
+        assert_eq!(mk(512).soft_cap_bytes(), 256 << 20);
+        assert_eq!(mk(640).soft_cap_bytes(), 320 << 20);
+        assert_eq!(mk(768).soft_cap_bytes(), 384 << 20);
+        assert_eq!(mk(1024).soft_cap_bytes(), 384 << 20);
     }
 }

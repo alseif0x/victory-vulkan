@@ -310,7 +310,7 @@ impl<W: Work> Lane<W> {
                         // It stands at something the CPU may write without
                         // a call of ours.
                         let (back, out) =
-                            self.work.wait_timeout(state, Duration::from_millis(1)).unwrap_or_else(|e| e.into_inner());
+                            self.work.wait_timeout(state, Duration::from_micros(200)).unwrap_or_else(|e| e.into_inner());
                         state = back;
                         if out.timed_out() {
                             break;

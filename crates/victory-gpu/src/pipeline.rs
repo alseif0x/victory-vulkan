@@ -1182,6 +1182,14 @@ fn hand_out(
             make::ahead(&host);
         }
     }
+    #[cfg(windows)]
+    if host.graphics.is_none()
+        && host.left_out().is_none()
+        && (!builder || !vk_skip_sw_bvh())
+        && crate::vulkan_bridge::bypass_d3d12()
+    {
+        make::note_speculative_compute(&host);
+    }
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
@@ -1711,6 +1719,21 @@ pub(crate) mod refused;
 #[cfg(windows)]
 pub(crate) fn trim_library() {
     library::trim();
+}
+
+/// The 32-hex-char [`make::Pending`] key currently being built on this thread, if any.
+#[cfg(windows)]
+#[cfg_attr(not(feature = "vulkan"), allow(dead_code))]
+pub(crate) fn current_pipeline_key() -> Option<String> {
+    make::current_key()
+}
+
+/// Records an asynchronous pipeline compile duration (`ms`) for `key` into
+/// `slow-pipelines.txt` (`library::note_time`).
+#[cfg(windows)]
+#[cfg_attr(not(feature = "vulkan"), allow(dead_code))]
+pub(crate) fn note_pipeline_time(key: &str, ms: u64) {
+    library::note_time(key, ms);
 }
 
 /// The pipeline library's part of the report when the host device is

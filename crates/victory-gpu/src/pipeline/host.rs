@@ -1198,11 +1198,19 @@ impl HostPipeline {
             if compute.is_some() {
                 let vk_pso_id = next_vk_pso_id();
                 if let Some(cs_t) = stages[0].0.translated() {
-                    crate::vulkan_bridge::on_compute_pipeline(
-                        vk_pso_id,
-                        &format!("{shaders:?}"),
-                        &cs_t.host,
-                    );
+                    if super::make::is_speculative_cs_build() {
+                        crate::vulkan_bridge::on_compute_pipeline_speculative(
+                            vk_pso_id,
+                            &format!("{shaders:?}"),
+                            &cs_t.host,
+                        );
+                    } else {
+                        crate::vulkan_bridge::on_compute_pipeline(
+                            vk_pso_id,
+                            &format!("{shaders:?}"),
+                            &cs_t.host,
+                        );
+                    }
                 }
                 return Some(HostPipeline {
                     compute: true,
