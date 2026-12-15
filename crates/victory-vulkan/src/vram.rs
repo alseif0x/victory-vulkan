@@ -632,8 +632,9 @@ mod tests {
         assert_eq!(alloc.free_bytes_in_pool(1), 0);
         assert_eq!(alloc.free_bytes_for_mem_type(mem_type), 0);
 
-        // Verify VulkanTexture::new routes ALL texture usages (RT, STORAGE, and sampled-only)
-        // through unified pool 0 so late RTs/DSVs/UAVs reuse evicted sampled-texture holes.
+        // Verify VulkanTexture::new routes RT/STORAGE textures to pool 0 and evictable
+        // sampled-only textures to pool 1 so freeing sampled textures releases empty
+        // 64 MiB blocks via vkFreeMemory even while RTs/UAVs remain live.
         let before_0 = dev.vram.free_bytes_in_pool(0);
         let before_1 = dev.vram.free_bytes_in_pool(1);
         let rt = VulkanTexture::new(
@@ -660,6 +661,7 @@ mod tests {
             ),
         )
         .expect("STORAGE texture");
+        let free_0_after_storage = dev.vram.free_bytes_in_pool(0);
         assert_eq!(dev.vram.free_bytes_in_pool(1), before_1, "STORAGE must stay in pool 0");
         assert_eq!(
             dev.vram.stats().block_count,
@@ -677,18 +679,56 @@ mod tests {
             ),
         )
         .expect("sampled-only texture");
+        assert!(
+            dev.vram.free_bytes_in_pool(1) > before_1,
+            "sampled-only texture must allocate a pool 1 block"
+        );
         assert_eq!(
-            dev.vram.free_bytes_in_pool(1),
-            before_1,
-            "sampled-only texture must route to unified pool 0 (never pool 1)"
+            dev.vram.free_bytes_in_pool(0),
+            free_0_after_storage,
+            "sampled-only texture must not consume pool 0"
         );
         assert_eq!(
             dev.vram.stats().block_count,
-            blocks_after_rt,
-            "sampled-only texture must share the existing pool 0 block with RT/STORAGE"
+            blocks_after_rt + 1,
+            "sampled-only texture must use a separate pool 1 block from RT/STORAGE"
         );
 
+        // Spill sampled-only textures into a second 64 MiB pool 1 block, then drop all
+        // sampled textures while RT/STORAGE remain live and confirm the excess block frees.
+        let mut extra_sampled = Vec::new();
+        for _ in 0..8 {
+            extra_sampled.push(
+                VulkanTexture::new(
+                    dev.clone(),
+                    &TextureDesc::tex_2d(
+                        2048,
+                        2048,
+                        vk::Format::R8G8B8A8_UNORM,
+                        vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+                    ),
+                )
+                .expect("large sampled-only texture"),
+            );
+            if dev.vram.stats().block_count >= blocks_after_rt + 2 {
+                break;
+            }
+        }
+        assert!(
+            dev.vram.stats().block_count >= blocks_after_rt + 2,
+            "expected >= 2 pool 1 blocks before eviction"
+        );
+
+        drop(extra_sampled);
         drop(sampled);
+        assert_eq!(
+            dev.vram.stats().block_count,
+            blocks_after_rt + 1,
+            "freeing all pool 1 sampled textures must release excess empty blocks down to 1 spare"
+        );
+        assert_eq!(dev.vram.free_bytes_in_pool(1), DEFAULT_BLOCK_SIZE);
+        assert_eq!(dev.vram.free_bytes_in_pool(0), free_0_after_storage);
+
         drop(storage);
         drop(rt);
     }

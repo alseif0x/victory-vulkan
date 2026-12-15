@@ -126,12 +126,18 @@ fn parse_framegen_multiplier(
     }
 }
 
+#[cfg(test)]
 fn parse_framegen_active(
     vk_fg: Option<&str>,
     fg_alias: Option<&str>,
     larp_alias: Option<&str>,
 ) -> bool {
     parse_framegen_multiplier(vk_fg, fg_alias, larp_alias) >= 2
+}
+
+#[inline]
+fn prefer_fifo_for_framegen_mult(framegen_mult: u32) -> bool {
+    framegen_mult >= 2
 }
 
 fn env_present_mode_override() -> PresentModeOverride {
@@ -147,10 +153,7 @@ fn env_framegen_multiplier() -> u32 {
 }
 
 fn env_framegen_active() -> bool {
-    let vk = std::env::var("VICTORY_VK_FRAMEGEN").ok();
-    let fg = std::env::var("VICTORY_FRAMEGEN").ok();
-    let larp = std::env::var("LARP_MVFG").ok();
-    parse_framegen_active(vk.as_deref(), fg.as_deref(), larp.as_deref())
+    env_framegen_multiplier() >= 2
 }
 
 fn select_swapchain_image_count(
@@ -225,6 +228,7 @@ pub struct VulkanSwapchain {
     pub views: Vec<vk::ImageView>,
     present_mode: vk::PresentModeKHR,
     prefer_fifo_for_fg: bool,
+    framegen_mult: u32,
     cmd_pool: vk::CommandPool,
     cmd: vk::CommandBuffer,
     image_available: Vec<vk::Semaphore>,
@@ -390,6 +394,7 @@ impl VulkanSwapchain {
         old_swapchain: vk::SwapchainKHR,
         enable_low_latency: bool,
         prefer_fifo_for_fg: bool,
+        framegen_mult: u32,
     ) -> Result<(
         vk::SwapchainKHR,
         vk::SurfaceFormatKHR,
@@ -446,7 +451,6 @@ impl VulkanSwapchain {
             }
         };
 
-        let framegen_mult = env_framegen_multiplier();
         let image_count = select_swapchain_image_count(
             surf_caps.min_image_count,
             surf_caps.max_image_count,
@@ -634,6 +638,7 @@ impl VulkanSwapchain {
 
         let low_latency_active =
             dev.supports_low_latency2() && env_flag_default_on("VICTORY_VK_LOW_LATENCY");
+        let framegen_mult = env_framegen_multiplier();
         let prefer_fifo_for_fg = env_framegen_active();
 
         let (swapchain, surface_format, extent, present_mode, images, views) =
@@ -647,6 +652,7 @@ impl VulkanSwapchain {
                 vk::SwapchainKHR::null(),
                 low_latency_active,
                 prefer_fifo_for_fg,
+                framegen_mult,
             ) {
                 Ok(v) => v,
                 Err(e) => {
@@ -724,6 +730,7 @@ impl VulkanSwapchain {
             views,
             present_mode,
             prefer_fifo_for_fg,
+            framegen_mult,
             cmd_pool,
             cmd,
             image_available,
@@ -751,8 +758,39 @@ impl VulkanSwapchain {
         Ok(sc)
     }
 
-    /// Recreates the swapchain for a new surface extent (e.g. window resize).
+    /// Recreates the swapchain for a new surface extent (e.g. window resize),
+    /// preserving the current MVFG frame-generation multiplier and present-mode preference.
     pub fn recreate(&mut self, width: u32, height: u32) -> Result<()> {
+        self.recreate_inner(width, height, self.prefer_fifo_for_fg, self.framegen_mult)
+    }
+
+    /// Recreates the swapchain for a new surface extent and explicit MVFG frame-generation
+    /// multiplier (`0`/`1` = off, `2` = 2x, `3` = 3x).
+    ///
+    /// Updates `prefer_fifo_for_fg` (`framegen_mult >= 2`) and passes `framegen_mult` directly
+    /// into `select_swapchain_image_count`, committing both on success so subsequent
+    /// [`Self::recreate`] calls retain the active runtime MVFG configuration.
+    pub fn recreate_for_framegen(
+        &mut self,
+        width: u32,
+        height: u32,
+        framegen_mult: u32,
+    ) -> Result<()> {
+        self.recreate_inner(
+            width,
+            height,
+            prefer_fifo_for_framegen_mult(framegen_mult),
+            framegen_mult,
+        )
+    }
+
+    fn recreate_inner(
+        &mut self,
+        width: u32,
+        height: u32,
+        prefer_fifo_for_fg: bool,
+        framegen_mult: u32,
+    ) -> Result<()> {
         unsafe {
             self.dev
                 .device
@@ -770,7 +808,8 @@ impl VulkanSwapchain {
                 height,
                 old,
                 self.low_latency_active,
-                self.prefer_fifo_for_fg,
+                prefer_fifo_for_fg,
+                framegen_mult,
             )?;
         let (image_available, render_finished) =
             match Self::create_semaphores(&self.dev, images.len()) {
@@ -801,6 +840,8 @@ impl VulkanSwapchain {
         self.color_space = surface_format.color_space;
         self.extent = extent;
         self.present_mode = present_mode;
+        self.prefer_fifo_for_fg = prefer_fifo_for_fg;
+        self.framegen_mult = framegen_mult;
         self.images = images;
         self.views = views;
         self.image_available = image_available;
@@ -831,8 +872,16 @@ impl VulkanSwapchain {
         self.present_mode
     }
 
+    /// Returns the active MVFG frame-generation multiplier configured on this swapchain
+    /// (`0` = off, `2` = 2x, `3` = 3x).
+    #[inline]
+    pub fn framegen_multiplier(&self) -> u32 {
+        self.framegen_mult
+    }
+
     /// Monotonic swapchain generation counter (starts at `1` on creation and
-    /// increments via `wrapping_add(1)` on every successful [`Self::recreate`]).
+    /// increments via `wrapping_add(1).max(1)` on every successful [`Self::recreate`] /
+    /// [`Self::recreate_for_framegen`], never returning `0`).
     #[inline]
     pub fn generation(&self) -> u64 {
         self.generation
@@ -840,7 +889,7 @@ impl VulkanSwapchain {
 
     #[inline]
     fn advance_generation(current: u64) -> u64 {
-        current.wrapping_add(1)
+        current.wrapping_add(1).max(1)
     }
 
     /// Configures whether auto present-mode selection prefers VBlank-paced FIFO modes
@@ -1573,7 +1622,7 @@ mod tests {
     }
 
     #[test]
-    fn generation_advances_monotonically_with_wrapping() {
+    fn generation_advances_monotonically_and_never_yields_zero() {
         let mut cur_gen = 1u64;
         for expected in 2u64..=16 {
             let next = VulkanSwapchain::advance_generation(cur_gen);
@@ -1581,7 +1630,8 @@ mod tests {
             assert_eq!(next, expected);
             cur_gen = next;
         }
-        assert_eq!(VulkanSwapchain::advance_generation(u64::MAX), 0);
+        assert_eq!(VulkanSwapchain::advance_generation(0), 1);
+        assert_eq!(VulkanSwapchain::advance_generation(u64::MAX), 1);
     }
 
     #[test]
@@ -1632,5 +1682,210 @@ mod tests {
         assert_eq!(select_swapchain_image_count(6, 8, 0), 7);
         assert_eq!(select_swapchain_image_count(6, 8, 2), 7);
         assert_eq!(select_swapchain_image_count(6, 8, 3), 7);
+    }
+
+    #[test]
+    fn recreate_for_framegen_selection_transitions_off_2x_3x_off() {
+        let full_modes = [
+            vk::PresentModeKHR::FIFO,
+            vk::PresentModeKHR::FIFO_RELAXED,
+            vk::PresentModeKHR::MAILBOX,
+            vk::PresentModeKHR::IMMEDIATE,
+        ];
+        let wine_60hz_modes = [
+            vk::PresentModeKHR::FIFO,
+            vk::PresentModeKHR::FIFO_RELAXED,
+            vk::PresentModeKHR::IMMEDIATE,
+        ];
+
+        // Sequence: 0 (Off) -> 2 (2x) -> 3 (3x) -> 0 (Off)
+        let steps = [
+            (
+                0u32,
+                false,
+                3u32,
+                4u32,
+                vk::PresentModeKHR::MAILBOX,
+                vk::PresentModeKHR::IMMEDIATE,
+            ),
+            (
+                2u32,
+                true,
+                4u32,
+                4u32,
+                vk::PresentModeKHR::FIFO_RELAXED,
+                vk::PresentModeKHR::FIFO_RELAXED,
+            ),
+            (
+                3u32,
+                true,
+                5u32,
+                5u32,
+                vk::PresentModeKHR::FIFO_RELAXED,
+                vk::PresentModeKHR::FIFO_RELAXED,
+            ),
+            (
+                0u32,
+                false,
+                3u32,
+                4u32,
+                vk::PresentModeKHR::MAILBOX,
+                vk::PresentModeKHR::IMMEDIATE,
+            ),
+        ];
+
+        for (mult, exp_fifo, exp_min2_imgs, exp_min3_imgs, exp_full_pm, exp_wine_pm) in steps {
+            let prefer_fifo = prefer_fifo_for_framegen_mult(mult);
+            assert_eq!(
+                prefer_fifo, exp_fifo,
+                "prefer_fifo mismatch for framegen_mult={mult}"
+            );
+            assert_eq!(
+                select_present_mode(&full_modes, PresentModeOverride::Auto, prefer_fifo),
+                exp_full_pm,
+                "full present mode mismatch for framegen_mult={mult}"
+            );
+            assert_eq!(
+                select_present_mode(&wine_60hz_modes, PresentModeOverride::Auto, prefer_fifo),
+                exp_wine_pm,
+                "wine present mode mismatch for framegen_mult={mult}"
+            );
+
+            let imgs_min2 = select_swapchain_image_count(2, 8, mult);
+            let imgs_min3 = select_swapchain_image_count(3, 8, mult);
+            assert_eq!(imgs_min2, exp_min2_imgs);
+            assert_eq!(imgs_min3, exp_min3_imgs);
+            assert_eq!(
+                VulkanSwapchain::render_finished_sem_count(imgs_min3 as usize),
+                imgs_min3 as usize
+            );
+            assert_eq!(
+                VulkanSwapchain::image_available_sem_count(imgs_min3 as usize),
+                (imgs_min3 as usize + 1).max(3)
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn recreate_for_framegen_live_x11_transitions_off_2x_3x_off() {
+        use std::ffi::c_void;
+
+        if std::env::var_os("DISPLAY").is_none() {
+            return;
+        }
+        let Ok(dev) = VulkanDevice::new() else {
+            return;
+        };
+        if !dev.caps.has_xlib_surface || !dev.caps.has_swapchain {
+            return;
+        }
+
+        #[link(name = "X11")]
+        unsafe extern "C" {
+            fn XOpenDisplay(display_name: *const std::ffi::c_char) -> *mut c_void;
+            fn XDefaultScreen(display: *mut c_void) -> i32;
+            fn XRootWindow(display: *mut c_void, screen: i32) -> u64;
+            fn XCreateSimpleWindow(
+                display: *mut c_void,
+                parent: u64,
+                x: i32,
+                y: i32,
+                width: u32,
+                height: u32,
+                border_width: u32,
+                border: u64,
+                background: u64,
+            ) -> u64;
+            fn XMapWindow(display: *mut c_void, window: u64) -> i32;
+            fn XFlush(display: *mut c_void) -> i32;
+            fn XDestroyWindow(display: *mut c_void, window: u64) -> i32;
+            fn XCloseDisplay(display: *mut c_void) -> i32;
+        }
+
+        let dpy = unsafe { XOpenDisplay(std::ptr::null()) };
+        if dpy.is_null() {
+            return;
+        }
+        let screen = unsafe { XDefaultScreen(dpy) };
+        let root = unsafe { XRootWindow(dpy, screen) };
+        let win = unsafe { XCreateSimpleWindow(dpy, root, 0, 0, 256, 256, 0, 0, 0) };
+        unsafe {
+            XMapWindow(dpy, win);
+            XFlush(dpy);
+        }
+
+        let mut sc = unsafe { VulkanSwapchain::from_xlib(dev.clone(), dpy.cast(), win, 256, 256) }
+            .expect("VulkanSwapchain::from_xlib");
+        assert_eq!(sc.generation(), 1);
+
+        let surf_caps = unsafe {
+            sc.khr_surface
+                .get_physical_device_surface_capabilities(dev.physical_device, sc.surface)
+                .expect("surface caps")
+        };
+        let surf_modes = unsafe {
+            sc.khr_surface
+                .get_physical_device_surface_present_modes(dev.physical_device, sc.surface)
+                .expect("surface modes")
+        };
+        let mode_override = env_present_mode_override();
+
+        let mut expected_gen = 1u64;
+        for mult in [0u32, 2, 3, 0] {
+            sc.recreate_for_framegen(256, 256, mult)
+                .expect("recreate_for_framegen");
+            expected_gen = VulkanSwapchain::advance_generation(expected_gen);
+            assert_eq!(sc.generation(), expected_gen);
+            assert_eq!(sc.framegen_multiplier(), mult);
+            assert_eq!(sc.prefer_fifo_for_fg, mult >= 2);
+
+            let expected_min_imgs = select_swapchain_image_count(
+                surf_caps.min_image_count,
+                surf_caps.max_image_count,
+                mult,
+            );
+            assert!(
+                sc.images.len() as u32 >= expected_min_imgs,
+                "swapchain image count {} < expected min {} for framegen_mult={mult}",
+                sc.images.len(),
+                expected_min_imgs
+            );
+            assert_eq!(sc.render_finished.len(), sc.images.len());
+            assert_eq!(
+                sc.image_available.len(),
+                VulkanSwapchain::image_available_sem_count(sc.images.len())
+            );
+            assert_eq!(
+                sc.present_mode(),
+                select_present_mode(&surf_modes, mode_override, mult >= 2)
+            );
+        }
+
+        // Switch back to 3x, then verify plain `recreate()` preserves framegen_mult == 3!
+        sc.recreate_for_framegen(256, 256, 3)
+            .expect("recreate_for_framegen(3)");
+        expected_gen = VulkanSwapchain::advance_generation(expected_gen);
+        assert_eq!(sc.generation(), expected_gen);
+        assert_eq!(sc.framegen_multiplier(), 3);
+        assert!(sc.prefer_fifo_for_fg);
+
+        sc.recreate(320, 240).expect("recreate preserves framegen_mult");
+        expected_gen = VulkanSwapchain::advance_generation(expected_gen);
+        assert_eq!(sc.generation(), expected_gen);
+        assert_eq!(sc.framegen_multiplier(), 3);
+        assert!(sc.prefer_fifo_for_fg);
+        let expected_3x_imgs = select_swapchain_image_count(
+            surf_caps.min_image_count,
+            surf_caps.max_image_count,
+            3,
+        );
+        assert!(sc.images.len() as u32 >= expected_3x_imgs);
+
+        drop(sc);
+        unsafe {
+            XDestroyWindow(dpy, win);
+            XCloseDisplay(dpy);
+        }
     }
 }

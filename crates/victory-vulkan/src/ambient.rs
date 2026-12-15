@@ -1333,9 +1333,10 @@ mod tests {
 
         let filter = IndirectLightFilter::new(dev.clone()).expect("IndirectLightFilter::new");
         let stats_live = dev.vram.stats();
-        // cells_buffer + points_buffer + dummy_depth + dummy_trans all sub-allocated in VramAllocator.
+        // cells_buffer + points_buffer sub-allocate in pool_class = 0 (1 block) and
+        // sampled-only dummy_depth + dummy_trans sub-allocate in pool_class = 1 (1 block).
         assert_eq!(stats_live.live_allocations, 4);
-        assert_eq!(stats_live.block_count, 1);
+        assert_eq!(stats_live.block_count, 2);
         assert!(stats_live.used_bytes >= CELL_BYTES + POINT_BYTES);
 
         drop(filter);

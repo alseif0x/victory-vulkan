@@ -89,6 +89,19 @@ pub struct VulkanTexture {
     pub array_layers: u32,
 }
 
+/// Selects the `VramAllocator` pool class for a texture based on its usage flags:
+/// - `pool_class = 0`: permanent / attachment / storage textures (RT, DSV, UAV).
+/// - `pool_class = 1`: evictable non-RT sampled-only streamed textures.
+#[inline]
+fn texture_pool_class(usage: vk::ImageUsageFlags) -> u8 {
+    let is_transient_sampled = !usage.intersects(
+        vk::ImageUsageFlags::COLOR_ATTACHMENT
+            | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+            | vk::ImageUsageFlags::STORAGE,
+    );
+    if is_transient_sampled { 1 } else { 0 }
+}
+
 impl VulkanTexture {
     /// Creates a `DEVICE_LOCAL` VRAM texture matching `desc` (2D, 2D-Array, Cube, Cube-Array,
     /// 3D, or Depth/Stencil) together with a default full-range `VkImageView`.
@@ -169,13 +182,18 @@ impl VulkanTexture {
             bail!("No DEVICE_LOCAL memory type for VkImage");
         };
 
-        // Route all textures through unified `pool_class = 0` so late 3D RTs/DSVs/UAVs reuse
-        // evicted sampled-texture holes inside existing DEVICE_LOCAL blocks without adding
-        // separate pool rounding slack or triggering fresh vkAllocateMemory calls.
-        let alloc = match dev
-            .vram
-            .allocate(&dev.device, mem_type, req.size, req.alignment)
-        {
+        // Separate evictable non-RT sampled textures into `pool_class = 1` so evicting stale
+        // streamed textures allows 64 MiB `VkDeviceMemory` blocks to drain to `live_count == 0`
+        // and call `vkFreeMemory` instead of staying pinned behind permanent RTs/DSVs/UAVs in
+        // `pool_class = 0`.
+        let pool_class = texture_pool_class(desc.usage);
+        let alloc = match dev.vram.allocate_in_pool(
+            &dev.device,
+            req.size,
+            req.alignment,
+            mem_type,
+            pool_class,
+        ) {
             Ok(a) => a,
             Err(primary_err) => {
                 // Under heavy VRAM oversubscription, gracefully spill to HOST_VISIBLE system RAM
@@ -183,9 +201,13 @@ impl VulkanTexture {
                 if let Some(fallback_type) = dev
                     .find_host_visible_coherent_memory_type(req.memory_type_bits)
                     .filter(|&ft| ft != mem_type)
-                    && let Ok(a) =
-                        dev.vram
-                            .allocate(&dev.device, fallback_type, req.size, req.alignment)
+                    && let Ok(a) = dev.vram.allocate_in_pool(
+                        &dev.device,
+                        req.size,
+                        req.alignment,
+                        fallback_type,
+                        pool_class,
+                    )
                 {
                     a
                 } else {
@@ -728,5 +750,198 @@ impl Drop for VulkanTexture {
             self.dev.device.destroy_image(self.image, None);
         }
         self.dev.vram.free(&self.dev.device, self.alloc);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+    use crate::vram::DEFAULT_BLOCK_SIZE;
+
+    #[test]
+    fn texture_pool_class_separates_sampled_from_rt_dsv_uav() {
+        assert_eq!(texture_pool_class(vk::ImageUsageFlags::SAMPLED), 1);
+        assert_eq!(
+            texture_pool_class(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST),
+            1
+        );
+        assert_eq!(
+            texture_pool_class(
+                vk::ImageUsageFlags::SAMPLED
+                    | vk::ImageUsageFlags::TRANSFER_DST
+                    | vk::ImageUsageFlags::TRANSFER_SRC
+                    | vk::ImageUsageFlags::HOST_TRANSFER_EXT
+            ),
+            1
+        );
+
+        assert_eq!(texture_pool_class(vk::ImageUsageFlags::COLOR_ATTACHMENT), 0);
+        assert_eq!(
+            texture_pool_class(
+                vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED
+            ),
+            0
+        );
+        assert_eq!(
+            texture_pool_class(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT),
+            0
+        );
+        assert_eq!(
+            texture_pool_class(
+                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED
+            ),
+            0
+        );
+        assert_eq!(texture_pool_class(vk::ImageUsageFlags::STORAGE), 0);
+        assert_eq!(
+            texture_pool_class(vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED),
+            0
+        );
+        assert_eq!(
+            texture_pool_class(
+                vk::ImageUsageFlags::COLOR_ATTACHMENT
+                    | vk::ImageUsageFlags::STORAGE
+                    | vk::ImageUsageFlags::SAMPLED
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn sampled_textures_use_pool_1_and_release_blocks_while_rts_stay_live() {
+        let Ok(dev) = VulkanDevice::new() else {
+            return;
+        };
+
+        let rt = VulkanTexture::new(
+            dev.clone(),
+            &TextureDesc::tex_2d(
+                64,
+                64,
+                vk::Format::R8G8B8A8_UNORM,
+                vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+            ),
+        )
+        .expect("RT texture");
+        let dsv = VulkanTexture::new(
+            dev.clone(),
+            &TextureDesc::tex_2d(
+                64,
+                64,
+                vk::Format::D32_SFLOAT,
+                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+            ),
+        )
+        .expect("DSV texture");
+        let uav = VulkanTexture::new(
+            dev.clone(),
+            &TextureDesc::tex_2d(
+                64,
+                64,
+                vk::Format::R8G8B8A8_UNORM,
+                vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED,
+            ),
+        )
+        .expect("UAV texture");
+
+        assert_eq!(rt.alloc.pool_class, 0, "RT must route to pool_class = 0");
+        assert_eq!(dsv.alloc.pool_class, 0, "DSV must route to pool_class = 0");
+        assert_eq!(uav.alloc.pool_class, 0, "UAV must route to pool_class = 0");
+        assert_eq!(
+            dev.vram.free_bytes_in_pool(1),
+            0,
+            "RT/DSV/UAV textures must not allocate any pool_class = 1 blocks"
+        );
+
+        let rt_stats = dev.vram.stats();
+        let free_0_after_rt = dev.vram.free_bytes_in_pool(0);
+        assert!(free_0_after_rt > 0, "RT/DSV/UAV must reside in a pooled pool 0 block");
+        let rt_block_ids: HashSet<u64> =
+            [rt.alloc.block_id, dsv.alloc.block_id, uav.alloc.block_id]
+                .into_iter()
+                .collect();
+
+        // Allocate 2048x2048 RGBA8 (16 MiB, pooled <= 32 MiB) sampled-only textures until
+        // pool_class = 1 spans at least 2x 64 MiB VkDeviceMemory blocks.
+        let sampled_desc = TextureDesc::tex_2d(
+            2048,
+            2048,
+            vk::Format::R8G8B8A8_UNORM,
+            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+        );
+        let mut sampled_textures = Vec::new();
+        let mut pool1_block_ids = HashSet::new();
+        for _ in 0..8 {
+            let tex = VulkanTexture::new(dev.clone(), &sampled_desc).expect("sampled texture");
+            assert_eq!(
+                tex.alloc.pool_class, 1,
+                "sampled-only texture must route to pool_class = 1"
+            );
+            assert!(
+                !rt_block_ids.contains(&tex.alloc.block_id),
+                "sampled-only pool_class = 1 texture must never share a block with pool_class = 0 RTs"
+            );
+            pool1_block_ids.insert(tex.alloc.block_id);
+            sampled_textures.push(tex);
+            if pool1_block_ids.len() >= 2 {
+                break;
+            }
+        }
+        assert!(
+            pool1_block_ids.len() >= 2,
+            "expected >= 2 pooled 64 MiB blocks in pool_class = 1, got {}",
+            pool1_block_ids.len()
+        );
+        let peak_stats = dev.vram.stats();
+        assert_eq!(
+            peak_stats.block_count,
+            rt_stats.block_count + pool1_block_ids.len(),
+            "pool_class = 1 blocks must be counted in VramAllocator::stats().block_count"
+        );
+        assert_eq!(
+            dev.vram.free_bytes_in_pool(0),
+            free_0_after_rt,
+            "sampled-only allocations must not consume pool_class = 0 space"
+        );
+
+        // Free ALL sampled-only textures while RT, DSV, and UAV remain live in pool_class = 0.
+        // VramAllocator retains at most 1 spare empty pooled block per (mem_type, pool_class)
+        // and calls vkFreeMemory on all excess empty 64 MiB blocks.
+        drop(sampled_textures);
+
+        let after_evict = dev.vram.stats();
+        assert_eq!(
+            after_evict.live_allocations, 3,
+            "only RT, DSV, and UAV should remain live"
+        );
+        assert_eq!(
+            after_evict.block_count,
+            rt_stats.block_count + 1,
+            "evicting all pool_class = 1 textures must release excess 64 MiB blocks down to 1 spare"
+        );
+        let released_bytes = peak_stats
+            .total_block_bytes
+            .saturating_sub(after_evict.total_block_bytes);
+        assert!(
+            released_bytes >= DEFAULT_BLOCK_SIZE,
+            "expected at least one 64 MiB VkDeviceMemory block freed, released {released_bytes} bytes"
+        );
+        assert_eq!(
+            dev.vram.free_bytes_in_pool(1),
+            DEFAULT_BLOCK_SIZE,
+            "the single retained spare pool_class = 1 block must be completely free"
+        );
+        assert_eq!(
+            dev.vram.free_bytes_in_pool(0),
+            free_0_after_rt,
+            "pool_class = 0 RTs must remain live and unaffected"
+        );
+
+        drop(uav);
+        drop(dsv);
+        drop(rt);
+        assert_eq!(dev.vram.stats().live_allocations, 0);
     }
 }
