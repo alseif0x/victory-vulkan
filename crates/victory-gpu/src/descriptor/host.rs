@@ -156,6 +156,81 @@ impl Made {
 }
 
 static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static ACTIVE_VIEW_HEAPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static VK_VIEW_HEAP_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+static VK_SLOT_CLEAR_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+static VK_SLOT_CLEAR_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Conservative 1-bit-per-slot lock-free tracker for title slots (`0..count`)
+/// whose Vulkan `DescriptorBufferHeap` slot (and raw twin) is **provably null**.
+///
+/// - Bit `0` (initial default on heap creation and after any live or neutral-2D
+///   descriptor write): slot may be live, neutral-2D, or unknown -> NEVER elide clearing.
+/// - Bit `1`: `on_descriptor_cleared` completed for this slot under the sole
+///   active view heap and no live/neutral write has occurred since -> safe to
+///   elide redundant deferred `on_descriptor_cleared` null-rewrites.
+struct VkSlotNullBits {
+    words: Box<[std::sync::atomic::AtomicU64]>,
+    count: u32,
+}
+
+impl VkSlotNullBits {
+    fn new(count: u32) -> Self {
+        Self {
+            words: (0..count.div_ceil(64))
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
+            count,
+        }
+    }
+
+    #[inline]
+    fn mark_non_null(&self, index: u32) {
+        if index < self.count
+            && let Some(word) = self.words.get((index as usize) >> 6)
+        {
+            word.fetch_and(!(1u64 << (index & 63)), std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn mark_null(&self, index: u32) {
+        if index < self.count
+            && let Some(word) = self.words.get((index as usize) >> 6)
+        {
+            word.fetch_or(1u64 << (index & 63), std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn is_known_null(&self, index: u32) -> bool {
+        index < self.count
+            && self.words.get((index as usize) >> 6).is_some_and(|word| {
+                (word.load(std::sync::atomic::Ordering::Acquire) & (1u64 << (index & 63))) != 0
+            })
+    }
+
+    /// Returns `true` if clearing `index` for `view` must issue a Vulkan clear /
+    /// neutral-2D update, or `false` ONLY when `allow_skip_if_null && single_heap`,
+    /// `view` needs a pure null clear (`neutral_2d_kind == None`), and `index` is
+    /// provably already null.
+    #[inline]
+    fn should_clear(
+        &self,
+        index: u32,
+        view: Option<&View>,
+        single_heap: bool,
+        allow_skip_if_null: bool,
+    ) -> bool {
+        !(allow_skip_if_null
+            && single_heap
+            && view.and_then(neutral_2d_kind).is_none()
+            && self.is_known_null(index))
+    }
+}
 
 pub(crate) struct HostHeap {
     /// Identity of this host heap instance, checked by [`release`] so a stale
@@ -223,6 +298,12 @@ pub(crate) struct HostHeap {
     /// while preserving exact `texture_slot_made_from` / `texture_slot_shows`
     /// semantics for deferred/neutral slots).
     vk_kept: Box<[std::sync::atomic::AtomicU64]>,
+    /// Conservative 1-bit bitmap of title slots (`0..count`) provably null in
+    /// Vulkan's `DescriptorBufferHeap` (zeroed on heap creation and cleared on
+    /// every live/neutral-2D write so live slots are never skipped).
+    vk_slot_null: VkSlotNullBits,
+    /// Generation snapshot of `VK_VIEW_HEAP_GEN` at creation (`0` for sampler heaps).
+    view_heap_gen: u64,
     /// Two-level 64-bit bitmap allocator for dynamic slots (taken by lists
     /// not yet reset), with its next-fit cursor and `too_long` watermark.
     next: Mutex<DynamicSlots>,
@@ -238,6 +319,12 @@ pub(crate) struct HostHeap {
     /// Title slots with a nonzero guest address, including views whose
     /// physical host descriptor is deferred. Used to clear overwritten slots.
     addressed: Slots,
+    /// Lock-free CPU mirror of the guest view address last published via
+    /// [`Self::write_view_address`] for each title slot (updated under
+    /// `self.made.lock(index)`), letting [`Self::copied_view_address_known`]
+    /// skip `made.lock(index)` + `safecopy::copy(12)` when a slot already
+    /// holds the exact same mirrored view and guest address.
+    view_addresses: Box<[std::sync::atomic::AtomicU64]>,
     /// Title slots holding buffer views. Such a view gets its host slot
     /// (and its memory a host copy) only when something reads it: a draw
     /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
@@ -289,6 +376,19 @@ pub(crate) struct HostHeap {
     spanned: Slots,
     /// Last remap processed by this heap. The lock also serializes its passes.
     remap_cursor: Mutex<u64>,
+}
+
+impl Drop for HostHeap {
+    fn drop(&mut self) {
+        if !self.sampler {
+            let prev = ACTIVE_VIEW_HEAPS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            if prev > 1 {
+                // Another view heap overlapped with this one; invalidate its
+                // single-heap null-elision fast path so it stays conservative.
+                VK_VIEW_HEAP_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            }
+        }
+    }
 }
 
 /// Since the last frame line: writes that left `placed` alone
@@ -553,6 +653,8 @@ fn neutral_2d_kind(view: &View) -> Option<bool> {
 }
 
 fn clear_vk_slot_for(slot: u32, raw_slot: Option<u32>, view: Option<&View>) {
+    #[cfg(test)]
+    VK_SLOT_CLEAR_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if let Some(is_array) = view.and_then(neutral_2d_kind) {
         crate::vulkan_bridge::on_descriptor_neutral_2d(slot, raw_slot, is_array);
     } else {
@@ -1125,6 +1227,7 @@ pub(crate) fn remapped_ranges(spans: impl IntoIterator<Item = (usize, usize)>) {
         // what shows them may have (lock-free: `heap_hooks::changed`).
         crate::heap_hooks::changed(at, len);
         let (start, end) = (at as u64, at.saturating_add(len) as u64);
+        super::note_memory_remapped(start, end);
         if end <= SPANNED[0].load(Relaxed) || start >= SPANNED[1].load(Relaxed) {
             continue;
         }
@@ -3351,6 +3454,13 @@ impl HostHeap {
             })
             .flatten();
         let marks = std::sync::Arc::new(QueueMarks::new(if sampler { 0 } else { count as usize }));
+        let view_heap_gen = if sampler {
+            0
+        } else {
+            let heap_gen = VK_VIEW_HEAP_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+            ACTIVE_VIEW_HEAPS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            heap_gen
+        };
         let h = HostHeap {
             id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             buffer_sweep: Mutex::default(),
@@ -3380,10 +3490,15 @@ impl HostHeap {
             vk_kept: (0..(count + extra).div_ceil(64))
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
+            vk_slot_null: VkSlotNullBits::new(if sampler { 0 } else { count }),
+            view_heap_gen,
             next: Mutex::new(DynamicSlots::new(extra)),
             free: std::sync::atomic::AtomicU32::new(extra),
             strides,
             addressed: Slots::new(if sampler { 0 } else { count as usize }),
+            view_addresses: (0..if sampler { 0 } else { count as usize })
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
             buffers: Slots::new(count as usize),
             changed: Slots::new(count as usize),
             textures: Mutex::new(TextureQueue::with_marks_and_index(marks.clone(), due_index())),
@@ -4151,11 +4266,12 @@ impl HostHeap {
                 continue;
             };
             if !self.sampler && sampler_in_views(&view, "a remade placed slot") {
-                clear_vk_slot_for(slot, self.raw_twin_slot(slot), Some(&view));
+                self.clear_vk_slot(slot, Some(&view), false);
                 continue;
             }
             if vk_bypass_buf_views() {
                 if let Some(has_kept) = vk_bypass_view_kept_opt(&view) {
+                    self.vk_slot_null.mark_non_null(slot);
                     crate::vulkan_bridge::on_descriptor_view_ex(
                         slot,
                         self.raw_twin_slot(slot),
@@ -4167,6 +4283,7 @@ impl HostHeap {
                     remade += 1;
                 }
             } else if let Some(kept) = make(&view, self.at(slot)) {
+                self.vk_slot_null.mark_non_null(slot);
                 crate::vulkan_bridge::on_descriptor_view_ex(
                     slot,
                     self.raw_twin_slot(slot),
@@ -4287,7 +4404,7 @@ impl HostHeap {
                 self.quick_is(index, 0);
                 self.made.set(index, 0);
                 if !self.sampler {
-                    clear_vk_slot_for(index, self.raw_twin_slot(index), Some(&view));
+                    self.clear_vk_slot(index, Some(&view), false);
                 }
                 let kept = neutral_for(&view, self.at(index));
                 self.put(index);
@@ -4474,10 +4591,11 @@ impl HostHeap {
             };
             let stale = self.note_buffer(index, Some(&view), true);
             if !self.sampler && sampler_in_views(&view, "a published texture slot") {
-                clear_vk_slot_for(index, self.raw_twin_slot(index), Some(&view));
+                self.clear_vk_slot(index, Some(&view), false);
                 (false, stale)
             } else if vk_bypass_buf_views() {
                 if let Some(has_kept) = vk_bypass_view_kept_opt(&view) {
+                    self.vk_slot_null.mark_non_null(index);
                     crate::vulkan_bridge::on_descriptor_view_ex(
                         index,
                         self.raw_twin_slot(index),
@@ -4493,6 +4611,7 @@ impl HostHeap {
                     (false, stale)
                 }
             } else if let Some(kept) = make(&view, self.at(index)) {
+                self.vk_slot_null.mark_non_null(index);
                 crate::vulkan_bridge::on_descriptor_view_ex(
                     index,
                     self.raw_twin_slot(index),
@@ -4570,11 +4689,12 @@ impl HostHeap {
                 }
             }
             if !self.sampler && sampler_in_views(&view, "a flipped texture slot") {
-                clear_vk_slot_for(f.index, self.raw_twin_slot(f.index), Some(&view));
+                self.clear_vk_slot(f.index, Some(&view), false);
                 continue;
             }
             let flipped_ok = if vk_bypass_buf_views() {
                 if let Some(has_kept) = vk_bypass_view_kept_opt(&view) {
+                    self.vk_slot_null.mark_non_null(f.index);
                     crate::vulkan_bridge::on_descriptor_view_ex(
                         f.index,
                         self.raw_twin_slot(f.index),
@@ -4592,6 +4712,7 @@ impl HostHeap {
                     false
                 }
             } else if let Some(kept) = make(&view, self.at(f.index)) {
+                self.vk_slot_null.mark_non_null(f.index);
                 crate::vulkan_bridge::on_descriptor_view_ex(
                     f.index,
                     self.raw_twin_slot(f.index),
@@ -4736,7 +4857,7 @@ impl HostHeap {
         }
         let old_view = view_at(key as u32, (key >> 32) as u32);
         if !self.sampler {
-            clear_vk_slot_for(index, self.raw_twin_slot(index), old_view.as_ref());
+            self.clear_vk_slot(index, old_view.as_ref(), false);
         }
         let kept = match old_view {
             Some(view) => neutral_for(&view, self.at(index)),
@@ -4765,7 +4886,7 @@ impl HostHeap {
         }
         let old_view = view_at(key as u32, (key >> 32) as u32);
         if !self.sampler {
-            clear_vk_slot_for(index, self.raw_twin_slot(index), old_view.as_ref());
+            self.clear_vk_slot(index, old_view.as_ref(), false);
         }
         let kept = match old_view {
             Some(view) => neutral_for(&view, self.at(index)),
@@ -5204,7 +5325,7 @@ impl HostHeap {
         }
         if address != 0 {
             self.addressed.put(index);
-        } else if !self.addressed.remove(index) {
+        } else if !self.addressed.contains(index) {
             return;
         }
         // SAFETY: mirror callers bound index to the title slots. The header
@@ -5214,6 +5335,35 @@ impl HostHeap {
             table.add(index as usize + 1).write_volatile(address);
         }
         crate::vulkan_bridge::on_view_address_written(index, address);
+        if let Some(slot) = self.view_addresses.get(index as usize) {
+            slot.store(address, Ordering::Release);
+        }
+        if address == 0 {
+            self.addressed.remove(index);
+        }
+    }
+
+    #[inline]
+    fn quick_key(&self, index: u32) -> u64 {
+        self.quick
+            .get(index as usize)
+            .map_or(0, |q| q.load(Ordering::Acquire))
+    }
+
+    #[inline]
+    fn view_address_matches(&self, index: u32, address: u64) -> bool {
+        if self.strides.is_none() || index >= self.count {
+            return true;
+        }
+        let stored = self
+            .view_addresses
+            .get(index as usize)
+            .map_or(0, |slot| slot.load(Ordering::Acquire));
+        if address == 0 {
+            stored == 0 && !self.addressed.contains(index)
+        } else {
+            stored == address && self.addressed.contains(index)
+        }
     }
 
     /// A raw CPU copy can change the guest address before a draw needs the
@@ -5242,8 +5392,15 @@ impl HostHeap {
     /// Fast path for [`Self::copied_view_address`] used by `sync_heaps` when `(w0, w1, w2)`
     /// are already loaded in registers from `records`: avoids `host::read_into` (and
     /// `xmem::soft_read`), resolves `CONSTANT`/`PLACED` addresses lock-free via
-    /// `fast_view_address`, and skips `self.made.lock(index)` when `addr == 0 &&
-    /// !self.addressed.contains(index) && (quick == 0 || quick == key)`.
+    /// `fast_view_address`, and skips `self.made.lock(index)` + `safecopy::copy(12)` when
+    /// either:
+    /// - `address == 0 && !self.addressed.contains(index) && (quick == 0 || quick == key)`, OR
+    /// - `key != 0 && self.quick_key(index) == key && self.view_address_matches(index, address)`
+    ///   (slot already holds the exact same mirrored view and published guest address).
+    ///
+    /// Ordering: `quick` is loaded with `Acquire` before `view_addresses` (`Acquire`),
+    /// pairing with `write_view_address` (`Release`) -> `quick_is(key)` (`Release`) in
+    /// `mirror_inner`, and `quick_is(0)` (`Release`) before clear in `mirror_inner`/`unmake*`.
     /// On the slow path, re-reads `[u32; 3]` from `handle` AFTER acquiring `self.made.lock(index)`
     /// so a concurrent title write + `host.mirror(index, handle, true)` can never be
     /// overwritten with stale `address` or have its `quick` tag zeroed.
@@ -5263,15 +5420,11 @@ impl HostHeap {
         } else {
             (0, 0)
         };
-        if address == 0
-            && !self.addressed.contains(index)
-            && self
-                .quick
-                .get(index as usize)
-                .is_none_or(|q| {
-                    let cur = q.load(Ordering::Acquire);
-                    cur == 0 || cur == key
-                })
+        let cur_quick = self.quick_key(index);
+        if (key != 0 && cur_quick == key && self.view_address_matches(index, address))
+            || (address == 0
+                && !self.addressed.contains(index)
+                && (cur_quick == 0 || cur_quick == key))
         {
             return;
         }
@@ -5406,7 +5559,7 @@ impl HostHeap {
         // A sampler's record in a view heap is never made (`sampler_in_views`):
         // clear the Vulkan view slot and fall through to the null-view path.
         if !self.sampler && sampler_in_views(view, "a slot made for a list") {
-            clear_vk_slot_for(index, self.raw_twin_slot(index), Some(view));
+            self.clear_vk_slot(index, Some(view), false);
             if vk_bypass_buf_views() && index >= self.count {
                 self.write_stride(index, 0);
                 return;
@@ -5419,6 +5572,7 @@ impl HostHeap {
             return;
         }
         let is_dynamic = index >= self.count;
+        self.vk_slot_null.mark_non_null(index);
         crate::vulkan_bridge::on_descriptor_view_ex(
             index,
             self.raw_twin_slot(index),
@@ -5477,6 +5631,7 @@ impl HostHeap {
             let is_dynamic = index >= self.count;
             let twins = self.twins.get(index as usize).is_some();
             let emit = |made: &ListView, views: &ListViews| -> Listed {
+                self.vk_slot_null.mark_non_null(index);
                 crate::vulkan_bridge::on_descriptor_view_ex(
                     index,
                     self.raw_twin_slot(index),
@@ -5573,13 +5728,51 @@ impl HostHeap {
         if self.sampler {
             self.null_sampler(index);
         } else {
+            #[cfg(test)]
+            VK_SLOT_CLEAR_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             crate::vulkan_bridge::on_descriptor_cleared(index, self.raw_twin_slot(index));
+            self.vk_slot_null.mark_null(index);
             null_view(self.at(index));
             self.put(index);
             self.write_stride(index, 0);
         }
         self.clear_twin(index);
         self.keep(index, None);
+    }
+
+    #[inline]
+    fn is_sole_view_heap(&self) -> bool {
+        !self.sampler
+            && ACTIVE_VIEW_HEAPS.load(std::sync::atomic::Ordering::Acquire) == 1
+            && VK_VIEW_HEAP_GEN.load(std::sync::atomic::Ordering::Acquire) == self.view_heap_gen
+    }
+
+    /// Clears (or writes neutral 2D/2DArray stand-in for) Vulkan slot `index` and its
+    /// optional raw twin. When `allow_skip_if_null` is set, elides redundant null-rewrites
+    /// ONLY when `index` is provably already null on the sole active view heap.
+    #[inline]
+    fn clear_vk_slot(&self, index: u32, view: Option<&View>, allow_skip_if_null: bool) {
+        if self.sampler {
+            return;
+        }
+        let is_neutral_2d = view.and_then(neutral_2d_kind).is_some();
+        if !self.vk_slot_null.should_clear(
+            index,
+            view,
+            self.is_sole_view_heap(),
+            allow_skip_if_null,
+        ) {
+            #[cfg(test)]
+            VK_SLOT_CLEAR_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+        if is_neutral_2d {
+            self.vk_slot_null.mark_non_null(index);
+        }
+        clear_vk_slot_for(index, self.raw_twin_slot(index), view);
+        if !is_neutral_2d {
+            self.vk_slot_null.mark_null(index);
+        }
     }
 
     /// Where the raw twin of slot `index` is made.
@@ -6171,6 +6364,9 @@ impl HostHeap {
         let record = (tag == VIEW_TAG).then(|| super::with_view_at(i, generation, |v| {
             (v.clone(), view_address(v).unwrap_or(0))
         })).flatten();
+        if record.is_none() && shown != 0 {
+            self.quick_is(index, 0);
+        }
         self.write_view_address(index, record.as_ref().map_or(0, |r| r.1));
         let Some((view, _)) = record else {
             // Not a view of ours (never written, or of a resource the
@@ -6258,7 +6454,7 @@ impl HostHeap {
                     self.quick_is(index, 0);
                     self.made.set(index, 0);
                     if !self.sampler {
-                        clear_vk_slot_for(index, self.raw_twin_slot(index), Some(&view));
+                        self.clear_vk_slot(index, Some(&view), false);
                     }
                     let kept = neutral_for(&view, self.at(index));
                     self.put(index);
@@ -6284,10 +6480,11 @@ impl HostHeap {
                 let mut used_cbv_ring = false;
                 let has_kept = if later || sampler_in_view {
                     if !self.sampler {
-                        clear_vk_slot_for(index, self.raw_twin_slot(index), Some(&view));
+                        self.clear_vk_slot(index, Some(&view), true);
                     }
                     false
                 } else if let View::Constant(address, size) = view {
+                    self.vk_slot_null.mark_non_null(index);
                     used_cbv_ring = crate::vulkan_bridge::on_constant_view_ex(
                         index,
                         self.raw_twin_slot(index),
@@ -6297,6 +6494,7 @@ impl HostHeap {
                     );
                     false
                 } else {
+                    self.vk_slot_null.mark_non_null(index);
                     crate::vulkan_bridge::on_descriptor_view_ex(
                         index,
                         self.raw_twin_slot(index),
@@ -6318,10 +6516,11 @@ impl HostHeap {
             } else {
                 let kept = if later || sampler_in_view {
                     if !self.sampler {
-                        clear_vk_slot_for(index, self.raw_twin_slot(index), Some(&view));
+                        self.clear_vk_slot(index, Some(&view), true);
                     }
                     None
                 } else {
+                    self.vk_slot_null.mark_non_null(index);
                     crate::vulkan_bridge::on_descriptor_view_ex(
                         index,
                         self.raw_twin_slot(index),
@@ -10995,6 +11194,57 @@ void main() {
     }
 
     #[test]
+    fn copied_view_address_known_fast_path_skips_lock_when_slot_matches() {
+        let Some(heap) = HostHeap::new(false, 2) else { return };
+        let (_, _, data) = heap.strides.as_ref().expect("mapped view metadata");
+        let entry = |index: usize| {
+            // SAFETY: header, title slots and sentinel in the mapped upload buffer.
+            unsafe {
+                ((*data as *const u8).add(VIEW_ADDRESSES_OFFSET as usize) as *const u64)
+                    .add(index)
+                    .read_volatile()
+            }
+        };
+        let record = |view| {
+            let [i, generation] = crate::descriptor::words_for(view);
+            [VIEW_TAG, i, generation]
+        };
+        let mut desc = [0; 10];
+        desc[1] = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
+        let addr_a = 0x0000_0012_3456_7800u64;
+        desc[4] = addr_a as u32;
+        desc[5] = (addr_a >> 32) as u32;
+        let rec_a = record(View::Shader(0, Some(desc)));
+        let addr_b = 0x0000_0010_9999_0000u64;
+        let rec_b = record(View::Constant(addr_b, 256));
+        let empty = [0u32; 3];
+
+        // Mirror `rec_a` into slot 1: sets both `view_addresses[1] == addr_a` and `quick[1] == key_a`.
+        heap.mirror(1, rec_a.as_ptr() as u64, false);
+        assert_eq!(entry(2), addr_a);
+        assert!(heap.view_address_matches(1, addr_a));
+        let key_a = u64::from(rec_a[2]) << 32 | u64::from(rec_a[1]);
+        assert_eq!(heap.quick_key(1), key_a);
+
+        // Fast path must return immediately without re-reading `handle` (pass `empty` as handle to prove it).
+        heap.copied_view_address_known(1, empty.as_ptr() as u64, false, rec_a[0], rec_a[1], rec_a[2]);
+        assert_eq!(entry(2), addr_a);
+        assert_eq!(heap.quick_key(1), key_a);
+
+        // Different record (`rec_b`) must take slow path: zeroes `quick` and updates `view_address`.
+        heap.copied_view_address_known(1, rec_b.as_ptr() as u64, false, rec_b[0], rec_b[1], rec_b[2]);
+        assert_eq!(entry(2), addr_b);
+        assert!(heap.view_address_matches(1, addr_b));
+        assert_eq!(heap.quick_key(1), 0);
+
+        // Clearing via `mirror(empty)` clears both `quick` and `view_addresses`.
+        heap.mirror(1, empty.as_ptr() as u64, false);
+        assert_eq!(entry(2), 0);
+        assert!(heap.view_address_matches(1, 0));
+        assert_eq!(heap.quick_key(1), 0);
+    }
+
+    #[test]
     fn dynamic_slots_populate_and_clear_stride_table() {
         use victory_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
         let Some(heap) = HostHeap::new(false, 4) else {
@@ -11882,6 +12132,7 @@ mod audit_regressions {
             host: Default::default(),
             pending: Default::default(),
             written: None,
+            no_soft_gen: Default::default(),
         });
         let Some(host_heap) = HostHeap::new(false, 8) else {
             return; // no host GPU
@@ -12055,6 +12306,141 @@ mod view_limit_tests {
             vk_bypass_view_kept_opt(&View::Shader(0, Some([0, 1, 0, 0, 0, 0, 0, 0, 0, 0]))),
             None
         );
+    }
+
+    #[test]
+    fn vk_slot_null_tracker_preserves_live_clears_and_skips_redundant_nulls() {
+        let bits = VkSlotNullBits::new(128);
+        let buf_view = View::Constant(0x1000, 256);
+        let tex2d_view = View::Shader(0, Some([0, 4, 0, 0, 0, 0, 0, 0, 0, 0]));
+        let tex2d_array_view = View::Shader(0, Some([0, 5, 0, 0, 0, 0, 0, 0, 0, 0]));
+
+        // 1. Fresh slot starts unknown (bit=0): NEVER skip initial clear!
+        assert!(!bits.is_known_null(7));
+        assert!(bits.should_clear(7, Some(&buf_view), true, true));
+
+        // 2. After clearing a buffer slot (`mark_null`), a subsequent deferred buffer
+        //    clear on the sole active heap CAN safely skip redundant null-rewrites!
+        bits.mark_null(7);
+        assert!(bits.is_known_null(7));
+        assert!(!bits.should_clear(7, Some(&buf_view), true, true));
+
+        // 3. `allow_skip_if_null == false` (e.g. `make_null` / `unmake`) NEVER skips!
+        assert!(bits.should_clear(7, Some(&buf_view), true, false));
+        assert!(bits.should_clear(7, None, true, false));
+
+        // 4. Multi-heap overlap (`single_heap == false`) NEVER skips!
+        assert!(bits.should_clear(7, Some(&buf_view), false, true));
+
+        // 5. Waiting 2D / 2DArray texture needs neutral-2D stand-in -> NEVER skips,
+        //    even when slot is known null!
+        assert!(bits.should_clear(7, Some(&tex2d_view), true, true));
+        assert!(bits.should_clear(7, Some(&tex2d_array_view), true, true));
+
+        // 6. After ANY live or neutral-2D write (`mark_non_null`, including `used_cbv_ring`
+        //    where `made == 0`), the next deferred clear MUST NOT skip!
+        bits.mark_non_null(7);
+        assert!(!bits.is_known_null(7));
+        assert!(bits.should_clear(7, Some(&buf_view), true, true));
+
+        // 7. Re-clearing restores known-null for slot 7 without affecting neighbors (6, 8, 71).
+        bits.mark_null(7);
+        assert!(!bits.should_clear(7, Some(&buf_view), true, true));
+        assert!(bits.should_clear(6, Some(&buf_view), true, true));
+        assert!(bits.should_clear(8, Some(&buf_view), true, true));
+        assert!(bits.should_clear(71, Some(&buf_view), true, true));
+
+        // 8. Out-of-bounds/dynamic slots (`>= count`) are never treated as known-null.
+        bits.mark_null(128);
+        assert!(!bits.is_known_null(128));
+        assert!(bits.should_clear(128, Some(&buf_view), true, true));
+    }
+
+    #[test]
+    fn host_heap_deferred_mirror_elides_only_provably_null_vk_clears() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(heap) = HostHeap::new(false, 8) else {
+            return; // no host GPU
+        };
+        let memory = vec![0u64; 512];
+        let addr_a = (memory.as_ptr() as u64).next_multiple_of(256);
+        let addr_b = addr_a + 256;
+        let addr_c = addr_a + 512;
+
+        let mut rec_a = [0u32; 8];
+        let mut rec_b = [0u32; 8];
+        let mut rec_c = [0u32; 8];
+        let empty = [0u32; 8];
+        crate::descriptor::record(rec_a.as_mut_ptr() as u64, View::Constant(addr_a, 256));
+        crate::descriptor::record(rec_b.as_mut_ptr() as u64, View::Constant(addr_b, 256));
+        crate::descriptor::record(rec_c.as_mut_ptr() as u64, View::Constant(addr_c, 256));
+
+        let sole = heap.is_sole_view_heap();
+
+        // 1. First deferred mirror (`for_draw = false`) on fresh slot 2 MUST clear (bit was 0),
+        //    then mark slot 2 provably null.
+        let calls0 = VK_SLOT_CLEAR_CALLS.load(Relaxed);
+        let skipped0 = VK_SLOT_CLEAR_SKIPPED.load(Relaxed);
+        assert!(heap.mirror(2, rec_a.as_ptr() as u64, false).is_some());
+        assert!(VK_SLOT_CLEAR_CALLS.load(Relaxed) > calls0, "initial clear must run");
+        assert!(heap.vk_slot_null.is_known_null(2));
+
+        // 2. Second deferred mirror with a different buffer view (`rec_b`) while slot 2 is
+        //    already null skips redundant Vulkan null-rewrite when sole active heap!
+        let calls1 = VK_SLOT_CLEAR_CALLS.load(Relaxed);
+        let skipped1 = VK_SLOT_CLEAR_SKIPPED.load(Relaxed);
+        assert!(heap.mirror(2, rec_b.as_ptr() as u64, false).is_some());
+        if sole {
+            assert_eq!(
+                VK_SLOT_CLEAR_CALLS.load(Relaxed),
+                calls1,
+                "already-null slot must skip redundant clear_vk_slot_for"
+            );
+            assert!(VK_SLOT_CLEAR_SKIPPED.load(Relaxed) > skipped1);
+        } else {
+            let _ = skipped0;
+        }
+
+        // 3. Promoting slot 2 to a LIVE descriptor (`for_draw = true`) clears known-null bit.
+        assert!(heap.mirror(2, rec_b.as_ptr() as u64, true).is_some());
+        assert!(
+            !heap.vk_slot_null.is_known_null(2),
+            "live descriptor write must clear known-null bit"
+        );
+
+        // 4. Subsequent deferred mirror (`for_draw = false`) with `rec_c` MUST clear the live
+        //    slot (NEVER skip a live slot!), and then mark null again.
+        let calls2 = VK_SLOT_CLEAR_CALLS.load(Relaxed);
+        assert!(heap.mirror(2, rec_c.as_ptr() as u64, false).is_some());
+        assert!(
+            VK_SLOT_CLEAR_CALLS.load(Relaxed) > calls2,
+            "live slot replaced by deferred view MUST NOT skip Vulkan clear"
+        );
+        assert!(heap.vk_slot_null.is_known_null(2));
+
+        // 5. Deferred mirror firing after slot 2 was already overwritten by a newer live
+        //    descriptor (`rec_c`) MUST NOT clear the live slot!
+        assert!(heap.mirror(2, rec_c.as_ptr() as u64, true).is_some());
+        assert!(!heap.vk_slot_null.is_known_null(2));
+        assert!(heap.made(2));
+        let calls_live = VK_SLOT_CLEAR_CALLS.load(Relaxed);
+        assert!(heap.mirror(2, rec_c.as_ptr() as u64, false).is_some());
+        assert_eq!(
+            VK_SLOT_CLEAR_CALLS.load(Relaxed),
+            calls_live,
+            "slot already holding live descriptor must not be cleared by late deferred mirror"
+        );
+        assert!(!heap.vk_slot_null.is_known_null(2));
+        assert!(heap.made(2));
+
+        // 6. Live slot overwritten by empty record -> `make_null` MUST ALWAYS clear Vulkan slot!
+        let calls3 = VK_SLOT_CLEAR_CALLS.load(Relaxed);
+        assert!(heap.mirror(2, empty.as_ptr() as u64, false).is_none());
+        assert!(
+            VK_SLOT_CLEAR_CALLS.load(Relaxed) > calls3,
+            "live slot becoming empty/null via make_null MUST clear Vulkan slot"
+        );
+        assert!(heap.vk_slot_null.is_known_null(2));
     }
 }
 

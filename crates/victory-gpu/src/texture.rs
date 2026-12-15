@@ -118,10 +118,15 @@ pub(crate) struct Staging {
     /// every subresource; a copy recorded from the buffer while it is still
     /// set zero-fills the buffer first ([`Staging::zero_if_unwritten`]).
     unzeroed: std::sync::atomic::AtomicBool,
-    /// Phase I3: `true` when `Staging::detile` deferred detiling to Vulkan's zero-copy
-    /// compute shader (`HostImportRegion` BDA -> `vk_gpu_detile.spv` -> `VkImage`).
-    vk_gpu_detiled: std::sync::atomic::AtomicBool,
+    /// Phase I3: Vulkan detile mode (`VK_DETILE_NORMAL` / `VK_DETILE_DEFERRED_GPU` /
+    /// `VK_DETILE_CPU_CAPTURED`). Written under `self.last` lock (`Release`).
+    vk_detile_mode: std::sync::atomic::AtomicU8,
 }
+
+/// Vulkan detile states for [`Staging::vk_detile_mode`].
+const VK_DETILE_NORMAL: u8 = 0;
+const VK_DETILE_DEFERRED_GPU: u8 = 1;
+const VK_DETILE_CPU_CAPTURED: u8 = 2;
 
 /// Since the last pass line, with [`crate::pool::no_zero`]: staging pieces
 /// handed out without their zero-fill, those zero-filled where a copy from
@@ -310,9 +315,45 @@ fn plane_same() -> bool {
 static PLANES: [std::sync::atomic::AtomicU64; 3] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
-/// Frames a guarded texture is hashed at every check from its first check,
-/// and after the hash found a change the guard did not see.
+/// Frames a guarded texture is hashed at every check from its first check
+/// (when unpublished/aliased) and after the hash found a blind change.
 const HOT_FRAMES: u64 = 64;
+
+/// Initial hot window for a published, non-aliased, never-blind-changed
+/// guarded texture before it drops to [`HASH_EVERY_COLD`].
+const HOT_FRAMES_INIT: u64 = 16;
+
+/// Blind-hash cadence (frames) for hot, unpublished/aliased, or previously
+/// blind-changed guarded textures.
+const HASH_EVERY: u64 = 8;
+
+/// Blind-hash cadence (frames) for cold, unwritten, published, non-aliased
+/// textures that have never exhibited a blind change.
+const HASH_EVERY_COLD: u64 = 64;
+
+/// Returns `(hash_every, effective_hot_until)` for a guarded view-memory texture:
+/// - Cold unwritten textures that are published (guarded with no aliased view
+///   beside them), have never had a blind change (`!last.blind_changed`), and are
+///   past their initial [`HOT_FRAMES_INIT`] (16-frame) window hash every
+///   [`HASH_EVERY_COLD`] (64) frames instead of every 8 frames.
+/// - Textures within their initial 16 frames, or unpublished/aliased textures,
+///   or textures that ever exhibited a blind change keep [`HASH_EVERY`] (8) and
+///   full `last.hot_until`.
+#[inline]
+fn guard_hash_policy(last: &Last, published: bool, frame: u64) -> (u64, u64) {
+    if published && !last.blind_changed {
+        let init_until = last.first_frame.saturating_add(HOT_FRAMES_INIT);
+        let eff_hot = last.hot_until.min(init_until);
+        let every = if frame >= init_until {
+            HASH_EVERY_COLD
+        } else {
+            HASH_EVERY
+        };
+        (every, eff_hot)
+    } else {
+        (HASH_EVERY, last.hot_until)
+    }
+}
 
 /// Every how many frames a partly mapped texture is read while the guards
 /// see no write to it (reading around unmapped pages is slow).
@@ -355,11 +396,11 @@ fn hot_textures() -> bool {
 /// Where in the turn's frames a texture's turn falls. By its 64 KB block
 /// alone, big textures at aligned addresses share one turn, so most of the
 /// bytes are hashed on one frame and little on the others.
-/// `VICTORY_TEXTURE_TURN_SPREAD=1` mixes the page number instead, so the
-/// same bytes spread over all the frames.
+/// Spread is enabled by default so 64 KiB/1 MiB-aligned textures distribute
+/// evenly across turn frames (`VICTORY_TEXTURE_TURN_SPREAD=0`: legacy shift).
 fn turn_phase(start: usize) -> u64 {
     static SPREAD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *SPREAD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_TURN_SPREAD").is_some_and(|v| v == "1")) {
+    if *SPREAD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_TURN_SPREAD").is_none_or(|v| v != "0")) {
         (start as u64 >> 12).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40
     } else {
         (start >> 16) as u64
@@ -2398,9 +2439,13 @@ impl Staging {
         };
         // Phase I3: 100% Zero-Copy GPU Detile fast path (`HostImportRegion` BDA ->
         // compute SPIR-V -> `DEVICE_LOCAL` linear buffer -> `vkCmdCopyBufferToImage`).
-        let deferred_gpu = self.vk_gpu_detiled.load(Relaxed);
-        if deferred_gpu
-            || crate::vulkan_bridge::can_gpu_detile_host_import(self.memory as usize, &self.layout)
+        // Skip GPU detile when `VK_DETILE_CPU_CAPTURED` so pre-Copy bytes captured in
+        // `self.data` are uploaded instead of post-Copy overwritten guest RAM.
+        let mode = self.vk_detile_mode.load(Acquire);
+        let deferred_gpu = mode == VK_DETILE_DEFERRED_GPU;
+        if mode != VK_DETILE_CPU_CAPTURED
+            && (deferred_gpu
+                || crate::vulkan_bridge::can_gpu_detile_host_import(self.memory as usize, &self.layout))
         {
             if crate::vulkan_bridge::on_texture_gpu_detile(
                 resource,
@@ -2415,14 +2460,23 @@ impl Staging {
             crate::vk_gpu_detile::note_fallback();
             if deferred_gpu {
                 // `HostImportRegion` vanished or GPU scratch refused after `detile()` skipped
-                // CPU LUT detiling: populate `self.data` safely via CPU fallback now!
-                self.vk_gpu_detiled.store(false, Relaxed);
-                let size = self.read.min(self.layout.size as usize);
-                if size > 0 {
-                    with_read(size, |read| {
-                        crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
-                        self.detile_cpu(read, held);
-                    });
+                // CPU LUT detiling: populate `self.data` safely under `self.last` lock so a
+                // concurrent `Staging::refresh()` cannot race `self.data` writes.
+                let _last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+                if self.vk_detile_mode.load(Acquire) == VK_DETILE_DEFERRED_GPU {
+                    let held = if self.on_demand {
+                        self.detiled.load(Relaxed)
+                    } else {
+                        u32::MAX
+                    };
+                    let size = self.read.min(self.layout.size as usize);
+                    if size > 0 {
+                        with_read(size, |read| {
+                            crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
+                            self.detile_cpu(read, held);
+                        });
+                    }
+                    self.vk_detile_mode.store(VK_DETILE_NORMAL, std::sync::atomic::Ordering::Release);
                 }
             }
         }
@@ -2505,7 +2559,7 @@ impl Staging {
     /// Fast non-blocking check for whether `refresh()` is likely a trivial no-op so
     /// `Batch::refresh_textures()` can skip waking `wide_each_scoped` worker threads when
     /// fewer than 2 textures need real work.
-    pub(crate) fn fast_clean(&self) -> bool {
+    pub(crate) fn fast_clean_with(&self, frame: u64, max_w: u64) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
         if self.exact.load(Relaxed) {
             return false;
@@ -2516,18 +2570,13 @@ impl Staging {
         if self.once.load(Relaxed) && last.hash.is_some() {
             return true;
         }
-        let start = self.memory as usize;
-        let end = start.saturating_add(self.read);
-        if last.asked != 0
-            && crate::watch::published(start, end)
-            && last.asked >= crate::watch::written_max_w()
-            && last.hot_until != 0
-        {
-            let frame = crate::frame::current();
-            if look_once() && looked_already(last.looked, frame) {
-                return true;
-            }
-            if frame >= last.hot_until && !frame.wrapping_add(turn_phase(start)).is_multiple_of(8) {
+        if last.asked != 0 && last.asked >= max_w && last.hot_until != 0 {
+            let start = self.memory as usize;
+            let (hash_every, hot_until) = guard_hash_policy(&last, true, frame);
+            let would_skip = (look_once() && looked_already(last.looked, frame))
+                || ((!hot_textures() || frame >= hot_until)
+                    && !frame.wrapping_add(turn_phase(start)).is_multiple_of(hash_every));
+            if would_skip && crate::watch::published(start, start.saturating_add(self.read)) {
                 return true;
             }
         }
@@ -2548,6 +2597,42 @@ impl Staging {
         let started = std::time::Instant::now();
         let _texture = crate::timeline::span("a texture's refresh");
         let read = self.refresh_now();
+        let preparing = &crate::host::PREPARING;
+        preparing[2].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+        preparing[3].fetch_add(read as u64, Relaxed);
+    }
+
+    /// Like [`Self::refresh`], but synchronously captures the pre-overwrite
+    /// texture contents into CPU `self.data` (`VK_DETILE_CPU_CAPTURED`) so a
+    /// subsequent same-list CPU `Step::Copy` / `Step::Placed` / `Step::Run`
+    /// cannot overwrite `self.memory` before `upload_to_vulkan` runs.
+    pub(crate) fn refresh_captured(&self) {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+        let started = std::time::Instant::now();
+        let _texture = crate::timeline::span("a texture's refresh");
+        let whole = std::time::Instant::now();
+        let mut last = waited(0, || self.last.lock().unwrap_or_else(|e| e.into_inner()));
+        let read = self.refresh_locked_with(&mut last, false);
+        if self.gpu.is_none() && crate::vulkan_bridge::is_native_vulkan() {
+            let mode = self.vk_detile_mode.load(Acquire);
+            if mode == VK_DETILE_DEFERRED_GPU {
+                let held = if self.on_demand {
+                    self.detiled.load(Relaxed)
+                } else {
+                    u32::MAX
+                };
+                let size = self.read.min(self.layout.size as usize);
+                if size > 0 {
+                    with_read(size, |buf| {
+                        crate::host::copy_mapped(buf.as_mut_ptr(), self.memory, size, false);
+                        self.detile_cpu(buf, held);
+                    });
+                }
+            }
+            self.vk_detile_mode.store(VK_DETILE_CPU_CAPTURED, Release);
+        }
+        drop(last);
+        REFRESH_WAITS[3].fetch_add(whole.elapsed().as_micros() as u64, Relaxed);
         let preparing = &crate::host::PREPARING;
         preparing[2].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
         preparing[3].fetch_add(read as u64, Relaxed);
@@ -2687,6 +2772,14 @@ impl Staging {
 
     /// The refresh, `last` (this buffer's) held by the caller.
     fn refresh_locked(&self, last: &mut Last) -> usize {
+        self.refresh_locked_with(last, true)
+    }
+
+    /// The refresh, `last` (this buffer's) held by the caller, optionally
+    /// disallowing deferred Vulkan GPU detiling (`allow_gpu_detile = false`
+    /// captures bytes synchronously into CPU `self.data` with `VK_DETILE_CPU_CAPTURED`).
+    fn refresh_locked_with(&self, last: &mut Last, allow_gpu_detile: bool) -> usize {
+        let cpu_captured = !allow_gpu_detile;
         let size = self.read;
         let start = self.memory as usize;
         last.tried = true;
@@ -2695,9 +2788,10 @@ impl Staging {
         if alone && !exact && last.hash.is_some() {
             return 0;
         }
+        let is_published = !alone && crate::watch::published(start, start + size);
         if !alone
+            && !is_published
             && !crate::watch::guarded(start, start + size)
-            && !crate::watch::published(start, start + size)
             && let Some((now, any_written)) =
                 waited(1, || crate::watch::any_write_after(start, start + size, last.asked, false))
         {
@@ -2706,10 +2800,11 @@ impl Staging {
             }
             last.asked = now;
             // Read through the copy, which stands unmapped pages: memory of
-            // big pools is too slow to ask page by page.
+            // big pools is too slow to ask page by page; stay on CPU detile
+            // since `copy_mapped` already paid the read cost to tolerate holes.
             with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
-                self.detile(read);
+                self.detile_with(read, false, cpu_captured);
             });
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexWatched, size as u64);
@@ -2740,24 +2835,28 @@ impl Staging {
         let mut seen = false;
         if !alone
             && *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
-            && let Some((now, any_written)) =
+            && let Some((now, any_written)) = if is_published
+                && last.asked != 0
+                && last.asked >= crate::watch::written_max_w()
+            {
+                Some((last.asked, false))
+            } else {
                 waited(1, || crate::watch::any_write_after(start, start + size, last.asked, true))
+            }
         {
-            const HASH_EVERY: u64 = 8;
             let unwritten = last.asked != 0 && !any_written;
             last.asked = now;
             let frame = crate::frame::current();
             let phase = turn_phase(start);
-            if last.first_frame == 0 {
-                last.first_frame = frame;
-            }
             // A texture starts hot: one written that way from its first
             // frames on changes before the hash has ever caught it.
             if last.hot_until == 0 {
-                last.hot_until = frame + HOT_FRAMES;
+                last.first_frame = frame;
+                last.hot_until = frame.saturating_add(HOT_FRAMES);
             }
-            let turn = frame.wrapping_add(phase).is_multiple_of(HASH_EVERY);
-            let hot = hot_textures() && frame < last.hot_until;
+            let (hash_every, hot_until) = guard_hash_policy(last, is_published, frame);
+            let turn = frame.wrapping_add(phase).is_multiple_of(hash_every);
+            let hot = hot_textures() && frame < hot_until;
             if !exact && unwritten && !turn && !hot {
                 return 0;
             }
@@ -2777,13 +2876,17 @@ impl Staging {
             blind = unwritten;
             seen = !unwritten && partial_written();
         }
-        // A change the guard did not see: hashed at every check for a while.
+        // A change the guard did not see: always mark `blind_changed` so cold
+        // 64-frame cadence reverts to `HASH_EVERY` even if `VICTORY_TEXTURE_HOT=0`,
+        // and extend `hot_until` when `hot_textures()` is enabled.
         let found_blind = |last: &mut Last| {
-            if blind && hot_textures() {
+            if blind {
                 last.blind_changed = true;
-                last.hot_until = crate::frame::current() + HOT_FRAMES;
-                #[cfg(feature = "diagnostics")]
-                crate::copystat::add(crate::copystat::C::TexHot, 1);
+                if hot_textures() {
+                    last.hot_until = crate::frame::current() + HOT_FRAMES;
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::add(crate::copystat::C::TexHot, 1);
+                }
             }
         };
         // From here on the texture's memory may be read in place. Held until
@@ -2809,7 +2912,7 @@ impl Staging {
                     }
                     last.hash = Some(hash);
                     found_blind(last);
-                    self.detile(bytes);
+                    self.detile_with(bytes, allow_gpu_detile, cpu_captured);
                 }
                 true
             }) {
@@ -2821,13 +2924,13 @@ impl Staging {
             // texture is read through the kernel instead, whole or not at
             // all (`no_wait`).
             let Some(mapped) = crate::watch::title_memory_reading_of_now(self.memory as usize, size) else {
-                return self.refresh_unlocked(last, size, looked, blind_look);
+                return self.refresh_unlocked(last, size, looked, blind_look, allow_gpu_detile);
             };
             mapped
         } else if exact && exact_unlocked() {
             match crate::watch::title_memory_reading_of_now(self.memory as usize, size) {
                 Some(mapped) => mapped,
-                None => match self.refresh_exact_unlocked(last, size, looked, blind_look) {
+                None => match self.refresh_exact_unlocked(last, size, looked, blind_look, allow_gpu_detile) {
                     Some(read) => {
                         if read {
                             found_blind(last);
@@ -2880,7 +2983,7 @@ impl Staging {
                 if read.iter().all(|&b| b == 0) {
                     return false;
                 }
-                self.detile(read);
+                self.detile_with(read, false, cpu_captured);
                 true
             });
             #[cfg(feature = "diagnostics")]
@@ -2907,7 +3010,7 @@ impl Staging {
                 }
                 last.hash = Some(hash);
                 found_blind(last);
-                self.detile(tiled);
+                self.detile_with(tiled, allow_gpu_detile, cpu_captured);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
                 size
@@ -2925,7 +3028,7 @@ impl Staging {
         }
         last.hash = Some(hash);
         found_blind(last);
-        self.detile(tiled);
+        self.detile_with(tiled, allow_gpu_detile, cpu_captured);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
         size
@@ -2938,7 +3041,14 @@ impl Staging {
     /// next refresh (what was learnt about writes to it is forgotten, so
     /// that it is not passed over as unwritten); one never filled takes the
     /// pages that are there ([`Staging::fill`]). Returns the bytes read.
-    fn refresh_unlocked(&self, last: &mut Last, size: usize, looked: Option<u64>, blind_look: Option<bool>) -> usize {
+    fn refresh_unlocked(
+        &self,
+        last: &mut Last,
+        size: usize,
+        looked: Option<u64>,
+        blind_look: Option<bool>,
+        allow_gpu_detile: bool,
+    ) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
         let read = with_read(size, |read| {
             if !crate::host::read_into(self.memory, read) {
@@ -2948,7 +3058,7 @@ impl Staging {
             let hash = digest(read);
             if last.hash != Some(hash) {
                 last.hash = Some(hash);
-                self.detile(read);
+                self.detile_with(read, allow_gpu_detile, !allow_gpu_detile);
             }
             true
         });
@@ -2956,7 +3066,7 @@ impl Staging {
             UNLOCKED[0].fetch_add(1, Relaxed);
             size
         } else if last.hash.is_none() && fill_unlocked() {
-            self.fill(last, size)
+            self.fill(last, size, !allow_gpu_detile)
         } else {
             UNLOCKED[1].fetch_add(1, Relaxed);
             last.asked = 0;
@@ -2977,6 +3087,7 @@ impl Staging {
         size: usize,
         looked: Option<u64>,
         blind_look: Option<bool>,
+        allow_gpu_detile: bool,
     ) -> Option<bool> {
         use std::sync::atomic::Ordering::Relaxed;
         let mut changed = false;
@@ -2988,7 +3099,7 @@ impl Staging {
             let hash = digest(read);
             if last.hash != Some(hash) {
                 last.hash = Some(hash);
-                self.detile(read);
+                self.detile_with(read, allow_gpu_detile, !allow_gpu_detile);
                 changed = true;
             }
             true
@@ -3005,7 +3116,7 @@ impl Staging {
     /// change one page of it) are read when that change is over. If less
     /// was read than was mapped when the upload was recorded, or is mapped
     /// now, the texture's slots are looked at again.
-    fn fill(&self, last: &mut Last, size: usize) -> usize {
+    fn fill(&self, last: &mut Last, size: usize, cpu_captured: bool) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
         let start = self.memory as u64;
         let mut there = 0;
@@ -3021,7 +3132,7 @@ impl Staging {
             }
             if got != 0 {
                 last.hash = Some(digest(read));
-                self.detile(read);
+                self.detile_with(read, false, cpu_captured);
             }
             got
         });
@@ -3071,7 +3182,14 @@ impl Staging {
     }
 
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
-    fn detile(&self, tiled: &[u8]) {
+    ///
+    /// When `allow_gpu_detile` is true (committed/mapped memory, including `with_title`
+    /// soft-view copies and unlocked `read_into` paths), defers detiling to Vulkan GPU
+    /// compute (`on_texture_gpu_detile`, which snapshots via `safecopy::copy_title` and
+    /// falls back to `detile_cpu` under `self.last` if `false` is returned).
+    /// Partly-mapped textures (`!is_committed` / `fill`), write-watched pools, and
+    /// pre-Copy synchronous captures (`cpu_captured = true`) detile on CPU into `self.data`.
+    fn detile_with(&self, tiled: &[u8], allow_gpu_detile: bool, cpu_captured: bool) {
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
         // Levels on demand: which levels are the title's is judged here,
         // once, for what the staging buffer holds from now on. The step
@@ -3120,20 +3238,24 @@ impl Staging {
             return;
         }
         // Phase I3: Zero-copy Vulkan GPU detile fast path — skip CPU LUT detiling and
-        // staging `memcpy` entirely when the full texture is committed in-place inside a
-        // zero-copy `HostImportRegion` BDA (`upload_to_vulkan` dispatches `vk_gpu_detile.spv`).
-        if std::ptr::eq(tiled.as_ptr(), self.memory)
+        // staging `memcpy` when the texture is committed (including soft views / `with_title`;
+        // `on_texture_gpu_detile` reads via `safecopy::copy_title` and `upload_to_vulkan`
+        // falls back to locked `detile_cpu` if it returns `false`).
+        if allow_gpu_detile
             && tiled.len() >= self.layout.size as usize
             && crate::vulkan_bridge::can_gpu_detile_host_import(self.memory as usize, &self.layout)
         {
-            self.vk_gpu_detiled.store(true, Relaxed);
+            self.vk_detile_mode.store(VK_DETILE_DEFERRED_GPU, std::sync::atomic::Ordering::Release);
             if self.unzeroed.load(Relaxed) {
                 self.unzeroed.store(false, Relaxed);
             }
             return;
         }
-        self.vk_gpu_detiled.store(false, Relaxed);
         self.detile_cpu(tiled, held);
+        self.vk_detile_mode.store(
+            if cpu_captured { VK_DETILE_CPU_CAPTURED } else { VK_DETILE_NORMAL },
+            std::sync::atomic::Ordering::Release,
+        );
     }
 
     /// CPU LUT detile path into `self.data` (also used as automatic fallback if zero-copy
@@ -3940,7 +4062,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         waiting: std::sync::atomic::AtomicU64::new(0),
         exact: std::sync::atomic::AtomicBool::new(BAKING.get()),
         unzeroed: std::sync::atomic::AtomicBool::new(unzeroed),
-        vk_gpu_detiled: std::sync::atomic::AtomicBool::new(false),
+        vk_detile_mode: std::sync::atomic::AtomicU8::new(VK_DETILE_NORMAL),
         gpu,
     });
     map.insert(resource as usize, s.clone());
@@ -5024,5 +5146,49 @@ mod alias_copy_tests {
             }
             assert_eq!(texels, (37 * 19 + 18 * 9 + 9 * 4) * LAYERS as usize);
         }
+    }
+}
+
+#[cfg(test)]
+mod guard_hash_policy_tests {
+    use super::{HASH_EVERY, HASH_EVERY_COLD, HOT_FRAMES, HOT_FRAMES_INIT, Last, guard_hash_policy, turn_phase};
+
+    #[test]
+    fn cold_unwritten_published_textures_drop_to_64_frame_cadence_after_16_frames() {
+        let mut last = Last {
+            first_frame: 100,
+            hot_until: 100 + HOT_FRAMES,
+            blind_changed: false,
+            ..Default::default()
+        };
+        // Within initial 16-frame window: stays hot (eff_hot = 116) and HASH_EVERY = 8.
+        assert_eq!(guard_hash_policy(&last, true, 100), (HASH_EVERY, 100 + HOT_FRAMES_INIT));
+        assert_eq!(guard_hash_policy(&last, true, 115), (HASH_EVERY, 100 + HOT_FRAMES_INIT));
+        // Past 16 frames: cold published never-blind-changed texture hashes every 64 frames.
+        assert_eq!(guard_hash_policy(&last, true, 116), (HASH_EVERY_COLD, 100 + HOT_FRAMES_INIT));
+        assert_eq!(guard_hash_policy(&last, true, 500), (HASH_EVERY_COLD, 100 + HOT_FRAMES_INIT));
+        // Unpublished/aliased texture keeps HASH_EVERY = 8 and full HOT_FRAMES = 64.
+        assert_eq!(guard_hash_policy(&last, false, 116), (HASH_EVERY, 100 + HOT_FRAMES));
+        // Once a blind change is observed, permanently reverts to HASH_EVERY = 8 / HOT_FRAMES = 64.
+        last.blind_changed = true;
+        last.hot_until = 500 + HOT_FRAMES;
+        assert_eq!(guard_hash_policy(&last, true, 501), (HASH_EVERY, 500 + HOT_FRAMES));
+        assert_eq!(guard_hash_policy(&last, true, 600), (HASH_EVERY, 500 + HOT_FRAMES));
+    }
+
+    #[test]
+    fn turn_phase_spreads_aligned_addresses_across_cold_buckets() {
+        // 64 textures at 4 MiB-aligned addresses (which all share `(start >> 16) % 64 == 0`)
+        // must spread across many distinct buckets modulo HASH_EVERY_COLD.
+        let mut buckets = std::collections::HashSet::new();
+        for i in 0..64usize {
+            let addr = 0x1_0000_0000usize + i * (4 << 20);
+            buckets.insert(turn_phase(addr) % HASH_EVERY_COLD);
+        }
+        assert!(
+            buckets.len() >= 24,
+            "aligned addresses should distribute across turn buckets, got only {} distinct buckets",
+            buckets.len()
+        );
     }
 }

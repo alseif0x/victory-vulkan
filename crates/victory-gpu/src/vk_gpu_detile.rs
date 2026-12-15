@@ -1,14 +1,14 @@
-//! Phase I3 / Batch 3B: Race-Free Vulkan 1.3 GPU Texture Detiling (Bounded 16 MiB
-//! Snapshot-Staging Pool -> Compute SPIR-V -> `DEVICE_LOCAL` linear scratch buffer ->
+//! Phase I3 / Batch 3B: Race-Free Vulkan 1.3 GPU Texture Detiling (Bounded 64 MiB
+//! Lazy Snapshot-Staging Pool -> Compute SPIR-V -> `DEVICE_LOCAL` linear scratch buffer ->
 //! `vkCmdCopyBufferToImage`).
 //!
 //! Eliminates CPU LUT detiling for eligible large (>= 64x64) 2D textures while
-//! synchronously snapshotting tiled guest slices into a bounded 2 x 8 MiB `HOST_COHERENT`
-//! BDA staging pool (`DetileStagingPool`) so the game's streaming workers can never race
-//! against deferred Vulkan compute dispatches.
+//! synchronously snapshotting tiled guest slices into a lazily allocated, bounded
+//! 8 x 8 MiB `HOST_COHERENT` BDA staging pool (`DetileStagingPool`) so the game's
+//! streaming workers can never race against deferred Vulkan compute dispatches.
 //!
 //! Toggle: `VICTORY_VK_GPU_DETILE` (opt-in `"1"` / `"true"`; default `false` for A/B
-//! testing). Small (< 64x64), 3D, MSAA, oversized (> 8 MiB/subresource or > 16 MiB total),
+//! testing). Small (< 64x64), 3D, MSAA, oversized (> 8 MiB/subresource or > 64 MiB total),
 //! or staging-overflow textures automatically fall back to the 4-thread MT CPU LUT detiler.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -27,10 +27,10 @@ pub const MIN_GPU_DETILE_DIM: u32 = 64;
 /// Size of each bounded snapshot-staging arena (8 MiB, matching VODKA `SCRATCH_BYTES`).
 pub const STAGING_ARENA_BYTES: u64 = 8 * 1024 * 1024;
 
-/// Maximum number of snapshot-staging arenas (2 x 8 MiB = 16 MiB hard cap: zero
-/// unbounded allocation, zero command-recording stalls; overflow cleanly falls back
-/// to the MT CPU detiler).
-pub const STAGING_ARENAS: usize = 2;
+/// Maximum number of lazily created snapshot-staging arenas (8 x 8 MiB = 64 MiB hard cap:
+/// zero unbounded allocation, zero idle memory footprint, headroom for `VICTORY_VK_REC_ASYNC=1`
+/// queued batches; overflow cleanly falls back to the MT CPU detiler).
+pub const STAGING_ARENAS: usize = 8;
 
 /// Alignment of every sub-allocation inside a [`StagingArena`] (256 bytes, satisfying
 /// Vulkan BDA / storage buffer alignment and cache-line boundaries).
@@ -323,7 +323,7 @@ pub fn build_staged_subresource_dispatch(
 }
 
 // ---------------------------------------------------------------------------
-// Bounded 16 MiB Snapshot-Staging Pool (VODKA `ScratchPool` Pattern)
+// Bounded 64 MiB Lazy Snapshot-Staging Pool (VODKA `ScratchPool` Pattern)
 // ---------------------------------------------------------------------------
 
 /// Backing buffer for one [`StagingArena`]: a persistently mapped `HOST_VISIBLE |
@@ -369,9 +369,9 @@ struct StagingPoolState<B: StagingBacking> {
     creating: bool,
 }
 
-/// Bounded 2 x 8 MiB (16 MiB max) snapshot-staging pool safe across concurrent texture
-/// upload threads. Drops its `Mutex` before Vulkan buffer allocation (`creating` guard)
-/// and before returning the mapped slice for `safecopy`.
+/// Bounded 8 x 8 MiB (64 MiB max, lazily created) snapshot-staging pool safe across
+/// concurrent texture upload threads. Drops its `Mutex` before Vulkan buffer allocation
+/// (`creating` guard) and before returning the mapped slice for `safecopy`.
 pub struct StagingPool<B: StagingBacking> {
     state: Mutex<StagingPoolState<B>>,
     has_in_flight: AtomicBool,
@@ -783,7 +783,8 @@ mod vk_impl {
     /// pinned until every command buffer referencing it completes on the GPU.
     pub type DetileStagingArena = StagingArena<MappedBdaBuffer>;
 
-    /// Bounded 2 x 8 MiB (16 MiB cap) Vulkan snapshot-staging pool for race-free GPU detiling.
+    /// Bounded 8 x 8 MiB (64 MiB cap, lazily allocated) Vulkan snapshot-staging pool for
+    /// race-free GPU detiling.
     pub struct DetileStagingPool {
         dev: Arc<VulkanDevice>,
         pool: StagingPool<MappedBdaBuffer>,
@@ -905,6 +906,7 @@ mod vk_impl {
         cursor: usize,
         free: Vec<Arc<DetileScratchChunk>>,
         in_flight: Vec<(u64, Arc<DetileScratchChunk>)>,
+        creating: bool,
     }
 
     impl DetileScratchPool {
@@ -918,6 +920,7 @@ mod vk_impl {
                 cursor: 0,
                 free: Vec::new(),
                 in_flight: Vec::new(),
+                creating: false,
             }
         }
 
@@ -941,50 +944,44 @@ mod vk_impl {
             }
         }
 
-        fn reserve(
+        /// Attempts to satisfy `bytes` from the current active chunk (resetting to offset 0
+        /// if sole owner) or a recycled free chunk, without performing any Vulkan allocation.
+        /// Leaves `self.active` intact on miss so smaller concurrent allocations can still
+        /// succeed while another thread runs `vkAllocateMemory` outside the lock.
+        fn try_reserve_existing(
             &mut self,
-            dev: &Arc<VulkanDevice>,
             bytes: usize,
             done_seq: u64,
         ) -> Option<(Arc<DetileScratchChunk>, u64, u64)> {
-            if bytes == 0 || bytes > Self::MAX_SINGLE_BYTES {
-                return None;
-            }
             self.recycle(done_seq);
-            let aligned = self.cursor.next_multiple_of(256);
-            if let Some(a) = self.active.as_ref()
-                && aligned.saturating_add(bytes) <= a.capacity
-            {
-                self.cursor = aligned + bytes;
-                let off = aligned as u64;
-                return Some((Arc::clone(a), off, a.bda + off));
-            }
-            if let Some(old) = self.active.take() {
-                self.cursor = 0;
-                if Arc::strong_count(&old) == 1
-                    && old.capacity <= Self::CHUNK_BYTES
-                    && self.free.len() < Self::MAX_FREE_CHUNKS
-                {
-                    self.free.push(old);
+            if let Some(a) = self.active.as_ref() {
+                let aligned = if Arc::strong_count(a) == 1 {
+                    std::sync::atomic::fence(Ordering::Acquire);
+                    0
+                } else {
+                    self.cursor.next_multiple_of(256)
+                };
+                if aligned.saturating_add(bytes) <= a.capacity {
+                    self.cursor = aligned + bytes;
+                    let off = aligned as u64;
+                    return Some((Arc::clone(a), off, a.bda + off));
                 }
             }
             if let Some(pos) = self.free.iter().rposition(|c| c.capacity >= bytes) {
                 let chunk = self.free.swap_remove(pos);
                 let out = Arc::clone(&chunk);
                 let bda = out.bda;
-                self.active = Some(chunk);
+                if let Some(old) = self.active.replace(chunk)
+                    && Arc::strong_count(&old) == 1
+                    && old.capacity <= Self::CHUNK_BYTES
+                    && self.free.len() < Self::MAX_FREE_CHUNKS
+                {
+                    self.free.push(old);
+                }
                 self.cursor = bytes;
                 return Some((out, 0, bda));
             }
-            let cap = bytes.next_multiple_of(65_536).max(Self::CHUNK_BYTES);
-            let chunk = alloc_device_local_scratch(Arc::clone(dev), cap)?;
-            let out = Arc::clone(&chunk);
-            let bda = out.bda;
-            if cap <= Self::CHUNK_BYTES {
-                self.active = Some(chunk);
-                self.cursor = bytes;
-            }
-            Some((out, 0, bda))
+            None
         }
 
         fn track_submitted(
@@ -1162,7 +1159,7 @@ mod vk_impl {
     }
 
     /// Vulkan 1.3 snapshot-staged compute detiler (0 descriptor sets, 96-byte push
-    /// constants, bounded 2 x 8 MiB `HOST_COHERENT` snapshot staging pool + `DEVICE_LOCAL`
+    /// constants, bounded lazy 8 x 8 MiB `HOST_COHERENT` snapshot staging pool + `DEVICE_LOCAL`
     /// linear scratch ring).
     pub struct VkGpuDetiler {
         dev: Arc<VulkanDevice>,
@@ -1253,7 +1250,7 @@ mod vk_impl {
             self.patterns.lock().ok()?.intern(packed)
         }
 
-        /// Reserves `bytes` (256-byte aligned) in the bounded 16 MiB snapshot-staging pool,
+        /// Reserves `bytes` (256-byte aligned) in the bounded 64 MiB snapshot-staging pool,
         /// retiring completed submissions `<= done_seq` first.
         pub fn reserve_staging(
             &self,
@@ -1263,17 +1260,68 @@ mod vk_impl {
             self.staging.reserve_at(bytes, done_seq)
         }
 
+        /// Reserves `bytes` in the `DEVICE_LOCAL` linear detile scratch ring, releasing
+        /// `self.scratch` BEFORE calling `device.allocate_memory` so slow `nvidia.ko`
+        /// allocations never block `victory-submit` (`recycle`/`track_submitted`) or other
+        /// `ahead` workers whose requests fit in existing chunks.
         pub fn alloc_scratch(
             &self,
             bytes: usize,
             done_seq: u64,
         ) -> Option<(Arc<DetileScratchChunk>, u64, u64)> {
-            let mut pool = self.scratch.lock().ok()?;
-            let res = pool.reserve(&self.dev, bytes, done_seq);
-            if pool.in_flight.is_empty() {
-                self.scratch_has_in_flight.store(false, Ordering::Release);
+            if bytes == 0 || bytes > DetileScratchPool::MAX_SINGLE_BYTES {
+                return None;
             }
-            res
+            let cap = {
+                let mut pool = self.scratch.lock().ok()?;
+                let hit = pool.try_reserve_existing(bytes, done_seq);
+                if pool.in_flight.is_empty() {
+                    self.scratch_has_in_flight.store(false, Ordering::Release);
+                }
+                if let Some(res) = hit {
+                    return Some(res);
+                }
+                if pool.creating {
+                    return None;
+                }
+                pool.creating = true;
+                bytes
+                    .next_multiple_of(65_536)
+                    .max(DetileScratchPool::CHUNK_BYTES)
+            };
+
+            // Panic-safe guard so `creating` can never stay stuck `true` if
+            // `alloc_device_local_scratch` returns `None` or unwinds.
+            struct ScratchCreatingReset<'a>(&'a Mutex<DetileScratchPool>);
+            impl Drop for ScratchCreatingReset<'_> {
+                fn drop(&mut self) {
+                    let mut pool = self.0.lock().unwrap_or_else(|e| e.into_inner());
+                    pool.creating = false;
+                }
+            }
+            let reset_guard = ScratchCreatingReset(&self.scratch);
+
+            // ZERO locks held across `vkCreateBuffer` / `vkAllocateMemory`!
+            let chunk = alloc_device_local_scratch(Arc::clone(&self.dev), cap)?;
+            let out = Arc::clone(&chunk);
+            let bda = out.bda;
+
+            {
+                let mut pool = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+                pool.creating = false;
+                std::mem::forget(reset_guard);
+                if cap <= DetileScratchPool::CHUNK_BYTES {
+                    if let Some(old) = pool.active.replace(chunk)
+                        && Arc::strong_count(&old) == 1
+                        && old.capacity <= DetileScratchPool::CHUNK_BYTES
+                        && pool.free.len() < DetileScratchPool::MAX_FREE_CHUNKS
+                    {
+                        pool.free.push(old);
+                    }
+                    pool.cursor = bytes;
+                }
+            }
+            Some((out, 0, bda))
         }
 
         /// Retains all scratch chunks and staging arenas recorded in submission `seq`
@@ -1703,11 +1751,15 @@ mod tests {
     }
 
     #[test]
-    fn staging_pool_two_arena_overflow_and_strong_count_reuse() {
+    fn staging_pool_eight_arena_overflow_and_strong_count_reuse() {
+        assert_eq!(STAGING_ARENAS, 8);
         let pool = StagingPool::<MockBacking>::new();
         let next_id = AtomicU64::new(0);
         let mk = |cap| make_mock_arena(&next_id, cap);
         let half = STAGING_ARENA_BYTES / 2; // 4 MiB
+
+        // Lazy creation: starts at 0 arenas, grows 1 arena at a time on demand.
+        assert_eq!(pool.arena_count(), 0);
 
         // Fill Arena 0 with two 4 MiB reservations.
         let (b0, _, hold0_a) = pool.reserve_with(half, 0, mk).unwrap();
@@ -1717,24 +1769,30 @@ mod tests {
         assert_eq!(b1, hold0_a.bda() + half);
         assert_eq!(pool.arena_count(), 1);
 
-        // Next 4 MiB spills into Arena 1 (total 2 arenas).
-        let (b2, _, hold1_a) = pool.reserve_with(half, 0, mk).unwrap();
-        assert!(!Arc::ptr_eq(&hold0_a, &hold1_a));
-        assert_eq!(b2, hold1_a.bda());
-        assert_eq!(pool.arena_count(), 2);
+        // Fill Arenas 1..=6 (each 8 MiB) plus first 4 MiB of Arena 7 (total 8 arenas).
+        let mut full_holds = Vec::new();
+        for idx in 1..(STAGING_ARENAS - 1) {
+            let (_, _, hold_full) = pool.reserve_with(STAGING_ARENA_BYTES, 0, mk).unwrap();
+            full_holds.push(hold_full);
+            assert_eq!(pool.arena_count(), idx + 1);
+        }
+        let (b_last_a, _, hold_last_a) = pool.reserve_with(half, 0, mk).unwrap();
+        assert!(!Arc::ptr_eq(&hold0_a, &hold_last_a));
+        assert_eq!(b_last_a, hold_last_a.bda());
+        assert_eq!(pool.arena_count(), STAGING_ARENAS);
 
-        // 5 MiB cannot fit in remaining 4 MiB of Arena 1 and cap is 2 arenas -> None (CPU fallback).
+        // 5 MiB cannot fit in remaining 4 MiB of Arena 7 and cap is 8 arenas -> None (CPU fallback).
         assert!(pool.reserve_with(half + 256, 0, mk).is_none());
-        assert_eq!(pool.arena_count(), 2);
+        assert_eq!(pool.arena_count(), STAGING_ARENAS);
 
-        // Fill the remaining 4 MiB of Arena 1 -> both arenas now 100% full.
-        let (b3, _, hold1_b) = pool.reserve_with(half, 0, mk).unwrap();
-        assert!(Arc::ptr_eq(&hold1_a, &hold1_b));
-        assert_eq!(b3, hold1_a.bda() + half);
+        // Fill the remaining 4 MiB of Arena 7 -> all 8 arenas (64 MiB) now 100% full.
+        let (b_last_b, _, hold_last_b) = pool.reserve_with(half, 0, mk).unwrap();
+        assert!(Arc::ptr_eq(&hold_last_a, &hold_last_b));
+        assert_eq!(b_last_b, hold_last_a.bda() + half);
 
-        // Any further request cleanly returns `None` without allocating a 3rd arena.
+        // Any further request cleanly returns `None` without allocating a 9th arena.
         assert!(pool.reserve_with(256, 0, mk).is_none());
-        assert_eq!(pool.arena_count(), 2);
+        assert_eq!(pool.arena_count(), STAGING_ARENAS);
 
         // Dropping only one of two holds on Arena 0 leaves strong_count == 2 -> still full!
         drop(hold0_a);
@@ -1746,10 +1804,14 @@ mod tests {
         let (reused_bda, _, hold0_reused) = pool.reserve_with(STAGING_ARENA_BYTES, 0, mk).unwrap();
         assert_eq!(reused_bda, arena0_bda, "idle arena must reset to offset 0");
         assert_eq!(hold0_reused.used(), STAGING_ARENA_BYTES);
-        assert_eq!(pool.arena_count(), 2);
-        assert_eq!(next_id.load(Ordering::Relaxed), 2, "must never allocate > 2 arenas");
+        assert_eq!(pool.arena_count(), STAGING_ARENAS);
+        assert_eq!(
+            next_id.load(Ordering::Relaxed),
+            STAGING_ARENAS as u64,
+            "must never allocate > STAGING_ARENAS arenas"
+        );
 
-        drop((hold1_a, hold1_b, hold0_reused));
+        drop((full_holds, hold_last_a, hold_last_b, hold0_reused));
     }
 
     #[test]
@@ -1758,32 +1820,44 @@ mod tests {
         let next_id = AtomicU64::new(0);
         let mk = |cap| make_mock_arena(&next_id, cap);
 
-        // Reserve both full 8 MiB arenas and submit them at seq 10 and seq 20.
-        let (bda0, _, a0) = pool.reserve_with(STAGING_ARENA_BYTES, 0, mk).unwrap();
-        let (bda1, _, a1) = pool.reserve_with(STAGING_ARENA_BYTES, 0, mk).unwrap();
-        pool.track_submitted(10, vec![a0], 0);
-        pool.track_submitted(20, vec![a1], 0);
-        assert_eq!(pool.in_flight_count(), 2);
+        // Reserve all 8 full 8 MiB arenas and submit them at seq 10, 20, ..., 80.
+        let mut bdas = Vec::with_capacity(STAGING_ARENAS);
+        for i in 0..STAGING_ARENAS {
+            let (bda, _, arena) = pool.reserve_with(STAGING_ARENA_BYTES, 0, mk).unwrap();
+            bdas.push(bda);
+            pool.track_submitted(((i + 1) * 10) as u64, vec![arena], 0);
+        }
+        assert_eq!(pool.arena_count(), STAGING_ARENAS);
+        assert_eq!(pool.in_flight_count(), STAGING_ARENAS);
 
-        // While done_seq < 10, both arenas stay pinned -> overflow returns None.
+        // While done_seq < 10, all 8 arenas stay pinned -> overflow returns None.
         assert!(pool.reserve_with(256, 9, mk).is_none());
 
         // Once GPU reaches seq 10, Arena 0 retires automatically inside `reserve_with`!
         let (reused_bda0, _, a0_again) = pool.reserve_with(4096, 10, mk).unwrap();
-        assert_eq!(reused_bda0, bda0);
-        assert_eq!(pool.in_flight_count(), 1);
+        assert_eq!(reused_bda0, bdas[0]);
+        assert_eq!(pool.in_flight_count(), STAGING_ARENAS - 1);
 
         // Synchronous submit (`seq <= done_seq`) releases immediately without pinning.
         pool.track_submitted(15, vec![a0_again], 15);
-        assert_eq!(pool.in_flight_count(), 1);
+        assert_eq!(pool.in_flight_count(), STAGING_ARENAS - 1);
         let (sync_reused, _, a0_sync) = pool.reserve_with(STAGING_ARENA_BYTES, 15, mk).unwrap();
-        assert_eq!(sync_reused, bda0);
+        assert_eq!(sync_reused, bdas[0]);
 
-        // Explicit `recycle(20)` frees Arena 1 too.
-        pool.recycle(20);
+        // Partial `recycle(completed_seq)` retires only arenas with `seq <= 40` (seqs 20, 30, 40).
+        pool.recycle(40);
+        assert_eq!(pool.in_flight_count(), STAGING_ARENAS - 4);
+        let (reused_bda1, _, a1_again) = pool.reserve_with(STAGING_ARENA_BYTES, 40, mk).unwrap();
+        assert_eq!(reused_bda1, bdas[1]);
+
+        // Full `recycle(80)` retires all remaining arenas (seqs 50..=80).
+        pool.recycle(80);
         assert_eq!(pool.in_flight_count(), 0);
-        let (reused_bda1, _, a1_again) = pool.reserve_with(STAGING_ARENA_BYTES, 20, mk).unwrap();
-        assert_eq!(reused_bda1, bda1);
+        assert_eq!(
+            next_id.load(Ordering::Relaxed),
+            STAGING_ARENAS as u64,
+            "recycling must reuse existing arenas without allocating past STAGING_ARENAS"
+        );
 
         drop((a0_sync, a1_again));
     }
@@ -1823,7 +1897,7 @@ mod tests {
 
         // 2. Concurrent multi-thread reservation stress test: 8 threads hammer the pool,
         //    write unique thread patterns into their reserved slices, verify no corruption,
-        //    and assert total arenas never exceed `STAGING_ARENAS` (2).
+        //    and assert total arenas never exceed `STAGING_ARENAS` (8).
         std::thread::scope(|s| {
             for tid in 0..8u8 {
                 let pool = Arc::clone(&pool);
@@ -1946,17 +2020,29 @@ mod tests {
 
     #[test]
     fn can_fit_in_staging_pool_caps_oversized_textures() {
-        // 2048x2048 BC7 full mip chain: mip 0 = 4 MiB <= 8 MiB, total ~5.33 MiB <= 16 MiB -> fits.
+        // 2048x2048 BC7 full mip chain: mip 0 = 4 MiB <= 8 MiB, total ~5.33 MiB <= 32 MiB -> fits.
         let mut ok_2k =
             Layout::new(&desc_2d(2048, 2048, 1, 12, 16, 4, Swizzle::SW_64KB_R_X)).unwrap();
         ok_2k.configure_xor(PipeConfig::Pipes32Packers8);
         assert!(can_fit_in_staging_pool(&ok_2k));
 
-        // 1024x1024 BC7 6-slice cubemap: mip 0 = 1 MiB, total ~8 MiB <= 16 MiB -> fits.
+        // 1024x1024 BC7 6-slice cubemap: mip 0 = 1 MiB, total ~8 MiB <= 32 MiB -> fits.
         let mut ok_cube =
             Layout::new(&desc_2d(1024, 1024, 6, 11, 16, 4, Swizzle::SW_64KB_R_X)).unwrap();
         ok_cube.configure_xor(PipeConfig::Pipes32Packers8);
         assert!(can_fit_in_staging_pool(&ok_cube));
+
+        // 2048x2048 BC7 4-slice array: ~21.3 MiB <= 32 MiB total cap (4 x 8 MiB) -> fits!
+        let mut ok_array4 =
+            Layout::new(&desc_2d(2048, 2048, 4, 12, 16, 4, Swizzle::SW_64KB_R_X)).unwrap();
+        ok_array4.configure_xor(PipeConfig::Pipes32Packers8);
+        assert!(can_fit_in_staging_pool(&ok_array4));
+
+        // 2048x2048 BC7 8-slice array: ~42.7 MiB <= 64 MiB total cap (8 x 8 MiB) -> fits!
+        let mut ok_array8 =
+            Layout::new(&desc_2d(2048, 2048, 8, 12, 16, 4, Swizzle::SW_64KB_R_X)).unwrap();
+        ok_array8.configure_xor(PipeConfig::Pipes32Packers8);
+        assert!(can_fit_in_staging_pool(&ok_array8));
 
         // 4096x4096 BC7: mip 0 = 16 MiB > 8 MiB arena -> rejects cleanly for CPU fallback.
         let mut too_big_mip =
@@ -1964,9 +2050,9 @@ mod tests {
         too_big_mip.configure_xor(PipeConfig::Pipes32Packers8);
         assert!(!can_fit_in_staging_pool(&too_big_mip));
 
-        // 2048x2048 BC7 4-slice array: ~21.3 MiB > 16 MiB total cap -> rejects cleanly.
+        // 2048x2048 BC7 13-slice array: ~69.3 MiB > 64 MiB total cap -> rejects cleanly.
         let mut too_big_array =
-            Layout::new(&desc_2d(2048, 2048, 4, 12, 16, 4, Swizzle::SW_64KB_R_X)).unwrap();
+            Layout::new(&desc_2d(2048, 2048, 13, 12, 16, 4, Swizzle::SW_64KB_R_X)).unwrap();
         too_big_array.configure_xor(PipeConfig::Pipes32Packers8);
         assert!(!can_fit_in_staging_pool(&too_big_array));
     }

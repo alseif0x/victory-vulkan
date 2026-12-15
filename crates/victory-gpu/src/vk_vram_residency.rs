@@ -1138,10 +1138,10 @@ pub fn subtract_intervals(
 
 /// Default bounded CPU mirror cache size in MiB for `DEVICE_LOCAL` VRAM slabs
 /// (`slab.mapped.is_null()`). Controlled by `VICTORY_VK_VRAM_MIRROR_MB` (`0` disables).
-/// 512 MiB = 8192 × 64 KiB pages = 32 MiB/shard across 16 shards.
-pub const DEFAULT_VRAM_MIRROR_MB: usize = 512;
+/// 1024 MiB = 16384 × 64 KiB pages = 16 MiB/shard across 64 shards.
+pub const DEFAULT_VRAM_MIRROR_MB: usize = 1024;
 
-/// Reads `VICTORY_VK_VRAM_MIRROR_MB` (default `512` MiB = 8192 × 64 KiB pages, max `1024` MiB).
+/// Reads `VICTORY_VK_VRAM_MIRROR_MB` (default `1024` MiB = 16384 × 64 KiB pages, max `1024` MiB).
 pub fn vram_mirror_max_pages() -> usize {
     static PAGES: OnceLock<usize> = OnceLock::new();
     *PAGES.get_or_init(|| {
@@ -1315,6 +1315,64 @@ pub enum MirrorDiffStatus {
     StageFull,
 }
 
+/// Internal result of an unlocked guest-vs-mirror direct diff probe.
+enum DirectDiffResult {
+    /// Guest slice matched the mirror byte-for-byte; 0 bytes written to `now_buf`.
+    Unchanged,
+    /// Single-pass 64B-block mask diff: ONLY differing 64B blocks were written to `now_buf`.
+    ChangedMask([u64; 16]),
+    /// Prefix-skipping diff (non-64B-multiple tail slice): `now_buf[first_off..nbytes]` populated.
+    ChangedFrom(usize),
+}
+
+#[inline]
+fn mirror_runs_from_64b_mask(
+    dirty_blocks: &[u64; 16],
+    len: usize,
+    out_runs: &mut Vec<(usize, usize)>,
+) {
+    #[cfg(windows)]
+    {
+        crate::safecopy::runs_from_64b_mask(dirty_blocks, len, 0, out_runs);
+    }
+    #[cfg(not(windows))]
+    {
+        out_runs.clear();
+        let max_bytes = len.min(65_536);
+        if max_bytes == 0 {
+            return;
+        }
+        let total_blocks = max_bytes.div_ceil(64);
+        let word_count = total_blocks.div_ceil(64);
+        for (word_idx, &raw) in dirty_blocks.iter().enumerate().take(word_count) {
+            let mut w = raw;
+            if word_idx + 1 == word_count {
+                let rem = total_blocks - word_idx * 64;
+                if rem < 64 {
+                    w &= (1u64 << rem) - 1;
+                }
+            }
+            while w != 0 {
+                let tz = w.trailing_zeros() as usize;
+                let ones = (w >> tz).trailing_ones() as usize;
+                let run_start = (word_idx * 64 + tz) << 6;
+                let run_end = ((word_idx * 64 + tz + ones) << 6).min(max_bytes);
+                match out_runs.last_mut() {
+                    Some(last) if run_start <= last.0.saturating_add(last.1) => {
+                        last.1 = run_end - last.0;
+                    }
+                    _ => out_runs.push((run_start, run_end - run_start)),
+                }
+                let next_bit = tz + ones;
+                if next_bit >= 64 {
+                    break;
+                }
+                w &= !((1u64 << next_bit) - 1);
+            }
+        }
+    }
+}
+
 const MIRROR_SHARDS: usize = 64;
 
 #[inline]
@@ -1373,23 +1431,40 @@ impl MirrorShard {
         v
     }
 
+    #[inline]
+    fn alloc_fresh_buf() -> Arc<[u8]> {
+        // SAFETY: zero-initialized `[u8; 65_536]` has all bytes valid.
+        unsafe { Arc::<[u8]>::new_zeroed_slice(65_536).assume_init() }
+    }
+
+    #[inline]
+    fn try_pop_free_buf(&mut self) -> Option<Arc<[u8]>> {
+        while let Some(buf) = self.free_bufs.pop() {
+            if Arc::strong_count(&buf) == 1 {
+                return Some(buf);
+            }
+        }
+        None
+    }
+
     fn alloc_buf_from(free_bufs: &mut Vec<Arc<[u8]>>) -> Arc<[u8]> {
         while let Some(buf) = free_bufs.pop() {
             if Arc::strong_count(&buf) == 1 {
                 return buf;
             }
         }
-        // SAFETY: zero-initialized `[u8; 65_536]` has all bytes valid.
-        unsafe { Arc::<[u8]>::new_zeroed_slice(65_536).assume_init() }
+        Self::alloc_fresh_buf()
     }
 
     fn alloc_buf(&mut self) -> Arc<[u8]> {
         Self::alloc_buf_from(&mut self.free_bufs)
     }
 
+    const MAX_FREE_BUFS_PER_SHARD: usize = 32;
+
     #[inline]
     fn recycle_buf(free_bufs: &mut Vec<Arc<[u8]>>, buf: Arc<[u8]>) {
-        if free_bufs.len() < 4 && Arc::strong_count(&buf) == 1 {
+        if free_bufs.len() < Self::MAX_FREE_BUFS_PER_SHARD && Arc::strong_count(&buf) == 1 {
             free_bufs.push(buf);
         }
     }
@@ -1531,70 +1606,6 @@ impl MirrorShard {
         Arc::get_mut(&mut buf).expect("fresh Arc")[..now.len()].copy_from_slice(now);
         self.insert_entry(key, buf, now.len());
         (MirrorDiffResult::StageFull, true)
-    }
-
-    fn diff_or_seed_into<F>(
-        &mut self,
-        slab_raw: u64,
-        dst_off: usize,
-        now: &[u8],
-        runs_out: &mut Vec<(usize, usize)>,
-        diff_fn: F,
-    ) -> (MirrorDiffStatus, bool)
-    where
-        F: FnOnce(&[u8], &[u8], &mut Vec<(usize, usize)>),
-    {
-        runs_out.clear();
-        if self.max_pages == 0 {
-            return (MirrorDiffStatus::StageFull, false);
-        }
-        let key = (slab_raw, dst_off);
-        if let Some(&idx) = self.index.get(&key)
-            && self.entries[idx].is_some()
-        {
-            let valid_len = {
-                let slot = self.entries[idx].as_mut().unwrap();
-                slot.ref_bit = true;
-                slot.valid_len
-            };
-            if valid_len == now.len() {
-                self.hits += 1;
-                {
-                    let slot = self.entries[idx].as_ref().unwrap();
-                    diff_fn(&slot.data[..now.len()], now, runs_out);
-                }
-                if runs_out.is_empty() {
-                    self.false_dirty += 1;
-                    self.bytes_saved += now.len() as u64;
-                    return (MirrorDiffStatus::Unchanged, false);
-                }
-                let ver = self.bump_ver();
-                let slot = self.entries[idx].as_mut().unwrap();
-                let data_mut = Self::make_slot_data_mut(&mut self.free_bufs, &mut slot.data, now.len());
-                let mut staged = 0usize;
-                for &(off, len) in runs_out.iter() {
-                    data_mut[off..off + len].copy_from_slice(&now[off..off + len]);
-                    staged += len;
-                }
-                slot.version = ver;
-                self.bytes_saved += now.len().saturating_sub(staged) as u64;
-                return (MirrorDiffStatus::Changed, true);
-            }
-            // Length changed (rare tail boundary): refresh whole page in-place.
-            self.misses += 1;
-            let ver = self.bump_ver();
-            let slot = self.entries[idx].as_mut().unwrap();
-            let data_mut = Self::make_slot_data_mut(&mut self.free_bufs, &mut slot.data, 0);
-            data_mut[..now.len()].copy_from_slice(now);
-            slot.valid_len = now.len();
-            slot.version = ver;
-            return (MirrorDiffStatus::StageFull, true);
-        }
-        self.misses += 1;
-        let mut buf = self.alloc_buf();
-        Arc::get_mut(&mut buf).expect("fresh Arc")[..now.len()].copy_from_slice(now);
-        self.insert_entry(key, buf, now.len());
-        (MirrorDiffStatus::StageFull, true)
     }
 
     fn seed_page(&mut self, slab_raw: u64, dst_off: usize, now: &[u8]) -> bool {
@@ -1827,9 +1838,63 @@ impl VramSlabMirrorCache {
         res
     }
 
-    /// Zero-allocation variant of [`Self::diff_or_seed`]: diffs `now` against the cached mirror
-    /// for `(slab_raw, dst_off)` into caller-provided `runs_out` using `diff_fn(was, now, runs_out)`,
-    /// updating the mirror in-place.
+    /// Installs an already-populated `buf` (`buf[..valid_len] == now`) into `shard_slot` for
+    /// `key` under a brief shard lock, updating an existing slot or inserting a new one.
+    fn install_seed_buf(
+        shard_slot: &MirrorShardSlot,
+        key: (u64, usize),
+        buf: Arc<[u8]>,
+        valid_len: usize,
+    ) {
+        let mut shard = shard_slot.mtx.lock().unwrap_or_else(|e| e.into_inner());
+        shard.misses += 1;
+        if let Some(&idx) = shard.index.get(&key)
+            && shard.entries[idx].is_some()
+        {
+            let ver = shard.bump_ver();
+            let shard_ref = &mut *shard;
+            let slot = shard_ref.entries[idx].as_mut().unwrap();
+            let old = std::mem::replace(&mut slot.data, buf);
+            slot.valid_len = valid_len;
+            slot.ref_bit = true;
+            slot.version = ver;
+            MirrorShard::recycle_buf(&mut shard_ref.free_bufs, old);
+        } else {
+            shard.insert_entry(key, buf, valid_len);
+        }
+        shard_slot.mut_gen.fetch_add(1, Ordering::Release);
+    }
+
+    /// Copies `now` into `free_buf` (or a freshly allocated 64 KiB `Arc<[u8]>`) with ZERO locks
+    /// held, then installs it into `shard_slot` under a brief O(1) lock.
+    fn seed_unlocked(
+        shard_slot: &MirrorShardSlot,
+        key: (u64, usize),
+        now: &[u8],
+        free_buf: Option<Arc<[u8]>>,
+    ) {
+        let mut buf = free_buf.unwrap_or_else(MirrorShard::alloc_fresh_buf);
+        Arc::get_mut(&mut buf).expect("unique mirror buf")[..now.len()].copy_from_slice(now);
+        Self::install_seed_buf(shard_slot, key, buf, now.len());
+    }
+
+    /// Zero-allocation, unlocked-diff variant of [`Self::diff_or_seed`]: diffs `now` against
+    /// the cached mirror for `(slab_raw, dst_off)` into caller-provided `runs_out` using
+    /// `diff_fn(was, now, runs_out)`, WITHOUT holding `shard_slot.mtx` across `diff_fn` or
+    /// full-page 64 KiB copies.
+    ///
+    /// Uses the same snapshot + monotonic `version` / `mut_gen` verification pattern as
+    /// [`Self::diff_guest_or_seed_into`]:
+    /// - Probe under a brief shard lock (~20 ns) clones `Arc<[u8]>` (`was_arc`) and records
+    ///   `(ver0, mut_gen0)`, then drops the lock before running `diff_fn`.
+    /// - `Unchanged`: fast-paths via `mut_gen.load(Acquire) == mut_gen0` with zero second lock;
+    ///   if `mut_gen` advanced, re-checks `slot.version == ver0` under a brief lock.
+    /// - `Changed`: tiny patches (`<= 4 KiB` with unique `Arc`) update in-place under a brief
+    ///   version-checked lock; larger changes (or contended `Arc`) copy `now` into a recycled/new
+    ///   `Arc<[u8]>` UNLOCKED and perform an O(1) pointer swap under a version-checked lock.
+    /// - Any concurrent invalidation, eviction, or ABA version mismatch (`slot.version != ver0`)
+    ///   clears `runs_out`, re-seeds the mirror unlocked with `now`, and returns
+    ///   [`MirrorDiffStatus::StageFull`].
     pub fn diff_or_seed_into<F>(
         &self,
         slab_raw: u64,
@@ -1841,6 +1906,10 @@ impl VramSlabMirrorCache {
     where
         F: FnOnce(&[u8], &[u8], &mut Vec<(usize, usize)>),
     {
+        /// Maximum changed-byte count patched in-place under the shard lock (~100 ns);
+        /// larger updates copy `now` unlocked and O(1)-swap the `Arc<[u8]>`.
+        const INLINE_PATCH_MAX_BYTES: usize = 4096;
+
         runs_out.clear();
         if self.max_pages == 0 || now.is_empty() || now.len() > 65_536 {
             return MirrorDiffStatus::StageFull;
@@ -1850,12 +1919,157 @@ impl VramSlabMirrorCache {
         }
         let s_idx = mirror_shard_idx(slab_raw, dst_off >> 16);
         let shard_slot = &self.shards[s_idx];
-        let mut shard = shard_slot.mtx.lock().unwrap_or_else(|e| e.into_inner());
-        let (res, mutated) = shard.diff_or_seed_into(slab_raw, dst_off, now, runs_out, diff_fn);
-        if mutated {
-            shard_slot.mut_gen.fetch_add(1, Ordering::Release);
+        let key = (slab_raw, dst_off);
+
+        // Phase 1: brief shard lock to snapshot `Arc<[u8]>` on hit, or pop a recycled buf on miss.
+        let probe: Result<(Arc<[u8]>, u64, u64), Option<Arc<[u8]>>> = {
+            let mut shard = shard_slot.mtx.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(&idx) = shard.index.get(&key)
+                && let Some(slot) = shard.entries[idx].as_mut()
+                && slot.valid_len == now.len()
+            {
+                slot.ref_bit = true;
+                let mut_gen0 = shard_slot.mut_gen.load(Ordering::Relaxed);
+                Ok((Arc::clone(&slot.data), slot.version, mut_gen0))
+            } else {
+                Err(shard.try_pop_free_buf())
+            }
+        };
+
+        let (was_arc, ver0, mut_gen0) = match probe {
+            Ok(hit) => hit,
+            Err(free_buf) => {
+                Self::seed_unlocked(shard_slot, key, now, free_buf);
+                return MirrorDiffStatus::StageFull;
+            }
+        };
+
+        // Phase 2: ZERO locks held across the 64 KiB AVX2 diff!
+        diff_fn(&was_arc[..now.len()], now, runs_out);
+        // Drop our `Arc` clone BEFORE re-locking so `strong_count` returns to 1 on uncontended hits.
+        drop(was_arc);
+
+        // Phase 3a: Unchanged fast path (lock-free when shard had no mutations).
+        if runs_out.is_empty() {
+            std::sync::atomic::compiler_fence(Ordering::SeqCst);
+            if shard_slot.mut_gen.load(Ordering::Acquire) == mut_gen0 {
+                shard_slot.lf_hits.fetch_add(1, Ordering::Relaxed);
+                shard_slot.lf_false_dirty.fetch_add(1, Ordering::Relaxed);
+                shard_slot
+                    .lf_bytes_saved
+                    .fetch_add(now.len() as u64, Ordering::Relaxed);
+                return MirrorDiffStatus::Unchanged;
+            }
+            let free_buf = {
+                let mut shard = shard_slot.mtx.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(&idx) = shard.index.get(&key)
+                    && let Some(slot) = shard.entries[idx].as_ref()
+                    && slot.version == ver0
+                    && slot.valid_len == now.len()
+                {
+                    shard.hits += 1;
+                    shard.false_dirty += 1;
+                    shard.bytes_saved += now.len() as u64;
+                    return MirrorDiffStatus::Unchanged;
+                }
+                shard.try_pop_free_buf()
+            };
+            // Entry was invalidated, evicted, or updated concurrently: re-seed & StageFull!
+            Self::seed_unlocked(shard_slot, key, now, free_buf);
+            return MirrorDiffStatus::StageFull;
         }
-        res
+
+        // Phase 3b: Changed path — compute staged bytes unlocked, then write back without ever
+        // holding the shard lock across a 64 KiB copy.
+        let staged: usize = runs_out.iter().map(|&(_, len)| len).sum();
+        let free_buf: Option<Arc<[u8]>> = if staged <= INLINE_PATCH_MAX_BYTES {
+            let mut shard = shard_slot.mtx.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(&idx) = shard.index.get(&key)
+                && shard.entries[idx]
+                    .as_ref()
+                    .is_some_and(|s| s.version == ver0 && s.valid_len == now.len())
+            {
+                if Arc::strong_count(&shard.entries[idx].as_ref().unwrap().data) == 1 {
+                    let ver = shard.bump_ver();
+                    let slot = shard.entries[idx].as_mut().unwrap();
+                    let data_mut =
+                        Arc::get_mut(&mut slot.data).expect("unique Arc under shard mutex");
+                    for &(off, len) in runs_out.iter() {
+                        data_mut[off..off + len].copy_from_slice(&now[off..off + len]);
+                    }
+                    slot.version = ver;
+                    shard_slot.mut_gen.fetch_add(1, Ordering::Release);
+                    shard.hits += 1;
+                    shard.bytes_saved += now.len().saturating_sub(staged) as u64;
+                    return MirrorDiffStatus::Changed;
+                }
+                // Another reader concurrently holds a snapshot of this exact slot: fall through
+                // to unlocked copy + O(1) swap so we don't COW-copy 64 KiB under the shard lock.
+                shard.try_pop_free_buf()
+            } else {
+                // Concurrent invalidation/eviction/ABA version mismatch!
+                let fb = shard.try_pop_free_buf();
+                drop(shard);
+                runs_out.clear();
+                Self::seed_unlocked(shard_slot, key, now, fb);
+                return MirrorDiffStatus::StageFull;
+            }
+        } else {
+            let mut shard = shard_slot.mtx.lock().unwrap_or_else(|e| e.into_inner());
+            let still_same = shard.index.get(&key).is_some_and(|&idx| {
+                shard.entries[idx]
+                    .as_ref()
+                    .is_some_and(|s| s.version == ver0 && s.valid_len == now.len())
+            });
+            let fb = shard.try_pop_free_buf();
+            drop(shard);
+            if !still_same {
+                runs_out.clear();
+                Self::seed_unlocked(shard_slot, key, now, fb);
+                return MirrorDiffStatus::StageFull;
+            }
+            fb
+        };
+
+        // Unlocked 64 KiB copy into recycled/fresh buffer, then O(1) version-checked swap!
+        let mut buf = free_buf.unwrap_or_else(MirrorShard::alloc_fresh_buf);
+        Arc::get_mut(&mut buf).expect("unique mirror buf")[..now.len()].copy_from_slice(now);
+        let mut shard = shard_slot.mtx.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&idx) = shard.index.get(&key)
+            && shard.entries[idx]
+                .as_ref()
+                .is_some_and(|s| s.version == ver0 && s.valid_len == now.len())
+        {
+            let ver = shard.bump_ver();
+            let shard_ref = &mut *shard;
+            let slot = shard_ref.entries[idx].as_mut().unwrap();
+            let old = std::mem::replace(&mut slot.data, buf);
+            slot.version = ver;
+            MirrorShard::recycle_buf(&mut shard_ref.free_bufs, old);
+            shard_slot.mut_gen.fetch_add(1, Ordering::Release);
+            shard_ref.hits += 1;
+            shard_ref.bytes_saved += now.len().saturating_sub(staged) as u64;
+            return MirrorDiffStatus::Changed;
+        }
+        // Raced during unlocked copy: install `buf` directly as a seed and report StageFull!
+        runs_out.clear();
+        shard.misses += 1;
+        if let Some(&idx) = shard.index.get(&key)
+            && shard.entries[idx].is_some()
+        {
+            let ver = shard.bump_ver();
+            let shard_ref = &mut *shard;
+            let slot = shard_ref.entries[idx].as_mut().unwrap();
+            let old = std::mem::replace(&mut slot.data, buf);
+            slot.valid_len = now.len();
+            slot.ref_bit = true;
+            slot.version = ver;
+            MirrorShard::recycle_buf(&mut shard_ref.free_bufs, old);
+        } else {
+            shard.insert_entry(key, buf, now.len());
+        }
+        shard_slot.mut_gen.fetch_add(1, Ordering::Release);
+        MirrorDiffStatus::StageFull
     }
 
     /// Fused single-pass guest-vs-mirror diff for `DEVICE_LOCAL` VRAM slabs.
@@ -1863,20 +2077,24 @@ impl VramSlabMirrorCache {
     /// When a live mirror entry exists with `valid_len == nbytes` and `can_direct_diff && safecopy_on`,
     /// clones the entry's `Arc<[u8]>` under the shard lock (~20 ns), RELEASES the shard lock BEFORE
     /// reading guest memory (eliminating any AB-BA deadlock with VEH / `xmem::PHYSICAL`), and runs
-    /// `crate::safecopy::diff_against` in a single AVX2 pass:
-    /// - `Some(None)` (unchanged): returns `MirrorDiffStatus::Unchanged` with ZERO writes to `now_buf`
-    ///   or the mirror after verifying no concurrent invalidation occurred.
-    /// - `Some(Some(first_off))`: computes exact coalesced runs over `[first_off..nbytes]` offset by
-    ///   `first_off` (matching `diff_or_seed_into` bit-for-bit), updates only changed runs in the
-    ///   mirror, and returns `MirrorDiffStatus::Changed` (`now_buf[off..off+len]` holds guest bytes
-    ///   for every `(off, len)` in `runs_out`).
+    /// `crate::safecopy::diff_against_mask_no_soft` (for 64B-multiple slices `<= 64 KiB`, eliminating
+    /// both the per-page `LAZY.read()` soft check and the second 64 KiB diff pass!) or
+    /// `crate::safecopy::diff_against_no_soft` (for non-64B-multiple slices):
+    /// - Unchanged: returns `MirrorDiffStatus::Unchanged` with ZERO writes to `now_buf` or the
+    ///   mirror after verifying no concurrent invalidation occurred.
+    /// - Changed (64B mask fast path): converts `dirty_blocks` directly into contiguous `(off, len)`
+    ///   runs (`gap_bytes = 0`, so every byte in every run was written to `now_buf`), updates only
+    ///   those runs in the mirror, and returns `MirrorDiffStatus::Changed`.
+    /// - Changed (non-64B-multiple path): computes exact coalesced runs over `[first_off..nbytes]`
+    ///   via `diff_fn`, updates only changed runs in the mirror, and returns `MirrorDiffStatus::Changed`.
     /// - Otherwise (miss, size mismatch, fault/no-AVX2, `!can_direct_diff`, or concurrent
     ///   invalidation): calls `read_fallback(&mut now_buf[..nbytes])` with ZERO locks held and
     ///   falls back cleanly to [`Self::diff_or_seed_into`].
     ///
     /// # Safety
-    /// `pg_lo` is a guest address that may fault (handled cleanly by `safecopy::diff_against` when
-    /// `safecopy_on` is true); `now_buf.len() >= nbytes`.
+    /// `pg_lo` is a guest address that may fault (handled cleanly by `safecopy` VEH when
+    /// `safecopy_on` is true); `can_direct_diff == true` asserts the caller has already verified
+    /// `[pg_lo..pg_lo + nbytes)` contains no soft views; `now_buf.len() >= nbytes`.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn diff_guest_or_seed_into<R, F>(
         &self,
@@ -1906,8 +2124,31 @@ impl VramSlabMirrorCache {
                 #[cfg(windows)]
                 {
                     // SAFETY: caller guarantees `pg_lo` is a guest address handled by VEH
-                    // `safecopy::diff_against`, and zero mirror shard locks are held here.
-                    unsafe { crate::safecopy::diff_against(pg_lo as *const u8, was, out) }
+                    // `safecopy`, `!page_has_soft` when `can_direct_diff`, and zero mirror
+                    // shard locks are held here.
+                    if was.len() <= 65_536 && (was.len() & 63) == 0 {
+                        let mut dirty_blocks = [0u64; 16];
+                        match unsafe {
+                            crate::safecopy::diff_against_mask_no_soft(
+                                pg_lo as *const u8,
+                                was,
+                                out,
+                                &mut dirty_blocks,
+                            )
+                        } {
+                            Some(false) => Some(DirectDiffResult::Unchanged),
+                            Some(true) => Some(DirectDiffResult::ChangedMask(dirty_blocks)),
+                            None => None,
+                        }
+                    } else {
+                        match unsafe {
+                            crate::safecopy::diff_against_no_soft(pg_lo as *const u8, was, out)
+                        } {
+                            Some(None) => Some(DirectDiffResult::Unchanged),
+                            Some(Some(first_off)) => Some(DirectDiffResult::ChangedFrom(first_off)),
+                            None => None,
+                        }
+                    }
                 }
                 #[cfg(not(windows))]
                 {
@@ -1934,7 +2175,7 @@ impl VramSlabMirrorCache {
         diff_fn: F,
     ) -> MirrorDiffStatus
     where
-        D: FnMut(&[u8], &mut [u8]) -> Option<Option<usize>>,
+        D: FnMut(&[u8], &mut [u8]) -> Option<DirectDiffResult>,
         R: FnMut(&mut [u8]),
         F: Fn(&[u8], &[u8], &mut Vec<(usize, usize)>),
     {
@@ -1969,8 +2210,8 @@ impl VramSlabMirrorCache {
             };
             if let Some((was_arc, ver0, mut_gen0)) = probe {
                 // ZERO locks held while touching guest memory!
-                match direct_diff(&was_arc[..nbytes], &mut now_buf[..nbytes]) {
-                    Some(None) => {
+                let changed_ready = match direct_diff(&was_arc[..nbytes], &mut now_buf[..nbytes]) {
+                    Some(DirectDiffResult::Unchanged) => {
                         drop(was_arc);
                         std::sync::atomic::compiler_fence(Ordering::SeqCst);
                         if shard_slot.mut_gen.load(Ordering::Acquire) == mut_gen0 {
@@ -1993,8 +2234,17 @@ impl VramSlabMirrorCache {
                             return MirrorDiffStatus::Unchanged;
                         }
                         // Entry was invalidated/evicted/re-seeded concurrently: fall back cleanly.
+                        false
                     }
-                    Some(Some(first_off)) if first_off < nbytes => {
+                    Some(DirectDiffResult::ChangedMask(mask)) => {
+                        // Single-pass AVX2 mask: `gap_bytes = 0` ensures EVERY byte in every
+                        // emitted `(off, len)` run was freshly written into `now_buf` (zero
+                        // unwritten gap blocks!).
+                        mirror_runs_from_64b_mask(&mask, nbytes, runs_out);
+                        drop(was_arc);
+                        true
+                    }
+                    Some(DirectDiffResult::ChangedFrom(first_off)) if first_off < nbytes => {
                         diff_fn(
                             &was_arc[first_off..nbytes],
                             &now_buf[first_off..nbytes],
@@ -2007,48 +2257,49 @@ impl VramSlabMirrorCache {
                         }
                         // Drop our `Arc` clone BEFORE re-locking so `strong_count` returns to 1.
                         drop(was_arc);
-                        let mut shard = shard_slot.mtx.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some(&idx) = shard.index.get(&key)
-                            && shard.entries[idx]
-                                .as_ref()
-                                .is_some_and(|s| s.version == ver0 && s.valid_len == nbytes)
-                        {
-                            if runs_out.is_empty() {
-                                shard.hits += 1;
-                                shard.false_dirty += 1;
-                                shard.bytes_saved += nbytes as u64;
-                                return MirrorDiffStatus::Unchanged;
-                            }
-                            let ver = shard.bump_ver();
-                            let shard_ref = &mut *shard;
-                            let slot = shard_ref.entries[idx].as_mut().unwrap();
-                            let data_mut = MirrorShard::make_slot_data_mut(
-                                &mut shard_ref.free_bufs,
-                                &mut slot.data,
-                                nbytes,
-                            );
-                            let mut staged = 0usize;
-                            for &(off, len) in runs_out.iter() {
-                                data_mut[off..off + len]
-                                    .copy_from_slice(&now_buf[off..off + len]);
-                                staged += len;
-                            }
-                            slot.version = ver;
-                            shard_slot.mut_gen.fetch_add(1, Ordering::Release);
-                            shard_ref.hits += 1;
-                            shard_ref.bytes_saved += nbytes.saturating_sub(staged) as u64;
-                            return MirrorDiffStatus::Changed;
+                        true
+                    }
+                    Some(DirectDiffResult::ChangedFrom(_)) | None => {
+                        drop(was_arc);
+                        false
+                    }
+                };
+                if changed_ready {
+                    let mut shard = shard_slot.mtx.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(&idx) = shard.index.get(&key)
+                        && shard.entries[idx]
+                            .as_ref()
+                            .is_some_and(|s| s.version == ver0 && s.valid_len == nbytes)
+                    {
+                        if runs_out.is_empty() {
+                            shard.hits += 1;
+                            shard.false_dirty += 1;
+                            shard.bytes_saved += nbytes as u64;
+                            return MirrorDiffStatus::Unchanged;
                         }
-                        // Entry changed while unlocked: drop lock, clear runs, fall back to full read.
-                        drop(shard);
-                        runs_out.clear();
+                        let ver = shard.bump_ver();
+                        let shard_ref = &mut *shard;
+                        let slot = shard_ref.entries[idx].as_mut().unwrap();
+                        let data_mut = MirrorShard::make_slot_data_mut(
+                            &mut shard_ref.free_bufs,
+                            &mut slot.data,
+                            nbytes,
+                        );
+                        let mut staged = 0usize;
+                        for &(off, len) in runs_out.iter() {
+                            data_mut[off..off + len]
+                                .copy_from_slice(&now_buf[off..off + len]);
+                            staged += len;
+                        }
+                        slot.version = ver;
+                        shard_slot.mut_gen.fetch_add(1, Ordering::Release);
+                        shard_ref.hits += 1;
+                        shard_ref.bytes_saved += nbytes.saturating_sub(staged) as u64;
+                        return MirrorDiffStatus::Changed;
                     }
-                    Some(Some(_)) => {
-                        drop(was_arc);
-                    }
-                    None => {
-                        drop(was_arc);
-                    }
+                    // Entry changed while unlocked: drop lock, clear runs, fall back to full read.
+                    drop(shard);
+                    runs_out.clear();
                 }
             }
         }
@@ -4442,6 +4693,105 @@ mod vk_impl {
             true
         }
 
+        /// Direct-stage variant of [`Self::on_heapfeed_copy_from_guest`] for Stage-B
+        /// `victory-vk-rec` mid-batch `VkCmd::CopyBuffer` fallbacks: snapshots live guest bytes
+        /// from `src_va` (respecting `cards_own` heap 4 & 5) and calls `(self.cb.stage_upload_batch)`
+        /// directly (which routes into `victory-vk-rec`'s thread-local `INLINE_SLAB_UPLOADS`),
+        /// NEVER touching `heapfeed_queue`, `HEAPFEED_PENDING`, or `heapfeed_flush_lock`
+        /// (preventing AB-BA lock inversion with Stage A and Batch `K+1` -> Batch `K` bleed).
+        pub fn stage_heapfeed_copy_from_guest_direct(
+            &self,
+            dst_va: usize,
+            src_va: usize,
+            len: usize,
+        ) -> bool {
+            if len == 0 || src_va < 0x10000 || !self.cfg.heapfeed_enabled {
+                return false;
+            }
+            let Some((h_start, h_end)) = heapfeed_span() else {
+                return false;
+            };
+            let dst_end = dst_va.saturating_add(len);
+            if dst_va >= h_end || dst_end <= h_start {
+                return false;
+            }
+            let from = dst_va.max(h_start);
+            let to = dst_end.min(h_end);
+            if from >= to {
+                return false;
+            }
+            let pieces = if cards_own_definitely_disjoint(from, to, HeapFeedEvent::Layer) {
+                FilteredPieces::Single([(from, to)])
+            } else {
+                let own = HEAPFEED_CARDS_OWN.read().unwrap_or_else(|e| e.into_inner());
+                heapfeed_filter_pieces_fast(
+                    from,
+                    to,
+                    HeapFeedEvent::Layer,
+                    &own.heap4,
+                    &own.heap4_and_5,
+                )
+            };
+            if pieces.is_empty() {
+                return false;
+            }
+            // Snapshot arbitrary guest `piece_src` bytes BEFORE touching any HeapFeed lock so
+            // `read_title_safe` -> `xmem::soft_read` / `LAZY` fault can never invert locks.
+            let piece_slice = pieces.as_slice();
+            let total_cap: usize = piece_slice.iter().map(|&(a, b)| b - a).sum();
+            let mut spans: Vec<(usize, usize, usize)> = Vec::with_capacity(piece_slice.len());
+            let mut flat_data: Vec<u8> = Vec::with_capacity(total_cap);
+            for &(a, b) in piece_slice {
+                let piece_len = b - a;
+                let rel_off = a - h_start;
+                let piece_src = src_va.saturating_add(a - dst_va);
+                let flat_start = flat_data.len();
+                flat_data.resize(flat_start + piece_len, 0);
+                if read_title_safe(piece_src, &mut flat_data[flat_start..flat_start + piece_len]) {
+                    spans.push((rel_off, flat_start, piece_len));
+                } else {
+                    flat_data.truncate(flat_start);
+                }
+            }
+            if spans.is_empty() {
+                return false;
+            }
+            let (epoch, buf_off, buf_arc) = {
+                let hf = self.heapfeed_buf.read().unwrap_or_else(|e| e.into_inner());
+                let Some((ep, hf_start, hf_end, off, ref b)) = *hf else {
+                    return false;
+                };
+                if hf_start != h_start || hf_end != h_end {
+                    return false;
+                }
+                (ep, off, Arc::clone(b))
+            };
+            if HEAPFEED_EPOCH.load(Ordering::Acquire) != epoch {
+                return false;
+            }
+            let staged_pieces = spans.len() as u64;
+            let (staged_ops, staged_bytes) = (self.cb.stage_upload_batch)(
+                buf_arc.buffer,
+                buf_off as u64,
+                &spans,
+                &flat_data,
+            );
+            METRICS.heapfeed_events[HeapFeedEvent::Layer as usize]
+                .fetch_add(staged_pieces, Ordering::Relaxed);
+            METRICS
+                .hf_layer_writes
+                .fetch_add(staged_pieces, Ordering::Relaxed);
+            if staged_ops > 0 {
+                METRICS.uploads.fetch_add(staged_ops, Ordering::Relaxed);
+                METRICS
+                    .upload_bytes
+                    .fetch_add(staged_bytes, Ordering::Relaxed);
+                true
+            } else {
+                false
+            }
+        }
+
         /// Drains all queued `HeapFeed` announcements, coalesces overlapping/touching and
         /// safe non-`cards_own` small-gap spans in strict chronological last-writer-wins
         /// order into strictly disjoint regions using reusable scratch buffers, and batch-
@@ -4660,7 +5010,28 @@ mod vk_impl {
         /// using an already-resolved `(class, entry_start, entry_len)` without a second
         /// `self.lookup()` / `Arc::clone`.
         pub fn note_gpu_write_hit(&self, hit: &ResidentHit, va: usize, len: usize, is_copy_dest: bool) {
-            self.note_gpu_write_inner(hit.class, hit.entry_start, hit.entry_len, va, len, is_copy_dest);
+            self.note_gpu_write_inner(hit.class, hit.entry_start, hit.entry_len, va, len, is_copy_dest, None);
+        }
+
+        /// Variant of [`Self::note_gpu_write_hit`] routing `ResidencyClass::CopyBack` writes
+        /// into caller-provided `inline_cb` when `Some` instead of locking `self.pending_cb`.
+        pub fn note_gpu_write_hit_into(
+            &self,
+            hit: &ResidentHit,
+            va: usize,
+            len: usize,
+            is_copy_dest: bool,
+            inline_cb: Option<&mut CopyBackScheduler>,
+        ) {
+            self.note_gpu_write_inner(
+                hit.class,
+                hit.entry_start,
+                hit.entry_len,
+                va,
+                len,
+                is_copy_dest,
+                inline_cb,
+            );
         }
 
         /// Notes a GPU write (UAV bind or `CopyBuffer` destination) to `[va, va + len)`.
@@ -4668,6 +5039,19 @@ mod vk_impl {
         /// - For `BufObj`: triggers `Leave` so host mirroring takes over safely.
         /// - For `CopyBack`: schedules the written sub-range for behind-submit async copyback.
         pub fn note_gpu_write(&self, va: usize, len: usize, is_copy_dest: bool) {
+            self.note_gpu_write_into(va, len, is_copy_dest, None);
+        }
+
+        /// Variant of [`Self::note_gpu_write`] routing `ResidencyClass::CopyBack` writes into
+        /// `inline_cb` when `Some` instead of locking `self.pending_cb` (for Stage-B
+        /// `victory-vk-rec` batch-local isolation).
+        pub fn note_gpu_write_into(
+            &self,
+            va: usize,
+            len: usize,
+            is_copy_dest: bool,
+            inline_cb: Option<&mut CopyBackScheduler>,
+        ) {
             if !any_resident() {
                 return;
             }
@@ -4694,7 +5078,7 @@ mod vk_impl {
                 };
                 (e.class, e.start, e.len())
             };
-            self.note_gpu_write_inner(found.0, found.1, found.2, va, len, is_copy_dest);
+            self.note_gpu_write_inner(found.0, found.1, found.2, va, len, is_copy_dest, inline_cb);
         }
 
         fn note_gpu_write_inner(
@@ -4705,6 +5089,7 @@ mod vk_impl {
             va: usize,
             len: usize,
             is_copy_dest: bool,
+            inline_cb: Option<&mut CopyBackScheduler>,
         ) {
             match class {
                 ResidencyClass::BufObj => {
@@ -4717,7 +5102,9 @@ mod vk_impl {
                 }
                 ResidencyClass::CopyBack => {
                     let off = va.saturating_sub(entry_start);
-                    if let Ok(mut sched) = self.pending_cb.lock() {
+                    if let Some(sched) = inline_cb {
+                        sched.record_write(entry_start, entry_len, off, len);
+                    } else if let Ok(mut sched) = self.pending_cb.lock() {
                         sched.record_write(entry_start, entry_len, off, len);
                     }
                 }
@@ -4750,6 +5137,18 @@ mod vk_impl {
             *ON.get_or_init(|| std::env::var_os("VICTORY_VK_VRAM_SPARE_WRITTEN").is_some_and(|v| v == "1"))
         }
 
+        /// Drains and coalesces all pending `CopyBack` ranges from `self.pending_cb`
+        /// (for per-batch Stage-A -> Stage-B isolation).
+        pub fn drain_pending_copybacks(&self) -> Vec<ScheduledCopyBack> {
+            let Ok(mut sched) = self.pending_cb.lock() else {
+                return Vec::new();
+            };
+            if sched.is_empty() {
+                return Vec::new();
+            }
+            sched.drain_coalesced()
+        }
+
         /// Records behind-submit `vkCmdCopyBuffer` commands for all dirty `CopyBack` ranges
         /// written in the current command submission. Returns the in-flight descriptors to
         /// hand to `CompletionHub` (or land synchronously on `need_wait`).
@@ -4758,15 +5157,18 @@ mod vk_impl {
             cmd: vk::CommandBuffer,
             recorded_gpu_work: &mut bool,
         ) -> Vec<InFlightCopyBack> {
-            let scheduled = {
-                let Ok(mut sched) = self.pending_cb.lock() else {
-                    return Vec::new();
-                };
-                if sched.is_empty() {
-                    return Vec::new();
-                }
-                sched.drain_coalesced()
-            };
+            let scheduled = self.drain_pending_copybacks();
+            self.record_scheduled_copybacks(cmd, scheduled, recorded_gpu_work)
+        }
+
+        /// Records `vkCmdCopyBuffer` commands for pre-drained `scheduled` `CopyBack` ranges
+        /// (used by Stage-B `victory-vk-rec` with batch-isolated `ScheduledCopyBack`s).
+        pub fn record_scheduled_copybacks(
+            &self,
+            cmd: vk::CommandBuffer,
+            scheduled: Vec<ScheduledCopyBack>,
+            recorded_gpu_work: &mut bool,
+        ) -> Vec<InFlightCopyBack> {
             if scheduled.is_empty() {
                 return Vec::new();
             }
@@ -5752,7 +6154,7 @@ mod tests {
 
     #[test]
     fn vram_slab_mirror_cache_diffs_false_dirty_and_evicts_lru() {
-        assert_eq!(DEFAULT_VRAM_MIRROR_MB, 512);
+        assert_eq!(DEFAULT_VRAM_MIRROR_MB, 1024);
         // `MIRROR_SHARDS * 2` total pages across `MIRROR_SHARDS` (64) shards -> 2 pages per shard.
         // Pages 0, `MIRROR_SHARDS`, `MIRROR_SHARDS * 2` all hash to the exact same shard!
         let cache = VramSlabMirrorCache::new(MIRROR_SHARDS * 2);
@@ -5878,6 +6280,233 @@ mod tests {
     }
 
     #[test]
+    fn vram_slab_mirror_diff_or_seed_into_unlocked_aba_and_multithreaded() {
+        use std::sync::{Arc, Barrier};
+
+        let cache = Arc::new(VramSlabMirrorCache::new(MIRROR_SHARDS * 16));
+        let mut runs = Vec::new();
+        let mut page = vec![0x31u8; 65_536];
+        let diff_fn = |was: &[u8], now: &[u8], out: &mut Vec<(usize, usize)>| {
+            changed_runs_fast_into(now, was, 64, out);
+        };
+
+        // Seed key (7, 0).
+        assert_eq!(
+            cache.diff_or_seed_into(7, 0, &page, &mut runs, diff_fn),
+            MirrorDiffStatus::StageFull
+        );
+
+        // 1. Re-entrant `invalidate_range` from INSIDE `diff_fn` on the same shard/key:
+        //    proves `shard_slot.mtx` is NOT held during `diff_fn` (would deadlock otherwise!)
+        //    and prevents a stale `Unchanged` result.
+        assert_eq!(
+            cache.diff_or_seed_into(7, 0, &page, &mut runs, |was, now, out| {
+                cache.invalidate_range(7, 0, 65_536);
+                diff_fn(was, now, out);
+            }),
+            MirrorDiffStatus::StageFull
+        );
+        assert!(runs.is_empty());
+        assert_eq!(
+            cache.diff_or_seed_into(7, 0, &page, &mut runs, diff_fn),
+            MirrorDiffStatus::Unchanged
+        );
+
+        // 2. Classic ABA on the exact same slot index: invalidate + re-seed with different bytes
+        //    inside `diff_fn` while `now == was` -> version mismatch forces `StageFull`.
+        let other_bytes = vec![0xA5u8; 65_536];
+        assert_eq!(
+            cache.diff_or_seed_into(7, 0, &page, &mut runs, |was, now, out| {
+                cache.invalidate_range(7, 0, 65_536);
+                cache.seed_page(7, 0, &other_bytes);
+                diff_fn(was, now, out);
+            }),
+            MirrorDiffStatus::StageFull
+        );
+        assert!(runs.is_empty());
+        // Mirror was re-seeded to `page` (not `other_bytes`).
+        assert_eq!(
+            cache.diff_or_seed_into(7, 0, &page, &mut runs, diff_fn),
+            MirrorDiffStatus::Unchanged
+        );
+
+        // 3. Small change (<= 4 KiB) raced by concurrent `seed_page` -> clears `runs`, `StageFull`.
+        page[128..192].fill(0x7E);
+        assert_eq!(
+            cache.diff_or_seed_into(7, 0, &page, &mut runs, |was, now, out| {
+                diff_fn(was, now, out);
+                assert!(!out.is_empty());
+                cache.seed_page(7, 0, &other_bytes);
+            }),
+            MirrorDiffStatus::StageFull
+        );
+        assert!(runs.is_empty());
+        assert_eq!(
+            cache.diff_or_seed_into(7, 0, &page, &mut runs, diff_fn),
+            MirrorDiffStatus::Unchanged
+        );
+
+        // 4. Large change (> 4 KiB, unlocked 64 KiB copy + O(1) Arc swap): uncontended + raced.
+        page[8192..24_576].fill(0x5C);
+        assert_eq!(
+            cache.diff_or_seed_into(7, 0, &page, &mut runs, diff_fn),
+            MirrorDiffStatus::Changed
+        );
+        assert_eq!(runs, vec![(8192, 16_384)]);
+        assert_eq!(
+            cache.diff_or_seed_into(7, 0, &page, &mut runs, diff_fn),
+            MirrorDiffStatus::Unchanged
+        );
+
+        page[32_768..49_152].fill(0x9D);
+        assert_eq!(
+            cache.diff_or_seed_into(7, 0, &page, &mut runs, |was, now, out| {
+                diff_fn(was, now, out);
+                assert_eq!(out.as_slice(), &[(32_768, 16_384)]);
+                cache.seed_page(7, 0, &other_bytes);
+            }),
+            MirrorDiffStatus::StageFull
+        );
+        assert!(runs.is_empty());
+        assert_eq!(
+            cache.diff_or_seed_into(7, 0, &page, &mut runs, diff_fn),
+            MirrorDiffStatus::Unchanged
+        );
+
+        // 5. Multi-threaded stress test: 8 threads all colliding on the EXACT SAME shard!
+        //    - 4 workers own exclusive pages in shard `s0` and verify bit-exact GPU reconstruction
+        //      across unchanged, small (<= 4 KiB), and large (> 4 KiB) diffs.
+        //    - 4 workers concurrently hammer shared hot keys in `s0` with diff, seed, and invalidate.
+        let s0 = mirror_shard_idx(42, 0);
+        for k in 0..8usize {
+            assert_eq!(mirror_shard_idx(42, k * MIRROR_SHARDS), s0);
+        }
+        let barrier = Arc::new(Barrier::new(8));
+        std::thread::scope(|scope| {
+            // 4 exclusive-page exact-diff workers
+            for tid in 0..4usize {
+                let cache = Arc::clone(&cache);
+                let barrier = Arc::clone(&barrier);
+                scope.spawn(move || {
+                    let dst_off = (tid * MIRROR_SHARDS) << 16;
+                    let mut guest = vec![(tid as u8).wrapping_mul(37).wrapping_add(1); 65_536];
+                    let mut gpu_sim = vec![0u8; 65_536];
+                    let mut local_runs = Vec::new();
+                    barrier.wait();
+                    for round in 0..120usize {
+                        match round % 4 {
+                            0 => {
+                                // Unchanged repeat (except round 0 cold miss).
+                            }
+                            1 => {
+                                // Small mutation (<= 4 KiB): exercises fast inline patch.
+                                let at = (round * 257 + tid * 64) % 65_000;
+                                guest[at..at + 96].fill((round ^ tid) as u8);
+                            }
+                            2 => {
+                                // Large mutation (> 4 KiB): exercises unlocked copy + O(1) swap.
+                                let at = (round * 128) % 48_000;
+                                guest[at..at + 12_288].fill((round.wrapping_mul(13) ^ tid) as u8);
+                            }
+                            _ => {
+                                // Scattered sub-page mutations across cache lines.
+                                for k in 0..8usize {
+                                    let pos = (k * 8192 + round * 17 + tid) % 65_536;
+                                    guest[pos] = guest[pos].wrapping_add(1);
+                                }
+                            }
+                        }
+                        let st = cache.diff_or_seed_into(
+                            42,
+                            dst_off,
+                            &guest,
+                            &mut local_runs,
+                            diff_fn,
+                        );
+                        match st {
+                            MirrorDiffStatus::StageFull => {
+                                assert!(local_runs.is_empty());
+                                gpu_sim.copy_from_slice(&guest);
+                            }
+                            MirrorDiffStatus::Changed => {
+                                assert!(!local_runs.is_empty());
+                                for &(off, len) in &local_runs {
+                                    gpu_sim[off..off + len].copy_from_slice(&guest[off..off + len]);
+                                }
+                            }
+                            MirrorDiffStatus::Unchanged => {
+                                assert!(local_runs.is_empty());
+                            }
+                        }
+                        assert_eq!(
+                            gpu_sim, guest,
+                            "tid={tid} round={round} status={st:?} gpu_sim diverged from guest"
+                        );
+                    }
+                });
+            }
+
+            // 4 contended-key ABA / invalidation / concurrent-diff workers in the same shard
+            for tid in 4..8usize {
+                let cache = Arc::clone(&cache);
+                let barrier = Arc::clone(&barrier);
+                scope.spawn(move || {
+                    let hot_a = (4 * MIRROR_SHARDS) << 16;
+                    let hot_b = (5 * MIRROR_SHARDS) << 16;
+                    let mut buf = vec![0u8; 65_536];
+                    let mut local_runs = Vec::new();
+                    barrier.wait();
+                    for round in 0..160usize {
+                        let off = if (round + tid) % 2 == 0 { hot_a } else { hot_b };
+                        match (round + tid) % 5 {
+                            0 => {
+                                cache.invalidate_range(42, off, off + 65_536);
+                            }
+                            1 => {
+                                buf.fill((round ^ tid) as u8);
+                                cache.seed_page(42, off, &buf);
+                            }
+                            2 => {
+                                // Small change on shared key (triggers strong_count > 1 COW path too).
+                                buf[0..128].fill((round.wrapping_mul(7) ^ tid) as u8);
+                                let _ = cache.diff_or_seed_into(
+                                    42,
+                                    off,
+                                    &buf,
+                                    &mut local_runs,
+                                    diff_fn,
+                                );
+                            }
+                            _ => {
+                                // Large change on shared key.
+                                buf[4096..20_480].fill((round.wrapping_mul(11) ^ tid) as u8);
+                                let _ = cache.diff_or_seed_into(
+                                    42,
+                                    off,
+                                    &buf,
+                                    &mut local_runs,
+                                    diff_fn,
+                                );
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        // After all threads join, hot keys converge cleanly to Unchanged on re-seed.
+        let final_page = vec![0x6Au8; 65_536];
+        for k in [4usize, 5usize] {
+            let off = (k * MIRROR_SHARDS) << 16;
+            cache.seed_page(42, off, &final_page);
+            assert_eq!(
+                cache.diff_or_seed_into(42, off, &final_page, &mut runs, diff_fn),
+                MirrorDiffStatus::Unchanged
+            );
+        }
+    }
+
+    #[test]
     fn vram_slab_mirror_diff_guest_matches_diff_or_seed_bit_exact() {
         assert_eq!(MIRROR_SHARDS, 64);
         let ref_cache = VramSlabMirrorCache::new(256);
@@ -5894,25 +6523,25 @@ mod tests {
         let diff_fn = |was: &[u8], now: &[u8], out: &mut Vec<(usize, usize)>| {
             changed_runs_fast_into(now, was, 64, out);
         };
-        let sim_direct_diff = |src: &[u8], was: &[u8], out: &mut [u8]| -> Option<Option<usize>> {
+        let sim_direct_diff = |src: &[u8], was: &[u8], out: &mut [u8]| -> Option<DirectDiffResult> {
             assert_eq!(src.len(), was.len());
             assert_eq!(was.len(), out.len());
             let mut i = 0usize;
             while i + 64 <= src.len() {
                 if src[i..i + 64] != was[i..i + 64] {
                     out[i..].copy_from_slice(&src[i..]);
-                    return Some(Some(i));
+                    return Some(DirectDiffResult::ChangedFrom(i));
                 }
                 i += 64;
             }
             while i < src.len() {
                 if src[i] != was[i] {
                     out[i..].copy_from_slice(&src[i..]);
-                    return Some(Some(i));
+                    return Some(DirectDiffResult::ChangedFrom(i));
                 }
                 i += 1;
             }
-            Some(None)
+            Some(DirectDiffResult::Unchanged)
         };
 
         // 1. Cold miss: falls back to `read_fallback` and seeds both caches identically.
@@ -6053,7 +6682,7 @@ mod tests {
         assert_eq!(s_raced, MirrorDiffStatus::StageFull);
         assert_eq!(fallback_calls, 3);
 
-        // 6. Exercise live `diff_guest_or_seed_into` (including `safecopy::diff_against` on Windows).
+        // 6. Exercise live `diff_guest_or_seed_into` (including single-pass mask diff on Windows).
         let live_cache = VramSlabMirrorCache::new(256);
         let mut live_runs = Vec::new();
         let mut live_now = vec![0xDDu8; 65_536];
@@ -6089,6 +6718,7 @@ mod tests {
         };
         assert_eq!(live_st1, MirrorDiffStatus::Unchanged);
         guest[12_345..12_360].fill(0xEF);
+        live_now.fill(0xDD);
         let live_st2 = unsafe {
             live_cache.diff_guest_or_seed_into(
                 99,
@@ -6104,8 +6734,97 @@ mod tests {
             )
         };
         assert_eq!(live_st2, MirrorDiffStatus::Changed);
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        assert_eq!(live_runs, vec![(12_288, 128)]);
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
         assert_eq!(live_runs, vec![(12_345, 15)]);
-        assert_eq!(&live_now[12_345..12_360], &guest[12_345..12_360]);
+        for &(off, len) in &live_runs {
+            assert_eq!(&live_now[off..off + len], &guest[off..off + len]);
+        }
+        // Mirror is now 100% synced with `guest`: immediate repeat is Unchanged.
+        let live_st3 = unsafe {
+            live_cache.diff_guest_or_seed_into(
+                99,
+                0,
+                guest.as_ptr() as usize,
+                guest.len(),
+                &mut live_now,
+                true,
+                true,
+                &mut live_runs,
+                |dst| dst.copy_from_slice(&guest),
+                diff_fn,
+            )
+        };
+        assert_eq!(live_st3, MirrorDiffStatus::Unchanged);
+
+        // 7. Single-pass `DirectDiffResult::ChangedMask` path: leaves equal 64B blocks unwritten,
+        //    never bridges stale gap bytes, and keeps mirror 100% bit-exact.
+        let mask_cache = VramSlabMirrorCache::new(256);
+        let mut mask_now = vec![0x77u8; 65_536];
+        let mut mask_runs = Vec::new();
+        let sim_mask_diff = |src: &[u8], was: &[u8], out: &mut [u8]| -> Option<DirectDiffResult> {
+            let mut m = [0u64; 16];
+            let mut any = false;
+            for blk in 0..(src.len() >> 6) {
+                let lo = blk << 6;
+                let hi = lo + 64;
+                if src[lo..hi] != was[lo..hi] {
+                    out[lo..hi].copy_from_slice(&src[lo..hi]);
+                    m[blk >> 6] |= 1u64 << (blk & 63);
+                    any = true;
+                }
+            }
+            Some(if any {
+                DirectDiffResult::ChangedMask(m)
+            } else {
+                DirectDiffResult::Unchanged
+            })
+        };
+        assert_eq!(
+            mask_cache.diff_guest_or_seed_into_with(
+                77,
+                0,
+                guest.len(),
+                &mut mask_now,
+                true,
+                &mut mask_runs,
+                |was, out| sim_mask_diff(&guest, was, out),
+                |dst| dst.copy_from_slice(&guest),
+                diff_fn,
+            ),
+            MirrorDiffStatus::StageFull
+        );
+        // Mutate blocks 0 and 2 (leaving block 1 unchanged as a 64B gap!) + word-boundary 63, 64.
+        guest[10] ^= 0x11;
+        guest[130] ^= 0x22;
+        guest[63 * 64 + 5] ^= 0x33;
+        guest[64 * 64 + 7] ^= 0x44;
+        mask_now.fill(0x99); // poison sentinel to catch any stale-gap copy!
+        assert_eq!(
+            mask_cache.diff_guest_or_seed_into_with(
+                77,
+                0,
+                guest.len(),
+                &mut mask_now,
+                true,
+                &mut mask_runs,
+                |was, out| sim_mask_diff(&guest, was, out),
+                |dst| dst.copy_from_slice(&guest),
+                diff_fn,
+            ),
+            MirrorDiffStatus::Changed
+        );
+        assert_eq!(mask_runs, vec![(0, 64), (128, 64), (63 * 64, 128)]);
+        // Block 1 (64..128) was never written and never staged, and mirror stays bit-exact!
+        assert!(mask_now[64..128].iter().all(|&b| b == 0x99));
+        for &(off, len) in &mask_runs {
+            assert_eq!(&mask_now[off..off + len], &guest[off..off + len]);
+        }
+        assert_eq!(
+            mask_cache.diff_or_seed_into(77, 0, &guest, &mut mask_runs, diff_fn),
+            MirrorDiffStatus::Unchanged
+        );
     }
 
     #[test]

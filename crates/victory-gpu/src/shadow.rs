@@ -1307,7 +1307,7 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, DirtyRanges)> {
 pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize, (usize, u32, u32))) -> usize {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let mut all: Vec<Arc<Shadow>> = buffers_read().values().filter_map(|e| e.shadow.clone()).collect();
-    all.extend(LOOSE.write().unwrap_or_else(|e| e.into_inner()).values().cloned());
+    all.extend(LOOSE.read().unwrap_or_else(|e| e.into_inner()).values().cloned());
     // (An imaged copy has no CPU side to compare with: `data` is null.)
     all.retain(|s| s.place.is_none() && !s.imaged && s.watched.load(Ordering::Relaxed) == 1);
     all.sort_by_key(|s| s.id);
@@ -5825,7 +5825,7 @@ static TAKEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 #[cfg(feature = "diagnostics")]
 pub(crate) fn window_trim() -> [u64; 5] {
     let cut = {
-        let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
         trim(loose.iter().map(|(&(start, bytes), s)| {
             let asked = [s.asked[0].load(Ordering::Relaxed), s.asked[1].load(Ordering::Relaxed)];
             (start, bytes, asked, s.unsized_asks.load(Ordering::Relaxed) > 0)
@@ -5866,7 +5866,7 @@ fn trim(windows: impl Iterator<Item = (u64, u64, [u64; 2], bool)>) -> [u64; 3] {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn windows() -> [u64; 3] {
     let asked: u64 = {
-        let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
         loose
             .values()
             .map(|s| {
@@ -5890,7 +5890,7 @@ pub(crate) fn windows() -> [u64; 3] {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn window_use() -> [u64; 8] {
     let mut out = [0u64; 8];
-    let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
     for s in loose.values() {
         let pages = s.copied.iter().filter(|at| at.load(Ordering::Relaxed) != 0).count() as u64;
         out[0] += (pages * PAGE as u64).min(s.len);
@@ -5987,7 +5987,7 @@ pub(crate) fn memory() -> [u64; 6] {
         same_bytes();
     }
     let (windows, window_bytes) = {
-        let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
         // Each copy once: a window may stand under several keys.
         let mut seen = std::collections::HashSet::new();
         let bytes: u64 = loose
@@ -8987,22 +8987,104 @@ pub(crate) fn unregister(resource: usize, start: u64) {
     buffers().remove(&(start, resource));
 }
 
+/// Thread-local valid-subinterval cache for [`extent`], keyed by [`BUFFERS_CHANGED`].
+///
+/// Each entry `(v_lo, v_hi, res)` stores the maximal (exact) half-open interval
+/// `[v_lo, v_hi)` around the queried address containing no buffer start or end
+/// boundary that could alter `extent(x)`'s result while `BUFFERS` is unchanged.
+struct ExtentCache {
+    epoch: u64,
+    next: usize,
+    last: usize,
+    entries: [(u64, u64, Option<(u64, u64)>); 16],
+}
+
+impl ExtentCache {
+    const fn new() -> Self {
+        Self {
+            epoch: 0,
+            next: 0,
+            last: 0,
+            entries: [(0, 0, None); 16],
+        }
+    }
+}
+
+thread_local! {
+    static EXTENT_CACHE: std::cell::RefCell<ExtentCache> = const { std::cell::RefCell::new(ExtentCache::new()) };
+}
+
 /// The title buffer holding `address`, as (start, length), without making
 /// its copy (which buffer a dropped program's root view names, and what a dispatch's root views touch for `VICTORY_BARRIER_STATS`).
 pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
-    buffers()
-        .range(..=(address, usize::MAX))
-        .rev()
-        .take(64)
-        .find(|(_, e)| e.end > address)
-        .map(|(k, e)| (k.0, e.end - k.0))
+    let changed = BUFFERS_CHANGED.load(Ordering::Acquire);
+    let hit = EXTENT_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.epoch != changed {
+            return None;
+        }
+        let (lo, hi, res) = c.entries[c.last];
+        if address >= lo && address < hi {
+            return Some(res);
+        }
+        for (i, &(lo, hi, res)) in c.entries.iter().enumerate() {
+            if address >= lo && address < hi {
+                c.last = i;
+                return Some(res);
+            }
+        }
+        None
+    });
+    if let Some(res) = hit {
+        return res;
+    }
+    let map = buffers_read();
+    let map_gen = BUFFERS_CHANGED.load(Ordering::Acquire);
+    let mut v_lo = 0u64;
+    let mut v_hi = u64::MAX;
+    let mut result = None;
+    let mut first = true;
+    for (k, e) in map.range(..=(address, usize::MAX)).rev().take(64) {
+        if first {
+            v_lo = k.0;
+            first = false;
+        }
+        if e.end > address {
+            v_hi = v_hi.min(e.end);
+            result = Some((k.0, e.end - k.0));
+            break;
+        }
+        v_lo = v_lo.max(e.end);
+    }
+    if address < u64::MAX
+        && let Some((next_k, _)) = map.range((address + 1, 0)..).next()
+    {
+        v_hi = v_hi.min(next_k.0);
+    }
+    drop(map);
+    if v_lo <= address && address < v_hi {
+        EXTENT_CACHE.with(|c| {
+            let mut c = c.borrow_mut();
+            if c.epoch != map_gen {
+                c.entries = [(0, 0, None); 16];
+                c.epoch = map_gen;
+                c.next = 0;
+                c.last = 0;
+            }
+            let slot = c.next;
+            c.entries[slot] = (v_lo, v_hi, result);
+            c.last = slot;
+            c.next = (slot + 1) & 15;
+        });
+    }
+    result
 }
 
 /// Widest registered title buffer holding `address` (useful when smaller placed
 /// sub-buffers coexist inside a large graphics heap).
 #[cfg(feature = "vulkan")]
 pub(crate) fn widest_extent(address: u64) -> Option<(u64, u64)> {
-    buffers()
+    buffers_read()
         .range(..=(address, usize::MAX))
         .rev()
         .take(256)
@@ -9048,7 +9130,7 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
 /// bytes, true).
 pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
     let mut spans: Vec<(u64, u64, bool)> = buffers_read().iter().map(|(key, entry)| (key.0, entry.end - key.0, false)).collect();
-    let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
     spans.extend(loose.keys().map(|&(start, len)| (start, len, true)));
     spans
 }
@@ -9592,7 +9674,7 @@ pub(crate) fn taken_over_held() -> (u64, u64) {
 /// which is copied once for each.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn window_cover() -> u64 {
-    let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
     cover(loose.keys().copied())
 }
 
@@ -11322,10 +11404,65 @@ mod exact_tests {
     }
 }
 
+#[cfg(test)]
+mod extent_tests {
+    use super::{changes, extent, register, unregister};
+
+    #[test]
+    fn extent_reads_without_bumping_buffers_changed_and_handles_nested_buffers() {
+        const BASE: u64 = 0x7E00_0000_0000_0000;
+        struct Guard(Vec<(usize, u64)>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                for &(r, s) in &self.0 {
+                    unregister(r, s);
+                }
+            }
+        }
+        let mut guard = Guard(Vec::new());
+        // Outer [BASE + 0x1000, BASE + 0x5000), nested [BASE + 0x2000, BASE + 0x3000),
+        // and duplicate-start pair at BASE + 0x6000 (r3 len 0x4000, r4 len 0x1000).
+        register(0x7001, BASE + 0x1000, 0x4000);
+        guard.0.push((0x7001, BASE + 0x1000));
+        register(0x7002, BASE + 0x2000, 0x1000);
+        guard.0.push((0x7002, BASE + 0x2000));
+        register(0x7003, BASE + 0x6000, 0x4000);
+        guard.0.push((0x7003, BASE + 0x6000));
+        register(0x7004, BASE + 0x6000, 0x1000);
+        guard.0.push((0x7004, BASE + 0x6000));
+
+        let gen_before = changes();
+        for _ in 0..3 {
+            assert_eq!(extent(BASE + 0x0500), None);
+            assert_eq!(extent(BASE + 0x1000), Some((BASE + 0x1000, 0x4000)));
+            assert_eq!(extent(BASE + 0x1FFF), Some((BASE + 0x1000, 0x4000)));
+            assert_eq!(extent(BASE + 0x2000), Some((BASE + 0x2000, 0x1000)));
+            assert_eq!(extent(BASE + 0x2FFF), Some((BASE + 0x2000, 0x1000)));
+            assert_eq!(extent(BASE + 0x3000), Some((BASE + 0x1000, 0x4000)));
+            assert_eq!(extent(BASE + 0x4FFF), Some((BASE + 0x1000, 0x4000)));
+            assert_eq!(extent(BASE + 0x5000), None);
+            // At BASE + 0x6000..0x7000, higher resource id (0x7004) comes first in rev().
+            assert_eq!(extent(BASE + 0x6500), Some((BASE + 0x6000, 0x1000)));
+            assert_eq!(extent(BASE + 0x7000), Some((BASE + 0x6000, 0x4000)));
+            assert_eq!(extent(BASE + 0x9FFF), Some((BASE + 0x6000, 0x4000)));
+            assert_eq!(extent(BASE + 0xA000), None);
+            #[cfg(feature = "vulkan")]
+            assert_eq!(super::widest_extent(BASE + 0x2500), Some((BASE + 0x1000, 0x4000)));
+        }
+        assert_eq!(changes(), gen_before, "extent/widest_extent must not mutate BUFFERS_CHANGED");
+
+        // Unregistering nested buffer invalidates TLS cache immediately.
+        unregister(0x7002, BASE + 0x2000);
+        guard.0.retain(|&(r, _)| r != 0x7002);
+        assert!(changes() > gen_before);
+        assert_eq!(extent(BASE + 0x2500), Some((BASE + 0x1000, 0x4000)));
+    }
+}
+
 /// For device-removed reports: the copy of title memory whose host range
 /// starts closest below host GPU address `va`, and where `va` is in it.
 pub(crate) fn near(va: u64) -> String {
-    let mut all: Vec<(u64, u64, u64)> = buffers()
+    let mut all: Vec<(u64, u64, u64)> = buffers_read()
         .values()
         .filter_map(|e| e.shadow.as_deref().map(|s| (s.gpu, s.start, s.len)))
         .collect();

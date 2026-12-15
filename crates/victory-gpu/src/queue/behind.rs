@@ -108,6 +108,13 @@ pub(super) trait Work: Send {
     /// Told just before [`Work::go`] of a submission: the highest mark of
     /// what it is made of and of the waits its queue went past.
     fn marked(&mut self, _mark: u64) {}
+    /// Whether ready entries across different title queues may be joined into
+    /// one submission in strict `entry.number` FIFO order (true under Vulkan
+    /// `bypass_d3d12()`, where all D3D12 queues execute FIFO on one graphics
+    /// queue).
+    fn cross_queue() -> bool {
+        false
+    }
 }
 
 struct Entry<W> {
@@ -123,9 +130,10 @@ struct State<W> {
     items: VecDeque<Entry<W>>,
     /// The number the next entry gets.
     next: u64,
-    /// The queue whose entry is being done now (it is no longer in `items`;
-    /// what that queue is given stays behind it all the same).
-    running: Option<usize>,
+    /// The queues whose entries are being done now (they are no longer in
+    /// `items`; what any of those queues is given stays behind them all the
+    /// same, including cross-queue joined batches).
+    running: Vec<usize>,
     /// Times a look at the line was asked for, and the last of them that a
     /// whole look has followed.
     asked: u64,
@@ -184,7 +192,7 @@ impl<W: Work> Lane<W> {
             state: Mutex::new(State {
                 items: VecDeque::new(),
                 next: 0,
-                running: None,
+                running: Vec::new(),
                 asked: 0,
                 served: 0,
                 presents: 0,
@@ -229,7 +237,7 @@ impl<W: Work> Lane<W> {
     /// in between.
     pub(super) fn push_behind(&self, queue: usize, always: bool, what: W, now: impl FnOnce()) {
         let mut state = self.lock();
-        if always || state.running == Some(queue) || state.items.iter().any(|e| e.queue == queue) {
+        if always || state.running.contains(&queue) || state.items.iter().any(|e| e.queue == queue) {
             Self::put(&mut state, queue, what, 0);
         } else {
             now();
@@ -259,7 +267,7 @@ impl<W: Work> Lane<W> {
             self.lock().items.iter().filter(|e| e.what.folded()).filter_map(|e| e.what.ask()).collect();
         folded.iter().for_each(W::settle);
         let mut state = self.lock();
-        if state.items.is_empty() && state.running.is_none() {
+        if state.items.is_empty() && state.running.is_empty() {
             return;
         }
         state.asked += 1;
@@ -312,7 +320,7 @@ impl<W: Work> Lane<W> {
                 gaps::change(Change::Resume);
                 (state.asked, state.next)
             };
-            blocked = self.look(limit);
+            blocked = self.look_with(limit, true);
             let mut state = self.lock();
             state.served = state.served.max(asked);
             drop(state);
@@ -321,9 +329,20 @@ impl<W: Work> Lane<W> {
     }
 
     /// Does what is free to run of the entries before number `limit`.
+    #[cfg(test)]
     fn look(&self, limit: u64) -> Reason {
+        self.look_with(limit, false)
+    }
+
+    /// Does what is free to run of the entries before number `limit`; when
+    /// `live_join` is true, `take_along` inspects newly arrived entries up to
+    /// `state.next` so submissions pushed while the worker ran coalesce into
+    /// the current batch without starving `drain()`.
+    fn look_with(&self, limit: u64, live_join: bool) -> Reason {
         loop {
-            if let Err(blocked) = self.step(limit) { return blocked; }
+            if let Err(blocked) = self.step(limit, live_join) {
+                return blocked;
+            }
         }
     }
 
@@ -359,7 +378,7 @@ impl<W: Work> Lane<W> {
 
     /// Does one entry: the oldest that is the first of its queue and free to
     /// run. Whether there was one. Only one thread calls this.
-    fn step(&self, limit: u64) -> Result<(), Reason> {
+    fn step(&self, limit: u64, live_join: bool) -> Result<(), Reason> {
         // Each queue's first entry, oldest first.
         let mut heads: Vec<(u64, usize, Option<W::Ask>, bool)> = Vec::new();
         // Whether one of them stands for others not known yet.
@@ -422,7 +441,8 @@ impl<W: Work> Lane<W> {
                 return Err(Reason::Unknown);
             };
             state.stuck = None;
-            state.running = Some(entry.queue);
+            state.running.clear();
+            state.running.push(entry.queue);
             entry
         };
         let (shows, mut runs) = (entry.what.shows(), usize::from(entry.what.runs()));
@@ -439,60 +459,150 @@ impl<W: Work> Lane<W> {
             // everything after it (they share its number; the first of them
             // is found first).
             let mut state = self.lock();
-            state.running = None;
+            state.running.clear();
             let at = state.items.iter().position(|e| e.number > entry.number).unwrap_or(state.items.len());
             Self::unfold(&mut state, at, entry);
             drop(state);
             self.moved.notify_all();
             return Ok(());
         }
-        // What follows it in its queue, if that can go with it. (Nobody else
-        // takes anything out, and what comes in goes to the end.)
+        // What follows it, if that can go with it. (Nobody else takes anything
+        // out, and what comes in goes to the end.)
+        let cross_queue = W::cross_queue();
+        let mut rejected_queues: Vec<usize> = Vec::new();
+        let mut waiting_fences: Vec<usize> = Vec::new();
+        let mut waiting_values: Vec<usize> = Vec::new();
+        let mut seen_queues: Vec<usize> = Vec::new();
+        let mut extra_joined_queues: Vec<usize> = Vec::new();
+        let mut floor: u64 = 0;
         while runs > 0 && !forced {
             let next = {
                 let mut state = self.lock();
-                let at = state.items.iter().position(|e| e.queue == entry.queue && e.number < limit);
-                at.and_then(|at| Some((at, state.items.remove(at)?)))
+                let take_limit = if live_join { state.next } else { limit };
+                let at = if !cross_queue {
+                    state.items.iter().position(|e| e.queue == entry.queue && e.number < take_limit)
+                } else {
+                    // Under Vulkan `bypass_d3d12()`, all D3D12 queues execute FIFO on one
+                    // graphics queue: pick the oldest eligible queue-head in strict
+                    // `entry.number` order, stopping immediately at any `Present` and
+                    // preserving strict per-queue FIFO for every queue.
+                    seen_queues.clear();
+                    let mut found = None;
+                    for (i, e) in state.items.iter().enumerate() {
+                        if e.number >= take_limit {
+                            break;
+                        }
+                        if e.what.shows() {
+                            break;
+                        }
+                        if seen_queues.contains(&e.queue) {
+                            continue;
+                        }
+                        seen_queues.push(e.queue);
+                        if rejected_queues.contains(&e.queue)
+                            || waiting_fences.contains(&e.queue)
+                            || waiting_values.contains(&e.queue)
+                        {
+                            continue;
+                        }
+                        found = Some(i);
+                        break;
+                    }
+                    found
+                };
+                at.and_then(|at| {
+                    let item = state.items.remove(at)?;
+                    // Keep `item.queue` marked running while out of `state.items` so a
+                    // concurrent `push_behind(item.queue, ...)` never fires prematurely.
+                    if !state.running.contains(&item.queue) {
+                        state.running.push(item.queue);
+                    }
+                    Some((at, item))
+                })
             };
             let Some((at, next)) = next else {
                 break;
+            };
+            let was_already_joined =
+                next.queue == entry.queue || extra_joined_queues.contains(&next.queue);
+            let put_back = |state: &mut State<W>, at: usize, item: Entry<W>| {
+                let q = item.queue;
+                state.items.insert(at, item);
+                if !was_already_joined {
+                    state.running.retain(|&rq| rq != q);
+                }
             };
             // (Back where it was: parts of one submission share a number.)
             if next.what.folded() {
                 let free = next.what.ask().is_none_or(|ask| W::met(&ask));
                 let mut state = self.lock();
                 if free {
+                    let q = next.queue;
                     Self::unfold(&mut state, at, next);
+                    if !was_already_joined {
+                        state.running.retain(|&rq| rq != q);
+                    }
                     continue;
                 }
-                state.items.insert(at, next);
-                break;
+                let q = next.queue;
+                put_back(&mut state, at, next);
+                if !cross_queue {
+                    break;
+                }
+                rejected_queues.push(q);
+                continue;
             }
+            let wait_reason = next.what.ask().as_ref().map(W::reason);
+            let is_wait = wait_reason.is_some();
+            let is_signal = !is_wait && !next.what.runs() && !next.what.shows();
             let Entry { number, queue, what, mark: theirs } = next;
-            let waits = what.ask().is_some() && what.raises();
+            let waits = is_wait && what.raises();
             match entry.what.take_along(what) {
                 Ok(run) => {
                     runs += usize::from(run);
                     mark = mark.max(theirs);
+                    if !was_already_joined {
+                        extra_joined_queues.push(queue);
+                    }
                     if waits {
                         let later = W::mark_later();
-                        self.lock().raise(queue, later);
+                        let mut state = self.lock();
+                        state.raise(queue, later);
+                        floor = floor.max(later);
+                    } else if run {
+                        floor = floor.max(self.lock().floor(queue));
+                    }
+                    if cross_queue {
+                        if is_signal {
+                            waiting_fences.clear();
+                        }
+                        if run {
+                            waiting_values.clear();
+                        }
                     }
                 }
                 Err(what) => {
-                    self.lock().items.insert(at, Entry { number, queue, what, mark: theirs });
-                    break;
+                    let mut state = self.lock();
+                    put_back(&mut state, at, Entry { number, queue, what, mark: theirs });
+                    if !cross_queue {
+                        break;
+                    }
+                    match wait_reason {
+                        Some(Reason::Fence) => waiting_fences.push(queue),
+                        Some(Reason::Value) => waiting_values.push(queue),
+                        _ => rejected_queues.push(queue),
+                    }
                 }
             }
         }
         if runs > 0 {
-            let floor = self.lock().floor(entry.queue);
+            floor = floor.max(self.lock().floor(entry.queue));
             entry.what.marked(mark.max(floor));
         }
         entry.what.go(forced);
         {
             let mut state = self.lock();
-            state.running = None;
+            state.running.clear();
             state.presents -= usize::from(shows);
             state.runs -= runs;
         }
@@ -540,6 +650,17 @@ enum Ask {
     Wait(crate::fence::FenceRef, u64),
     Value(crate::list::ValueWait),
     Lists(Recordings),
+}
+
+/// Whether `fence` has reached `value`, either on the CPU (`fence::completed`)
+/// or via a deferred Vulkan signal already ordered ahead in `RecQueue` /
+/// `CompletionHub` (`pending_fence_meets`, valid under `bypass_d3d12()` because
+/// Vulkan executes all D3D12 queues FIFO on one graphics queue).
+#[inline]
+fn fence_met(fence: This, value: u64) -> bool {
+    crate::fence::completed(fence) >= value
+        || (crate::vulkan_bridge::bypass_d3d12()
+            && crate::vulkan_bridge::pending_fence_meets(fence as usize, value))
 }
 
 impl Work for Job {
@@ -603,6 +724,10 @@ impl Work for Job {
         crate::heap_marks::set_mark(mark);
     }
 
+    fn cross_queue() -> bool {
+        crate::vulkan_bridge::bypass_d3d12() && !crate::host::two_queues::on()
+    }
+
     fn reason(ask: &Ask) -> Reason {
         match ask {
             Ask::Lists(recordings) => {
@@ -622,7 +747,7 @@ impl Work for Job {
 
     fn met(ask: &Ask) -> bool {
         match ask {
-            Ask::Wait(fence, value) => crate::fence::completed(fence.as_this()) >= *value,
+            Ask::Wait(fence, value) => fence_met(fence.as_this(), *value),
             Ask::Value(wait) => super::value_met(wait),
             Ask::Lists(recordings) => recordings.iter().all(|r| r.done()),
         }
@@ -664,7 +789,7 @@ impl Work for Job {
             }
             Job::Wait(fence, value) => {
                 let value = *value;
-                if crate::fence::completed(fence.as_this()) < value
+                if !fence_met(fence.as_this(), value)
                     && !signals.iter().any(|(f, v)| f.as_this() == fence.as_this() && *v >= value)
                 {
                     NOT_JOINED[FENCE_NOT_REACHED].fetch_add(1, Relaxed);
@@ -1167,7 +1292,7 @@ mod tests {
         }
         fn reason(_: &Self::Ask) -> Reason { Reason::Fence }
         fn met(ask: &(usize, u64)) -> bool {
-            crate::fence::completed(ask.0 as This) >= ask.1
+            test_fence_met(ask.0, ask.1)
         }
         fn shows(&self) -> bool {
             matches!(self, T::Present(..))
@@ -1193,7 +1318,11 @@ mod tests {
                     names.extend(more);
                     Ok(true)
                 }
-                T::Wait(f, v) if crate::fence::completed(f as This) >= v || signals.contains(&(f, v)) => Ok(false),
+                T::Wait(f, v)
+                    if test_fence_met(f, v) || signals.iter().any(|&(sf, sv)| sf == f && sv >= v) =>
+                {
+                    Ok(false)
+                }
                 T::Signal(f, v, _) => {
                     signals.push((f, v));
                     Ok(false)
@@ -1222,6 +1351,9 @@ mod tests {
                     crate::fence::set(fence as This, value);
                 }
                 T::Group(names, log, signals) => {
+                    if let Some(hook) = ON_GROUP_GO.with(|h| h.borrow_mut().take()) {
+                        hook();
+                    }
                     log.lock().unwrap().push(names.join("+"));
                     for (fence, value) in signals {
                         crate::fence::set(fence as This, value);
@@ -1243,6 +1375,14 @@ mod tests {
             };
             MARKS.with(|m| m.borrow_mut().push((name, mark)));
         }
+        fn cross_queue() -> bool {
+            CROSS_QUEUE.get()
+        }
+    }
+
+    fn test_fence_met(fence: usize, value: u64) -> bool {
+        crate::fence::completed(fence as This) >= value
+            || PENDING_FENCES.with(|p| p.borrow().iter().any(|&(f, v)| f == fence && v >= value))
     }
 
     thread_local! {
@@ -1252,6 +1392,27 @@ mod tests {
         static LATER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
         /// The marks submissions were done with, by name.
         static MARKS: std::cell::RefCell<Vec<(String, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+        /// Enables Vulkan-style single-queue FIFO cross-queue joining in a test.
+        static CROSS_QUEUE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Simulated deferred Vulkan fence signals (`pending_fence_meets`) not yet completed on CPU.
+        static PENDING_FENCES: std::cell::RefCell<Vec<(usize, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+        /// Optional one-shot hook invoked inside `T::Group::go` while `state.running` is held.
+        static ON_GROUP_GO: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    struct CrossQueueGuard;
+    impl CrossQueueGuard {
+        fn enable() -> Self {
+            CROSS_QUEUE.set(true);
+            PENDING_FENCES.with(|p| p.borrow_mut().clear());
+            Self
+        }
+    }
+    impl Drop for CrossQueueGuard {
+        fn drop(&mut self) {
+            CROSS_QUEUE.set(false);
+            PENDING_FENCES.with(|p| p.borrow_mut().clear());
+        }
     }
 
     /// (Ported from Belobug/VIctory-Belobug-AMD 673be0e.) A submission is
@@ -1453,7 +1614,7 @@ mod tests {
         assert_eq!(value(f), 0);
         assert!(log.lock().unwrap().is_empty());
         // A fence behind a submission being done (no longer in the line).
-        while lane.lock().running.is_none() {
+        while lane.lock().running.is_empty() {
             std::thread::yield_now();
         }
         lane.push(1, [T::Run("second", log.clone())]);
@@ -1481,5 +1642,175 @@ mod tests {
         while log.lock().unwrap().len() < 6 {
             std::thread::yield_now();
         }
+    }
+
+    /// Under Vulkan FIFO cross-queue joining: Graphics <-> AsyncCompute `Signal -> Wait`
+    /// handoffs coalesce into one batch in strict `entry.number` FIFO order (including when
+    /// the consumer pushed its `Wait` before the producer pushed its `Signal`), while unmet
+    /// waits, `Present` boundaries, and unfinished `Folded` lists are strictly preserved.
+    #[test]
+    fn cross_queue_fifo_and_signal_wait_ordering() {
+        let _guard = CrossQueueGuard::enable();
+
+        // 1. Direct FIFO chain across Graphics (1) -> AsyncCompute (2) -> Graphics (1):
+        //    g1 -> Signal(f1, 1) -> Wait(f1, 1) -> c1 -> Signal(f2, 2) -> Wait(f2, 1) -> g2
+        //    coalesces into one single `g1+c1+g2` batch and signals f1=1, f2=2.
+        let lane = Lane::new();
+        let log: Log = Default::default();
+        let (f1, f2) = (fence(), fence());
+        let part = |name| T::Group(vec![name], log.clone(), Vec::new());
+        lane.push(1, [part("g1"), T::Signal(f1, 1, log.clone())]);
+        lane.push(2, [T::Wait(f1, 1), part("c1"), T::Signal(f2, 2, log.clone())]);
+        lane.push(1, [T::Wait(f2, 1), part("g2")]);
+        look(&lane);
+        assert_eq!(*log.lock().unwrap(), ["g1+c1+g2"]);
+        assert_eq!((value(f1), value(f2)), (1, 2));
+        let st = lane.lock();
+        assert_eq!((st.presents, st.runs, st.items.len(), st.running.len()), (0, 0, 0, 0));
+        drop(st);
+
+        // 2. Consumer pushed Wait BEFORE producer pushed Signal:
+        //    Q2: [Wait(f3, 1), c1], Q1: [g1, Signal(f3, 1), g2]
+        //    -> g1 takes Signal(f3, 1), unlocking Q2's older Wait+c1 before g2 -> `g1+c1+g2`!
+        let lane = Lane::new();
+        let log: Log = Default::default();
+        let f3 = fence();
+        let part = |name| T::Group(vec![name], log.clone(), Vec::new());
+        lane.push(2, [T::Wait(f3, 1), part("c1")]);
+        lane.push(1, [part("g1"), T::Signal(f3, 1, log.clone()), part("g2")]);
+        look(&lane);
+        assert_eq!(*log.lock().unwrap(), ["g1+c1+g2"]);
+        assert_eq!(value(f3), 1);
+
+        // 3. Unmet wait is NEVER reordered ahead of its signal; Present stops cross-frame
+        //    coalescing; unfinished Folded stays in place until ready.
+        let lane = Lane::new();
+        let log: Log = Default::default();
+        let (f_unmet, f_fold) = (fence(), fence());
+        let part = |name| T::Group(vec![name], log.clone(), Vec::new());
+        lane.push(2, [T::Wait(f_unmet, 5), part("blocked_c")]);
+        lane.push(3, [T::Folded(f_fold, 1, vec![part("folded_k")])]);
+        lane.push(1, [part("g1"), part("g2")]);
+        lane.push(1, [T::Present("p1", log.clone())]);
+        lane.push(2, [part("next_frame_c")]);
+        // Before f_unmet or f_fold complete: g1+g2 join, while blocked_c and folded_k stay put,
+        // and Present holds behind blocked_c / folded_k (forced off when folded exists).
+        look(&lane);
+        assert_eq!(*log.lock().unwrap(), ["g1+g2"]);
+        assert_eq!(lane.lock().presents, 1);
+        // Now satisfy both fences: blocked_c + folded_k join cleanly BEFORE p1, and next_frame_c
+        // runs strictly AFTER p1 (never pulled ahead of Present!).
+        crate::fence::set(f_unmet as This, 5);
+        crate::fence::set(f_fold as This, 1);
+        look(&lane);
+        assert_eq!(*log.lock().unwrap(), ["g1+g2", "blocked_c+folded_k", "p1", "next_frame_c"]);
+        let st = lane.lock();
+        assert_eq!((st.presents, st.runs, st.items.len()), (0, 0, 0));
+    }
+
+    /// Deferred Vulkan fence signals (`pending_fence_meets`) unblock both `Work::met` and
+    /// `take_along` before GPU completion updates `fence::completed`.
+    #[test]
+    fn deferred_vulkan_fence_unblocks_met_and_cross_queue_join() {
+        let _guard = CrossQueueGuard::enable();
+        let lane = Lane::new();
+        let log: Log = Default::default();
+        let f = fence();
+        let part = |name| T::Group(vec![name], log.clone(), Vec::new());
+
+        // Fence `f` is deferred on Vulkan GPU (pending_fence_meets == true, completed == 0).
+        assert_eq!(value(f), 0);
+        PENDING_FENCES.with(|p| p.borrow_mut().push((f, 1)));
+
+        // Cross-queue join folds Q2's Wait(f, 1) directly into Q1's batch.
+        lane.push(1, [part("g1")]);
+        lane.push(2, [T::Wait(f, 1), part("c1")]);
+        lane.push(1, [part("g2")]);
+        look(&lane);
+        assert_eq!(*log.lock().unwrap(), ["g1+c1+g2"]);
+        assert_eq!(value(f), 0, "CPU fence value has not completed yet");
+
+        // Standalone head Wait(f, 1) on Q2 also passes Work::met immediately without stalling.
+        lane.push(2, [T::Wait(f, 1), part("c2")]);
+        look(&lane);
+        assert_eq!(*log.lock().unwrap(), ["g1+c1+g2", "c2"]);
+        assert!(lane.lock().items.is_empty());
+    }
+
+    /// `live_join` allows `take_along` to coalesce entries arriving past the initial `limit`
+    /// snapshot (`state.next`), and cross-queue joining preserves per-queue `heap_marks` floors.
+    #[test]
+    fn live_join_sees_newly_arrived_entries_and_cross_queue_heap_marks() {
+        let _guard = CrossQueueGuard::enable();
+        let lane = Lane::new();
+        let log: Log = Default::default();
+        let f = fence();
+        let part = |name| T::Group(vec![name], log.clone(), Vec::new());
+
+        // Raise Q2's floor to 15 via a CPU-met wait.
+        crate::fence::set(f as This, 1);
+        LATER.set(15);
+        lane.push(2, [T::Wait(f, 1)]);
+        look(&lane);
+        MARKS.take();
+
+        // Snapshot `limit` right after pushing Q1's `g1`, then push Q2's `c1` and Q1's `g2`
+        // AFTER `limit` (number >= limit). `look_with(limit, true)` coalesces all three and
+        // inherits Q2's higher floor (15 > 5, 7)!
+        NOW.set(5);
+        lane.push(1, [part("g1")]);
+        let limit = lane.lock().next;
+        NOW.set(7);
+        lane.push(2, [part("c1")]);
+        NOW.set(6);
+        lane.push(1, [part("g2")]);
+
+        lane.look_with(limit, true);
+        assert_eq!(*log.lock().unwrap(), ["g1+c1+g2"]);
+        assert_eq!(MARKS.take(), [("g1+c1+g2".to_string(), 15)]);
+        let st = lane.lock();
+        assert_eq!((st.presents, st.runs, st.items.len()), (0, 0, 0));
+    }
+
+    /// While a cross-queue joined batch (`Q1 + Q2`) is executing inside `go()`, `state.running`
+    /// tracks EVERY joined queue so `push_behind(Q2, ...)` queues behind the batch instead of
+    /// firing a fence signal prematurely before `Q2`'s work has been submitted!
+    #[test]
+    fn cross_queue_running_protects_all_joined_queues_from_early_push_behind() {
+        let _guard = CrossQueueGuard::enable();
+        let lane = Arc::new(Lane::new());
+        let log: Log = Default::default();
+        let f_late = fence();
+        let part = |name| T::Group(vec![name], log.clone(), Vec::new());
+
+        lane.push(1, [part("g1")]);
+        lane.push(2, [part("c1")]);
+
+        let lane_cb = Arc::clone(&lane);
+        let log_cb = log.clone();
+        ON_GROUP_GO.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                // Q2's last item was removed from `state.items` when joined into Q1's batch.
+                // `push_behind(2, false, ...)` MUST see Q2 in `state.running` and queue it!
+                lane_cb.push_behind(
+                    2,
+                    false,
+                    T::Signal(f_late, 7, log_cb),
+                    || panic!("Q2 signal fired prematurely while Q1+Q2 joined batch was running!"),
+                );
+            }));
+        });
+
+        let limit = lane.lock().next;
+        lane.look(limit);
+        // Batch ran, and Q2's signal is queued behind it (not yet fired).
+        assert_eq!(*log.lock().unwrap(), ["g1+c1"]);
+        assert_eq!(value(f_late), 0);
+        // Next look drains Q2's queued signal strictly AFTER `g1+c1`.
+        look(&lane);
+        assert_eq!(*log.lock().unwrap(), ["g1+c1", "signal 7"]);
+        assert_eq!(value(f_late), 7);
+        let st = lane.lock();
+        assert_eq!((st.presents, st.runs, st.items.len(), st.running.len()), (0, 0, 0, 0));
     }
 }

@@ -150,7 +150,7 @@ impl WaitingGuard {
         // Flush any uploads deferred onto the next render batch so `drain()`/`listed()`
         // never wait on a render batch while blocking the submit thread.
         if crate::vulkan_bridge::bypass_d3d12() {
-            let _ = crate::vulkan_bridge::flush_pending_uploads_async();
+            crate::vulkan_bridge::flush_pending_uploads_fire_and_forget();
         }
         Self
     }
@@ -490,7 +490,7 @@ impl Worker {
                         // Dekker check: if a `drain()`/`listed()` entered concurrently
                         // right before `defer_on_next_upload_submit` queued `cb`, flush now.
                         if WAITING_CALLERS.load(std::sync::atomic::Ordering::SeqCst) > 0 {
-                            let _ = crate::vulkan_bridge::flush_pending_uploads_async();
+                            crate::vulkan_bridge::flush_pending_uploads_fire_and_forget();
                         }
                     } else {
                         let taken = shared.lock().unwrap_or_else(|e| e.into_inner()).take();

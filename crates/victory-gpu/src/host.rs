@@ -5892,15 +5892,25 @@ pub(crate) fn joins() -> (usize, usize) {
     if ahead_of_writes() { joins_asked() } else { (1, 1) }
 }
 
+fn joins_default_parts(env_parts: Option<usize>, vk_bypass: bool) -> usize {
+    env_parts.unwrap_or(if vk_bypass { 16 } else { 1 }).max(1)
+}
+
 fn joins_asked() -> (usize, usize) {
-    static MOST: OnceLock<(usize, usize)> = OnceLock::new();
+    static MOST: OnceLock<(Option<usize>, usize)> = OnceLock::new();
     let of = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<usize>().ok());
-    let (parts, lists) = *MOST.get_or_init(|| (of("VICTORY_JOIN_PARTS").unwrap_or(1).max(1), of("VICTORY_JOIN_LISTS").unwrap_or(48).max(1)));
+    let (env_parts, lists) = *MOST.get_or_init(|| {
+        (
+            of("VICTORY_JOIN_PARTS").map(|n| n.max(1)),
+            of("VICTORY_JOIN_LISTS").unwrap_or(48).max(1),
+        )
+    });
+    let vk_bypass = vk_bypass_active();
     #[cfg(any(feature = "diagnostics", feature = "ab"))]
     if let Some(on) = crate::ab::pick("VICTORY_JOIN_PARTS") {
-        return (if on { 8 } else { 1 }, lists);
+        return (if on { if vk_bypass { 16 } else { 8 } } else { 1 }, lists);
     }
-    (parts, lists)
+    (joins_default_parts(env_parts, vk_bypass), lists)
 }
 
 /// With flights in the air: before which part of joined submissions
@@ -5971,12 +5981,147 @@ fn steps_write_title_memory(steps: &[Step]) -> bool {
     })
 }
 
+fn vk_keep_d3d12_submit() -> bool {
+    static KEEP_D3D12: OnceLock<bool> = OnceLock::new();
+    *KEEP_D3D12.get_or_init(|| crate::switch::on("VICTORY_VK_D3D12_SUBMIT"))
+}
+
+fn vk_bypass_active() -> bool {
+    crate::vulkan_bridge::bypass_d3d12() && !vk_keep_d3d12_submit()
+}
+
+fn vk_gpu_only_buf_copy() -> bool {
+    static GPU_ONLY_BUF_COPY: OnceLock<bool> = OnceLock::new();
+    *GPU_ONLY_BUF_COPY
+        .get_or_init(|| std::env::var_os("VICTORY_VK_GPU_ONLY_BUF_COPY").is_some_and(|v| v == "1"))
+}
+
+/// Whether `submit_vulkan_bypass` executes a `Step::Copy` / `Step::Placed`
+/// purely on the Vulkan GPU (`VkCmd::CopyBuffer`) without CPU `copy_mapped`.
+#[inline]
+fn vk_copy_is_gpu_only(dst: usize, src: usize, len: usize) -> bool {
+    !crate::descriptor::in_shader_heap(dst, len)
+        && (vk_gpu_only_buf_copy()
+            || crate::vk_vram_residency::heapfeed_overlaps(dst, len)
+            || crate::vk_vram_residency::heapfeed_overlaps(src, len))
+}
+
+/// Vulkan-bypass implementation of [`joinable`].
+///
+/// Under `submit_vulkan_bypass`, GPU-only `Step::Copy` / `Step::Placed` execute
+/// strictly in command order on the single Vulkan queue (`VkCmd::CopyBuffer`)
+/// without touching guest CPU memory during Phase-1 prep, so consecutive parts
+/// containing them can join safely. CPU-executed copies (`!copy_is_gpu_only`),
+/// `Step::Run`, `ahead` readbacks (`backs`/`texture_backs`), and any CPU-read
+/// step overlapping `ahead`'s writes still split cleanly.
+fn joinable_vk(
+    ahead: &[&HostList],
+    next: &[&HostList],
+    copy_is_gpu_only: impl Fn(usize, usize, usize) -> bool,
+) -> bool {
+    if ahead.iter().any(|l| {
+        let d = l.deferred();
+        !d.backs.is_empty() || !d.texture_backs.is_empty()
+    }) {
+        JOIN_NO[1].fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    if next.iter().any(|l| {
+        l.deferred().copies.iter().any(|s| match s {
+            Step::Run(_) => true,
+            &Step::Copy(dst, src, len) => !copy_is_gpu_only(dst, src, len),
+            Step::Placed(p) => !copy_is_gpu_only(p.dst, p.src, p.len),
+            _ => false,
+        })
+    }) {
+        JOIN_NO[0].fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    let mut cpu_raw: Vec<(usize, usize)> = Vec::new();
+    for list in ahead {
+        let deferred = list.deferred();
+        cpu_raw.extend(deferred.writes.iter().map(|&(at, _, bytes)| (at, at + bytes)));
+        cpu_raw.extend(
+            deferred
+                .backs
+                .iter()
+                .map(|&(_, at, [row, rows, pitch])| (at, at + rows.saturating_sub(1) * pitch + row)),
+        );
+        cpu_raw.extend(deferred.texture_backs.iter().map(crate::texback::Back::range));
+    }
+    let mut cpu_written = Vec::new();
+    join_ranges(&mut cpu_written, cpu_raw);
+
+    let mut all_raw: Vec<(usize, usize)> = declared_writes(ahead)
+        .into_iter()
+        .flat_map(|(_, ranges)| ranges)
+        .collect();
+    // GPU-only `Step::Copy` / `Step::Placed` in `ahead` skip CPU Phase-1 execution and run
+    // on the GPU during `on_lists_submitted_parts`; include their destination ranges in
+    // `all_written` so `next`'s Phase-1 CPU reads (`Texture`/`Plane`/`Host`) never run
+    // before `ahead`'s GPU copy has executed.
+    for list in ahead {
+        for step in &list.deferred().copies {
+            match step {
+                &Step::Copy(dst, src, len) if len > 0 && copy_is_gpu_only(dst, src, len) => {
+                    all_raw.push((dst, dst.saturating_add(len)));
+                }
+                Step::Placed(p) if p.len > 0 && copy_is_gpu_only(p.dst, p.src, p.len) => {
+                    all_raw.push((p.dst, p.dst.saturating_add(p.len)));
+                }
+                _ => {}
+            }
+        }
+    }
+    all_raw.extend_from_slice(&cpu_written);
+    let mut all_written = Vec::new();
+    join_ranges(&mut all_written, all_raw);
+
+    for list in next {
+        for step in &list.deferred().copies {
+            let blocked = match step {
+                &Step::Copy(dst, src, len) => {
+                    !cpu_written.is_empty() && copy_blocked(&cpu_written, dst, src, len).is_some()
+                }
+                Step::Placed(p) => {
+                    !cpu_written.is_empty()
+                        && copy_blocked(&cpu_written, p.dst, p.src, p.len).is_some()
+                }
+                Step::Texture(staging) => {
+                    let (at, len) = staging.memory();
+                    !all_written.is_empty() && touches(&all_written, at, at.saturating_add(len))
+                }
+                &Step::Plane((at, len), _) => {
+                    !all_written.is_empty() && touches(&all_written, at, at.saturating_add(len))
+                }
+                &Step::Host(_, (from, to)) => {
+                    from < to && !all_written.is_empty() && touches(&all_written, from, to)
+                }
+                &Step::Fill(_, src, len, _) => {
+                    !cpu_written.is_empty() && touches(&cpu_written, src, src.saturating_add(len))
+                }
+                Step::Run(_) => true,
+                Step::Refresh(..) | Step::RefreshSet(_) | Step::GpuWrite(..) => false,
+            };
+            if blocked {
+                JOIN_NO[1].fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Whether the part `next` can be prepared together with `ahead`, which goes
 /// before it and has not been sent: nothing done on the CPU for it reads what
 /// those give their shaders, write back or write when they are done, and it
 /// changes no title memory that they read ([`Step::Copy`], [`Step::Run`]).
 pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&HostList]) -> bool {
     let _walk = lean::walking(lean::Walk::Joinable);
+    if vk_bypass_active() {
+        let ahead: Vec<&HostList> = ahead.collect();
+        return joinable_vk(&ahead, next, vk_copy_is_gpu_only);
+    }
     if next.iter().any(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Copy(..) | Step::Run(_)))) {
         JOIN_NO[0].fetch_add(1, Ordering::Relaxed);
         return false;
@@ -9266,9 +9411,7 @@ impl Host {
     }
 
     fn vk_bypass_submit(&self) -> bool {
-        static KEEP_D3D12: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        crate::vulkan_bridge::bypass_d3d12()
-            && !*KEEP_D3D12.get_or_init(|| crate::switch::on("VICTORY_VK_D3D12_SUBMIT"))
+        vk_bypass_active()
     }
 
     /// Native Vulkan-only submission fast path (`VICTORY_VK_BYPASS_D3D12=1`):
@@ -9304,9 +9447,7 @@ impl Host {
         let mut batch = Batch::reused();
         let (mut copies_us, mut up_us, mut tx_us) = (0u64, 0u64, 0u64);
         let mut prep_touched_heap = false;
-        static GPU_ONLY_BUF_COPY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let gpu_only_buf_copy = *GPU_ONLY_BUF_COPY
-            .get_or_init(|| std::env::var_os("VICTORY_VK_GPU_ONLY_BUF_COPY").is_some_and(|v| v == "1"));
+        let gpu_only_buf_copy = vk_gpu_only_buf_copy();
         // Batch `Step::Texture` and `prelude_uploads` across consecutive lists in `runs`
         // (flushing only on `Copy`/`Run`/`Placed` or texture-dependent `Step::Host` boundaries)
         // so all remaining synchronous texture refreshes run in ONE parallel `batch.refresh_textures()`.
@@ -9340,13 +9481,9 @@ impl Host {
                 let deferred = list.deferred();
                 !deferred.host_needs_textures.is_empty()
                     || deferred.copies.iter().any(|step| match step {
-                        &Step::Copy(dst, _, len) => {
-                            !gpu_only_buf_copy || crate::descriptor::in_shader_heap(dst, len)
-                        }
+                        &Step::Copy(dst, src, len) => !vk_copy_is_gpu_only(dst, src, len),
                         Step::Run(..) => true,
-                        Step::Placed(p) => {
-                            !gpu_only_buf_copy || crate::descriptor::in_shader_heap(p.dst, p.len)
-                        }
+                        Step::Placed(p) => !vk_copy_is_gpu_only(p.dst, p.src, p.len),
                         _ => false,
                     })
             };
@@ -9376,9 +9513,9 @@ impl Host {
                         {
                             continue;
                         }
-                        if !batch.due.is_empty() {
+                        if batch.due_overlaps(dst, len) {
                             let t0 = Instant::now();
-                            batch.refresh_textures();
+                            batch.refresh_textures_captured();
                             tx_us += t0.elapsed().as_micros() as u64;
                         }
                         if in_heap {
@@ -9405,7 +9542,7 @@ impl Host {
                         }
                         if !batch.due.is_empty() {
                             let t0 = Instant::now();
-                            batch.refresh_textures();
+                            batch.refresh_textures_captured();
                             tx_us += t0.elapsed().as_micros() as u64;
                         }
                         let touches_heap = match run_dst {
@@ -9441,7 +9578,7 @@ impl Host {
                             batch.due.push(staging.clone());
                             if !wide_textures() {
                                 let t0 = Instant::now();
-                                batch.refresh_textures();
+                                batch.refresh_textures_captured();
                                 tx_us += t0.elapsed().as_micros() as u64;
                             }
                         }
@@ -9458,9 +9595,9 @@ impl Host {
                         {
                             continue;
                         }
-                        if !batch.due.is_empty() {
+                        if batch.due_overlaps(p.dst, p.len) {
                             let t0 = Instant::now();
-                            batch.refresh_textures();
+                            batch.refresh_textures_captured();
                             tx_us += t0.elapsed().as_micros() as u64;
                         }
                         if in_heap {
@@ -9583,7 +9720,7 @@ impl Host {
             self.submit_vulkan_bypass(&[list], &[]);
             // Explicit sync/bake lists may carry upload-only texture copies whose results
             // must be flushed immediately even with `VICTORY_VK_COALESCE_UP_FLUSHES=1`.
-            let _ = crate::vulkan_bridge::flush_pending_uploads_async();
+            crate::vulkan_bridge::flush_pending_uploads_fire_and_forget();
             return;
         }
         let _ = self.submit(&[list], &[], false, false);
@@ -14747,8 +14884,48 @@ impl Batch {
         SPLIT[7].fetch_add(took.as_nanos() as u64, Ordering::Relaxed);
     }
 
+    /// Whether `[dst, dst + len)` — or any XMem virtual-address alias backing the
+    /// same physical pages (`inplace::shown_elsewhere`) — overlaps any queued due
+    /// texture's `[memory, memory + read)`.
+    fn due_overlaps(&self, dst: usize, len: usize) -> bool {
+        if self.due.is_empty() || len == 0 {
+            return false;
+        }
+        let end = dst.saturating_add(len);
+        let overlaps_range = |lo: usize, hi: usize| {
+            self.due.iter().any(|staging| {
+                let (at, read) = staging.memory();
+                read > 0 && lo < at.saturating_add(read) && hi > at
+            })
+        };
+        if overlaps_range(dst, end) {
+            return true;
+        }
+        for (_, aliases) in crate::inplace::shown_elsewhere(dst, end) {
+            for alias_page in aliases {
+                if overlaps_range(alias_page, alias_page.saturating_add(crate::watch::PAGE)) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Flushes `self.due` synchronously into CPU staging (`VK_DETILE_CPU_CAPTURED`)
+    /// so a subsequent same-list CPU overwrite (`Step::Copy`/`Step::Placed`/`Step::Run`)
+    /// cannot clobber guest RAM before `prelude_uploads` calls `upload_to_vulkan`.
+    fn refresh_textures_captured(&mut self) {
+        self.refresh_textures_impl(true);
+    }
+
     /// The textures due are brought up to date.
     fn refresh_textures(&mut self) {
+        self.refresh_textures_impl(false);
+    }
+
+    fn refresh_textures_impl(&mut self, capture_cpu: bool) {
+        const INLINE_MAX: usize = 8;
+        const CHUNK_SIZE: usize = 8;
         if self.due.is_empty() {
             return;
         }
@@ -14766,15 +14943,33 @@ impl Batch {
                 asked_ahead = true;
             }
         }
-        // Skip waking `wide_each_scoped` worker threads when `< 2` textures fail a fast
-        // clean check (typical steady-state submits where tabled textures are unchanged).
-        let need_work = if self.due.len() >= 2 && wide_textures() {
-            self.due.iter().filter(|staging| !staging.fast_clean()).take(2).count()
-        } else {
-            0
+        let run_one = |staging: &crate::texture::Staging| {
+            if capture_cpu {
+                staging.refresh_captured();
+            } else {
+                staging.refresh();
+            }
         };
-        if need_work < 2 || !wide_textures() {
-            self.due.drain(..).for_each(|staging| staging.refresh());
+        // Run small batches (<= 8 textures) inline without waking `wide_each_scoped` worker
+        // threads, and skip waking workers on larger batches when `< 2` textures fail a fast
+        // clean check (hoisting `frame` and `written_max_w` once per batch; always capture
+        // when `capture_cpu` is true).
+        let run_inline = self.due.len() <= INLINE_MAX
+            || !wide_textures()
+            || (!capture_cpu && {
+                let frame = crate::frame::current();
+                let max_w = crate::watch::written_max_w();
+                self.due
+                    .iter()
+                    .filter(|staging| !staging.fast_clean_with(frame, max_w))
+                    .take(2)
+                    .count()
+                    < 2
+            });
+        if run_inline {
+            for staging in self.due.drain(..) {
+                run_one(&staging);
+            }
             if asked_ahead {
                 crate::watch::ask_ahead_done();
             }
@@ -14784,9 +14979,9 @@ impl Batch {
         // The time counted is the time it took, not the threads' sum.
         let started = std::time::Instant::now();
         let before = PREPARING[2].load(Ordering::Relaxed);
-        crate::shadow::wide_each_scoped(self.due.len(), 1, &|lo, hi| {
+        crate::shadow::wide_each_scoped(self.due.len(), CHUNK_SIZE, &|lo, hi| {
             for staging in &self.due[lo..hi] {
-                staging.refresh();
+                run_one(staging);
             }
         });
         self.due.clear();
@@ -20519,6 +20714,69 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert!(super::joinable(std::iter::once(&ahead), &[&next_after]));
 
         for list in [&ahead, &next_overlap, &next_edge, &next_before, &next_after] {
+            list.close();
+            list.reset();
+        }
+    }
+
+    #[test]
+    fn joins_default_parts_raises_cap_under_vk_bypass_while_preserving_env() {
+        assert_eq!(super::joins_default_parts(None, false), 1);
+        assert_eq!(super::joins_default_parts(None, true), 16);
+        assert_eq!(super::joins_default_parts(Some(8), true), 8);
+        assert_eq!(super::joins_default_parts(Some(1), true), 1);
+        assert_eq!(super::joins_default_parts(Some(24), true), 24);
+        assert_eq!(super::joins_default_parts(Some(0), true), 1);
+    }
+
+    #[test]
+    fn joinable_vk_joins_gpu_only_copies_and_splits_on_cpu_boundaries() {
+        let Some(host) = super::host() else {
+            return;
+        };
+        let ahead = host.new_list().unwrap();
+        let next_copy = host.new_list().unwrap();
+        next_copy.defer_copy(0x30_0000 as *mut u8, 0x40_0000 as *const u8, 0x1000);
+
+        // GPU-only copy joins under Vulkan bypass, whereas CPU-executed copy still splits.
+        assert!(super::joinable_vk(&[&ahead], &[&next_copy], |_, _, _| true));
+        assert!(!super::joinable_vk(&[&ahead], &[&next_copy], |_, _, _| false));
+
+        // Step::Run always splits.
+        let next_run = host.new_list().unwrap();
+        next_run.deferred().copies.push(super::Step::Run(Box::new(|| {})));
+        assert!(!super::joinable_vk(&[&ahead], &[&next_run], |_, _, _| true));
+
+        // Deferred CPU memory write (`WriteBufferImmediate`) overlapping copy src splits.
+        ahead.deferred().writes.push((0x40_0000, crate::queue::Written::Value(1), 8));
+        assert!(!super::joinable_vk(&[&ahead], &[&next_copy], |_, _, _| true));
+        ahead.deferred().writes.clear();
+
+        // Disjoint deferred CPU memory write still allows GPU-only copy to join.
+        ahead.deferred().writes.push((0x50_0000, crate::queue::Written::Value(1), 8));
+        assert!(super::joinable_vk(&[&ahead], &[&next_copy], |_, _, _| true));
+        ahead.deferred().writes.clear();
+
+        // Readback (`texture_backs`) in `ahead` forces split even for GPU-only copies.
+        ahead.deferred().texture_backs.push(crate::texback::Back::test_range(0x60_0000, 0x61_0000));
+        assert!(!super::joinable_vk(&[&ahead], &[&next_copy], |_, _, _| true));
+        ahead.deferred().texture_backs.clear();
+
+        // GPU-only `Step::Copy` in `ahead` writes `dst` on the GPU (Phase 2), so `next`
+        // reading `dst` on the CPU (`Step::Plane` / `Step::Host`) must split, while another
+        // GPU-only `Step::Copy` reading `dst` still joins in-order on the GPU queue.
+        ahead.defer_copy(0x70_0000 as *mut u8, 0x80_0000 as *const u8, 0x2000);
+        let next_plane = host.new_list().unwrap();
+        next_plane.deferred().copies.push(super::Step::Plane((0x70_0800, 0x400), Box::new(|| {})));
+        assert!(!super::joinable_vk(&[&ahead], &[&next_plane], |_, _, _| true));
+        let next_host = host.new_list().unwrap();
+        next_host.deferred().copies.push(super::Step::Host(Box::new(|| {}), (0x70_1000, 0x70_1800)));
+        assert!(!super::joinable_vk(&[&ahead], &[&next_host], |_, _, _| true));
+        let next_gpu_read = host.new_list().unwrap();
+        next_gpu_read.defer_copy(0x90_0000 as *mut u8, 0x70_0000 as *const u8, 0x1000);
+        assert!(super::joinable_vk(&[&ahead], &[&next_gpu_read], |_, _, _| true));
+
+        for list in [&ahead, &next_copy, &next_run, &next_plane, &next_host, &next_gpu_read] {
             list.close();
             list.reset();
         }

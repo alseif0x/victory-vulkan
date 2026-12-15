@@ -120,6 +120,10 @@ pub(crate) struct Heap {
     /// descriptor records into it as bytes, without a descriptor API call.
     #[cfg(windows)]
     written: Option<crate::watch::Tracked>,
+    /// Generation of [`SHADER_HEAP_REMAP_GEN`] at which `watch::soft_runs` was
+    /// confirmed empty for this heap (`0` = uncached or has overlapping soft views).
+    #[cfg(windows)]
+    no_soft_gen: std::sync::atomic::AtomicU64,
 }
 
 pub(crate) fn heap<'a>(this: This) -> &'a Heap {
@@ -202,14 +206,57 @@ static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLo
 static SHADER_HEAPS_READ: std::sync::atomic::AtomicPtr<Vec<(u64, u64, usize)>> =
     std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 
+/// Bounding box `[min_start, max_end)` of registered shader-visible heaps for
+/// fast lock-free rejection in [`note_memory_remapped`].
+#[cfg(windows)]
+static SHADER_HEAP_BOUNDS: [std::sync::atomic::AtomicU64; 2] = [
+    std::sync::atomic::AtomicU64::new(u64::MAX),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
+/// Generation bumped whenever a shader-visible heap is registered/removed or a
+/// title memory mapping change (`host::remapped_ranges`, including soft-view
+/// insertion via `xmem::map_lazy -> title_memory_remapped`) overlaps any
+/// registered shader-visible heap. Lets `sync_heaps` cache `heap_no_soft`
+/// without scanning 40 MiB via `watch::soft_runs` on every round.
+#[cfg(windows)]
+static SHADER_HEAP_REMAP_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// Mutates [`SHADER_HEAPS`] under the write lock and publishes a fresh
 /// lock-free snapshot to [`SHADER_HEAPS_READ`].
 #[cfg(windows)]
 fn shader_heaps_change(f: impl FnOnce(&mut Vec<(u64, u64, usize)>)) {
+    use std::sync::atomic::Ordering::Release;
     let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
     f(&mut heaps);
+    let (mut lo, mut hi) = (u64::MAX, 0u64);
+    for &(s, e, _) in &*heaps {
+        lo = lo.min(s);
+        hi = hi.max(e);
+    }
+    SHADER_HEAP_BOUNDS[0].store(lo, Release);
+    SHADER_HEAP_BOUNDS[1].store(hi, Release);
     let read = Box::leak(Box::new(heaps.clone()));
-    SHADER_HEAPS_READ.store(read, std::sync::atomic::Ordering::Release);
+    SHADER_HEAPS_READ.store(read, Release);
+    SHADER_HEAP_REMAP_GEN.fetch_add(1, Release);
+}
+
+/// Called by [`host::remapped_ranges`] whenever title memory `[start, end)` is
+/// mapped, unmapped, or becomes a soft view. Bumps [`SHADER_HEAP_REMAP_GEN`]
+/// only when `[start, end)` overlaps a registered shader-visible heap.
+#[cfg(windows)]
+#[inline]
+fn note_memory_remapped(start: u64, end: u64) {
+    use std::sync::atomic::Ordering::{Acquire, Release};
+    if end <= SHADER_HEAP_BOUNDS[0].load(Acquire) || start >= SHADER_HEAP_BOUNDS[1].load(Acquire) {
+        return;
+    }
+    for &(hs, he, _) in shader_heaps_read() {
+        if start < he && end > hs {
+            SHADER_HEAP_REMAP_GEN.fetch_add(1, Release);
+            return;
+        }
+    }
 }
 
 /// Lock-free snapshot of registered shader-visible heaps for hot paths.
@@ -817,6 +864,7 @@ pub(crate) fn sync_heaps() {
     let mut kinds = [0u64; 5];
     let mut short = 0u64;
     let mut wait: Vec<u32> = Vec::new();
+    let mut caller = CallerScratchGuard::take();
     let frame = crate::frame::current();
     let (pages_a_job, records_a_job) = sync_jobs();
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
@@ -865,10 +913,10 @@ pub(crate) fn sync_heaps() {
         tabled += of_tables;
         mirrored += before.len() as u64 - of_tables;
         kinds[4] += before.len() as u64 - of_tables;
-        // Those of the changed pages, made together at the end.
-        let mut make: Vec<u32> = Vec::new();
-        // Ranges of the heap to look at.
-        let mut parts: Vec<(usize, usize)> = Vec::new();
+        // Those of the changed pages, made together at the end (TLS-reused across rounds).
+        caller.make.clear();
+        // Ranges of the heap to look at (TLS-reused across rounds).
+        caller.parts.clear();
         // Descriptor heap hooks: the slots the title's hooked writers and our own
         // calls wrote records into, in place of the changed pages.
         let hooked = crate::heap_hooks::adopted(start);
@@ -886,7 +934,7 @@ pub(crate) fn sync_heaps() {
                 while rem > 0 {
                     let take = rem.min(MAX_HOOK_RUN_SLOTS);
                     let from = start as usize + cur as usize * step as usize;
-                    parts.push((from, from + take as usize * step as usize));
+                    caller.parts.push((from, from + take as usize * step as usize));
                     cur = cur.saturating_add(take);
                     rem -= take;
                 }
@@ -898,16 +946,16 @@ pub(crate) fn sync_heaps() {
             for (range_from, range_end) in taken {
                 let mut page = range_from & !(crate::watch::PAGE - 1);
                 while page < range_end {
-                    parts.push((page.max(range_from), (page + crate::watch::PAGE).min(range_end)));
+                    caller.parts.push((page.max(range_from), (page + crate::watch::PAGE).min(range_end)));
                     page += crate::watch::PAGE;
                 }
             }
         }
-        if parts.is_empty() {
+        if caller.parts.is_empty() {
             continue;
         }
         // The hooks' runs are short: more of them a job.
-        let pages_a_job = if hooked { pages_a_job.max(parts.len() / 48) } else { pages_a_job };
+        let pages_a_job = if hooked { pages_a_job.max(caller.parts.len() / 48) } else { pages_a_job };
         // A few pages a thread at a time: read, compared with what was last
         // seen there and sorted out, beside one another (14 ms a frame of one
         // thread at 160 pages, run faults-6).
@@ -917,8 +965,27 @@ pub(crate) fn sync_heaps() {
         // Hooked heap pages are read-only at the title's addresses and readable
         // in place via `safecopy::changed` whenever no soft view overlaps the heap
         // (avoiding per-run `page_bytes` copy + `host::read_into` soft-lock).
-        let heap_no_soft =
-            crate::watch::soft_runs(start as usize, (end - start) as usize).is_empty();
+        // Cached per-heap against `SHADER_HEAP_REMAP_GEN` so steady-state rounds
+        // avoid re-scanning 40 MiB via `watch::soft_runs` (`LAZY.read()`).
+        let heap_no_soft = if crate::watch::soft().is_none() {
+            true
+        } else {
+            let epoch = SHADER_HEAP_REMAP_GEN.load(std::sync::atomic::Ordering::Acquire);
+            if heap.no_soft_gen.load(std::sync::atomic::Ordering::Acquire) == epoch {
+                true
+            } else {
+                let empty =
+                    crate::watch::soft_runs(start as usize, (end - start) as usize).is_empty();
+                if empty {
+                    if SHADER_HEAP_REMAP_GEN.load(std::sync::atomic::Ordering::Acquire) == epoch {
+                        heap.no_soft_gen.store(epoch, std::sync::atomic::Ordering::Release);
+                    }
+                } else {
+                    heap.no_soft_gen.store(0, std::sync::atomic::Ordering::Release);
+                }
+                empty
+            }
+        };
         let no_soft_overlap = !hooked || heap_no_soft;
         let in_place = sync_in_place() && step == 32 && crate::safecopy::on() && no_soft_overlap;
         let scan_chunk = |chunk: &[(usize, usize)],
@@ -1045,7 +1112,7 @@ pub(crate) fn sync_heaps() {
                 }
             }
         };
-        let mut absorb_part = |part: &mut SyncPart| {
+        let mut absorb_counts = |part: &SyncPart| {
             pages += part.pages;
             views += part.views;
             bytes += part.bytes;
@@ -1053,61 +1120,85 @@ pub(crate) fn sync_heaps() {
             short += part.short;
             tabled += part.tabled;
             kinds[0] += part.nothing;
-            later += part.wait.len() as u64;
-            mirrored += part.make.len() as u64;
-            wait.append(&mut part.wait);
-            make.append(&mut part.make);
             for (kind, n) in kinds.iter_mut().zip(part.kinds) {
                 *kind += n;
             }
         };
-        let num_chunks = parts.len().div_ceil(pages_a_job);
-        let total_bytes: usize = parts.iter().map(|&(a, b)| b.saturating_sub(a)).sum();
+        const INLINE_SYNC_BYTES: usize = 32768;
+        const INLINE_SYNC_RECORDS: usize = 256;
+        let num_chunks = caller.parts.len().div_ceil(pages_a_job);
+        let total_bytes: usize = caller.parts.iter().map(|&(a, b)| b.saturating_sub(a)).sum();
+        let total_records = total_bytes / (step as usize).max(1);
         // Run inline on `victory-heap-sync` without per-chunk Mutexes or thread-pool
-        // futex wakeups when total work is small (< 4 KiB) or there is only 1 chunk.
-        if total_bytes < 4096 || num_chunks <= 1 {
-            let mut out = SyncPart::default();
-            let mut page_bytes: Vec<u8> = Vec::new();
-            let mut changed: Vec<u32> = Vec::new();
-            let mut bits: Vec<u64> = Vec::new();
-            scan_chunk(&parts, &mut out, &mut page_bytes, &mut changed, &mut bits);
-            drop(copied);
-            absorb_part(&mut out);
-        } else {
-            let found: Vec<std::sync::Mutex<SyncPart>> =
-                (0..num_chunks).map(|_| Default::default()).collect();
-            crate::land::each_view(true, found.len(), &|n| {
-                let mut out = SyncPart::default();
-                let mut page_bytes: Vec<u8> = Vec::new();
-                let mut changed: Vec<u32> = Vec::new();
-                let mut bits: Vec<u64> = Vec::new();
+        // futex wakeups when total work is small (<= 32 KiB or <= 256 records) or
+        // there is only 1 chunk. Both inline and parallel paths reuse persistent
+        // per-worker TLS scratch buffers instead of allocating fresh Vecs per chunk.
+        if total_bytes <= INLINE_SYNC_BYTES
+            || total_records <= INLINE_SYNC_RECORDS
+            || num_chunks <= 1
+        {
+            with_worker_scratch(|scratch| {
+                scratch.part.clear();
                 scan_chunk(
-                    parts.chunks(pages_a_job).nth(n).unwrap_or_default(),
-                    &mut out,
-                    &mut page_bytes,
-                    &mut changed,
-                    &mut bits,
+                    &caller.parts,
+                    &mut scratch.part,
+                    &mut scratch.page_bytes,
+                    &mut scratch.changed,
+                    &mut scratch.bits,
                 );
-                *found[n].lock().unwrap_or_else(|e| e.into_inner()) = out;
+                absorb_counts(&scratch.part);
+                later += scratch.part.wait.len() as u64;
+                mirrored += scratch.part.make.len() as u64;
+                wait.extend_from_slice(&scratch.part.wait);
+                caller.make.extend_from_slice(&scratch.part.make);
+                scratch.part.clear();
             });
             drop(copied);
-            for part in found {
-                let mut part = part.into_inner().unwrap_or_else(|e| e.into_inner());
-                absorb_part(&mut part);
+        } else {
+            let merged = std::sync::Mutex::new(SyncPart::new());
+            {
+                let mut dst = merged.lock().unwrap_or_else(|e| e.into_inner());
+                std::mem::swap(&mut dst.make, &mut caller.make);
+                std::mem::swap(&mut dst.wait, &mut wait);
             }
+            let parts_slice: &[(usize, usize)] = &caller.parts;
+            crate::land::each_view(true, num_chunks, &|n| {
+                with_worker_scratch(|scratch| {
+                    scratch.part.clear();
+                    scan_chunk(
+                        parts_slice.chunks(pages_a_job).nth(n).unwrap_or_default(),
+                        &mut scratch.part,
+                        &mut scratch.page_bytes,
+                        &mut scratch.changed,
+                        &mut scratch.bits,
+                    );
+                    let mut dst = merged.lock().unwrap_or_else(|e| e.into_inner());
+                    dst.absorb_from(&scratch.part);
+                    drop(dst);
+                    scratch.part.clear();
+                });
+            });
+            drop(copied);
+            let mut merged = merged.into_inner().unwrap_or_else(|e| e.into_inner());
+            std::mem::swap(&mut caller.make, &mut merged.make);
+            std::mem::swap(&mut wait, &mut merged.wait);
+            absorb_counts(&merged);
+            later += wait.len() as u64;
+            mirrored += caller.make.len() as u64;
         }
         spent[1] += since(began);
         let began = std::time::Instant::now();
-        if !make.is_empty() {
-            if make.len() <= records_a_job {
+        if !caller.make.is_empty() {
+            if caller.make.len() <= records_a_job {
                 let mut batch = host::QueueFlusher::new(host);
-                for &index in &make {
+                for &index in &caller.make {
                     batch.mirror(index, start + u64::from(index) * step, false);
                 }
             } else {
-                crate::land::each_view(true, make.len().div_ceil(records_a_job), &|n| {
+                let make_slice: &[u32] = &caller.make;
+                crate::land::each_view(true, make_slice.len().div_ceil(records_a_job), &|n| {
                     let mut batch = host::QueueFlusher::new(host);
-                    for &index in make.chunks(records_a_job).nth(n).unwrap_or_default() {
+                    for &index in make_slice.chunks(records_a_job).nth(n).unwrap_or_default() {
                         batch.mirror(index, start + u64::from(index) * step, false);
                     }
                 });
@@ -1180,6 +1271,170 @@ struct SyncPart {
     kinds: [u64; 5],
     /// Pages read in place not all there ([`SYNC_SHORT`]).
     short: u64,
+}
+
+#[cfg(windows)]
+impl SyncPart {
+    const MAX_RETAINED_SLOTS: usize = 8192;
+
+    const fn new() -> Self {
+        Self {
+            pages: 0,
+            views: 0,
+            bytes: 0,
+            looked: 0,
+            tabled: 0,
+            nothing: 0,
+            make: Vec::new(),
+            wait: Vec::new(),
+            kinds: [0; 5],
+            short: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.pages = 0;
+        self.views = 0;
+        self.bytes = 0;
+        self.looked = 0;
+        self.tabled = 0;
+        self.nothing = 0;
+        self.make.clear();
+        if self.make.capacity() > Self::MAX_RETAINED_SLOTS {
+            self.make.shrink_to(Self::MAX_RETAINED_SLOTS);
+        }
+        self.wait.clear();
+        if self.wait.capacity() > Self::MAX_RETAINED_SLOTS {
+            self.wait.shrink_to(Self::MAX_RETAINED_SLOTS);
+        }
+        self.kinds = [0; 5];
+        self.short = 0;
+    }
+
+    fn absorb_from(&mut self, other: &SyncPart) {
+        self.pages += other.pages;
+        self.views += other.views;
+        self.bytes += other.bytes;
+        self.looked += other.looked;
+        self.tabled += other.tabled;
+        self.nothing += other.nothing;
+        self.short += other.short;
+        self.make.extend_from_slice(&other.make);
+        self.wait.extend_from_slice(&other.wait);
+        for (dst, &src) in self.kinds.iter_mut().zip(other.kinds.iter()) {
+            *dst += src;
+        }
+    }
+}
+
+/// Persistent per-worker TLS scratch buffers reused across [`sync_heaps`]
+/// chunks (avoiding per-chunk heap allocations for `page_bytes`, `changed`,
+/// `bits`, and `SyncPart` vectors).
+#[cfg(windows)]
+struct SyncWorkerScratch {
+    part: SyncPart,
+    page_bytes: Vec<u8>,
+    changed: Vec<u32>,
+    bits: Vec<u64>,
+}
+
+#[cfg(windows)]
+impl SyncWorkerScratch {
+    const fn new() -> Self {
+        Self {
+            part: SyncPart::new(),
+            page_bytes: Vec::new(),
+            changed: Vec::new(),
+            bits: Vec::new(),
+        }
+    }
+}
+
+#[cfg(windows)]
+struct SyncCallerScratch {
+    parts: Vec<(usize, usize)>,
+    make: Vec<u32>,
+}
+
+#[cfg(windows)]
+impl SyncCallerScratch {
+    const MAX_RETAINED_CAP: usize = 65_536;
+
+    const fn new() -> Self {
+        Self {
+            parts: Vec::new(),
+            make: Vec::new(),
+        }
+    }
+}
+
+#[cfg(windows)]
+thread_local! {
+    static SYNC_WORKER_SCRATCH: std::cell::RefCell<SyncWorkerScratch> =
+        const { std::cell::RefCell::new(SyncWorkerScratch::new()) };
+    static SYNC_CALLER_SCRATCH: std::cell::RefCell<SyncCallerScratch> =
+        const { std::cell::RefCell::new(SyncCallerScratch::new()) };
+}
+
+#[cfg(windows)]
+fn with_worker_scratch<R>(f: impl FnOnce(&mut SyncWorkerScratch) -> R) -> R {
+    SYNC_WORKER_SCRATCH.with(|cell| {
+        if let Ok(mut scratch) = cell.try_borrow_mut() {
+            f(&mut scratch)
+        } else {
+            let mut fallback = SyncWorkerScratch::new();
+            f(&mut fallback)
+        }
+    })
+}
+
+#[cfg(windows)]
+struct CallerScratchGuard {
+    parts: Vec<(usize, usize)>,
+    make: Vec<u32>,
+}
+
+#[cfg(windows)]
+impl CallerScratchGuard {
+    fn take() -> Self {
+        SYNC_CALLER_SCRATCH.with(|cell| {
+            if let Ok(mut slot) = cell.try_borrow_mut() {
+                Self {
+                    parts: std::mem::take(&mut slot.parts),
+                    make: std::mem::take(&mut slot.make),
+                }
+            } else {
+                Self {
+                    parts: Vec::new(),
+                    make: Vec::new(),
+                }
+            }
+        })
+    }
+}
+
+#[cfg(windows)]
+impl Drop for CallerScratchGuard {
+    fn drop(&mut self) {
+        self.parts.clear();
+        if self.parts.capacity() > SyncCallerScratch::MAX_RETAINED_CAP {
+            self.parts.shrink_to(SyncCallerScratch::MAX_RETAINED_CAP);
+        }
+        self.make.clear();
+        if self.make.capacity() > SyncCallerScratch::MAX_RETAINED_CAP {
+            self.make.shrink_to(SyncCallerScratch::MAX_RETAINED_CAP);
+        }
+        let _ = SYNC_CALLER_SCRATCH.try_with(|cell| {
+            if let Ok(mut slot) = cell.try_borrow_mut() {
+                if self.parts.capacity() > slot.parts.capacity() {
+                    slot.parts = std::mem::take(&mut self.parts);
+                }
+                if self.make.capacity() > slot.make.capacity() {
+                    slot.make = std::mem::take(&mut self.make);
+                }
+            }
+        });
+    }
 }
 
 /// Pages [`sync_heaps`] gives a thread at a time.
@@ -3146,6 +3401,8 @@ pub(crate) extern "system" fn create_heap(
         written: (placed && visible)
             .then(|| crate::watch::track(start as usize, size as usize, true))
             .flatten(),
+        #[cfg(windows)]
+        no_soft_gen: std::sync::atomic::AtomicU64::new(0),
     });
     // Descriptor heap hooks: the title's hooked writers tell this heap's slots.
     #[cfg(windows)]
@@ -3784,6 +4041,7 @@ mod audit_regressions {
                 host: Default::default(),
                 pending: Default::default(),
                 written: None,
+                no_soft_gen: Default::default(),
             });
             shader_heaps_change(|heaps| {
                 heaps.push((
@@ -3835,6 +4093,7 @@ mod audit_regressions {
             host: Default::default(),
             pending: Default::default(),
             written: None,
+            no_soft_gen: Default::default(),
         });
         shader_heaps_change(|heaps| {
             heaps.push((
@@ -4089,5 +4348,91 @@ mod lockfree_tests {
         release(h);
         assert!(!shader_heaps_read().iter().any(|&(_, _, a)| a == at));
         assert!(!in_shader_heap(start as usize, 32));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shader_heap_remap_gen_only_bumps_on_overlapping_ranges() {
+        use std::sync::atomic::Ordering::Acquire;
+        use crate::object::S_OK;
+
+        #[repr(C)]
+        struct Extended(HeapDesc, Placement);
+
+        let desc = HeapDesc { kind: VIEWS_KIND, count: 16, flags: SHADER_VISIBLE, nodes: 1 };
+        let ext = Extended(desc, Placement { address: 0, size: 0 });
+        let mut h: This = std::ptr::null();
+        assert_eq!(create_heap(std::ptr::null(), &ext.0, &HEAP_IIDS[0], &mut h), S_OK);
+        let start = heap(h).start;
+        let gen0 = SHADER_HEAP_REMAP_GEN.load(Acquire);
+        // Non-overlapping range far away must not bump generation.
+        note_memory_remapped(0x1000, 0x2000);
+        assert_eq!(SHADER_HEAP_REMAP_GEN.load(Acquire), gen0);
+        // Overlapping range inside the heap must bump generation.
+        note_memory_remapped(start, start + 64);
+        assert!(SHADER_HEAP_REMAP_GEN.load(Acquire) > gen0);
+        release(h);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sync_worker_and_caller_scratch_reuse_buffers_and_aggregate_counts() {
+        let cap_before = with_worker_scratch(|s| {
+            s.part.clear();
+            s.page_bytes.resize(4096, 0xAB);
+            s.changed.extend(0..64u32);
+            s.bits.resize(4, u64::MAX);
+            s.part.pages = 3;
+            s.part.views = 2;
+            s.part.bytes = 4096;
+            s.part.looked = 128;
+            s.part.tabled = 5;
+            s.part.nothing = 7;
+            s.part.short = 1;
+            s.part.kinds = [1, 2, 3, 4, 5];
+            s.part.make.extend([10, 20, 30]);
+            s.part.wait.extend([40, 50]);
+
+            let mut merged = SyncPart::new();
+            merged.absorb_from(&s.part);
+            assert_eq!(merged.pages, 3);
+            assert_eq!(merged.views, 2);
+            assert_eq!(merged.bytes, 4096);
+            assert_eq!(merged.looked, 128);
+            assert_eq!(merged.tabled, 5);
+            assert_eq!(merged.nothing, 7);
+            assert_eq!(merged.short, 1);
+            assert_eq!(merged.kinds, [1, 2, 3, 4, 5]);
+            assert_eq!(merged.make, [10, 20, 30]);
+            assert_eq!(merged.wait, [40, 50]);
+
+            s.part.clear();
+            (s.page_bytes.capacity(), s.changed.capacity(), s.bits.capacity(), s.part.make.capacity())
+        });
+        assert!(cap_before.0 >= 4096);
+        assert!(cap_before.1 >= 64);
+        assert!(cap_before.2 >= 4);
+        assert!(cap_before.3 >= 3);
+
+        // Second borrow on the same thread reuses existing capacities with zero reallocation.
+        with_worker_scratch(|s| {
+            assert_eq!(s.page_bytes.capacity(), cap_before.0);
+            assert_eq!(s.changed.capacity(), cap_before.1);
+            assert_eq!(s.bits.capacity(), cap_before.2);
+            assert_eq!(s.part.make.capacity(), cap_before.3);
+            assert!(s.part.make.is_empty());
+            assert!(s.part.wait.is_empty());
+        });
+
+        // Caller scratch guard persists `parts` & `make` capacity across rounds.
+        let (parts_cap, make_cap) = {
+            let mut g = CallerScratchGuard::take();
+            g.parts.extend((0..32).map(|i| (i * 64, (i + 1) * 64)));
+            g.make.extend(0..128u32);
+            (g.parts.capacity(), g.make.capacity())
+        };
+        let g2 = CallerScratchGuard::take();
+        assert!(g2.parts.is_empty() && g2.parts.capacity() >= parts_cap);
+        assert!(g2.make.is_empty() && g2.make.capacity() >= make_cap);
     }
 }

@@ -321,7 +321,71 @@ std::arch::global_asm!(
     "vzeroupper",
     "mov rax, -1",
     "ret",
+    ".globl victory_safe_diff_mask",
+    ".globl victory_safe_diff_mask_at",
+    ".globl victory_safe_diff_mask_after",
+    ".globl victory_safe_diff_mask_failed",
+    // rcx guest src, rdx immutable was, r8 *const DiffMaskOut { now_out, mask }, r9 len.
+    // Caller guarantees `len <= 65536`, `(len & 63) == 0`, and `mask` (16 x u64 = 128 B)
+    // is zeroed. Single-pass 64B/iter AVX2 diff: reads guest `src` and compares against
+    // `was`. When equal: does NOT write `now_out`. When differing: writes ONLY that 64B
+    // block to `now_out` and sets bit `block_idx = off >> 6` in `mask[block_idx >> 6]`.
+    // Returns in eax:
+    //   -1 => faulted reading `src`
+    //    0 => 100% identical (0 bytes written to `now_out`)
+    //    1 => >= 1 differing 64B block written to `now_out` with bits set in `mask`.
+    // Pure Windows x64 leaf function touching ONLY volatile regs (rax, r8..r11, ymm0..ymm3)
+    // and never modifying rsp or any non-volatile register.
+    ".p2align 4",
+    "victory_safe_diff_mask:",
+    "mov r10, qword ptr [r8]",
+    "mov r11, qword ptr [r8 + 8]",
+    "xor r8d, r8d",
+    "cmp r9, 64",
+    "jb 4f",
+    "victory_safe_diff_mask_at:",
+    "1:",
+    "vmovdqu ymm0, ymmword ptr [rcx + r8]",
+    "vmovdqu ymm1, ymmword ptr [rcx + r8 + 32]",
+    "vpcmpeqb ymm2, ymm0, ymmword ptr [rdx + r8]",
+    "vpcmpeqb ymm3, ymm1, ymmword ptr [rdx + r8 + 32]",
+    "vpand ymm2, ymm2, ymm3",
+    "vpmovmskb eax, ymm2",
+    "cmp eax, -1",
+    "je 2f",
+    "vmovdqu ymmword ptr [r10 + r8], ymm0",
+    "vmovdqu ymmword ptr [r10 + r8 + 32], ymm1",
+    "mov rax, r8",
+    "shr rax, 6",
+    "bts qword ptr [r11], rax",
+    "2:",
+    "add r8, 64",
+    "cmp r8, r9",
+    "jb 1b",
+    "victory_safe_diff_mask_after:",
+    "4:",
+    "vmovdqu ymm0, ymmword ptr [r11]",
+    "vpor ymm0, ymm0, ymmword ptr [r11 + 32]",
+    "vpor ymm0, ymm0, ymmword ptr [r11 + 64]",
+    "vpor ymm0, ymm0, ymmword ptr [r11 + 96]",
+    "vptest ymm0, ymm0",
+    "setnz al",
+    "movzx eax, al",
+    "vzeroupper",
+    "ret",
+    "victory_safe_diff_mask_failed:",
+    "vzeroupper",
+    "mov eax, -1",
+    "ret",
 );
+
+/// Packed output pointers passed in `r8` to [`victory_safe_diff_mask`] so all 4 Windows x64
+/// ABI arguments remain in registers (`rcx, rdx, r8, r9`) with zero stack frame.
+#[repr(C)]
+struct DiffMaskOut {
+    now_out: *mut u8,
+    mask: *mut u64,
+}
 
 unsafe extern "system" {
     fn victory_safe_copy(dst: *mut u8, src: *const u8, len: usize) -> u32;
@@ -348,6 +412,10 @@ unsafe extern "system" {
     fn victory_safe_diff_at();
     fn victory_safe_diff_after();
     fn victory_safe_diff_failed();
+    fn victory_safe_diff_mask(src: *const u8, was: *const u8, out: *const DiffMaskOut, len: usize) -> i32;
+    fn victory_safe_diff_mask_at();
+    fn victory_safe_diff_mask_after();
+    fn victory_safe_diff_mask_failed();
 }
 
 /// The records of 32 bytes at `title` (`records` of them) that differ from
@@ -616,6 +684,75 @@ pub(crate) unsafe fn copy_title(dst: *mut u8, src: *const u8, len: usize) -> boo
     true
 }
 
+/// Variant of [`copy_title`] for callers that have ALREADY verified `[src..src + len)`
+/// contains no soft views (`!page_has_soft`), skipping the per-call `crate::watch::soft()` /
+/// `(soft.read)` `LAZY.read()` lookup and delegating directly to the AVX2/scalar VEH-safe
+/// [`copy`] path.
+///
+/// # Safety
+/// As [`copy`], and caller must ensure `[src..src + len)` does not require `soft_reads()`
+/// emulation (any unexpected unmapped/soft access faults cleanly to `false` if unhandled).
+#[inline]
+pub(crate) unsafe fn copy_title_no_soft(dst: *mut u8, src: *const u8, len: usize) -> bool {
+    // SAFETY: caller verified `!page_has_soft` and upheld [`copy`]'s preconditions.
+    unsafe { copy(dst, src, len) }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[inline]
+fn has_avx2() -> bool {
+    static HAS_AVX2: OnceLock<bool> = OnceLock::new();
+    *HAS_AVX2.get_or_init(|| std::arch::is_x86_feature_detected!("avx2"))
+}
+
+/// Fault-safe AVX2 64B/iter fused diff between guest pointer `src` and immutable
+/// `was` (`was.len() == now_out.len()`, typically 64 KiB) when the caller has ALREADY
+/// verified that `[src..src + was.len())` contains no soft views (avoiding per-page
+/// `LAZY.read()` locks):
+/// - `None` => faulted, `VICTORY_SAFE_COPY=0`, length mismatch, or unsupported.
+/// - `Some(None)` => 100% unchanged; zero bytes written to `now_out`.
+/// - `Some(Some(first_diff_off))` => first difference found at `first_diff_off` (64B-aligned on
+///   the AVX2 path); `[0..first_diff_off]` matches `was`, and `now_out[first_diff_off..was.len()]`
+///   holds the exact fault-safely copied guest bytes from `src + first_diff_off`.
+///
+/// # Safety
+/// Same as [`diff_against`], and caller must ensure `[src..src + was.len())` does not
+/// require `soft_reads()` emulation (any unexpected unmapped/soft access faults cleanly to
+/// `None` if unhandled).
+pub(crate) unsafe fn diff_against_no_soft(
+    src: *const u8,
+    was: &[u8],
+    now_out: &mut [u8],
+) -> Option<Option<usize>> {
+    if was.len() != now_out.len() || !on() {
+        return None;
+    }
+    if was.is_empty() {
+        return Some(None);
+    }
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        if !has_avx2() {
+            return None;
+        }
+        // SAFETY: `was` and `now_out` have identical length; any fault reading `src`
+        // exits cleanly through `victory_safe_diff_failed` via `failing_exit`.
+        let res = unsafe { victory_safe_diff(src, was.as_ptr(), now_out.as_mut_ptr(), was.len()) };
+        if res == usize::MAX {
+            None
+        } else if res == was.len() {
+            Some(None)
+        } else {
+            Some(Some(res))
+        }
+    }
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    {
+        let _ = (src, was, now_out);
+        None
+    }
+}
+
 /// Fault-safe AVX2 64B/iter fused diff between guest pointer `src` and immutable
 /// `was` (`was.len() == now_out.len()`, typically 64 KiB):
 /// - `None` => faulted, soft view present, `VICTORY_SAFE_COPY=0`, length mismatch, or unsupported
@@ -642,8 +779,7 @@ pub(crate) unsafe fn diff_against(
     }
     #[cfg(all(windows, target_arch = "x86_64"))]
     {
-        static HAS_AVX2: OnceLock<bool> = OnceLock::new();
-        if !*HAS_AVX2.get_or_init(|| std::arch::is_x86_feature_detected!("avx2")) {
+        if !has_avx2() {
             return None;
         }
         if let Some(soft) = crate::watch::soft()
@@ -652,21 +788,117 @@ pub(crate) unsafe fn diff_against(
         {
             return None;
         }
-        // SAFETY: `was` and `now_out` have identical length; any fault reading `src`
-        // exits cleanly through `victory_safe_diff_failed` via `failing_exit`.
-        let res = unsafe { victory_safe_diff(src, was.as_ptr(), now_out.as_mut_ptr(), was.len()) };
-        if res == usize::MAX {
+        // SAFETY: `soft` check passed above; remaining safety invariants are the caller's.
+        unsafe { diff_against_no_soft(src, was, now_out) }
+    }
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    {
+        let _ = (src, was, now_out);
+        None
+    }
+}
+
+/// Single-pass fault-safe AVX2 64B/iter mask diff between guest pointer `src` and immutable
+/// `was` when the caller has ALREADY verified `!page_has_soft`:
+/// - Requires `was.len() == now_out.len() && was.len() <= 65_536 && (was.len() & 63) == 0 && on()`.
+/// - Zeroes `*dirty_blocks = [0u64; 16]`.
+/// - Equal 64B blocks are **NOT** written to `now_out`.
+/// - Differing 64B blocks are written ONLY at their exact 64B offsets in `now_out`, with bit
+///   `block_idx = off >> 6` set in `dirty_blocks[block_idx >> 6]`.
+/// - Returns `None` on VEH fault / no-AVX2 / `!on()` / invalid length;
+///   `Some(false)` if 100% identical (0 bytes written to `now_out`);
+///   `Some(true)` if any 64B block differed.
+///
+/// **Important**: unchanged 64B blocks in `now_out` are NOT populated; callers staging
+/// directly from `now_out` should pass `gap_bytes = 0` to [`runs_from_64b_mask`] (or
+/// backfill unchanged gap blocks from `was` before staging).
+///
+/// # Safety
+/// Same as [`diff_against_no_soft`].
+pub(crate) unsafe fn diff_against_mask_no_soft(
+    src: *const u8,
+    was: &[u8],
+    now_out: &mut [u8],
+    dirty_blocks: &mut [u64; 16],
+) -> Option<bool> {
+    if was.len() != now_out.len() || was.len() > 65_536 || (was.len() & 63) != 0 || !on() {
+        return None;
+    }
+    *dirty_blocks = [0u64; 16];
+    if was.is_empty() {
+        return Some(false);
+    }
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        if !has_avx2() {
+            return None;
+        }
+        let out = DiffMaskOut {
+            now_out: now_out.as_mut_ptr(),
+            mask: dirty_blocks.as_mut_ptr(),
+        };
+        // SAFETY: `was` and `now_out` have identical valid length `<= 65536` and multiple of 64;
+        // `dirty_blocks` holds 16 zeroed `u64` words (1024 bits = 65536 B); any fault reading
+        // `src` exits cleanly through `victory_safe_diff_mask_failed` via `failing_exit`.
+        let res = unsafe { victory_safe_diff_mask(src, was.as_ptr(), &out, was.len()) };
+        if res < 0 {
             None
-        } else if res == was.len() {
-            Some(None)
         } else {
-            Some(Some(res))
+            Some(res != 0)
         }
     }
     #[cfg(not(all(windows, target_arch = "x86_64")))]
     {
         let _ = (src, was, now_out);
         None
+    }
+}
+
+/// Converts set 64B-block bits in `dirty_blocks` into coalesced **`(offset, len)`** byte runs
+/// clamped to `len`, merging consecutive runs separated by `<= gap_bytes`.
+///
+/// Uses `trailing_zeros()` + `trailing_ones()` run-scanning so full-page diffs scan in 16
+/// word iterations instead of 1,024 bit iterations.
+pub(crate) fn runs_from_64b_mask(
+    dirty_blocks: &[u64; 16],
+    len: usize,
+    gap_bytes: usize,
+    out_runs: &mut Vec<(usize, usize)>,
+) {
+    out_runs.clear();
+    let max_bytes = len.min(65_536);
+    if max_bytes == 0 {
+        return;
+    }
+    let total_blocks = max_bytes.div_ceil(64);
+    let word_count = total_blocks.div_ceil(64);
+    for (word_idx, &raw) in dirty_blocks.iter().enumerate().take(word_count) {
+        let mut w = raw;
+        if word_idx + 1 == word_count {
+            let rem = total_blocks - word_idx * 64;
+            if rem < 64 {
+                w &= (1u64 << rem) - 1;
+            }
+        }
+        while w != 0 {
+            let tz = w.trailing_zeros() as usize;
+            let ones = (w >> tz).trailing_ones() as usize;
+            let run_start = (word_idx * 64 + tz) << 6;
+            let run_end = ((word_idx * 64 + tz + ones) << 6).min(max_bytes);
+            match out_runs.last_mut() {
+                Some(last) if run_start <= last.0.saturating_add(last.1).saturating_add(gap_bytes) => {
+                    last.1 = run_end - last.0;
+                }
+                _ => {
+                    out_runs.push((run_start, run_end - run_start));
+                }
+            }
+            let next_bit = tz + ones;
+            if next_bit >= 64 {
+                break;
+            }
+            w &= !((1u64 << next_bit) - 1);
+        }
     }
 }
 
@@ -692,6 +924,10 @@ pub(crate) fn failing_exit(at: usize) -> Option<usize> {
     let (from, to) = (victory_safe_diff_at as *const () as usize, victory_safe_diff_after as *const () as usize);
     if (from..to).contains(&at) {
         return Some(victory_safe_diff_failed as *const () as usize);
+    }
+    let (from, to) = (victory_safe_diff_mask_at as *const () as usize, victory_safe_diff_mask_after as *const () as usize);
+    if (from..to).contains(&at) {
+        return Some(victory_safe_diff_mask_failed as *const () as usize);
     }
     let (from, to) = (victory_safe_merge_at as *const () as usize, victory_safe_merge_after as *const () as usize);
     (from..to).contains(&at).then_some(victory_safe_merge_failed as *const () as usize)
@@ -1184,5 +1420,289 @@ mod tests {
         was_early_diff[0] ^= 0xFF;
         assert_eq!(unsafe { diff_against(guest.0, &was_early_diff, &mut now_out) }, None);
         unsafe { VirtualProtect(guest.0.add(8192).cast(), 4096, PAGE_READWRITE, &mut old) };
+    }
+
+    #[test]
+    fn diff_against_no_soft_matches_diff_against_and_handles_faults() {
+        assert!(on());
+        let guest = Pages::new(1 << 16);
+        guest.fill();
+        // SAFETY: inside `guest`.
+        let src_bytes = unsafe { std::slice::from_raw_parts(guest.0, guest.1) }.to_vec();
+        let mut now_out = vec![0xEEu8; guest.1];
+
+        assert_eq!(unsafe { diff_against_no_soft(guest.0, &src_bytes, &mut now_out) }, Some(None));
+        assert!(now_out.iter().all(|&b| b == 0xEE));
+
+        let mut was = src_bytes.clone();
+        was[4097] ^= 0x77;
+        let res = unsafe { diff_against_no_soft(guest.0, &was, &mut now_out) };
+        assert_eq!(res, Some(Some(4096)));
+        assert!(now_out[..4096].iter().all(|&b| b == 0xEE));
+        assert_eq!(now_out[4096..], src_bytes[4096..]);
+
+        let mut old = 0u32;
+        unsafe { VirtualProtect(guest.0.add(16_384).cast(), 4096, PAGE_NOACCESS, &mut old) };
+        assert_eq!(unsafe { diff_against_no_soft(guest.0, &src_bytes, &mut now_out) }, None);
+        unsafe { VirtualProtect(guest.0.add(16_384).cast(), 4096, PAGE_READWRITE, &mut old) };
+    }
+
+    #[test]
+    fn diff_against_mask_no_soft_single_pass_exact_blocks_and_faults() {
+        assert!(on());
+        let guest = Pages::new(1 << 16);
+        guest.fill();
+        // SAFETY: inside `guest`.
+        let src_bytes = unsafe { std::slice::from_raw_parts(guest.0, guest.1) }.to_vec();
+        let mut now_out = vec![0xEEu8; guest.1];
+        let mut mask = [u64::MAX; 16];
+
+        // 1. Identical 64 KiB page -> Some(false), zeroes dirty_blocks, 0 writes to `now_out`.
+        assert_eq!(
+            unsafe { diff_against_mask_no_soft(guest.0, &src_bytes, &mut now_out, &mut mask) },
+            Some(false)
+        );
+        assert_eq!(mask, [0u64; 16]);
+        assert!(now_out.iter().all(|&b| b == 0xEE));
+
+        // 2. Single-byte diffs at start, mid-block, word boundaries, middle, and end of 64 KiB.
+        for &pos in &[0usize, 1, 31, 32, 63, 64, 4031, 4032, 4095, 4096, 32_777, 65_471, 65_472, 65_535] {
+            let mut was = src_bytes.clone();
+            was[pos] ^= 0x5A;
+            now_out.fill(0xEE);
+            mask = [0xDEAD_BEEF; 16];
+            assert_eq!(
+                unsafe { diff_against_mask_no_soft(guest.0, &was, &mut now_out, &mut mask) },
+                Some(true),
+                "pos={pos}"
+            );
+            let blk = pos >> 6;
+            let mut expected_mask = [0u64; 16];
+            expected_mask[blk >> 6] = 1u64 << (blk & 63);
+            assert_eq!(mask, expected_mask, "pos={pos}");
+            let blk_off = blk << 6;
+            assert!(now_out[..blk_off].iter().all(|&b| b == 0xEE), "pre-block touched at pos={pos}");
+            assert_eq!(&now_out[blk_off..blk_off + 64], &src_bytes[blk_off..blk_off + 64], "block mismatch at pos={pos}");
+            assert!(now_out[blk_off + 64..].iter().all(|&b| b == 0xEE), "post-block touched at pos={pos}");
+        }
+
+        // 3. Scattered diffs across multiple u64 mask words.
+        let scattered_blocks = [0usize, 1, 3, 63, 64, 65, 255, 511, 512, 1022, 1023];
+        let mut was = src_bytes.clone();
+        let mut expected_mask = [0u64; 16];
+        for &blk in &scattered_blocks {
+            was[(blk << 6) + (blk % 64)] ^= 0xA5;
+            expected_mask[blk >> 6] |= 1u64 << (blk & 63);
+        }
+        now_out.fill(0xEE);
+        assert_eq!(
+            unsafe { diff_against_mask_no_soft(guest.0, &was, &mut now_out, &mut mask) },
+            Some(true)
+        );
+        assert_eq!(mask, expected_mask);
+        for blk in 0..1024usize {
+            let lo = blk << 6;
+            let hi = lo + 64;
+            if scattered_blocks.contains(&blk) {
+                assert_eq!(&now_out[lo..hi], &src_bytes[lo..hi], "dirty block {blk}");
+            } else {
+                assert!(now_out[lo..hi].iter().all(|&b| b == 0xEE), "clean block {blk} was written");
+            }
+        }
+        let mut runs = Vec::new();
+        runs_from_64b_mask(&mask, src_bytes.len(), 0, &mut runs);
+        assert_eq!(
+            runs,
+            vec![
+                (0, 128),          // blocks 0..2
+                (192, 64),         // block 3
+                (63 * 64, 192),    // blocks 63..66 across word 0->1 boundary
+                (255 * 64, 64),    // block 255
+                (511 * 64, 128),   // blocks 511..513 across word 7->8 boundary
+                (1022 * 64, 128),  // blocks 1022..1024
+            ]
+        );
+        for &(off, len) in &runs {
+            assert_eq!(&now_out[off..off + len], &src_bytes[off..off + len]);
+        }
+
+        // 4. Full 64 KiB diff (all 1024 blocks).
+        let was_inv: Vec<u8> = src_bytes.iter().map(|&b| !b).collect();
+        now_out.fill(0xEE);
+        assert_eq!(
+            unsafe { diff_against_mask_no_soft(guest.0, &was_inv, &mut now_out, &mut mask) },
+            Some(true)
+        );
+        assert_eq!(mask, [u64::MAX; 16]);
+        assert_eq!(now_out, src_bytes);
+        runs_from_64b_mask(&mask, src_bytes.len(), 0, &mut runs);
+        assert_eq!(runs, vec![(0, 65_536)]);
+
+        // 5. Smaller valid 64B-multiple lengths (including 0).
+        for &len in &[0usize, 64, 128, 4096, 8192] {
+            let mut small_was = src_bytes[..len].to_vec();
+            let mut small_out = vec![0xCCu8; len];
+            mask = [u64::MAX; 16];
+            assert_eq!(
+                unsafe { diff_against_mask_no_soft(guest.0, &small_was, &mut small_out, &mut mask) },
+                Some(false),
+                "len={len}"
+            );
+            assert_eq!(mask, [0u64; 16]);
+            assert!(small_out.iter().all(|&b| b == 0xCC));
+            if len >= 64 {
+                small_was[len - 1] ^= 0x11;
+                assert_eq!(
+                    unsafe { diff_against_mask_no_soft(guest.0, &small_was, &mut small_out, &mut mask) },
+                    Some(true),
+                    "len={len}"
+                );
+                let blk = (len - 1) >> 6;
+                let mut exp = [0u64; 16];
+                exp[blk >> 6] = 1u64 << (blk & 63);
+                assert_eq!(mask, exp);
+                assert_eq!(&small_out[len - 64..len], &src_bytes[len - 64..len]);
+            }
+        }
+
+        // 6. Reject non-64B-multiple, > 65536, and mismatched lengths cleanly with None.
+        for &bad_len in &[1usize, 31, 32, 63, 65, 100, 4097] {
+            let w = vec![0u8; bad_len];
+            let mut o = vec![0u8; bad_len];
+            assert_eq!(
+                unsafe { diff_against_mask_no_soft(guest.0, &w, &mut o, &mut mask) },
+                None,
+                "non-64B len={bad_len} must return None"
+            );
+        }
+        let too_big_w = vec![0u8; 65_536 + 64];
+        let mut too_big_o = vec![0u8; 65_536 + 64];
+        assert_eq!(
+            unsafe { diff_against_mask_no_soft(guest.0, &too_big_w, &mut too_big_o, &mut mask) },
+            None
+        );
+        let mut mismatch_o = vec![0u8; 64];
+        assert_eq!(
+            unsafe { diff_against_mask_no_soft(guest.0, &src_bytes, &mut mismatch_o, &mut mask) },
+            None
+        );
+
+        // 7. VEH fault handling on PAGE_NOACCESS (both clean prefix and dirty prefix).
+        let mut old = 0u32;
+        unsafe { VirtualProtect(guest.0.add(8192).cast(), 4096, PAGE_NOACCESS, &mut old) };
+        assert_eq!(
+            unsafe { diff_against_mask_no_soft(guest.0, &src_bytes, &mut now_out, &mut mask) },
+            None
+        );
+        let mut was_early = src_bytes.clone();
+        was_early[0] ^= 0xFF;
+        assert_eq!(
+            unsafe { diff_against_mask_no_soft(guest.0, &was_early, &mut now_out, &mut mask) },
+            None
+        );
+        unsafe { VirtualProtect(guest.0.add(8192).cast(), 4096, PAGE_READWRITE, &mut old) };
+    }
+
+    #[test]
+    fn runs_from_64b_mask_coalescing_and_clamping() {
+        let mut runs = vec![(999, 123)];
+
+        // Empty mask clears stale output.
+        runs_from_64b_mask(&[0u64; 16], 65_536, 0, &mut runs);
+        assert!(runs.is_empty());
+
+        // Zero length returns empty even if mask has bits set.
+        runs_from_64b_mask(&[u64::MAX; 16], 0, 64, &mut runs);
+        assert!(runs.is_empty());
+
+        // Blocks 0, 2 (64B gap), 5 (128B gap): test gap_bytes = 0, 64, 128, usize::MAX.
+        let mut mask = [0u64; 16];
+        mask[0] = (1u64 << 0) | (1u64 << 2) | (1u64 << 5);
+        runs_from_64b_mask(&mask, 65_536, 0, &mut runs);
+        assert_eq!(runs, vec![(0, 64), (128, 64), (320, 64)]);
+
+        runs_from_64b_mask(&mask, 65_536, 64, &mut runs);
+        assert_eq!(runs, vec![(0, 192), (320, 64)]);
+
+        runs_from_64b_mask(&mask, 65_536, 128, &mut runs);
+        assert_eq!(runs, vec![(0, 384)]);
+
+        runs_from_64b_mask(&mask, 65_536, usize::MAX, &mut runs);
+        assert_eq!(runs, vec![(0, 384)]);
+
+        // Word-boundary adjacency (bit 63 of word 0 + bit 0 of word 1) merges at gap=0.
+        let mut boundary = [0u64; 16];
+        boundary[0] = 1u64 << 63;
+        boundary[1] = 1u64 << 0;
+        runs_from_64b_mask(&boundary, 65_536, 0, &mut runs);
+        assert_eq!(runs, vec![(63 * 64, 128)]);
+
+        // Non-64B-multiple len clamps end and ignores higher bits.
+        let mut clamp = [0u64; 16];
+        clamp[0] = 0b1111; // blocks 0, 1, 2, 3
+        runs_from_64b_mask(&clamp, 100, 0, &mut runs);
+        assert_eq!(runs, vec![(0, 100)]);
+
+        clamp[0] = 0b1110; // blocks 1, 2, 3 (only block 1 overlaps len=100 -> 64..100)
+        runs_from_64b_mask(&clamp, 100, 0, &mut runs);
+        assert_eq!(runs, vec![(64, 36)]);
+
+        // Full 64 KiB mask coalesces to 1 run.
+        runs_from_64b_mask(&[u64::MAX; 16], 65_536, 0, &mut runs);
+        assert_eq!(runs, vec![(0, 65_536)]);
+    }
+
+    #[test]
+    fn copy_title_no_soft_copies_exact_bytes_and_handles_faults() {
+        assert!(on());
+        let (src, dst) = (Pages::new(1 << 17), Pages::new(1 << 17));
+        src.fill();
+        let lens = [
+            0usize, 1, 3, 7, 31, 32, 33, 63, 64, 127, 128, 129, 255, 4095, 4096, 4097, 65_536,
+        ];
+        for len in lens {
+            for (da, sa) in [(0usize, 0usize), (1, 0), (0, 3), (5, 2)] {
+                // SAFETY: inside `src` and `dst`.
+                unsafe {
+                    std::ptr::write_bytes(dst.0, 0xEE, dst.1);
+                    assert!(
+                        copy_title_no_soft(dst.0.add(da), src.0.add(sa), len),
+                        "len={len} da={da} sa={sa}"
+                    );
+                    let to = std::slice::from_raw_parts(dst.0, dst.1);
+                    let from = std::slice::from_raw_parts(src.0, src.1);
+                    assert_eq!(to[da..da + len], from[sa..sa + len], "len={len} da={da} sa={sa}");
+                    assert!(
+                        to[..da].iter().chain(&to[da + len..]).all(|&x| x == 0xEE),
+                        "sentinel clobbered for len={len} da={da} sa={sa}"
+                    );
+                }
+            }
+        }
+
+        // VEH fault handling: PAGE_NOACCESS source, MEM_DECOMMIT source, PAGE_READONLY dst,
+        // and unmapped address all fail cleanly with `false` on both scalar and AVX2 paths.
+        let mut old = 0u32;
+        // SAFETY: pages of our allocations.
+        unsafe {
+            VirtualProtect(src.0.add(4096).cast(), 4096, PAGE_NOACCESS, &mut old);
+            assert!(copy_title_no_soft(dst.0, src.0.add(4096 - 128), 128));
+            assert!(!copy_title_no_soft(dst.0, src.0.add(4096 - 16), 64));
+            assert!(!copy_title_no_soft(dst.0, src.0, 4097));
+            assert!(!copy_title_no_soft(dst.0, src.0.add(4096), 16));
+            VirtualProtect(src.0.add(4096).cast(), 4096, PAGE_READWRITE, &mut old);
+
+            VirtualFree(src.0.add(8192).cast(), 4096, MEM_DECOMMIT);
+            assert!(!copy_title_no_soft(dst.0, src.0.add(8192), 64));
+            assert!(!copy_title_no_soft(dst.0, src.0, 12_288));
+
+            VirtualProtect(dst.0.add(4096).cast(), 4096, PAGE_READONLY, &mut old);
+            assert!(!copy_title_no_soft(dst.0.add(4096 - 16), src.0, 64));
+            assert!(!copy_title_no_soft(dst.0, src.0, 8192));
+            VirtualProtect(dst.0.add(4096).cast(), 4096, PAGE_READWRITE, &mut old);
+
+            assert!(!copy_title_no_soft(dst.0, std::ptr::without_provenance(0x10), 64));
+            assert!(copy_title_no_soft(dst.0, src.0, 4096));
+        }
     }
 }
