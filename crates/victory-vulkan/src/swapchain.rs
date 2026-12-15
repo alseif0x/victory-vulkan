@@ -97,11 +97,11 @@ fn parse_present_mode_override(raw: Option<&str>) -> PresentModeOverride {
     }
 }
 
-fn parse_framegen_active(
+fn parse_framegen_multiplier(
     vk_fg: Option<&str>,
     fg_alias: Option<&str>,
     larp_alias: Option<&str>,
-) -> bool {
+) -> u32 {
     fn non_empty(v: Option<&str>) -> Option<&str> {
         v.map(str::trim).filter(|s| !s.is_empty())
     }
@@ -109,13 +109,29 @@ fn parse_framegen_active(
         .or_else(|| non_empty(fg_alias))
         .or_else(|| non_empty(larp_alias))
     else {
-        return false;
+        return 0;
     };
-    match val.to_ascii_lowercase().as_str() {
-        "0" | "off" | "false" | "no" | "disabled" => false,
-        "1" | "2" | "2x" | "3" | "3x" | "on" | "true" | "yes" => true,
-        _ => val.parse::<u32>().is_ok_and(|n| n >= 2),
+    let lower = val.to_ascii_lowercase();
+    match lower.as_str() {
+        "0" | "off" | "false" | "no" | "disabled" => 0,
+        "1" | "2" | "2x" | "on" | "true" | "yes" => 2,
+        "3" | "3x" => 3,
+        _ => {
+            let trimmed = lower.strip_suffix('x').unwrap_or(&lower);
+            match trimmed.parse::<u32>() {
+                Ok(n) if n >= 2 => n,
+                _ => 0,
+            }
+        }
     }
+}
+
+fn parse_framegen_active(
+    vk_fg: Option<&str>,
+    fg_alias: Option<&str>,
+    larp_alias: Option<&str>,
+) -> bool {
+    parse_framegen_multiplier(vk_fg, fg_alias, larp_alias) >= 2
 }
 
 fn env_present_mode_override() -> PresentModeOverride {
@@ -123,11 +139,37 @@ fn env_present_mode_override() -> PresentModeOverride {
     parse_present_mode_override(raw.as_deref())
 }
 
+fn env_framegen_multiplier() -> u32 {
+    let vk = std::env::var("VICTORY_VK_FRAMEGEN").ok();
+    let fg = std::env::var("VICTORY_FRAMEGEN").ok();
+    let larp = std::env::var("LARP_MVFG").ok();
+    parse_framegen_multiplier(vk.as_deref(), fg.as_deref(), larp.as_deref())
+}
+
 fn env_framegen_active() -> bool {
     let vk = std::env::var("VICTORY_VK_FRAMEGEN").ok();
     let fg = std::env::var("VICTORY_FRAMEGEN").ok();
     let larp = std::env::var("LARP_MVFG").ok();
     parse_framegen_active(vk.as_deref(), fg.as_deref(), larp.as_deref())
+}
+
+fn select_swapchain_image_count(
+    min_image_count: u32,
+    max_image_count: u32,
+    framegen_mult: u32,
+) -> u32 {
+    let fg_min = if framegen_mult >= 3 {
+        5
+    } else if framegen_mult == 2 {
+        4
+    } else {
+        2
+    };
+    let mut image_count = min_image_count.saturating_add(1).max(fg_min);
+    if max_image_count > 0 && image_count > max_image_count {
+        image_count = max_image_count;
+    }
+    image_count.max(min_image_count)
 }
 
 fn select_present_mode(
@@ -196,6 +238,7 @@ pub struct VulkanSwapchain {
     latency_sleep_fence: Option<TimelineFence>,
     next_present_id: u64,
     last_present_id: u64,
+    generation: u64,
 }
 
 impl VulkanSwapchain {
@@ -403,10 +446,19 @@ impl VulkanSwapchain {
             }
         };
 
-        let mut image_count = surf_caps.min_image_count.saturating_add(1).max(2);
-        if surf_caps.max_image_count > 0 && image_count > surf_caps.max_image_count {
-            image_count = surf_caps.max_image_count;
-        }
+        let framegen_mult = env_framegen_multiplier();
+        let image_count = select_swapchain_image_count(
+            surf_caps.min_image_count,
+            surf_caps.max_image_count,
+            framegen_mult,
+        );
+        tracing::info!(
+            image_count,
+            min_image_count = surf_caps.min_image_count,
+            max_image_count = surf_caps.max_image_count,
+            framegen_mult,
+            "[victory-vulkan] swapchain image count selected"
+        );
 
         let mut latency_create =
             vk::SwapchainLatencyCreateInfoNV::default().latency_mode_enable(true);
@@ -685,6 +737,7 @@ impl VulkanSwapchain {
             latency_sleep_fence,
             next_present_id: 1,
             last_present_id: 0,
+            generation: 1,
         };
         if sc.low_latency_active {
             if let Err(err) = sc.set_latency_sleep_mode(true, true, 0) {
@@ -755,6 +808,7 @@ impl VulkanSwapchain {
         self.sem_cursor = 0;
         self.next_present_id = 1;
         self.last_present_id = 0;
+        self.generation = Self::advance_generation(self.generation);
         if self.low_latency_active {
             if let Err(err) = self.set_latency_sleep_mode(
                 self.low_latency_mode,
@@ -775,6 +829,18 @@ impl VulkanSwapchain {
     #[inline]
     pub fn present_mode(&self) -> vk::PresentModeKHR {
         self.present_mode
+    }
+
+    /// Monotonic swapchain generation counter (starts at `1` on creation and
+    /// increments via `wrapping_add(1)` on every successful [`Self::recreate`]).
+    #[inline]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    #[inline]
+    fn advance_generation(current: u64) -> u64 {
+        current.wrapping_add(1)
     }
 
     /// Configures whether auto present-mode selection prefers VBlank-paced FIFO modes
@@ -1504,5 +1570,67 @@ mod tests {
         assert!(!VulkanSwapchain::classify_present_wait_result(Err(
             vk::Result::ERROR_DEVICE_LOST
         )));
+    }
+
+    #[test]
+    fn generation_advances_monotonically_with_wrapping() {
+        let mut cur_gen = 1u64;
+        for expected in 2u64..=16 {
+            let next = VulkanSwapchain::advance_generation(cur_gen);
+            assert!(next > cur_gen, "generation must advance monotonically");
+            assert_eq!(next, expected);
+            cur_gen = next;
+        }
+        assert_eq!(VulkanSwapchain::advance_generation(u64::MAX), 0);
+    }
+
+    #[test]
+    fn parse_framegen_multiplier_handles_aliases_and_modes() {
+        assert_eq!(parse_framegen_multiplier(None, None, None), 0);
+        assert_eq!(parse_framegen_multiplier(Some("0"), None, None), 0);
+        assert_eq!(parse_framegen_multiplier(Some("off"), None, None), 0);
+        assert_eq!(parse_framegen_multiplier(Some("bogus"), None, None), 0);
+        assert_eq!(parse_framegen_multiplier(Some("1"), None, None), 2);
+        assert_eq!(parse_framegen_multiplier(Some("2"), None, None), 2);
+        assert_eq!(parse_framegen_multiplier(Some("2x"), None, None), 2);
+        assert_eq!(parse_framegen_multiplier(Some("on"), None, None), 2);
+        assert_eq!(parse_framegen_multiplier(Some("3"), None, None), 3);
+        assert_eq!(parse_framegen_multiplier(Some("3X"), None, None), 3);
+        assert_eq!(parse_framegen_multiplier(Some("4"), None, None), 4);
+        assert_eq!(parse_framegen_multiplier(Some("4x"), None, None), 4);
+        // Precedence: VICTORY_VK_FRAMEGEN > VICTORY_FRAMEGEN > LARP_MVFG
+        assert_eq!(parse_framegen_multiplier(Some("3"), Some("2"), Some("0")), 3);
+        assert_eq!(parse_framegen_multiplier(Some("0"), Some("3"), Some("2")), 0);
+        assert_eq!(parse_framegen_multiplier(Some(""), Some("3x"), Some("2")), 3);
+        assert_eq!(parse_framegen_multiplier(None, Some(""), Some("3")), 3);
+    }
+
+    #[test]
+    fn select_swapchain_image_count_scales_for_framegen_and_clamps_to_caps() {
+        // RTX 3070 Ti surface caps: min=3, max=8
+        assert_eq!(select_swapchain_image_count(3, 8, 0), 4);
+        assert_eq!(select_swapchain_image_count(3, 8, 2), 4);
+        assert_eq!(select_swapchain_image_count(3, 8, 3), 5);
+        assert_eq!(select_swapchain_image_count(3, 8, 4), 5);
+
+        // Tighter surface caps: min=3, max=4 (clamped cleanly to max=4)
+        assert_eq!(select_swapchain_image_count(3, 4, 0), 4);
+        assert_eq!(select_swapchain_image_count(3, 4, 2), 4);
+        assert_eq!(select_swapchain_image_count(3, 4, 3), 4);
+
+        // 2-min-image surface with headroom: min=2, max=8
+        assert_eq!(select_swapchain_image_count(2, 8, 0), 3);
+        assert_eq!(select_swapchain_image_count(2, 8, 2), 4);
+        assert_eq!(select_swapchain_image_count(2, 8, 3), 5);
+
+        // Unbounded max_image_count (0 per Vulkan spec)
+        assert_eq!(select_swapchain_image_count(2, 0, 0), 3);
+        assert_eq!(select_swapchain_image_count(2, 0, 2), 4);
+        assert_eq!(select_swapchain_image_count(2, 0, 3), 5);
+
+        // High min_image_count preserved above fg target
+        assert_eq!(select_swapchain_image_count(6, 8, 0), 7);
+        assert_eq!(select_swapchain_image_count(6, 8, 2), 7);
+        assert_eq!(select_swapchain_image_count(6, 8, 3), 7);
     }
 }

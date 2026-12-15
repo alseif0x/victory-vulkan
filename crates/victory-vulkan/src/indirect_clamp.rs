@@ -282,6 +282,8 @@ pub struct IndirectClamper {
     layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
     widest_dispatch_x: u32,
+    has_compatible_layouts: bool,
+    pc_stages: vk::ShaderStageFlags,
 }
 
 impl IndirectClamper {
@@ -301,18 +303,81 @@ impl IndirectClamper {
         Self::with_widest_dispatch_x(device, widest)
     }
 
+    /// Creates the GPU indirect-argument clamp pipeline with a private
+    /// `VkPipelineLayout` whose descriptor set layouts `[0..N]` and push-constant
+    /// range match the caller's canonical game shader pipeline layout (Vulkan §14.2.2),
+    /// preserving bound compute descriptor buffer offsets across [`Self::record_clamp`].
+    ///
+    /// Still compiles with `vk::PipelineCache::null()`, completely separate from game PSOs.
+    pub fn new_with_descriptor_layouts(
+        device: Arc<VulkanDevice>,
+        set_layouts: &[vk::DescriptorSetLayout],
+        push_constant_size: u32,
+        push_constant_stages: vk::ShaderStageFlags,
+    ) -> Result<Self> {
+        let props = unsafe {
+            device
+                .instance
+                .get_physical_device_properties(device.physical_device)
+        };
+        anyhow::ensure!(
+            push_constant_size >= 64,
+            "IndirectClamper push_constant_size ({push_constant_size}) must be >= 64"
+        );
+        anyhow::ensure!(
+            push_constant_size.is_multiple_of(4),
+            "IndirectClamper push_constant_size ({push_constant_size}) must be a multiple of 4"
+        );
+        anyhow::ensure!(
+            push_constant_size <= props.limits.max_push_constants_size,
+            "IndirectClamper push_constant_size ({push_constant_size}) exceeds device max_push_constants_size ({})",
+            props.limits.max_push_constants_size
+        );
+        anyhow::ensure!(
+            push_constant_stages.contains(vk::ShaderStageFlags::COMPUTE),
+            "IndirectClamper push_constant_stages ({push_constant_stages:?}) must contain COMPUTE"
+        );
+        let widest = resolve_widest_dispatch_x(props.limits.max_compute_work_group_count[0]);
+        Self::build(
+            device,
+            widest,
+            set_layouts,
+            push_constant_size,
+            push_constant_stages,
+        )
+    }
+
     /// Creates the GPU indirect-argument clamp pipeline with an explicit
     /// `WIDEST_DISPATCH_X` specialization constant (clamped to `[65_535, 1 << 20]`).
     pub fn with_widest_dispatch_x(device: Arc<VulkanDevice>, widest_dispatch_x: u32) -> Result<Self> {
+        Self::build(
+            device,
+            widest_dispatch_x,
+            &[],
+            ClampPushConstants::SIZE as u32,
+            vk::ShaderStageFlags::COMPUTE,
+        )
+    }
+
+    fn build(
+        device: Arc<VulkanDevice>,
+        widest_dispatch_x: u32,
+        set_layouts: &[vk::DescriptorSetLayout],
+        push_constant_size: u32,
+        push_constant_stages: vk::ShaderStageFlags,
+    ) -> Result<Self> {
         let raw = &device.device;
         let widest_dispatch_x = widest_dispatch_x.clamp(MAX_DIM_GROUPS, MAX_DISPATCH_GROUPS);
 
         let pc_ranges = [vk::PushConstantRange {
-            stage_flags: vk::ShaderStageFlags::COMPUTE,
+            stage_flags: push_constant_stages,
             offset: 0,
-            size: ClampPushConstants::SIZE as u32,
+            size: push_constant_size,
         }];
-        let pl_info = vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&pc_ranges);
+        let mut pl_info = vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&pc_ranges);
+        if !set_layouts.is_empty() {
+            pl_info = pl_info.set_layouts(set_layouts);
+        }
         let layout = unsafe { raw.create_pipeline_layout(&pl_info, None) }
             .context("vkCreatePipelineLayout for IndirectClamper")?;
 
@@ -344,7 +409,13 @@ impl IndirectClamper {
             .module(module)
             .name(c"main")
             .specialization_info(&spec_info);
+        let flags = if !set_layouts.is_empty() && device.caps.has_descriptor_buffer {
+            vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT
+        } else {
+            vk::PipelineCreateFlags::empty()
+        };
         let cp_info = vk::ComputePipelineCreateInfo::default()
+            .flags(flags)
             .stage(stage)
             .layout(layout);
 
@@ -368,6 +439,8 @@ impl IndirectClamper {
             layout,
             pipeline,
             widest_dispatch_x,
+            has_compatible_layouts: !set_layouts.is_empty(),
+            pc_stages: push_constant_stages,
         })
     }
 
@@ -427,8 +500,10 @@ impl IndirectClamper {
         let bytes = pc.to_bytes();
 
         rec.bind_pipeline(vk::PipelineBindPoint::COMPUTE, self.pipeline);
-        rec.push_constants(self.layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
-        rec.invalidate_compute_descriptor_layout();
+        rec.push_constants(self.layout, self.pc_stages, 0, &bytes);
+        if !self.has_compatible_layouts {
+            rec.invalidate_compute_descriptor_layout();
+        }
         rec.dispatch(max_count.div_ceil(WORKGROUP_SIZE_X), 1, 1);
     }
 
@@ -541,5 +616,67 @@ mod tests {
         assert_eq!(b.src_access_mask, vk::AccessFlags2::SHADER_WRITE);
         assert_eq!(b.dst_stage_mask, vk::PipelineStageFlags2::DRAW_INDIRECT);
         assert_eq!(b.dst_access_mask, vk::AccessFlags2::INDIRECT_COMMAND_READ);
+    }
+
+    #[test]
+    fn compatible_layouts_validates_push_constant_contract_and_preserves_state() {
+        let Ok(dev) = VulkanDevice::new() else {
+            return;
+        };
+        assert!(
+            IndirectClamper::new_with_descriptor_layouts(
+                dev.clone(),
+                &[],
+                40,
+                vk::ShaderStageFlags::COMPUTE,
+            )
+            .is_err(),
+            "push_constant_size < 64 must fail validation"
+        );
+        assert!(
+            IndirectClamper::new_with_descriptor_layouts(
+                dev.clone(),
+                &[],
+                64,
+                vk::ShaderStageFlags::ALL_GRAPHICS,
+            )
+            .is_err(),
+            "push_constant_stages missing COMPUTE must fail validation"
+        );
+        assert!(
+            IndirectClamper::new_with_descriptor_layouts(
+                dev.clone(),
+                &[],
+                u32::MAX - 3,
+                vk::ShaderStageFlags::COMPUTE,
+            )
+            .is_err(),
+            "push_constant_size > max_push_constants_size must fail validation"
+        );
+
+        let mut dsl_info = vk::DescriptorSetLayoutCreateInfo::default();
+        if dev.caps.has_descriptor_buffer {
+            dsl_info = dsl_info.flags(vk::DescriptorSetLayoutCreateFlags::DESCRIPTOR_BUFFER_EXT);
+        }
+        let dsl = unsafe { dev.device.create_descriptor_set_layout(&dsl_info, None) }
+            .expect("create descriptor set layout");
+        let stages = vk::ShaderStageFlags::ALL_GRAPHICS | vk::ShaderStageFlags::COMPUTE;
+        let clamper = IndirectClamper::new_with_descriptor_layouts(
+            dev.clone(),
+            &[dsl],
+            256,
+            stages,
+        )
+        .expect("new_with_descriptor_layouts");
+        assert!(clamper.has_compatible_layouts);
+        assert_eq!(clamper.pc_stages, stages);
+
+        let default_clamper = IndirectClamper::new(dev.clone()).expect("IndirectClamper::new");
+        assert!(!default_clamper.has_compatible_layouts);
+        assert_eq!(default_clamper.pc_stages, vk::ShaderStageFlags::COMPUTE);
+
+        drop(clamper);
+        drop(default_clamper);
+        unsafe { dev.device.destroy_descriptor_set_layout(dsl, None) };
     }
 }

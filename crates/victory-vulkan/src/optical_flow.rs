@@ -7,6 +7,8 @@
 //! (`Fam 2`) pipelines, synchronized in GPU hardware via `VK_KHR_timeline_semaphore`.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use ash::vk;
@@ -449,6 +451,7 @@ pub struct OpticalFlowEngine {
     backward_flow_vector: Option<OpticalFlowImage>,
     flow_initialized: bool,
     last_submitted_value: u64,
+    last_host_wait_us: AtomicU64,
 }
 
 impl OpticalFlowEngine {
@@ -637,6 +640,7 @@ impl OpticalFlowEngine {
             backward_flow_vector,
             flow_initialized: false,
             last_submitted_value: 0,
+            last_host_wait_us: AtomicU64::new(0),
         })
     }
 
@@ -730,6 +734,13 @@ impl OpticalFlowEngine {
         self.wait_host(self.last_submitted_value, u64::MAX)
     }
 
+    /// Returns and clears the host-side `vkWaitSemaphores` wait duration (in microseconds)
+    /// spent inside the most recent [`Self::execute`] call.
+    #[inline]
+    pub fn take_last_host_wait_us(&self) -> u64 {
+        self.last_host_wait_us.swap(0, Ordering::Relaxed)
+    }
+
     fn bind_image(
         &self,
         binding_point: vk::OpticalFlowSessionBindingPointNV,
@@ -769,12 +780,18 @@ impl OpticalFlowEngine {
         waits: &[TimelineWait],
         disable_temporal_hints: bool,
     ) -> Result<u64> {
+        self.last_host_wait_us.store(0, Ordering::Relaxed);
+
         // Per VK_NV_optical_flow, session bindings must not be modified while an earlier
         // vkCmdOpticalFlowExecuteNV on the same session is still executing.
         if self.last_submitted_value > 0 {
             let done = self.fence.current_value()?;
             if done < self.last_submitted_value {
-                self.fence.wait_host(self.last_submitted_value, u64::MAX)?;
+                let wait_start = Instant::now();
+                let wait_res = self.fence.wait_host(self.last_submitted_value, u64::MAX);
+                let wait_us = u64::try_from(wait_start.elapsed().as_micros()).unwrap_or(u64::MAX);
+                self.last_host_wait_us.fetch_add(wait_us, Ordering::Relaxed);
+                wait_res?;
             }
         }
 
@@ -784,7 +801,11 @@ impl OpticalFlowEngine {
         if prev_slot_val > 0 {
             let done = self.fence.current_value()?;
             if done < prev_slot_val {
-                self.fence.wait_host(prev_slot_val, u64::MAX)?;
+                let wait_start = Instant::now();
+                let wait_res = self.fence.wait_host(prev_slot_val, u64::MAX);
+                let wait_us = u64::try_from(wait_start.elapsed().as_micros()).unwrap_or(u64::MAX);
+                self.last_host_wait_us.fetch_add(wait_us, Ordering::Relaxed);
+                wait_res?;
             }
         }
 
@@ -1573,5 +1594,102 @@ mod tests {
         };
         gfx.wait(consume2).expect("wait consume2");
         assert!(ofa.completed_value().expect("ofa completed #2") >= ofa_seq2);
+    }
+
+    #[test]
+    fn optical_flow_tracks_host_wait_us_in_execute() {
+        let Ok(dev) = VulkanDevice::new() else {
+            return;
+        };
+        let mut cfg = OpticalFlowConfig::frame_gen(1920, 1080);
+        cfg.performance_level = OpticalFlowPerformanceLevel::Slow;
+        let Some(mut ofa) = OpticalFlowEngine::try_new(dev.clone(), cfg).expect("OFA try_new")
+        else {
+            return;
+        };
+
+        assert_eq!(ofa.take_last_host_wait_us(), 0);
+
+        // Verify take_last_host_wait_us returns and atomically clears stored microseconds.
+        ofa.last_host_wait_us.store(1234, Ordering::Relaxed);
+        assert_eq!(ofa.take_last_host_wait_us(), 1234);
+        assert_eq!(ofa.take_last_host_wait_us(), 0);
+
+        let prev_img = ofa.create_input_image().expect("create prev OFA input image");
+        let curr_img = ofa.create_input_image().expect("create curr OFA input image");
+
+        let mut gfx = CommandRing::with_slots(dev.clone(), 2).expect("create gfx ring");
+        let sub = vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        let prep_val = {
+            let mut rec = gfx.begin().expect("gfx begin");
+            for img in [prev_img.image, curr_img.image] {
+                rec.image_barrier(
+                    img,
+                    sub,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::GENERAL,
+                    vk::PipelineStageFlags2::TOP_OF_PIPE,
+                    vk::AccessFlags2::NONE,
+                    vk::PipelineStageFlags2::ALL_COMMANDS,
+                    vk::AccessFlags2::MEMORY_WRITE,
+                );
+            }
+            rec.submit().expect("gfx prep submit")
+        };
+
+        // Execute #1: no prior OFA submission -> must not block and must record 0 us.
+        let val1 = ofa
+            .execute(
+                prev_img.view,
+                curr_img.view,
+                &[TimelineWait::all_commands(gfx.timeline_semaphore(), prep_val)],
+                true,
+            )
+            .expect("OFA execute #1");
+        assert!(val1 >= 1);
+        assert_eq!(
+            ofa.take_last_host_wait_us(),
+            0,
+            "first execute must not wait on any prior OFA submission"
+        );
+
+        // Execute #2 immediately back-to-back while 1080p Slow OFA #1 is still in flight on Fam 5:
+        // exercises the `self.fence.wait_host(...)` timing path with zero wait-before-signal risk.
+        let val2 = ofa
+            .execute(prev_img.view, curr_img.view, &[], false)
+            .expect("OFA execute #2");
+        assert!(val2 > val1);
+
+        let waited_us = ofa.take_last_host_wait_us();
+        eprintln!("[OFA wait test] back-to-back 1080p Slow execute #2 host_wait_us={waited_us}");
+        assert!(
+            waited_us > 0,
+            "expected back-to-back 1080p Slow OFA execute #2 to record non-zero host wait"
+        );
+        assert_eq!(
+            ofa.take_last_host_wait_us(),
+            0,
+            "take_last_host_wait_us must reset counter to 0 after taking"
+        );
+
+        // Once idle, a non-blocking execute must reset any unconsumed prior wait value to 0.
+        ofa.wait_idle().expect("ofa wait_idle");
+        ofa.last_host_wait_us.store(999, Ordering::Relaxed);
+        let val3 = ofa
+            .execute(prev_img.view, curr_img.view, &[], false)
+            .expect("OFA execute #3");
+        assert!(val3 > val2);
+        assert_eq!(
+            ofa.take_last_host_wait_us(),
+            0,
+            "non-blocking execute after idle must reset and record 0 us"
+        );
+        ofa.wait_idle().expect("final ofa wait_idle");
     }
 }

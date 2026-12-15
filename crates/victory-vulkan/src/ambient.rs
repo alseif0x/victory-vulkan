@@ -894,12 +894,6 @@ impl IndirectLightFilter {
             raw.cmd_dispatch(cmd, width.div_ceil(8), height.div_ceil(8), 1);
         }
         rec.invalidate_external_bindings();
-        rec.memory_barrier(
-            vk::PipelineStageFlags2::COMPUTE_SHADER,
-            vk::AccessFlags2::SHADER_WRITE,
-            vk::PipelineStageFlags2::ALL_COMMANDS,
-            vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
-        );
     }
 
     /// Bounds 3D volumetric air inscattering (`GENERAL` layout) using depth-interpolated
@@ -1015,12 +1009,6 @@ impl IndirectLightFilter {
             raw.cmd_dispatch(cmd, width.div_ceil(8), height.div_ceil(8), depth.div_ceil(2));
         }
         rec.invalidate_external_bindings();
-        rec.memory_barrier(
-            vk::PipelineStageFlags2::COMPUTE_SHADER,
-            vk::AccessFlags2::SHADER_WRITE,
-            vk::PipelineStageFlags2::ALL_COMMANDS,
-            vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
-        );
     }
 
     /// Bounds 2D missed-ray specular reflection light (`GENERAL` layout) without a depth buffer
@@ -1160,12 +1148,6 @@ impl IndirectLightFilter {
             raw.cmd_dispatch(cmd, width.div_ceil(8), height.div_ceil(8), 1);
         }
         rec.invalidate_external_bindings();
-        rec.memory_barrier(
-            vk::PipelineStageFlags2::COMPUTE_SHADER,
-            vk::AccessFlags2::SHADER_WRITE,
-            vk::PipelineStageFlags2::ALL_COMMANDS,
-            vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
-        );
     }
 }
 
