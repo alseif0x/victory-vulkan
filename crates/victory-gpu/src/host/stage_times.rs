@@ -122,11 +122,19 @@ static LINES: AtomicU64 = AtomicU64::new(0);
 
 /// The frame-rate line is about to put its counters back to 0 (`Meter::frame`,
 /// on the thread that presents, right after [`Readout::frame`] read them).
-pub(super) fn line_passed() {
+pub(crate) fn line_passed() {
     if on() {
         LINES.fetch_add(1, Ordering::Relaxed);
     }
 }
+
+// Re-exports for `crate::vk_hud` (keeps `host.rs` module declarations untouched).
+#[cfg(feature = "vulkan")]
+pub(crate) use super::font::colours_vk;
+#[cfg(feature = "vulkan")]
+pub(crate) use super::menu::{Menu, publish_vk_hud_metrics, set_vk_hud_last_record_us};
+#[cfg(feature = "vulkan")]
+pub(crate) use super::panel::{Advisor, HudPaint, Notice, Panel, process_memory};
 
 /// The submitting thread's parts as the frame line names them: its place in
 /// `super::SPLIT`, and the label. The parts add up to what that line says the
@@ -558,7 +566,7 @@ fn rows(a: &Averages, facts: &Facts, full: bool) -> Vec<String> {
 }
 
 /// The stage times of a presenter.
-pub(super) struct Readout {
+pub(crate) struct Readout {
     /// The last present's time, counters and [`LINES`]; none while off.
     last: Option<(Instant, Raw, u64)>,
     window: Window,
@@ -574,7 +582,7 @@ pub(super) struct Readout {
 }
 
 impl Readout {
-    pub(super) fn new() -> Readout {
+    pub(crate) fn new() -> Readout {
         Readout {
             last: None,
             window: Window::default(),
@@ -590,7 +598,7 @@ impl Readout {
     /// A frame was presented (on the thread that presents, before the frame
     /// meter's line can empty the counters). Off: one load, and what was
     /// gathered is let go, so a later start counts afresh.
-    pub(super) fn frame(&mut self) {
+    pub(crate) fn frame(&mut self) {
         let level = level().load(Ordering::Relaxed);
         if level == OFF {
             if self.last.is_some() || !self.lines.is_empty() {
@@ -713,6 +721,60 @@ impl Readout {
         };
         let high = super::panel::lines_high(self.lines.len() as u32, scale);
         buffers.copy_high(&list.list, back, (0, top), (width, height), high);
+        self.cost += began.elapsed();
+    }
+
+    /// Queries placement and dirty state for Vulkan CPU HUD painting.
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn vk_state(
+        &self,
+        (width, height): (u32, u32),
+        bpp: usize,
+    ) -> Option<super::panel::HudPaint> {
+        if level().load(Ordering::Relaxed) == OFF
+            || self.lines.is_empty()
+            || width == 0
+            || height == 0
+        {
+            return None;
+        }
+        let scale = super::panel::scale(height);
+        let top = if super::panel::shown().load(Ordering::Relaxed) {
+            super::panel::panel_high(scale)
+        } else {
+            super::menu::corner_high()
+        };
+        let (w, full_h) = super::panel::size(BOX, scale);
+        let h = super::panel::lines_high(self.lines.len() as u32, scale).min(full_h);
+        if h == 0 {
+            return None;
+        }
+        Some(super::panel::HudPaint {
+            x: 0,
+            y: top,
+            w,
+            h,
+            bpp,
+            dirty: self.changed,
+            tag: self.lines.len() as u64,
+        })
+    }
+
+    /// Paints the active stage-time rows into `out` (tight row pitch `w * bpp`) and clears dirty.
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn vk_paint(
+        &mut self,
+        height: u32,
+        max_h: u32,
+        colours: [&[u8]; 2],
+        out: &mut Vec<u8>,
+    ) {
+        let began = Instant::now();
+        let scale = super::panel::scale(height);
+        let (w, _) = super::panel::size(BOX, scale);
+        let pitch = w as usize * colours[0].len();
+        super::panel::painted_into(&self.lines, &[], BOX, scale, colours, pitch, max_h, out);
+        self.changed = false;
         self.cost += began.elapsed();
     }
 }

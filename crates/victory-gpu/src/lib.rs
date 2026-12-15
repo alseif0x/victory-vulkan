@@ -75,6 +75,8 @@ pub mod vk_gpu_detile;
 pub mod vk_vram_residency;
 #[cfg(all(windows, feature = "vulkan"))]
 mod vk_rt;
+#[cfg(all(windows, feature = "vulkan"))]
+pub(crate) mod vk_hud;
 pub mod vk_upscale;
 pub mod vk_mvfg;
 #[cfg(windows)]

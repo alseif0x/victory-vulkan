@@ -1399,6 +1399,78 @@ fn vk_ahead() -> Option<(u64, u64)> {
 /// for its first sample, as all did.
 const AHEAD_MOST: u64 = 8 << 20;
 
+/// Maximum single-texture size eligible for bounded over-budget admission for
+/// PS-marked visible textures (`marked == true`) when `used > budget + 512 MiB`
+/// (`past`), preventing 4-second grey cutscene surfaces on 2K/4K BC7 assets.
+const VISIBLE_PAST_MOST: u64 = 32 << 20;
+
+/// Maximum over-budget visible texture bytes admitted per pass under `past == true`
+/// when existing `DEVICE_LOCAL` block headroom (`blocks_free`) is insufficient.
+const PAST_VISIBLE_PASS_BUDGET: u64 = 64 << 20;
+
+/// Returns `(non_rt_floor, trim_target, trim_trigger, ahead_non_rt_cap)` in bytes
+/// for Vulkan non-RT texture residency management, scaled from local VRAM `budget`.
+///
+/// - `>= 6000 MiB` (clean 8 GiB or 12+ GiB cards): `(1280 / 1344 / 1536 / 1664 MiB)`
+/// - `5100..6000 MiB` (8 GiB cards sharing VRAM with desktop apps): `(1088 / 1152 / 1280 / 1408 MiB)`
+/// - `< 5100 MiB` (6 GiB or tightly constrained cards): `(864 / 896 / 1024 / 1184 MiB)`
+fn vk_non_rt_caps(budget: u64) -> (u64, u64, u64, u64) {
+    const MIB: u64 = 1 << 20;
+    if budget >= 6000 * MIB {
+        (1280 * MIB, 1344 * MIB, 1536 * MIB, 1664 * MIB)
+    } else if budget >= 5100 * MIB {
+        (1088 * MIB, 1152 * MIB, 1280 * MIB, 1408 * MIB)
+    } else {
+        (864 * MIB, 896 * MIB, 1024 * MIB, 1184 * MIB)
+    }
+}
+
+/// Admission result for a visible texture (`marked || asked_first`) when
+/// `used > budget + 512 MiB` (`past == true`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PastVisibleAdmit {
+    /// Fits inside existing `DEVICE_LOCAL` block headroom (no new VRAM block).
+    InBlocks,
+    /// Admitted against the bounded per-pass over-budget allowance (`PAST_VISIBLE_PASS_BUDGET`).
+    OverBudget,
+    /// Refused at the hard VRAM cap; `marked` textures retry shortly after the next trim pass.
+    Refuse,
+}
+
+/// Decides whether a visible texture (`marked || asked_first`) is admitted
+/// under `past == true` (`used > budget + 512 MiB`), keeping zero-new-VRAM
+/// admissions first and strictly bounding over-budget admissions so VRAM cannot
+/// grow unboundedly on 8 GiB GPUs.
+#[allow(clippy::too_many_arguments)]
+fn vk_admit_under_past(
+    marked: bool,
+    asked_first: bool,
+    takes: u64,
+    blocks_free: Option<u64>,
+    non_rt_live: u64,
+    ahead_non_rt_cap: u64,
+    used: u64,
+    budget: u64,
+    past_visible_room: u64,
+) -> PastVisibleAdmit {
+    let in_blocks_cap = if marked { u64::MAX } else { AHEAD_MOST };
+    if (marked || asked_first)
+        && takes <= in_blocks_cap
+        && blocks_free.is_some_and(|f| f >= takes.saturating_add(16 << 20))
+    {
+        return PastVisibleAdmit::InBlocks;
+    }
+    if marked
+        && takes <= VISIBLE_PAST_MOST
+        && takes <= past_visible_room
+        && non_rt_live.saturating_add(takes) <= ahead_non_rt_cap.saturating_add(128 << 20)
+        && used <= budget.saturating_add(1024 << 20)
+    {
+        return PastVisibleAdmit::OverBudget;
+    }
+    PastVisibleAdmit::Refuse
+}
+
 /// No more than this many wanted slots are kept between two passes.
 const WANTED_AT_MOST: usize = 32_768;
 
@@ -4735,19 +4807,20 @@ impl State {
                 && now >= LOOKED.load(Ordering::Relaxed).saturating_add(16)
             {
                 LOOKED.store(now, Ordering::Relaxed);
+                let (non_rt_floor, trim_target, trim_trigger, _) = vk_non_rt_caps(budget);
                 let non_rt = crate::vulkan_bridge::non_rt_tex_bytes_live();
                 let free = crate::vulkan_bridge::vram_blocks_free().unwrap_or(0);
-                let need_non_rt = if non_rt > (1024 << 20) {
-                    non_rt.saturating_sub(896 << 20)
+                let need_non_rt = if non_rt > trim_trigger {
+                    non_rt.saturating_sub(trim_target)
                 } else {
                     0
                 };
-                let need_over_budget = if used > budget.saturating_add(128 << 20) && non_rt > (864 << 20) {
-                    non_rt.saturating_sub(864 << 20).min(64 << 20)
+                let need_over_budget = if used > budget.saturating_add(128 << 20) && non_rt > non_rt_floor {
+                    non_rt.saturating_sub(non_rt_floor).min(64 << 20)
                 } else {
                     0
                 };
-                let need_low_free = if free < (288 << 20) && non_rt > (864 << 20) {
+                let need_low_free = if free < (288 << 20) && non_rt > non_rt_floor {
                     (320u64 << 20).saturating_sub(free).min(64 << 20)
                 } else {
                     0
@@ -4762,27 +4835,28 @@ impl State {
         // The room for speculative first uploads of slots no pixel shader has sampled yet
         // (crucial for compute/RT-sampled wall, GI, and facial textures under `VICTORY_SAMPLED_MARKS=ps`!):
         // preserves Wave-1's `budget + over + (512 MiB - over) / 2` ceiling and caps `non_rt`
-        // at 1184 MiB (+160 MiB strictly ABOVE the 1024 MiB trim trigger so there is ZERO
+        // at `ahead_non_rt_cap` (strictly ABOVE `trim_trigger` so there is ZERO
         // dead-zone where `ahead_room == 0` while trimming cannot fire).
         let mut ahead_room = match (crate::vulkan_bridge::bypass_d3d12(), vk_ahead(), memory) {
             (true, Some((reserve, over)), Some([budget, used, ..]))
                 if used < budget.saturating_add(over).saturating_add((512u64 << 20).saturating_sub(over) / 2) =>
             {
-                const AHEAD_NON_RT_CAP: u64 = 1184 << 20;
+                let (_, _, _, ahead_non_rt_cap) = vk_non_rt_caps(budget);
                 let non_rt = crate::vulkan_bridge::non_rt_tex_bytes_live();
-                if non_rt < AHEAD_NON_RT_CAP {
+                if non_rt < ahead_non_rt_cap {
                     let in_blocks = crate::vulkan_bridge::vram_blocks_free()
                         .map_or(0, |free| free.saturating_sub(reserve.max(192 << 20)));
                     let under_budget = budget.saturating_sub(used);
                     in_blocks
                         .max(under_budget)
-                        .min(AHEAD_NON_RT_CAP.saturating_sub(non_rt))
+                        .min(ahead_non_rt_cap.saturating_sub(non_rt))
                 } else {
                     0
                 }
             }
             _ => 0,
         };
+        let mut past_visible_room = PAST_VISIBLE_PASS_BUDGET;
         // `VICTORY_TEXTURE_STAGE_MB` sets it: a backlog of tens of thousands of
         // textures (a scene's first minutes) then drains in fewer frames.
         static PER_FRAME_MB: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
@@ -4834,6 +4908,7 @@ impl State {
         static CATCHUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let catchup = *CATCHUP.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_CATCHUP").is_none_or(|v| v != "0"));
         let pressured = crate::residency::pressured();
+        let hard_commit = crate::residency::hard_commit_pressure();
         let vram_budget = memory.map(|[budget, ..]| budget);
         // With `VICTORY_DUE_INDEX=1` and `VICTORY_TEXSPK_PASS_MS` set, skip the
         // queue prep and due snapshot when this frame's pass time ceiling is
@@ -4844,7 +4919,8 @@ impl State {
             && let Some(cap) = texspk_pass_ms()
             && PASS_FRAME.load(Ordering::Relaxed) == frame
         {
-            let max_cap = texspk_cap_ms(cap, vram_budget, room, pressured, catchup && room && !pressured);
+            let can_catchup = catchup && room && !hard_commit;
+            let max_cap = texspk_cap_ms(cap, vram_budget, room, pressured && !can_catchup, can_catchup);
             if PASS_FRAME_NANOS.load(Ordering::Relaxed) >= max_cap.saturating_mul(1_000_000) {
                 before(1, || {
                     host.texture_views_remade();
@@ -5018,8 +5094,10 @@ impl State {
         }));
         // A backlog (a scene's first minutes: 22,000 slots due, 2-3 minutes of black
         // surfaces at 192 MB a frame) gets three times the bytes and the time until it
-        // drains; `VICTORY_TEXTURE_CATCHUP=0` keeps the plain budget.
-        let catchup_active = catchup && on_time >= 1024 && room && !pressured;
+        // drains; `VICTORY_TEXTURE_CATCHUP=0` keeps the plain budget. Keep catchup
+        // alive whenever `room` is true and commit/physical RAM are not in hard
+        // exhaustion (`!hard_commit_pressure()`).
+        let catchup_active = catchup && on_time >= 1024 && room && !hard_commit;
         let (per_frame, span) = if catchup_active { (per_frame * 3, span * 3) } else { (per_frame, span) };
         // A run made early (`State::early_textures`) has a budget of its
         // own: its bytes on top of what the frame has spent so far.
@@ -5037,7 +5115,7 @@ impl State {
         } else {
             crate::residency::prefetch_limit(
                 bytes_at_most,
-                pressured,
+                pressured && !catchup_active,
                 crate::residency::critical_commit(),
                 crate::residency::limited_host_ram(),
                 crate::texture::live_staging_bytes(),
@@ -5052,7 +5130,7 @@ impl State {
                 if PASS_FRAME.swap(frame, Ordering::Relaxed) != frame {
                     PASS_FRAME_NANOS.store(0, Ordering::Relaxed);
                 }
-                let cap = texspk_cap_ms(cap, vram_budget, room, pressured, catchup_active);
+                let cap = texspk_cap_ms(cap, vram_budget, room, pressured && !catchup_active, catchup_active);
                 pass_span_left(span, cap, PASS_FRAME_NANOS.load(Ordering::Relaxed))
             }
             _ => span,
@@ -5399,19 +5477,36 @@ impl State {
                             ahead_room -= takes;
                             crate::vulkan_bridge::note_uploaded_ahead(takes);
                         } else {
-                            // Even when `used > budget + 512 MiB` (`past`), still admit visible
-                            // (`marked || asked_first`) textures that fit inside existing
-                            // DEVICE_LOCAL free space (plus 16 MiB headroom), so a transient
-                            // DXGI `used` spike can never starve on-screen surfaces.
-                            let fits_visible_in_blocks = visible
-                                && takes <= AHEAD_MOST
-                                && crate::vulkan_bridge::vram_blocks_free()
-                                    .is_some_and(|f| f >= takes.saturating_add(16 << 20));
-                            if !fits_visible_in_blocks {
-                                HEAP_TEXTURES_HELD_SKIP.fetch_add(1, Ordering::Relaxed);
-                                outcome(slot_outcome::HELD);
-                                tells.tell(index, write, Told::Held(frame + most));
-                                continue;
+                            // Even when `used > budget + 512 MiB` (`past`), admit visible
+                            // textures that fit inside existing `DEVICE_LOCAL` block headroom
+                            // first, and allow a strictly bounded over-budget fallback for
+                            // PS-marked (`marked == true`, <= 32 MiB) cutscene/world textures.
+                            // If still refused at the hard cap, park `marked` textures with a
+                            // short retry (`most.min(16)`) right after the 16-frame trim pass.
+                            let (_, _, _, ahead_non_rt_cap) = vk_non_rt_caps(budget);
+                            let non_rt_live = crate::vulkan_bridge::non_rt_tex_bytes_live();
+                            match vk_admit_under_past(
+                                marked,
+                                asked_first.contains(&index),
+                                takes,
+                                crate::vulkan_bridge::vram_blocks_free(),
+                                non_rt_live,
+                                ahead_non_rt_cap,
+                                used,
+                                budget,
+                                past_visible_room,
+                            ) {
+                                PastVisibleAdmit::InBlocks => {}
+                                PastVisibleAdmit::OverBudget => {
+                                    past_visible_room = past_visible_room.saturating_sub(takes);
+                                }
+                                PastVisibleAdmit::Refuse => {
+                                    HEAP_TEXTURES_HELD_SKIP.fetch_add(1, Ordering::Relaxed);
+                                    outcome(slot_outcome::HELD);
+                                    let wait = if marked { most.min(16) } else { most };
+                                    tells.tell(index, write, Told::Held(frame + wait));
+                                    continue;
+                                }
                             }
                         }
                     }
@@ -8796,6 +8891,13 @@ impl State {
         ) && self.index.address != 0
             && self.index.size > 0)
             .then_some((self.index.address, self.index.size, self.index.format == 42));
+        if crate::vulkan_bridge::bypass_d3d12() {
+            for &rt in &self.targets {
+                if rt != 0 {
+                    list.vk_texture_written(rt);
+                }
+            }
+        }
         crate::vulkan_bridge::record_draw(
             list.vk_id(),
             crate::vulkan_bridge::VkDrawRecord {
@@ -10206,16 +10308,23 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
         let is_buf = crate::descriptor::host::buffer_range(vk_view).is_some()
             || matches!(vk_view, View::Unordered(r, _, _) if crate::resource::buffer_bytes(*r as This).is_some())
             || matches!(vk_view, View::Placed(true, resource, _) if resource[0] == 1);
+        let mut vk_uav_tex = 0usize;
         VK_BIND_UAV.with_borrow_mut(|(texs, has_buf)| {
             if is_buf {
                 *has_buf = true;
             } else if let View::Unordered(r, _, _) = vk_view {
                 let id = *r;
-                if id != 0 && !texs.contains(&id) {
-                    texs.push(id);
+                if id != 0 {
+                    if !texs.contains(&id) {
+                        texs.push(id);
+                    }
+                    vk_uav_tex = id;
                 }
             }
         });
+        if vk_uav_tex != 0 && crate::vulkan_bridge::bypass_d3d12() {
+            list.vk_texture_written(vk_uav_tex);
+        }
     }
     let vk_bypass = vk_bypass_draw();
     // Buffer views read title memory: their range is copied at submission;
@@ -10309,6 +10418,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
         }
         (View::Unordered(resource, _, _), ResourceType::Uav) => {
             if vk_bypass {
+                list.vk_texture_written(*resource);
                 return;
             }
             #[cfg(feature = "diagnostics")]
@@ -11091,6 +11201,107 @@ mod tests {
         assert_eq!(staging_budget_per_frame(Some(20 * GIB)), 384 * MIB);
         assert_eq!(staging_budget_per_frame(Some(24 * GIB)), 384 * MIB);
         assert_eq!(staging_budget_per_frame(Some(32 * GIB)), 384 * MIB);
+    }
+
+    #[test]
+    fn vk_non_rt_caps_scale_from_vram_budget() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(
+            super::vk_non_rt_caps(4800 * MIB),
+            (864 * MIB, 896 * MIB, 1024 * MIB, 1184 * MIB)
+        );
+        assert_eq!(
+            super::vk_non_rt_caps(5099 * MIB),
+            (864 * MIB, 896 * MIB, 1024 * MIB, 1184 * MIB)
+        );
+        assert_eq!(
+            super::vk_non_rt_caps(5100 * MIB),
+            (1088 * MIB, 1152 * MIB, 1280 * MIB, 1408 * MIB)
+        );
+        assert_eq!(
+            super::vk_non_rt_caps(5600 * MIB),
+            (1088 * MIB, 1152 * MIB, 1280 * MIB, 1408 * MIB)
+        );
+        assert_eq!(
+            super::vk_non_rt_caps(5999 * MIB),
+            (1088 * MIB, 1152 * MIB, 1280 * MIB, 1408 * MIB)
+        );
+        assert_eq!(
+            super::vk_non_rt_caps(6000 * MIB),
+            (1280 * MIB, 1344 * MIB, 1536 * MIB, 1664 * MIB)
+        );
+        assert_eq!(
+            super::vk_non_rt_caps(6500 * MIB),
+            (1280 * MIB, 1344 * MIB, 1536 * MIB, 1664 * MIB)
+        );
+        let (floor, target, trigger, ahead_cap) = super::vk_non_rt_caps(8192 * MIB);
+        assert!(floor <= target && target < trigger && trigger < ahead_cap);
+    }
+
+    #[test]
+    fn vk_admit_under_past_protects_ps_marked_visible_cutscene_textures() {
+        use super::PastVisibleAdmit;
+        const MIB: u64 = 1 << 20;
+        let budget = 6500 * MIB;
+        let used_past = budget + 600 * MIB;
+        let (_, _, _, ahead_cap) = super::vk_non_rt_caps(budget);
+        let pass_room = super::PAST_VISIBLE_PASS_BUDGET;
+
+        // Path 1: fits inside existing DEVICE_LOCAL block headroom -> InBlocks (zero new VRAM).
+        assert_eq!(
+            super::vk_admit_under_past(true, false, 16 * MIB, Some(32 * MIB), ahead_cap + 512 * MIB, ahead_cap, budget + 2048 * MIB, budget, 0),
+            PastVisibleAdmit::InBlocks
+        );
+        assert_eq!(
+            super::vk_admit_under_past(true, false, 48 * MIB, Some(64 * MIB), ahead_cap, ahead_cap, used_past, budget, 0),
+            PastVisibleAdmit::InBlocks
+        );
+        assert_eq!(
+            super::vk_admit_under_past(false, true, 8 * MIB, Some(24 * MIB), ahead_cap, ahead_cap, used_past, budget, pass_room),
+            PastVisibleAdmit::InBlocks
+        );
+
+        // Path 2: bounded over-budget fallback for PS-marked visible textures <= 32 MiB when block headroom is low.
+        assert_eq!(
+            super::vk_admit_under_past(true, false, 16 * MIB, Some(0), ahead_cap, ahead_cap, used_past, budget, pass_room),
+            PastVisibleAdmit::OverBudget
+        );
+        assert_eq!(
+            super::vk_admit_under_past(true, false, 32 * MIB, None, ahead_cap + 96 * MIB, ahead_cap, budget + 1024 * MIB, budget, 32 * MIB),
+            PastVisibleAdmit::OverBudget
+        );
+
+        // Hard bounds refuse over-budget admission: > 32 MiB, pass budget exhausted, non_rt > ahead_cap + 128 MiB, or used > budget + 1024 MiB.
+        assert_eq!(
+            super::vk_admit_under_past(true, false, 48 * MIB, Some(32 * MIB), ahead_cap, ahead_cap, used_past, budget, pass_room),
+            PastVisibleAdmit::Refuse
+        );
+        assert_eq!(
+            super::vk_admit_under_past(true, false, 16 * MIB, Some(0), ahead_cap, ahead_cap, used_past, budget, 8 * MIB),
+            PastVisibleAdmit::Refuse
+        );
+        assert_eq!(
+            super::vk_admit_under_past(true, false, 16 * MIB, Some(0), ahead_cap + 120 * MIB, ahead_cap, used_past, budget, pass_room),
+            PastVisibleAdmit::Refuse
+        );
+        assert_eq!(
+            super::vk_admit_under_past(true, false, 16 * MIB, Some(0), ahead_cap, ahead_cap, budget + 1025 * MIB, budget, pass_room),
+            PastVisibleAdmit::Refuse
+        );
+
+        // Material-wanted (`asked_first`, not PS-marked) and unsampled textures never take OverBudget.
+        assert_eq!(
+            super::vk_admit_under_past(false, true, 8 * MIB, Some(23 * MIB), 512 * MIB, ahead_cap, used_past, budget, pass_room),
+            PastVisibleAdmit::Refuse
+        );
+        assert_eq!(
+            super::vk_admit_under_past(false, true, 12 * MIB, Some(64 * MIB), 512 * MIB, ahead_cap, used_past, budget, pass_room),
+            PastVisibleAdmit::Refuse
+        );
+        assert_eq!(
+            super::vk_admit_under_past(false, false, 1 * MIB, Some(512 * MIB), 512 * MIB, ahead_cap, used_past, budget, pass_room),
+            PastVisibleAdmit::Refuse
+        );
     }
 
     /// The bake's decoration records: the range at byte 0x78 of its

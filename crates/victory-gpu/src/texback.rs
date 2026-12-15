@@ -365,6 +365,89 @@ impl Target {
     pub(crate) fn fresh(&self) -> bool { self.ticket.valid.load(Ordering::Acquire) }
 }
 
+/// A title texture readback target tracked for native Vulkan bypass (`VkCmd::TexBack`).
+///
+/// Holds no D3D12 `HostTexture`; records the title allocation's layout and
+/// invalidation ticket at `HostList::close()` so `vulkan_bridge` can copy
+/// the GPU texture into a staging readback buffer and call [`land_vulkan`].
+#[derive(Clone)]
+#[cfg_attr(not(feature = "vulkan"), allow(dead_code))]
+pub(crate) struct VkTarget {
+    pub(crate) resource: usize,
+    pub(crate) layout: victory_formats::texture::Layout,
+    ticket: Arc<Ticket>,
+}
+
+#[cfg_attr(not(feature = "vulkan"), allow(dead_code))]
+impl VkTarget {
+    pub(crate) fn new(resource: This) -> Option<Self> {
+        let _mapping = crate::watch::title_memory_reading();
+        let (layout, at, size) = crate::resource::title_texture(resource)?;
+        if !landable(&layout) {
+            return None;
+        }
+        let end = at.checked_add(size).filter(|&end| at != 0 && end > at)?;
+        let ticket = track(resource as usize, at, end);
+        Some(Self { resource: resource as usize, layout, ticket })
+    }
+
+    pub(crate) fn range(&self) -> (usize, usize) {
+        (self.ticket.at, self.ticket.end)
+    }
+
+    pub(crate) fn fresh(&self) -> bool {
+        self.ticket.valid.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    fn from_layout_for_test(
+        resource: usize,
+        layout: victory_formats::texture::Layout,
+        at: usize,
+        size: usize,
+    ) -> Option<Self> {
+        if !landable(&layout) {
+            return None;
+        }
+        let end = at.checked_add(size).filter(|&end| at != 0 && end > at)?;
+        let ticket = track(resource, at, end);
+        Some(Self { resource, layout, ticket })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_range(resource: usize, at: usize, end: usize) -> Self {
+        use victory_formats::texture::{Dimension, Swizzle, Texture, TextureDesc};
+        let tex = Texture::new(&TextureDesc {
+            dimension: Dimension::Tex2d,
+            width: 1,
+            height: 1,
+            depth_or_array: 1,
+            mips: 1,
+            format: 41,
+            samples: 1,
+            swizzle: Swizzle::LINEAR,
+        })
+        .expect("1x1 test layout");
+        Self {
+            resource,
+            layout: tex.planes.into_iter().next().expect("single plane").layout,
+            ticket: track(resource, at, end),
+        }
+    }
+}
+
+/// Describes one linear subresource slice inside a Vulkan readback staging buffer
+/// passed to [`land_vulkan`].
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(not(feature = "vulkan"), allow(dead_code))]
+pub(crate) struct VkSubresourceSpan {
+    pub(crate) mip: u32,
+    pub(crate) slice: u32,
+    pub(crate) offset: usize,
+    pub(crate) row_pitch: usize,
+    pub(crate) slice_pitch: usize,
+}
+
 /// Whether a read-back of a texture of `layout` can land: the tiler addresses
 /// it (`Layout::addressable`). A layout it cannot address (an XOR swizzle
 /// without a pattern, or MSAA) is discarded where it would land, so its
@@ -543,10 +626,11 @@ fn with_tiled_scratch<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
     })
 }
 
+static COPIED: AtomicU64 = AtomicU64::new(0);
+static STALE: AtomicU64 = AtomicU64::new(0);
+
 /// Once the list has run, tile its texels back into the same title allocation.
 pub(crate) fn land(back: &Back) {
-    static COPIED: AtomicU64 = AtomicU64::new(0);
-    static STALE: AtomicU64 = AtomicU64::new(0);
     let _mapping = crate::watch::title_memory_reading();
     let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
     if !back.ticket.valid.load(Ordering::Acquire) {
@@ -582,6 +666,90 @@ pub(crate) fn land(back: &Back) {
             if let Err(e) = back.layout.tile(tiled, mip, slice, linear, pitch, pitch * (*rows as usize)) {
                 static ONCE: std::sync::Once = std::sync::Once::new();
                 ONCE.call_once(|| tracing::warn!(?e, mip, slice, "a texture copied back could not be tiled"));
+                return false;
+            }
+        }
+        // With `same`: only from the first to the last byte that differs from
+        // title memory, and nothing when none does.
+        let (from, to) = match &title {
+            Some(title) => match tiled.iter().zip(title).position(|(a, b)| a != b) {
+                Some(first) => (first, size - tiled.iter().zip(title).rev().position(|(a, b)| a != b).unwrap_or(0)),
+                None => (0, 0),
+            },
+            None => (0, size),
+        };
+        if to > from {
+            crate::host::copy_mapped((at + from) as *mut u8, tiled[from..].as_ptr(), to - from, true);
+        }
+        PUT.fetch_add((to - from) as u64, Ordering::Relaxed);
+        if to == from {
+            SAME.fetch_add(1, Ordering::Relaxed);
+        }
+        true
+    });
+    if !landed {
+        return;
+    }
+    let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
+    if copied == 1 || copied.is_multiple_of(128) {
+        if same() {
+            let (put, unchanged) = (PUT.load(Ordering::Relaxed), SAME.load(Ordering::Relaxed));
+            tracing::info!(copied, bytes = size, unchanged, put_mb = put as f64 / 1e6, "texture readback landed (VICTORY_TEXBACK_SAME=1)");
+        } else {
+            tracing::info!(copied, bytes = size, "texture readback landed");
+        }
+    }
+}
+
+/// Once a Vulkan submission's GPU readback has completed, tile linear subresource
+/// spans back into the title allocation tracked by `target`.
+#[cfg_attr(not(feature = "vulkan"), allow(dead_code))]
+pub(crate) fn land_vulkan(target: &VkTarget, data: &[u8], spans: &[VkSubresourceSpan]) {
+    if spans.is_empty() {
+        return;
+    }
+    let _mapping = crate::watch::title_memory_reading();
+    let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
+    if !target.ticket.valid.load(Ordering::Acquire) {
+        let skipped = STALE.fetch_add(1, Ordering::Relaxed) + 1;
+        if skipped.is_power_of_two() {
+            tracing::info!(skipped, "skipping texture readbacks whose title allocation changed");
+        }
+        return;
+    }
+    let (at, end) = target.range();
+    let size = end - at;
+    let landed = with_tiled_scratch(size, |tiled| {
+        // Keep title bytes the subresources do not cover.
+        if !crate::host::read_into(at as *const u8, tiled) {
+            return false;
+        }
+        let title = same().then(|| tiled.to_vec());
+        for span in spans {
+            let Some(span_end) = span.offset.checked_add(span.slice_pitch) else {
+                return false;
+            };
+            if span_end > data.len() {
+                return false;
+            }
+            let linear = &data[span.offset..];
+            if let Err(e) = target.layout.tile(
+                tiled,
+                span.mip,
+                span.slice,
+                linear,
+                span.row_pitch,
+                span.slice_pitch,
+            ) {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| {
+                    tracing::warn!(
+                        ?e,
+                        mip = span.mip,
+                        slice = span.slice,
+                        "a texture copied back could not be tiled"
+                    )
+                });
                 return false;
             }
         }
@@ -1089,5 +1257,166 @@ mod tests {
             med_us(&unpooled_cpu) / med_us(&pooled_cpu),
         );
         assert_eq!(host.log_messages(), None);
+    }
+
+    #[test]
+    fn vk_target_tracks_range_freshness_and_invalidations() {
+        use victory_formats::texture::{Desc, Dimension, Layout, Swizzle};
+        let make_layout = |swizzle: Swizzle, samples: u32| {
+            Layout::new(&Desc {
+                dimension: Dimension::Tex2d,
+                width: 256,
+                height: 256,
+                depth: 1,
+                mips: 1,
+                samples,
+                element_bytes: 4,
+                block: 1,
+                swizzle,
+            })
+            .expect("test layout")
+        };
+
+        // Unlandable layouts and invalid/zero ranges are rejected.
+        assert!(VkTarget::from_layout_for_test(0x101, make_layout(Swizzle::SW_4KB_R_X, 1), 0x10_0000, 0x4_0000).is_none());
+        assert!(VkTarget::from_layout_for_test(0x102, make_layout(Swizzle::SW_4KB_S, 4), 0x10_0000, 0x4_0000).is_none());
+        assert!(VkTarget::from_layout_for_test(0x103, make_layout(Swizzle::SW_4KB_S, 1), 0, 0x4_0000).is_none());
+        assert!(VkTarget::from_layout_for_test(0x104, make_layout(Swizzle::SW_4KB_S, 1), 0x10_0000, 0).is_none());
+
+        let t_rel = VkTarget::from_layout_for_test(0x201, make_layout(Swizzle::SW_4KB_S, 1), 0x20_0000, 0x4_0000)
+            .expect("landable target 1");
+        let t_rep = VkTarget::from_layout_for_test(0x202, make_layout(Swizzle::SW_4KB_S, 1), 0x30_0000, 0x4_0000)
+            .expect("landable target 2");
+        let t_map = VkTarget::from_layout_for_test(0x203, make_layout(Swizzle::SW_4KB_S, 1), 0x40_0000, 0x4_0000)
+            .expect("landable target 3");
+
+        assert_eq!(t_rel.resource, 0x201);
+        assert_eq!(t_rel.range(), (0x20_0000, 0x24_0000));
+        assert!(t_rel.fresh() && t_rep.fresh() && t_map.fresh());
+
+        released(0x201);
+        assert!(!t_rel.fresh());
+        assert!(t_rep.fresh() && t_map.fresh());
+
+        replaced(0x30_0000);
+        assert!(!t_rep.fresh());
+        assert!(t_map.fresh());
+
+        remapped(0x41_0000, 0x1000);
+        assert!(!t_map.fresh());
+    }
+
+    #[test]
+    fn land_vulkan_tiles_water_textures_and_skips_stale_targets() {
+        use victory_formats::texture::{Dimension, Swizzle, Texture, TextureDesc};
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+
+        // Exact GTA 6 256x256 R32G32_FLOAT (f16) water displacement map, 2 mips.
+        const W: u32 = 256;
+        const H: u32 = 256;
+        let tex = Texture::new(&TextureDesc {
+            dimension: Dimension::Tex2d,
+            width: W,
+            height: H,
+            depth_or_array: 1,
+            mips: 2,
+            format: 16,
+            samples: 1,
+            swizzle: Swizzle::SW_4KB_S,
+        })
+        .expect("water layout");
+        let layout = tex.planes[0].layout.clone();
+        let tiled_size = tex.size as usize;
+
+        // SAFETY: committed readable/writable test title memory.
+        let title_mem =
+            unsafe { VirtualAlloc(std::ptr::null(), tiled_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+        assert!(!title_mem.is_null());
+        // SAFETY: within `tiled_size`.
+        unsafe { title_mem.write_bytes(0x5c, tiled_size) };
+
+        let mip0_pitch = (W as usize) * 8;
+        let mip0_bytes = mip0_pitch * (H as usize);
+        let mip1_pitch = ((W / 2) as usize) * 8;
+        let mip1_bytes = mip1_pitch * ((H / 2) as usize);
+        let mip1_offset = (mip0_bytes + 15) & !15;
+        let mut linear = vec![0u8; mip1_offset + mip1_bytes];
+        for (i, b) in linear[..mip0_bytes].iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(37)) ^ (i >> 5) ^ 0xa5) as u8;
+        }
+        for (i, b) in linear[mip1_offset..mip1_offset + mip1_bytes].iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(19)) ^ (i >> 3) ^ 0x3c) as u8;
+        }
+
+        let spans = [
+            VkSubresourceSpan {
+                mip: 0,
+                slice: 0,
+                offset: 0,
+                row_pitch: mip0_pitch,
+                slice_pitch: mip0_bytes,
+            },
+            VkSubresourceSpan {
+                mip: 1,
+                slice: 0,
+                offset: mip1_offset,
+                row_pitch: mip1_pitch,
+                slice_pitch: mip1_bytes,
+            },
+        ];
+
+        let target = VkTarget::from_layout_for_test(0x7001, layout.clone(), title_mem as usize, tiled_size)
+            .expect("fresh VkTarget");
+        land_vulkan(&target, &linear, &spans);
+
+        // SAFETY: `tiled_size` bytes at `title_mem` were tiled by `land_vulkan`.
+        let landed_tiled = unsafe { std::slice::from_raw_parts(title_mem, tiled_size) };
+        let mut detiled0 = vec![0u8; mip0_bytes];
+        let mut detiled1 = vec![0u8; mip1_bytes];
+        layout.detile(landed_tiled, 0, 0, &mut detiled0, mip0_pitch, mip0_bytes).expect("detile mip 0");
+        layout.detile(landed_tiled, 1, 0, &mut detiled1, mip1_pitch, mip1_bytes).expect("detile mip 1");
+        assert_eq!(detiled0, &linear[..mip0_bytes], "mip 0 bit-exact roundtrip");
+        assert_eq!(detiled1, &linear[mip1_offset..mip1_offset + mip1_bytes], "mip 1 bit-exact roundtrip");
+
+        // Stale target must not overwrite title memory after replacement.
+        replaced(title_mem as usize);
+        assert!(!target.fresh());
+        // SAFETY: within `tiled_size`.
+        unsafe { title_mem.write_bytes(0xee, tiled_size) };
+        land_vulkan(&target, &linear, &spans);
+        // SAFETY: within `tiled_size`.
+        let after_stale = unsafe { std::slice::from_raw_parts(title_mem, tiled_size) };
+        assert!(after_stale.iter().all(|&b| b == 0xee), "stale VkTarget must skip landing");
+
+        // Empty spans, out-of-bounds offsets, truncated buffers at offset 0, and
+        // overflowing `offset + slice_pitch` must leave title memory untouched.
+        let target2 = VkTarget::from_layout_for_test(0x7002, layout, title_mem as usize, tiled_size)
+            .expect("second VkTarget");
+        land_vulkan(&target2, &linear, &[]);
+        land_vulkan(
+            &target2,
+            &linear[..16],
+            &[VkSubresourceSpan { mip: 0, slice: 0, offset: 32, row_pitch: mip0_pitch, slice_pitch: mip0_bytes }],
+        );
+        land_vulkan(
+            &target2,
+            &linear[..mip0_bytes - 1],
+            &[VkSubresourceSpan { mip: 0, slice: 0, offset: 0, row_pitch: mip0_pitch, slice_pitch: mip0_bytes }],
+        );
+        land_vulkan(
+            &target2,
+            &linear,
+            &[VkSubresourceSpan { mip: 0, slice: 0, offset: 16, row_pitch: mip0_pitch, slice_pitch: usize::MAX }],
+        );
+        // SAFETY: within `tiled_size`.
+        let after_invalid = unsafe { std::slice::from_raw_parts(title_mem, tiled_size) };
+        assert!(after_invalid.iter().all(|&b| b == 0xee), "empty, truncated, or overflowing spans must not write");
+
+        // SAFETY: freeing test allocation.
+        unsafe {
+            assert_ne!(VirtualFree(title_mem.cast(), 0, MEM_RELEASE), 0);
+        }
     }
 }

@@ -45,13 +45,17 @@ pub(crate) fn on() -> bool {
 pub(crate) const BOUND_FRAMES: u64 = 8;
 /// What a pass lifted by [`BOUND_FRAMES`] may run past its span for the ahead slots.
 pub(crate) const RESERVE: Duration = Duration::from_millis(2);
+/// Minimum ahead share of the pass's span, in eighths (4/8 = 50 %, e.g. 20 ms
+/// of a 40 ms pass so coarse-to-sharp mip upgrades finish in 1-3 frames instead
+/// of multi-second pop-in during 3D cutscenes and scene transitions).
+const MIN_SHARE: u64 = 4;
 /// The frame, in percent of the usual one, at and under which the frame term of the share is
-/// 8 eighths, and at and over which it is 1.
+/// 8 eighths, and at and over which it is [`MIN_SHARE`].
 const FRAME_FULL_PCT: u64 = 110;
 const FRAME_NONE_PCT: u64 = 150;
 /// Bytes the storage finished in the last frame at and under which the storage term of the share
-/// is 8 eighths, and at and over which it is 1: the bands of 8 and 70 MB/s the study found, at
-/// 30 frames a second.
+/// is 8 eighths, and at and over which it is [`MIN_SHARE`]: the bands of 8 and 70 MB/s the study
+/// found, at 30 frames a second.
 const STORAGE_FULL: u64 = 256 << 10;
 const STORAGE_NONE: u64 = 2 << 20;
 /// The most slots a snapshot is made bigger for slots left waiting: the queue's own limit for a
@@ -107,11 +111,11 @@ pub(crate) fn usual_next(usual_us: u64, frame_us: u64) -> u64 {
     (usual_us as i64 + (sample - usual_us as i64) / 16).max(0) as u64
 }
 
-/// The ahead share of the pass's span, in eighths from 1 to 8, for a last frame of `frame_us`
-/// against a usual `usual_us` and `arrived_bytes` finished by the storage in it: the lower of two
-/// terms. The frame term is 8 up to 110 % of the usual frame and 1 from 150 %, falling in a
-/// straight line between; the storage term is 8 up to 256 KiB and 1 from 2 MiB. No usual frame
-/// yet (0) gives 8 for the frame term.
+/// The ahead share of the pass's span, in eighths from [`MIN_SHARE`] (4) to 8, for a last frame
+/// of `frame_us` against a usual `usual_us` and `arrived_bytes` finished by the storage in it:
+/// the lower of two terms. The frame term is 8 up to 110 % of the usual frame and 4 from 150 %,
+/// falling in a straight line between; the storage term is 8 up to 256 KiB and 4 from 2 MiB.
+/// No usual frame yet (0) gives 8 for the frame term.
 pub(crate) fn share_eighths(frame_us: u64, usual_us: u64, arrived_bytes: u64) -> u64 {
     // (no usual frame yet: the division has no answer, and the term is 8)
     let by_frame = frame_us
@@ -119,17 +123,17 @@ pub(crate) fn share_eighths(frame_us: u64, usual_us: u64, arrived_bytes: u64) ->
         .checked_div(usual_us)
         .map_or(8, |pct| falling(pct, FRAME_FULL_PCT, FRAME_NONE_PCT));
     let by_storage = falling(arrived_bytes, STORAGE_FULL, STORAGE_NONE);
-    by_frame.min(by_storage).clamp(1, 8)
+    by_frame.min(by_storage).clamp(MIN_SHARE, 8)
 }
 
-/// 8 at and under `full`, 1 at and over `none`, and between them a straight line down.
+/// 8 at and under `full`, [`MIN_SHARE`] at and over `none`, and between them a straight line down.
 fn falling(x: u64, full: u64, none: u64) -> u64 {
     if x <= full {
         8
     } else if x >= none {
-        1
+        MIN_SHARE
     } else {
-        8 - 7 * (x - full) / (none - full)
+        8 - (8 - MIN_SHARE) * (x - full) / (none - full)
     }
 }
 
@@ -331,21 +335,21 @@ mod tests {
     fn the_frame_term_falls_between_110_and_150_percent() {
         assert_eq!(share_eighths(33000, 33000, 0), 8);
         assert_eq!(share_eighths(36300, 33000, 0), 8);
-        assert_eq!(share_eighths(42900, 33000, 0), 5);
-        assert_eq!(share_eighths(49500, 33000, 0), 1);
-        // a frame far over stays at the least share
-        assert_eq!(share_eighths(500_000, 33000, 0), 1);
+        assert_eq!(share_eighths(42900, 33000, 0), 6);
+        assert_eq!(share_eighths(49500, 33000, 0), 4);
+        // a frame far over stays at the 4/8 floor
+        assert_eq!(share_eighths(500_000, 33000, 0), 4);
     }
 
     #[test]
     fn the_storage_term_falls_between_256_kib_and_2_mib() {
-        assert_eq!(share_eighths(33000, 33000, 2 << 20), 1);
-        assert_eq!(share_eighths(33000, 33000, 1179648), 5);
+        assert_eq!(share_eighths(33000, 33000, 2 << 20), 4);
+        assert_eq!(share_eighths(33000, 33000, 1179648), 6);
         assert_eq!(share_eighths(33000, 33000, 256 << 10), 8);
         // no usual frame yet: the frame term is 8
         assert_eq!(share_eighths(40000, 0, 0), 8);
         // the lower term wins
-        assert_eq!(share_eighths(42900, 33000, 2 << 20), 1);
+        assert_eq!(share_eighths(42900, 33000, 2 << 20), 4);
     }
 
     #[test]
@@ -353,7 +357,7 @@ mod tests {
         for frame in [0, 1, 33000, 99999, u64::MAX] {
             for usual in [0, 1, 33000, u64::MAX] {
                 for bytes in [0, 1 << 20, u64::MAX] {
-                    assert!((1..=8).contains(&share_eighths(frame, usual, bytes)));
+                    assert!((MIN_SHARE..=8).contains(&share_eighths(frame, usual, bytes)));
                 }
             }
         }

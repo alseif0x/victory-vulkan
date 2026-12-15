@@ -5,7 +5,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 
 /// Seven rows of five dots, the leftmost the highest bit.
 #[rustfmt::skip]
-pub(super) const fn glyph(c: u8) -> [u8; 7] {
+pub(crate) const fn glyph(c: u8) -> [u8; 7] {
     match c {
         b'0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
         b'1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
@@ -83,4 +83,52 @@ pub(super) fn colours(format: DXGI_FORMAT) -> Option<[&'static [u8]; 2]> {
         ],
         _ => return None,
     })
+}
+
+/// The bytes of a black and a white pixel of a Vulkan swapchain's format.
+#[cfg(feature = "vulkan")]
+pub(crate) fn colours_vk(format: victory_vulkan::vk::Format) -> Option<[&'static [u8]; 2]> {
+    use victory_vulkan::vk::Format;
+    Some(match format {
+        Format::R8G8B8A8_UNORM
+        | Format::R8G8B8A8_SRGB
+        | Format::B8G8R8A8_UNORM
+        | Format::B8G8R8A8_SRGB => [&[0, 0, 0, 0xFF], &[0xFF; 4]],
+        Format::A2B10G10R10_UNORM_PACK32 if crate::hdr::output_hdr10() => {
+            [&[0, 0, 0, 0xC0], crate::hdr::paper_white_pixel()]
+        }
+        Format::A2B10G10R10_UNORM_PACK32 => [&[0, 0, 0, 0xC0], &[0xFF; 4]],
+        Format::R16G16B16A16_SFLOAT => [
+            &[0, 0, 0, 0, 0, 0, 0, 0x3C],
+            &[0, 0x3C, 0, 0x3C, 0, 0x3C, 0, 0x3C],
+        ],
+        _ => return None,
+    })
+}
+
+#[cfg(all(test, feature = "vulkan"))]
+mod vk_tests {
+    use super::*;
+    use victory_vulkan::vk::Format;
+
+    #[test]
+    fn colours_vk_matches_dxgi_formats() {
+        for fmt in [
+            Format::B8G8R8A8_UNORM,
+            Format::B8G8R8A8_SRGB,
+            Format::R8G8B8A8_UNORM,
+            Format::R8G8B8A8_SRGB,
+        ] {
+            let [bg, fg] = colours_vk(fmt).expect("8-bit swapchain format");
+            assert_eq!(bg, &[0, 0, 0, 0xFF]);
+            assert_eq!(fg, &[0xFF; 4]);
+        }
+        let [bg10, fg10] = colours_vk(Format::A2B10G10R10_UNORM_PACK32).expect("10-bit format");
+        assert_eq!(bg10, &[0, 0, 0, 0xC0]);
+        assert_eq!(fg10.len(), 4);
+        let [bg16, fg16] = colours_vk(Format::R16G16B16A16_SFLOAT).expect("16-bit float format");
+        assert_eq!(bg16, &[0, 0, 0, 0, 0, 0, 0, 0x3C]);
+        assert_eq!(fg16, &[0, 0x3C, 0, 0x3C, 0, 0x3C, 0, 0x3C]);
+        assert!(colours_vk(Format::UNDEFINED).is_none());
+    }
 }

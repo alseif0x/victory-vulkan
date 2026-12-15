@@ -31,14 +31,15 @@
 //! that panel is: white text on a black box, copied onto the swap chain's
 //! buffer, in the middle of the picture.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_DOWN, VK_ESCAPE, VK_F1, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP,
+    GetAsyncKeyState, VK_DOWN, VK_ESCAPE, VK_F1, VK_F2, VK_F3, VK_F7, VK_F8, VK_LEFT, VK_RETURN,
+    VK_RIGHT, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
@@ -235,10 +236,44 @@ const ABOUT_SHADOW_LIFT: [&str; 3] = [
     "APPLIES LIVE AND SAVES WITHOUT RESTARTING.",
 ];
 
+/// Vulkan-native rows shown only when `vulkan_bridge::bypass_d3d12()` is active.
+const VK_ONLY_VARS: [&str; 5] = [
+    "VICTORY_VK_FRAMEGEN",
+    "VICTORY_VK_MVFG_MIN_FPS",
+    "VICTORY_VK_SHARPEN",
+    "VICTORY_RENDER_SCALE",
+    "VICTORY_BVH_NO_HIT",
+];
+
+/// D3D12/Streamline-only rows hidden when `vulkan_bridge::bypass_d3d12()` is active.
+const D3D12_ONLY_VARS: [&str; 13] = [
+    DLSS,
+    FRAMEGEN,
+    "VICTORY_MENU_FG_TYPE",
+    "VICTORY_MOVIE_GATE",
+    MFG,
+    FORCE_MFG,
+    "VICTORY_DLSS_PRESET",
+    "VICTORY_DLSS_RR",
+    "VICTORY_DLSS_NR",
+    "VICTORY_RR_PRESET",
+    "VICTORY_REFLEX",
+    "VICTORY_REFLEX_ORIGIN_SLEEP",
+    "VICTORY_SHADOW_LIFT",
+];
+
 /// The first value of each is what the launcher starts with.
 #[rustfmt::skip]
 const ITEMS: &[Item] = &[
-    // At the top: what holds the frame rate back, and what helps (panel.rs, `Advisor`; F2).
+    // Top HUD & Vulkan-native controls (Vulkan-only items hidden under D3D12).
+    Item { var: "VICTORY_FPS_LINE", label: "FPS AT THE TOP", values: &[("1", "COMPACT"), ("2", "DETAILED"), ("0", "OFF")], live: true },
+    Item { var: "VICTORY_PANEL", label: "STATS PANEL (F3)", values: &[("0", "OFF"), ("1", "ON")], live: true },
+    Item { var: "VICTORY_VK_FRAMEGEN", label: "VULKAN FRAMEGEN (MVFG)", values: &[("0", "OFF"), ("2", "2X"), ("3", "3X")], live: true },
+    Item { var: "VICTORY_VK_MVFG_MIN_FPS", label: "MVFG MIN FPS GATE", values: &[("16", "16 FPS"), ("12", "12 FPS"), ("20", "20 FPS"), ("24", "24 FPS"), ("0", "OFF")], live: true },
+    Item { var: "VICTORY_VK_SHARPEN", label: "VULKAN SHARPEN (NIS)", values: &[("0", "OFF"), ("0.20", "0.20"), ("0.35", "0.35"), ("0.50", "0.50"), ("0.70", "0.70"), ("1.00", "1.00")], live: true },
+    Item { var: "VICTORY_RENDER_SCALE", label: "RENDER SCALE", values: &[("auto", "AUTO (720P)"), ("1.0", "100%"), ("0.85", "85%"), ("0.75", "75%"), ("0.67", "67%"), ("0.58", "58%"), ("0.50", "50%")], live: false },
+    Item { var: "VICTORY_BVH_NO_HIT", label: "RAY TRACING (RTX)", values: &[("0", "ON"), ("1", "OFF (FASTER)")], live: false },
+    // What holds the frame rate back, and what helps (panel.rs, `Advisor`; F2).
     Item { var: "VICTORY_ADVISOR", label: "WHAT LIMITS FPS (F2)", values: &[("0", "OFF"), ("1", "ON")], live: true },
     // The launcher's own choices.
     Item { var: "VICTORY_MENU_DLSS", label: "DLSS", values: &[("quality", "QUALITY"), ("balanced", "BALANCED"), ("performance", "PERFORMANCE"), ("ultraperformance", "ULTRA PERFORMANCE"), ("dlaa", "DLAA (NATIVE)"), ("off", "OFF")], live: false },
@@ -252,8 +287,6 @@ const ITEMS: &[Item] = &[
     Item { var: MFG, label: "MFG UNLOCKER (MOD, RTX 20/30)", values: UNSET_ON, live: false },
     Item { var: FORCE_MFG, label: "FORCE 3X ON RTX 40 (MOD)", values: UNSET_ON, live: false },
     Item { var: "VICTORY_MENU_FPS", label: "FRAME RATE CAP", values: &[("1000", "NONE"), ("120", "120"), ("60", "60"), ("30", "30 (THE GAME)")], live: false },
-    Item { var: "VICTORY_FPS_LINE", label: "FPS AT THE TOP", values: &[("1", "ON"), ("0", "OFF")], live: true },
-    Item { var: "VICTORY_PANEL", label: "STATS PANEL (F3)", values: &[("0", "OFF"), ("1", "ON")], live: true },
     Item { var: "VICTORY_FULLSCREEN", label: "FULLSCREEN (NO BORDER)", values: UNSET_ON, live: false },
     Item { var: "VICTORY_CONTROLS", label: "CONTROLS", values: &[("", "AUTO"), ("keyboard", "KEYBOARD"), ("gamepad", "GAMEPAD"), ("dualsense", "DUALSENSE (NATIVE)")], live: false },
     Item { var: "VICTORY_MOUSE_CAPTURE", label: "MOUSE CAPTURE", values: UNSET_ON, live: false },
@@ -425,9 +458,34 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "COOLER. NONE: AS MANY AS THE PC MAKES.",
         ],
         "VICTORY_FPS_LINE" => [
-            "THE LINE AT THE TOP OF THE SCREEN WITH THE FRAME RATE",
-            "AND THE TIME EACH FRAME TAKES.",
-            "",
+            "THE LINE AT THE TOP OF THE SCREEN WITH THE FRAME RATE,",
+            "FRAMEGEN OUTPUT AND VRAM. DETAILED ADDS RAM AND TIMINGS.",
+            "APPLIES LIVE.",
+        ],
+        "VICTORY_VK_FRAMEGEN" => [
+            "NATIVE VULKAN FRAME GENERATION (OPTICAL FLOW + MOTION).",
+            "2X OR 3X OUTPUT FPS. CHANGES LIVE AND RECREATES SWAPCHAIN.",
+            "OFF: NATIVE FRAMES ONLY.",
+        ],
+        "VICTORY_VK_MVFG_MIN_FPS" => [
+            "PAUSES VULKAN FRAMEGEN WHEN NATIVE FPS DROPS BELOW THIS",
+            "LIMIT TO AVOID ARTIFACTS. OFF: ALWAYS GENERATE FRAMES.",
+            "APPLIES LIVE.",
+        ],
+        "VICTORY_VK_SHARPEN" => [
+            "NVIDIA IMAGE SCALING SHARPENING ON THE 3D SCENE BEFORE UI.",
+            "HIGHER IS SHARPER. 0.35 IS RECOMMENDED WITH RENDER SCALE.",
+            "OFF: NO SHARPENING PASS. APPLIES LIVE.",
+        ],
+        "VICTORY_RENDER_SCALE" => [
+            "INTERNAL 3D RESOLUTION SCALE OF THE GAME. LOWER IS FASTER",
+            "AND USES LESS VRAM. PAIR WITH VULKAN SHARPEN (NIS).",
+            "APPLIES AT NEXT START.",
+        ],
+        "VICTORY_BVH_NO_HIT" => [
+            "NATIVE VULKAN HARDWARE RAY TRACING (RTX CORES).",
+            "OFF SKIPS RT TRAVERSAL FOR HIGHER FPS AND LOWER VRAM.",
+            "APPLIES AT NEXT START.",
         ],
         "VICTORY_PANEL" => [
             "A PANEL OF NUMBERS: FRAME TIMES, CARD AND MEMORY USE,",
@@ -868,11 +926,74 @@ fn live(item: &Item) -> bool {
     item.live || (item.var == "VICTORY_MENU_FRAMEGEN" && crate::streamline::framegen_live())
 }
 
-/// Whether the frame-rate line is shown at the top while the menu is closed
-/// (`VICTORY_FPS_LINE=0`: not; the menu changes it).
-fn fps_line_on() -> &'static AtomicBool {
-    static ON: OnceLock<AtomicBool> = OnceLock::new();
-    ON.get_or_init(|| AtomicBool::new(std::env::var_os("VICTORY_FPS_LINE").is_none_or(|v| v != "0")))
+/// Top FPS line display modes (`VICTORY_FPS_LINE`).
+const FPS_LINE_OFF: u8 = 0;
+const FPS_LINE_COMPACT: u8 = 1;
+const FPS_LINE_DETAILED: u8 = 2;
+
+fn parse_fps_line_mode(raw: Option<&str>) -> u8 {
+    let Some(v) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return FPS_LINE_COMPACT;
+    };
+    if matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no") {
+        FPS_LINE_OFF
+    } else if matches!(v.to_ascii_lowercase().as_str(), "2" | "detailed" | "full") {
+        FPS_LINE_DETAILED
+    } else {
+        FPS_LINE_COMPACT
+    }
+}
+
+/// Top frame-rate line mode while the menu is closed (`0=OFF`, `1=COMPACT`, `2=DETAILED`).
+fn fps_line_on() -> &'static AtomicU8 {
+    static MODE: OnceLock<AtomicU8> = OnceLock::new();
+    MODE.get_or_init(|| {
+        AtomicU8::new(parse_fps_line_mode(
+            std::env::var("VICTORY_FPS_LINE").ok().as_deref(),
+        ))
+    })
+}
+
+/// MVFG output FPS in tenths (published by `vk_hud::VkFrameMeter` every 0.5 s).
+pub(crate) static VK_HUD_OUT_FPS_TENTHS: AtomicU32 = AtomicU32::new(0);
+/// MVFG window backend tag (`0=off`, `1=ofa`, `2=cmp`, `3=bypass`).
+const VK_MVFG_STATE_OFF: u8 = 0;
+const VK_MVFG_STATE_OFA: u8 = 1;
+const VK_MVFG_STATE_CMP: u8 = 2;
+const VK_MVFG_STATE_BYPASS: u8 = 3;
+static VK_HUD_MVFG_STATE: AtomicU8 = AtomicU8::new(VK_MVFG_STATE_OFF);
+static VK_HUD_REC_MS_TENTHS: AtomicU32 = AtomicU32::new(0);
+static VK_HUD_WSYNC_MS_TENTHS: AtomicU32 = AtomicU32::new(0);
+static VK_HUD_WAIT_MS_TENTHS: AtomicU32 = AtomicU32::new(0);
+static VK_HUD_RAM_TENTHS_GB: AtomicU32 = AtomicU32::new(0);
+static VK_HUD_LAST_RECORD_US: AtomicU32 = AtomicU32::new(0);
+
+/// Publishes one 0.5 s rolling window of Vulkan HUD summary metrics (called by `vk_hud`).
+#[cfg(feature = "vulkan")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn publish_vk_hud_metrics(
+    out_fps_tenths: u32,
+    mvfg_state: u8,
+    rec_ms_tenths: u32,
+    wsync_ms_tenths: u32,
+    wait_ms_tenths: u32,
+    ram_tenths_gb: u32,
+) {
+    VK_HUD_OUT_FPS_TENTHS.store(out_fps_tenths, Ordering::Relaxed);
+    VK_HUD_MVFG_STATE.store(mvfg_state, Ordering::Relaxed);
+    VK_HUD_REC_MS_TENTHS.store(rec_ms_tenths, Ordering::Relaxed);
+    VK_HUD_WSYNC_MS_TENTHS.store(wsync_ms_tenths, Ordering::Relaxed);
+    VK_HUD_WAIT_MS_TENTHS.store(wait_ms_tenths, Ordering::Relaxed);
+    VK_HUD_RAM_TENTHS_GB.store(ram_tenths_gb, Ordering::Relaxed);
+}
+
+#[cfg(feature = "vulkan")]
+pub(crate) fn set_vk_hud_last_record_us(us: u32) {
+    VK_HUD_LAST_RECORD_US.store(us, Ordering::Relaxed);
+}
+
+pub(super) fn vk_hud_last_record_us() -> u32 {
+    VK_HUD_LAST_RECORD_US.load(Ordering::Relaxed)
 }
 
 /// The height in pixels of the frame-rate line's box in the top left corner as the last
@@ -885,10 +1006,81 @@ pub(super) fn corner_high() -> u32 {
     CORNER_HIGH.load(Ordering::Relaxed)
 }
 
+/// Formats the Vulkan native top FPS line (`mode` = `1` compact or `2` detailed).
+/// Every output line is guaranteed `<= COLUMNS` (60) chars using only valid `font::glyph` chars.
+#[allow(clippy::too_many_arguments)]
+fn format_vk_fps_line(
+    mode: u8,
+    fps: f64,
+    out_fps: f64,
+    mvfg_mode: crate::vk_mvfg::MvfgMode,
+    mvfg_state: u8,
+    gate_active: bool,
+    vram_used_bytes: u64,
+    vram_budget_bytes: u64,
+    ram_gb: f64,
+    rec_ms: f64,
+    wsync_ms: f64,
+    wait_ms: f64,
+    pso_pending: u64,
+    loading: &str,
+) -> String {
+    let fps = fps.clamp(0.1, 999.9);
+    let frame_ms = (1e3 / fps).clamp(0.1, 999.9);
+    let gb = |b: u64| (b as f64 / (1u64 << 30) as f64).clamp(0.0, 99.9);
+    let vram_suffix = if vram_budget_bytes > 0 {
+        format!("  VRAM {:.1}/{:.1}G", gb(vram_used_bytes), gb(vram_budget_bytes))
+    } else if vram_used_bytes > 0 {
+        format!("  VRAM {:.1}G", gb(vram_used_bytes))
+    } else {
+        String::new()
+    };
+    let line1 = match mvfg_mode {
+        crate::vk_mvfg::MvfgMode::Off => {
+            format!("FPS: {fps:.1} ({frame_ms:.1} MS){vram_suffix}")
+        }
+        m => {
+            let mult = m.multiplier();
+            if gate_active || mvfg_state == VK_MVFG_STATE_BYPASS {
+                format!("FPS: {fps:.1} (BYPASS {mult}X){vram_suffix}")
+            } else {
+                let backend = match mvfg_state {
+                    VK_MVFG_STATE_OFA => "OFA",
+                    VK_MVFG_STATE_CMP | _ => "CMP",
+                };
+                let out = if out_fps > 0.0 {
+                    out_fps.clamp(0.1, 999.9)
+                } else {
+                    (fps * f64::from(mult)).clamp(0.1, 999.9)
+                };
+                format!("FPS: {fps:.1} ({out:.1} OUT {mult}X {backend}){vram_suffix}")
+            }
+        }
+    };
+    let mut out: String = line1.chars().take(COLUMNS as usize).collect();
+    if mode >= FPS_LINE_DETAILED {
+        let line2 = format!(
+            "RAM {:.1}G  REC {:.1}  WSYNC {:.1}  WAIT {:.1} MS",
+            ram_gb.clamp(0.0, 999.9),
+            rec_ms.clamp(0.0, 999.9),
+            wsync_ms.clamp(0.0, 999.9),
+            wait_ms.clamp(0.0, 999.9),
+        );
+        out.push('\n');
+        out.extend(line2.chars().take(COLUMNS as usize));
+    }
+    if pso_pending > 0 {
+        out.push_str(&format!("\nSHADERS: {pso_pending}"));
+    }
+    out.push_str(loading);
+    out
+}
+
 /// That line: the frames rendered a second and, while frame generation shows more, those shown.
 /// It also carries the loading lines (`crate::loading`).
 fn fps_line() -> Option<String> {
-    if !fps_line_on().load(Ordering::Relaxed) {
+    let mode = fps_line_on().load(Ordering::Relaxed);
+    if mode == FPS_LINE_OFF {
         return None;
     }
     // The stats panel has that corner (F3), and says the same.
@@ -898,6 +1090,48 @@ fn fps_line() -> Option<String> {
     let fps = f64::from(super::METER_FPS_TENTHS.load(Ordering::Relaxed)) / 10.0;
     if fps <= 0.0 {
         return None;
+    }
+    if crate::vulkan_bridge::bypass_d3d12() {
+        let snap = crate::vulkan_bridge::hud_telemetry_snapshot();
+        let out_fps = f64::from(VK_HUD_OUT_FPS_TENTHS.load(Ordering::Relaxed)) / 10.0;
+        let mvfg_state = VK_HUD_MVFG_STATE.load(Ordering::Relaxed);
+        let rec_ms = f64::from(VK_HUD_REC_MS_TENTHS.load(Ordering::Relaxed)) / 10.0;
+        let wsync_ms = f64::from(VK_HUD_WSYNC_MS_TENTHS.load(Ordering::Relaxed)) / 10.0;
+        let wait_ms = f64::from(VK_HUD_WAIT_MS_TENTHS.load(Ordering::Relaxed)) / 10.0;
+        let ram_gb = f64::from(VK_HUD_RAM_TENTHS_GB.load(Ordering::Relaxed)) / 10.0;
+        let (mvfg_mode, gate_active, vram_used, vram_budget, pso_pending) = match snap {
+            Some(s) => (
+                s.mvfg.mode,
+                s.mvfg.gate_active,
+                s.vram_used_bytes,
+                s.vram_budget_bytes,
+                s.pso_slow_pending,
+            ),
+            None => (
+                crate::vk_mvfg::active_mode(),
+                false,
+                0,
+                0,
+                crate::pipeline::making(),
+            ),
+        };
+        let loading = crate::loading::lines();
+        return Some(format_vk_fps_line(
+            mode,
+            fps,
+            out_fps,
+            mvfg_mode,
+            mvfg_state,
+            gate_active,
+            vram_used,
+            vram_budget,
+            ram_gb,
+            rec_ms,
+            wsync_ms,
+            wait_ms,
+            pso_pending,
+            &loading,
+        ));
     }
     let mut line = match crate::streamline::shown_per_frame() {
         1 => format!("FPS: {fps:.1}"),
@@ -924,7 +1158,18 @@ fn fps_line() -> Option<String> {
 /// The index of `value` among the item's values (an unknown value: shown as
 /// itself, at the end).
 fn index_of(item: &Item, value: &str) -> Option<usize> {
-    if item.var == "VICTORY_SHADOW_LIFT" && value.is_empty() {
+    if value.is_empty()
+        && matches!(
+            item.var,
+            "VICTORY_SHADOW_LIFT"
+                | "VICTORY_FPS_LINE"
+                | "VICTORY_VK_FRAMEGEN"
+                | "VICTORY_VK_MVFG_MIN_FPS"
+                | "VICTORY_VK_SHARPEN"
+                | "VICTORY_RENDER_SCALE"
+                | "VICTORY_BVH_NO_HIT"
+        )
+    {
         return Some(0);
     }
     item.values().iter().position(|(v, _)| *v == value)
@@ -997,14 +1242,44 @@ fn focused() -> bool {
     process == std::process::id()
 }
 
+/// Lock-free edge-triggered latches for F2/F3/F7/F8 populated by the 10 ms `watch_keys()` thread
+/// so quick key taps are never missed at 20-30 FPS.
+static F2_PRESSED: AtomicBool = AtomicBool::new(false);
+static F3_PRESSED: AtomicBool = AtomicBool::new(false);
+static F7_PRESSED: AtomicBool = AtomicBool::new(false);
+static F8_PRESSED: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn take_f2_pressed() -> bool {
+    F2_PRESSED.swap(false, Ordering::AcqRel)
+}
+
+pub(super) fn take_f3_pressed() -> bool {
+    F3_PRESSED.swap(false, Ordering::AcqRel)
+}
+
+pub(super) fn take_f7_pressed() -> bool {
+    F7_PRESSED.swap(false, Ordering::AcqRel)
+}
+
+pub(super) fn take_f8_pressed() -> bool {
+    F8_PRESSED.swap(false, Ordering::AcqRel)
+}
+
 /// Keys pressed, gathered on a thread of their own every 10 ms: a frame
 /// lasts 50 ms and more, and a short press would fall between two frames.
-fn watch_keys() {
+pub(super) fn watch_keys() {
     static WATCH: std::sync::Once = std::sync::Once::new();
     WATCH.call_once(|| {
         let _ = std::thread::Builder::new().name("settings menu keys".into()).spawn(|| {
             const WATCHED: [u16; 7] = [VK_F1, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE];
             let mut was = [false; WATCHED.len()];
+            let panel_watched: [(u16, &AtomicBool); 4] = [
+                (VK_F2, &F2_PRESSED),
+                (VK_F3, &F3_PRESSED),
+                (VK_F7, &F7_PRESSED),
+                (VK_F8, &F8_PRESSED),
+            ];
+            let mut panel_was = [false; 4];
             // while capturing, every key the input module reports; the
             // first scan only takes the keys' state, so that the Enter that
             // started the capture is not taken as the new key
@@ -1020,6 +1295,14 @@ fn watch_keys() {
                         MENU_KEYS.lock().unwrap_or_else(|e| e.into_inner()).push(MenuKey::Keyboard(vk));
                     }
                     was[i] = down;
+                }
+                for (i, &(vk, latch)) in panel_watched.iter().enumerate() {
+                    // SAFETY: a plain query.
+                    let down = ours && unsafe { GetAsyncKeyState(i32::from(vk)) } < 0;
+                    if down && !panel_was[i] {
+                        latch.store(true, Ordering::Release);
+                    }
+                    panel_was[i] = down;
                 }
                 // about 240 queries every 10 ms, only while the menu waits for a key
                 if ours && CAPTURE.load(Ordering::Relaxed) {
@@ -1058,6 +1341,37 @@ fn lit(lines: &[String], x: u32, y: u32) -> bool {
     // Only the leading `>` is a selection marker. The value brackets keep their normal glyphs.
     let bitmap = if x < CELL.0 && c == b'>' { SELECTION_MARKER } else { glyph(c.to_ascii_uppercase()) };
     (bitmap[(y % CELL.1) as usize] >> (GLYPH.0 - 1 - x % CELL.0)) & 1 != 0
+}
+
+/// Paints a tight `(width, height)` pixel rect (multiples of `scale`) of `lines` into `out`.
+#[cfg(feature = "vulkan")]
+fn painted_rect_into(
+    lines: &[String],
+    width: u32,
+    height: u32,
+    scale: u32,
+    colours: [&[u8]; 2],
+    pitch: usize,
+    out: &mut Vec<u8>,
+) {
+    let bytes = colours[0].len();
+    out.clear();
+    out.resize(pitch * height as usize, 0);
+    let dot_cols = width / scale;
+    let dot_rows = height / scale;
+    for y in 0..dot_rows {
+        let top = pitch * (y * scale) as usize;
+        for x in 0..dot_cols {
+            let colour = colours[usize::from(lit(lines, x, y))];
+            for i in 0..scale {
+                let at = top + (x * scale + i) as usize * bytes;
+                out[at..at + bytes].copy_from_slice(colour);
+            }
+        }
+        for i in 1..scale as usize {
+            out.copy_within(top..top + pitch, top + i * pitch);
+        }
+    }
 }
 
 fn painted(lines: &[String], scale: u32, colours: [&[u8]; 2], pitch: usize) -> Vec<u8> {
@@ -1134,7 +1448,7 @@ impl Buffers {
 }
 
 /// The menu of a presenter.
-pub(super) struct Menu {
+pub(crate) struct Menu {
     /// The values chosen, by item (as at start until changed).
     values: Vec<String>,
     /// The values at start.
@@ -1174,8 +1488,26 @@ fn bound_key(j: usize, value: &str) -> u8 {
     keybinds::parse(value).unwrap_or(BINDS[j].default)
 }
 
+/// Formats an active Vulkan sharpen strength to match `VICTORY_VK_SHARPEN` menu values.
+fn sharpen_menu_value(strength: f32) -> String {
+    if !strength.is_finite() || strength <= 0.001 {
+        "0".to_owned()
+    } else {
+        format!("{:.2}", strength.clamp(0.0, 1.0))
+    }
+}
+
+/// Formats an active MVFG min-FPS threshold to match `VICTORY_VK_MVFG_MIN_FPS` menu values.
+fn mvfg_min_fps_menu_value(min_fps: f32) -> String {
+    if !min_fps.is_finite() || min_fps <= 0.0 {
+        "0".to_owned()
+    } else {
+        format!("{}", min_fps.round() as u32)
+    }
+}
+
 impl Menu {
-    pub(super) fn new() -> Menu {
+    pub(crate) fn new() -> Menu {
         // Start the key thread now: F1 must be seen while the menu is closed.
         watch_keys();
         // `VICTORY_MENU_OPEN=1`: shown from the start (to look at it in a run nobody presses keys in).
@@ -1186,10 +1518,33 @@ impl Menu {
             .iter()
             .map(|i| {
                 let v = get(i.var);
-                if i.var == "VICTORY_VEHICLE_AUTO_CENTER" && v != "1" {
-                    String::new()
-                } else {
-                    v
+                match i.var {
+                    "VICTORY_VEHICLE_AUTO_CENTER" if v != "1" => String::new(),
+                    "VICTORY_FPS_LINE" => match parse_fps_line_mode((!v.is_empty()).then_some(v.as_str())) {
+                        FPS_LINE_OFF => "0".to_owned(),
+                        FPS_LINE_DETAILED => "2".to_owned(),
+                        _ => "1".to_owned(),
+                    },
+                    "VICTORY_PANEL" if v.is_empty() => {
+                        if super::panel::shown().load(Ordering::Relaxed) { "1" } else { "0" }.to_owned()
+                    }
+                    "VICTORY_ADVISOR" if v.is_empty() => {
+                        if super::panel::advisor_shown().load(Ordering::Relaxed) { "1" } else { "0" }.to_owned()
+                    }
+                    "VICTORY_VK_FRAMEGEN" => match crate::vk_mvfg::active_mode() {
+                        crate::vk_mvfg::MvfgMode::Off => "0".to_owned(),
+                        crate::vk_mvfg::MvfgMode::X2 => "2".to_owned(),
+                        crate::vk_mvfg::MvfgMode::X3 => "3".to_owned(),
+                    },
+                    "VICTORY_VK_MVFG_MIN_FPS" => {
+                        mvfg_min_fps_menu_value(crate::vk_mvfg::min_fps_threshold())
+                    }
+                    "VICTORY_VK_SHARPEN" => {
+                        sharpen_menu_value(crate::vk_upscale::sharpen_strength())
+                    }
+                    "VICTORY_RENDER_SCALE" if v.is_empty() => "auto".to_owned(),
+                    "VICTORY_BVH_NO_HIT" if v.is_empty() => "0".to_owned(),
+                    _ => v,
                 }
             })
             // then one per key binding (`BINDS`), as `save` walks both
@@ -1207,15 +1562,29 @@ impl Menu {
         ITEMS.iter().position(|i| i.var == var).map_or("", |i| self.values[i].as_str())
     }
 
-    /// Row `row` is left out: the picture row of the console not picked.
-    fn hidden(&self, row: usize) -> bool {
+    /// Row `row` is left out for backend `vk_bypass`: hides inactive console picture row,
+    /// D3D12/Streamline-only rows on Vulkan bypass, and Vulkan-only rows on D3D12.
+    fn hidden_for(&self, row: usize, vk_bypass: bool) -> bool {
         let series_s = self.value(CONSOLE) == "series-s";
-        ITEMS.get(row).is_some_and(|i| if series_s { i.var == X_RES } else { i.var == S_RES })
+        ITEMS.get(row).is_some_and(|i| {
+            let res_hidden = if series_s { i.var == X_RES } else { i.var == S_RES };
+            let backend_hidden = if vk_bypass {
+                D3D12_ONLY_VARS.contains(&i.var)
+            } else {
+                VK_ONLY_VARS.contains(&i.var)
+            };
+            res_hidden || backend_hidden
+        })
+    }
+
+    /// The rows shown for backend `vk_bypass`, settings then actions.
+    fn rows_for(&self, vk_bypass: bool) -> Vec<usize> {
+        (0..TOTAL).filter(|r| !self.hidden_for(*r, vk_bypass)).collect()
     }
 
     /// The rows shown, settings then actions.
     fn rows(&self) -> Vec<usize> {
-        (0..TOTAL).filter(|r| !self.hidden(*r)).collect()
+        self.rows_for(crate::vulkan_bridge::bypass_d3d12())
     }
 
     /// The row shown `step` (+1 / -1) from the one picked, round the ends.
@@ -1229,17 +1598,25 @@ impl Menu {
     }
 
     fn lines(&self) -> Vec<String> {
-        self.lines_with_streamline(std::env::var_os("VICTORY_STREAMLINE_DIR").is_some())
+        self.lines_with_options(
+            std::env::var_os("VICTORY_STREAMLINE_DIR").is_some(),
+            crate::vulkan_bridge::bypass_d3d12(),
+        )
     }
 
+    #[cfg(test)]
     fn lines_with_streamline(&self, streamline_configured: bool) -> Vec<String> {
+        self.lines_with_options(streamline_configured, crate::vulkan_bridge::bypass_d3d12())
+    }
+
+    fn lines_with_options(&self, streamline_configured: bool, vk_bypass: bool) -> Vec<String> {
         if self.picking {
             return self.pick_lines();
         }
         if let Some(b) = &self.binds {
             return self.bind_lines(b);
         }
-        let rows = self.rows();
+        let rows = self.rows_for(vk_bypass);
         let total = rows.len();
         let at = rows.iter().position(|r| *r == self.at).unwrap_or(0);
         let first = at.saturating_sub(ROWS / 2).min(total.saturating_sub(ROWS));
@@ -1491,10 +1868,23 @@ impl Menu {
         match var {
             // Off (0) or the frames shown for each one rendered, from the next present on.
             "VICTORY_MENU_FRAMEGEN" => crate::streamline::set_framegen(value.parse().unwrap_or(0)),
-            "VICTORY_FPS_LINE" => fps_line_on().store(value != "0", Ordering::Relaxed),
+            "VICTORY_FPS_LINE" => fps_line_on().store(parse_fps_line_mode(Some(value)), Ordering::Relaxed),
             "VICTORY_PANEL" => super::panel::shown().store(value == "1", Ordering::Relaxed),
             "VICTORY_ADVISOR" => super::panel::advisor_shown().store(value == "1", Ordering::Relaxed),
             "VICTORY_STAGE_TIMES" => super::stage_times::set(value),
+            "VICTORY_VK_FRAMEGEN" => {
+                let mode = crate::vk_mvfg::parse_mvfg_mode(Some(value), None, None);
+                crate::vk_mvfg::set_active_mode(mode);
+                crate::vulkan_bridge::request_mvfg_reconfigure();
+            }
+            "VICTORY_VK_MVFG_MIN_FPS" => {
+                let min_fps = crate::vk_mvfg::parse_min_fps(Some(value));
+                crate::vk_mvfg::set_min_fps_threshold(min_fps);
+            }
+            "VICTORY_VK_SHARPEN" => {
+                let strength = value.parse::<f32>().unwrap_or(0.0);
+                crate::vk_upscale::set_sharpen_strength(strength);
+            }
             _ => {}
         }
     }
@@ -1726,7 +2116,7 @@ impl Menu {
     }
 
     /// A frame was presented: the keys pressed since the last one.
-    pub(super) fn frame(&mut self) {
+    pub(crate) fn frame(&mut self) {
         self.warmup();
         let (pressed, generation) = {
             let mut keys = MENU_KEYS.lock().unwrap_or_else(|e| e.into_inner());
@@ -1785,6 +2175,12 @@ impl Menu {
                     self.read_imports();
                     if let Some(i) = ITEMS.iter().position(|item| item.var == "VICTORY_VEHICLE_AUTO_CENTER") {
                         self.values[i] = if get(ITEMS[i].var) == "1" { "1" } else { "" }.to_owned();
+                    }
+                    if let Some(i) = ITEMS.iter().position(|item| item.var == "VICTORY_PANEL") {
+                        self.values[i] = if super::panel::shown().load(Ordering::Relaxed) { "1" } else { "0" }.to_owned();
+                    }
+                    if let Some(i) = ITEMS.iter().position(|item| item.var == "VICTORY_ADVISOR") {
+                        self.values[i] = if super::panel::advisor_shown().load(Ordering::Relaxed) { "1" } else { "0" }.to_owned();
                     }
                 }
                 self.changed = true;
@@ -1980,6 +2376,74 @@ impl Menu {
             list.CopyTextureRegion(&to, x, y, 0, &from, Some(&part));
         }
         line.is_some().then_some((w, h))
+    }
+
+    /// Queries placement, tight rect, dirty state, and snapshotted FPS-line text for Vulkan CPU HUD blitting.
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn vk_state(
+        &self,
+        (width, height): (u32, u32),
+        bpp: usize,
+    ) -> Option<(super::panel::HudPaint, Option<String>)> {
+        CORNER_HIGH.store(0, Ordering::Relaxed);
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let open = Self::open();
+        let line = if open { None } else { fps_line() };
+        if !open && line.is_none() {
+            return None;
+        }
+        let scale = (height / 540).max(1);
+        let (x, y, w, h, tag) = match &line {
+            Some(l) => {
+                let widest = l
+                    .split('\n')
+                    .take(LINES as usize)
+                    .map(|s| s.len().min(COLUMNS as usize))
+                    .max()
+                    .unwrap_or(0) as u32;
+                let rows = l.split('\n').count().min(LINES as usize) as u32;
+                if widest == 0 || rows == 0 {
+                    return None;
+                }
+                let w = (widest * CELL.0 + 2 * RIM) * scale;
+                let h = (rows * CELL.1 + 2 * RIM) * scale;
+                CORNER_HIGH.store(h.min(height), Ordering::Relaxed);
+                (0, 0, w, h, 0u64)
+            }
+            None => {
+                let (w, h) = size(scale);
+                (width.saturating_sub(w) / 2, height.saturating_sub(h) / 2, w, h, 1u64)
+            }
+        };
+        let dirty = self.changed || self.painted != line;
+        Some((
+            super::panel::HudPaint { x, y, w, h, bpp, dirty, tag },
+            line,
+        ))
+    }
+
+    /// Paints the tight `fps_line` rect or full `F1` menu into `out` and clears the dirty flag.
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn vk_paint(
+        &mut self,
+        height: u32,
+        w: u32,
+        h: u32,
+        line: Option<String>,
+        colours: [&[u8]; 2],
+        out: &mut Vec<u8>,
+    ) {
+        let scale = (height / 540).max(1);
+        let pitch = w as usize * colours[0].len();
+        let lines: Vec<String> = match &line {
+            Some(l) => l.split('\n').take(LINES as usize).map(String::from).collect(),
+            None => self.lines(),
+        };
+        painted_rect_into(&lines, w, h, scale, colours, pitch, out);
+        self.painted = line;
+        self.changed = false;
     }
 }
 
@@ -2730,5 +3194,185 @@ mod tests {
         assert_eq!(Then::Play.switch(), "");
         assert_eq!(Then::Preload.switch(), "$env:VICTORY_PRELOAD='1'; ");
         assert_eq!(Then::ClearShaders.switch(), "$env:VICTORY_CLEAR_SHADERS='1'; ");
+    }
+
+    #[test]
+    fn fps_line_mode_parses_compact_detailed_and_off() {
+        assert_eq!(parse_fps_line_mode(None), FPS_LINE_COMPACT);
+        assert_eq!(parse_fps_line_mode(Some("")), FPS_LINE_COMPACT);
+        assert_eq!(parse_fps_line_mode(Some("1")), FPS_LINE_COMPACT);
+        assert_eq!(parse_fps_line_mode(Some("compact")), FPS_LINE_COMPACT);
+        assert_eq!(parse_fps_line_mode(Some("2")), FPS_LINE_DETAILED);
+        assert_eq!(parse_fps_line_mode(Some("DETAILED")), FPS_LINE_DETAILED);
+        assert_eq!(parse_fps_line_mode(Some("full")), FPS_LINE_DETAILED);
+        assert_eq!(parse_fps_line_mode(Some("0")), FPS_LINE_OFF);
+        assert_eq!(parse_fps_line_mode(Some("off")), FPS_LINE_OFF);
+    }
+
+    #[test]
+    fn vulkan_fps_line_modes_fit_width_and_have_valid_glyphs() {
+        use crate::vk_mvfg::MvfgMode;
+        let loading = crate::loading::render([120, 3, 14, 2]);
+        let cases = [
+            (FPS_LINE_COMPACT, MvfgMode::Off, VK_MVFG_STATE_OFF, false, 0),
+            (FPS_LINE_COMPACT, MvfgMode::X2, VK_MVFG_STATE_OFA, false, 0),
+            (FPS_LINE_COMPACT, MvfgMode::X2, VK_MVFG_STATE_CMP, false, 0),
+            (FPS_LINE_COMPACT, MvfgMode::X2, VK_MVFG_STATE_BYPASS, true, 0),
+            (FPS_LINE_COMPACT, MvfgMode::X3, VK_MVFG_STATE_OFA, false, 18),
+            (FPS_LINE_DETAILED, MvfgMode::Off, VK_MVFG_STATE_OFF, false, 0),
+            (FPS_LINE_DETAILED, MvfgMode::X2, VK_MVFG_STATE_OFA, false, 7),
+            (FPS_LINE_DETAILED, MvfgMode::X3, VK_MVFG_STATE_BYPASS, true, 42),
+        ];
+        for (mode, mvfg_mode, mvfg_state, gate, pso_pending) in cases {
+            let text = format_vk_fps_line(
+                mode,
+                27.4,
+                54.8,
+                mvfg_mode,
+                mvfg_state,
+                gate,
+                (52u64 << 30) / 10,
+                8u64 << 30,
+                9.1,
+                11.2,
+                9.4,
+                1.4,
+                pso_pending,
+                &loading,
+            );
+            let lines: Vec<&str> = text.split('\n').collect();
+            if mode == FPS_LINE_DETAILED {
+                assert!(lines[1].starts_with("RAM 9.1G  REC 11.2"), "{text}");
+            }
+            if pso_pending > 0 {
+                assert!(lines.iter().any(|l| *l == format!("SHADERS: {pso_pending}")), "{text}");
+            }
+            for line in lines {
+                assert!(line.len() <= COLUMNS as usize, "too wide: {line}");
+                for b in line.bytes() {
+                    assert_ne!(glyph(b.to_ascii_uppercase()), glyph(b'#'), "bad glyph {b:?} in {line}");
+                }
+            }
+        }
+        // Check exact compact formats from #541/#570.
+        assert_eq!(
+            format_vk_fps_line(FPS_LINE_COMPACT, 27.4, 27.4, MvfgMode::Off, VK_MVFG_STATE_OFF, false, (52u64 << 30) / 10, 8u64 << 30, 0.0, 0.0, 0.0, 0.0, 0, ""),
+            "FPS: 27.4 (36.5 MS)  VRAM 5.2/8.0G"
+        );
+        assert_eq!(
+            format_vk_fps_line(FPS_LINE_COMPACT, 27.4, 54.8, MvfgMode::X2, VK_MVFG_STATE_OFA, false, (52u64 << 30) / 10, 8u64 << 30, 0.0, 0.0, 0.0, 0.0, 0, ""),
+            "FPS: 27.4 (54.8 OUT 2X OFA)  VRAM 5.2/8.0G"
+        );
+        assert_eq!(
+            format_vk_fps_line(FPS_LINE_COMPACT, 27.4, 54.8, MvfgMode::X2, VK_MVFG_STATE_CMP, false, (52u64 << 30) / 10, 8u64 << 30, 0.0, 0.0, 0.0, 0.0, 0, ""),
+            "FPS: 27.4 (54.8 OUT 2X CMP)  VRAM 5.2/8.0G"
+        );
+        assert_eq!(
+            format_vk_fps_line(FPS_LINE_COMPACT, 27.4, 27.4, MvfgMode::X2, VK_MVFG_STATE_BYPASS, true, (52u64 << 30) / 10, 8u64 << 30, 0.0, 0.0, 0.0, 0.0, 0, ""),
+            "FPS: 27.4 (BYPASS 2X)  VRAM 5.2/8.0G"
+        );
+    }
+
+    #[test]
+    fn vulkan_f1_menu_hides_d3d12_rows_and_exposes_vulkan_rows_with_valid_glyphs() {
+        let mut menu = Menu {
+            values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).chain(BINDS.iter().map(|_| String::new())).collect(),
+            started: Vec::new(),
+            at: 0,
+            note: String::new(),
+            changed: false,
+            painted: None,
+            buffers: None,
+            failed: false,
+            imports: Vec::new(),
+            import_at: 0,
+            picking: false,
+            binds: None,
+            capturing: None,
+        };
+        menu.started = menu.values.clone();
+        let vk_rows = menu.rows_for(true);
+        let d3d_rows = menu.rows_for(false);
+        // Top 8 Vulkan rows appear in exact blueprint order.
+        let expected_top = [
+            "VICTORY_FPS_LINE",
+            "VICTORY_PANEL",
+            "VICTORY_VK_FRAMEGEN",
+            "VICTORY_VK_MVFG_MIN_FPS",
+            "VICTORY_VK_SHARPEN",
+            "VICTORY_RENDER_SCALE",
+            "VICTORY_BVH_NO_HIT",
+            "VICTORY_ADVISOR",
+        ];
+        for (pos, var) in expected_top.iter().enumerate() {
+            assert_eq!(ITEMS[vk_rows[pos]].var, *var, "top row {pos}");
+        }
+        // D3D12-only rows are hidden on Vulkan, and Vulkan-only rows are hidden on D3D12.
+        for var in D3D12_ONLY_VARS {
+            let idx = ITEMS.iter().position(|i| i.var == var).expect(var);
+            assert!(!vk_rows.contains(&idx), "D3D12 row leaked into Vulkan F1: {var}");
+        }
+        for var in VK_ONLY_VARS {
+            let idx = ITEMS.iter().position(|i| i.var == var).expect(var);
+            assert!(!d3d_rows.contains(&idx), "Vulkan row leaked into D3D12 F1: {var}");
+            assert!(vk_rows.contains(&idx), "Vulkan row missing from Vulkan F1: {var}");
+        }
+        // Every Vulkan menu row & every choice fits <= COLUMNS and uses valid font glyphs.
+        for &row in &vk_rows {
+            menu.at = row;
+            if let Some(item) = ITEMS.get(row) {
+                for &(val, shown) in item.values {
+                    menu.values[row] = val.to_owned();
+                    let mark = if item.live { " *LIVE" } else { " *" };
+                    let rendered = format!("> {:<27} < {shown} >{mark}", item.label);
+                    assert!(rendered.len() <= COLUMNS as usize, "row too wide: {rendered}");
+                    for line in menu.lines_with_options(false, true) {
+                        assert!(line.len() <= COLUMNS as usize, "line too wide: {line}");
+                        for c in line.bytes() {
+                            assert_ne!(glyph(c.to_ascii_uppercase()), glyph(b'#'), "bad glyph in {line}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vulkan_live_setters_update_mvfg_min_fps_and_sharpen() {
+        let prev_mode = crate::vk_mvfg::active_mode();
+        let prev_min = crate::vk_mvfg::min_fps_threshold();
+        let prev_sharp = crate::vk_upscale::sharpen_strength();
+        let mut menu = Menu {
+            values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).chain(BINDS.iter().map(|_| String::new())).collect(),
+            started: Vec::new(),
+            at: 0,
+            note: String::new(),
+            changed: false,
+            painted: None,
+            buffers: None,
+            failed: false,
+            imports: Vec::new(),
+            import_at: 0,
+            picking: false,
+            binds: None,
+            capturing: None,
+        };
+        menu.started = menu.values.clone();
+        let fg_idx = ITEMS.iter().position(|i| i.var == "VICTORY_VK_FRAMEGEN").unwrap();
+        let gate_idx = ITEMS.iter().position(|i| i.var == "VICTORY_VK_MVFG_MIN_FPS").unwrap();
+        let sharp_idx = ITEMS.iter().position(|i| i.var == "VICTORY_VK_SHARPEN").unwrap();
+        menu.values[fg_idx] = "2".to_owned();
+        menu.apply_live(fg_idx);
+        assert_eq!(crate::vk_mvfg::active_mode(), crate::vk_mvfg::MvfgMode::X2);
+        menu.values[gate_idx] = "20".to_owned();
+        menu.apply_live(gate_idx);
+        assert!((crate::vk_mvfg::min_fps_threshold() - 20.0).abs() < 1e-4);
+        menu.values[sharp_idx] = "0.50".to_owned();
+        menu.apply_live(sharp_idx);
+        assert!((crate::vk_upscale::sharpen_strength() - 0.50).abs() < 1e-4);
+        // Restore global state for test isolation.
+        crate::vk_mvfg::set_active_mode(prev_mode);
+        crate::vk_mvfg::set_min_fps_threshold(prev_min);
+        crate::vk_upscale::set_sharpen_strength(prev_sharp);
     }
 }

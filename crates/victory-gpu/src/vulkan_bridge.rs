@@ -9,6 +9,155 @@
 //!   `VK_EXT_descriptor_buffer` writes against real 3D runtime traffic.
 //! - `vulkan`: native Vulkan backend mode (incremental M4+ cutover).
 
+/// Lock-free snapshot of live Vulkan bridge telemetry for the Wave 7B native HUD
+/// (`FPS` top line, `F3` stats panel, `F2` advisor).
+#[allow(dead_code)] // Consumed by Wave 7B vk_hud / host panel & menu
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct VkHudTelemetrySnapshot {
+    pub(crate) rec_us: u64,
+    pub(crate) submit_us: u64,
+    pub(crate) present_us: u64,
+    pub(crate) wait_us: u64,
+    pub(crate) submit_prep_us: u64,
+    pub(crate) preimport_us: u64,
+    pub(crate) watch_sync_us: u64,
+    pub(crate) draws: u64,
+    pub(crate) mesh_draws: u64,
+    pub(crate) dispatches: u64,
+    pub(crate) pso_cached: usize,
+    pub(crate) pso_slow_pending: u64,
+    pub(crate) skip_draw_pso: u64,
+    pub(crate) vram_used_bytes: u64,
+    pub(crate) vram_budget_bytes: u64,
+    pub(crate) tex_mb: u64,
+    pub(crate) vram_slab_mb: u64,
+    pub(crate) rt_active: bool,
+    pub(crate) rt_mode: &'static str,
+    pub(crate) rt_blas: u64,
+    pub(crate) rt_tlas: u64,
+    pub(crate) sharpen: f32,
+    pub(crate) ll2: bool,
+    pub(crate) present_mode: &'static str,
+    pub(crate) mvfg: crate::vk_mvfg::MvfgTelemetry,
+}
+
+#[cfg_attr(not(feature = "vulkan"), allow(dead_code))]
+#[derive(Clone, Copy, Debug)]
+struct PlannedTexBackCopy {
+    span: crate::texback::VkSubresourceSpan,
+    vk_mip: u32,
+    vk_layer: u32,
+    extent: [u32; 3],
+}
+
+#[cfg_attr(not(feature = "vulkan"), allow(dead_code))]
+#[inline]
+const fn gcd_usize(mut a: usize, mut b: usize) -> usize {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    if a == 0 { 1 } else { a }
+}
+
+#[cfg_attr(not(feature = "vulkan"), allow(dead_code))]
+#[inline]
+const fn lcm_usize(a: usize, b: usize) -> usize {
+    a.saturating_mul(b / gcd_usize(a, b))
+}
+
+/// Computes tightly packed [`crate::texback::VkSubresourceSpan`]s and Vulkan image-copy
+/// parameters for every subresource of `layout` covered by the live Vulkan texture
+/// (`tex_base_mip..tex_base_mip + tex_mip_levels`).
+///
+/// Each subresource buffer offset is aligned to `lcm(16, element_bytes)` bytes so
+/// `copy_off + span.offset` satisfies Vulkan `vkCmdCopyImageToBuffer` alignment VUIDs.
+/// Returns `(planned_copies, total_bytes, offset_align)`.
+#[cfg_attr(not(feature = "vulkan"), allow(dead_code))]
+fn plan_texback_subresources(
+    layout: &victory_formats::texture::Layout,
+    tex_base_mip: u32,
+    tex_mip_levels: u32,
+    tex_width: u32,
+    tex_height: u32,
+    tex_depth: u32,
+    tex_array_layers: u32,
+) -> (Vec<PlannedTexBackCopy>, usize, usize) {
+    use victory_formats::texture::Dimension;
+    let elem_bytes = layout.desc.element_bytes as usize;
+    if elem_bytes == 0 || tex_mip_levels == 0 {
+        return (Vec::new(), 0, 16);
+    }
+    let align = lcm_usize(16, elem_bytes);
+    let is_3d = layout.desc.dimension == Dimension::Tex3d;
+    let slice_count = if is_3d {
+        1u32
+    } else {
+        layout.slices.max(1).min(tex_array_layers.max(1))
+    };
+    let mip_end = (layout.mips.len() as u32)
+        .min(layout.desc.mips)
+        .min(tex_base_mip.saturating_add(tex_mip_levels));
+    let mut planned = Vec::with_capacity(
+        (mip_end.saturating_sub(tex_base_mip) as usize).saturating_mul(slice_count as usize),
+    );
+    let mut cursor = 0usize;
+    for mip in tex_base_mip..mip_end {
+        let Some(m) = layout.mips.get(mip as usize) else {
+            continue;
+        };
+        let vk_mip = mip - tex_base_mip;
+        let layout_w = (layout.desc.width >> mip).max(1);
+        let layout_h = (layout.desc.height >> mip).max(1);
+        let vk_w = (tex_width >> vk_mip).max(1);
+        let vk_h = (tex_height >> vk_mip).max(1);
+        let vk_d = if is_3d {
+            (tex_depth >> vk_mip).max(1)
+        } else {
+            1
+        };
+        let copy_d = if is_3d { m.depth.max(1) } else { 1 };
+        if layout_w > vk_w || layout_h > vk_h || copy_d > vk_d {
+            continue;
+        }
+        let Some(row_pitch) = (m.width as usize).checked_mul(elem_bytes) else {
+            continue;
+        };
+        let Some(slice_pitch) = row_pitch.checked_mul(m.height as usize) else {
+            continue;
+        };
+        let Some(sub_bytes) = slice_pitch.checked_mul(copy_d as usize) else {
+            continue;
+        };
+        if row_pitch == 0 || sub_bytes == 0 {
+            continue;
+        }
+        for slice in 0..slice_count {
+            let Some(offset) = cursor.checked_next_multiple_of(align) else {
+                return (Vec::new(), 0, align);
+            };
+            let Some(next_cursor) = offset.checked_add(sub_bytes) else {
+                return (Vec::new(), 0, align);
+            };
+            planned.push(PlannedTexBackCopy {
+                span: crate::texback::VkSubresourceSpan {
+                    mip,
+                    slice,
+                    offset,
+                    row_pitch,
+                    slice_pitch,
+                },
+                vk_mip,
+                vk_layer: if is_3d { 0 } else { slice },
+                extent: [layout_w, layout_h, copy_d],
+            });
+            cursor = next_cursor;
+        }
+    }
+    (planned, cursor, align)
+}
+
 #[cfg(feature = "vulkan")]
 mod imp {
     use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -1018,6 +1167,7 @@ mod imp {
             rows: usize,
             dst_pitch: usize,
         },
+        TexBack(crate::texback::VkTarget),
         CopyBuffer {
             src_va: u64,
             dst_va: u64,
@@ -1219,6 +1369,13 @@ mod imp {
             rows: usize,
             dst_pitch: usize,
         },
+        TexBackLand {
+            target: crate::texback::VkTarget,
+            rb: ReadbackStorage,
+            rb_off: usize,
+            total_bytes: usize,
+            spans: Vec<crate::texback::VkSubresourceSpan>,
+        },
         CopyBackLand(Vec<crate::vk_vram_residency::InFlightCopyBack>),
         MemoryWrite {
             at: usize,
@@ -1342,6 +1499,7 @@ mod imp {
                                 if let Some(item) = st.queue.pop_front() {
                                     match item.action {
                                         VkCompletionAction::ReadBack { .. }
+                                        | VkCompletionAction::TexBackLand { .. }
                                         | VkCompletionAction::CopyBackLand(_)
                                         | VkCompletionAction::MemoryWrite { .. } => {
                                             ready_writes.push(item);
@@ -1420,6 +1578,26 @@ mod imp {
                                                     }
                                                 }
                                             }
+                                            worker_hub.async_rb_count.fetch_add(1, Ordering::Relaxed);
+                                        }
+                                    }
+                                    VkCompletionAction::TexBackLand {
+                                        target,
+                                        rb,
+                                        rb_off,
+                                        total_bytes,
+                                        spans,
+                                    } => {
+                                        if rb_off.saturating_add(total_bytes) <= rb.capacity() {
+                                            // SAFETY: GPU copy completed (`seq <= done`) and `rb`
+                                            // memory is persistently mapped `HOST_COHERENT`.
+                                            let bytes = unsafe {
+                                                std::slice::from_raw_parts(
+                                                    rb.mapped().add(rb_off),
+                                                    total_bytes,
+                                                )
+                                            };
+                                            crate::texback::land_vulkan(&target, bytes, &spans);
                                             worker_hub.async_rb_count.fetch_add(1, Ordering::Relaxed);
                                         }
                                     }
@@ -3956,6 +4134,21 @@ mod imp {
                     crate::vk_vram_residency::VramResidencyManager::land_completed(it);
                 }
             }
+            VkCompletionAction::TexBackLand {
+                target,
+                rb,
+                rb_off,
+                total_bytes,
+                spans,
+            } => {
+                if rb_off.saturating_add(total_bytes) <= rb.capacity() {
+                    // SAFETY: inline completion runs strictly after the GPU submission completed
+                    // and `rb` memory is persistently mapped `HOST_COHERENT`.
+                    let bytes =
+                        unsafe { std::slice::from_raw_parts(rb.mapped().add(rb_off), total_bytes) };
+                    crate::texback::land_vulkan(&target, bytes, &spans);
+                }
+            }
             VkCompletionAction::ReadBack { .. } => {}
         }
     }
@@ -4588,6 +4781,7 @@ mod imp {
         vb_cursor: usize,
         vb_half: usize,
         prev_present_seq: u64,
+        vk_hud: Option<crate::vk_hud::VkHud>,
         in_flight_upload_texs: Vec<(u64, Arc<VulkanTexture>)>,
         dirty_compute: DirtyComputeState,
         profiler: Option<GpuProfiler>,
@@ -5853,6 +6047,13 @@ mod imp {
         last_report_frame: AtomicU64,
         last_report_gen: AtomicU64,
         last_report_ms: AtomicU64,
+        last_report_rec_us: AtomicU64,
+        last_report_submit_us: AtomicU64,
+        last_report_present_us: AtomicU64,
+        last_report_wait_us: AtomicU64,
+        last_report_submit_prep_us: AtomicU64,
+        last_report_preimport_us: AtomicU64,
+        last_report_watch_sync_us: AtomicU64,
         last_cache_save_ms: AtomicU64,
         last_saved_pso_count: AtomicU64,
         last_saved_cache_bytes: AtomicU64,
@@ -6110,6 +6311,7 @@ mod imp {
                                 vb_cursor: 0,
                                 vb_half: 0,
                                 prev_present_seq: 0,
+                                vk_hud: None,
                                 in_flight_upload_texs: Vec::with_capacity(64),
                                 dirty_compute: DirtyComputeState::default(),
                                 profiler: GpuProfiler::new_if_enabled(backend.device.clone()),
@@ -7001,6 +7203,13 @@ mod imp {
                             last_report_frame: AtomicU64::new(0),
                             last_report_gen: AtomicU64::new(0),
                             last_report_ms: AtomicU64::new(0),
+                            last_report_rec_us: AtomicU64::new(0),
+                            last_report_submit_us: AtomicU64::new(0),
+                            last_report_present_us: AtomicU64::new(0),
+                            last_report_wait_us: AtomicU64::new(0),
+                            last_report_submit_prep_us: AtomicU64::new(0),
+                            last_report_preimport_us: AtomicU64::new(0),
+                            last_report_watch_sync_us: AtomicU64::new(0),
                             last_cache_save_ms: AtomicU64::new(0),
                             last_saved_pso_count: AtomicU64::new(0),
                             last_saved_cache_bytes: AtomicU64::new(initial_cache_len),
@@ -20674,6 +20883,142 @@ mod imp {
         }
     }
 
+    /// Converts IEEE-754 binary16 bits (`u16`) to `f32` for `ClearUavUint` on half-float formats.
+    #[inline]
+    fn f16_bits_to_f32(bits: u16) -> f32 {
+        let sign = u32::from(bits >> 15) << 31;
+        let exp = u32::from((bits >> 10) & 0x1f);
+        let frac = u32::from(bits & 0x03ff);
+        let out_bits = if exp == 0 {
+            if frac == 0 {
+                sign
+            } else {
+                // Subnormal half-float -> normalized f32.
+                let mut f = frac;
+                let mut e = 127u32 - 14;
+                while (f & 0x0400) == 0 {
+                    f <<= 1;
+                    e -= 1;
+                }
+                f &= 0x03ff;
+                sign | (e << 23) | (f << 13)
+            }
+        } else if exp == 0x1f {
+            sign | (0xff << 23) | (frac << 13)
+        } else {
+            sign | ((exp + (127 - 15)) << 23) | (frac << 13)
+        };
+        f32::from_bits(out_bits)
+    }
+
+    /// Selects the Vulkan-spec-compliant `vk::ClearColorValue` union member (`uint32` /
+    /// `int32` / `float32`) for `VkCmd::ClearUavUint` matching `fmt`.
+    ///
+    /// Per the D3D12 `ClearUnorderedAccessViewUint` specification, each component copies
+    /// the lower `n_i` bits without format clamping/conversion (unsigned bit-mask for
+    /// `UNORM`, two's-complement sign extension of the low bits for `SINT` / `SNORM`).
+    pub(super) fn uav_uint_clear_color_value(fmt: vk::Format, values: [u32; 4]) -> vk::ClearColorValue {
+        match fmt {
+            vk::Format::R8_UINT
+            | vk::Format::R8G8_UINT
+            | vk::Format::R8G8B8A8_UINT
+            | vk::Format::R16_UINT
+            | vk::Format::R16G16_UINT
+            | vk::Format::R16G16B16A16_UINT
+            | vk::Format::R32_UINT
+            | vk::Format::R32G32_UINT
+            | vk::Format::R32G32B32_UINT
+            | vk::Format::R32G32B32A32_UINT
+            | vk::Format::A2B10G10R10_UINT_PACK32
+            | vk::Format::A2R10G10B10_UINT_PACK32 => vk::ClearColorValue { uint32: values },
+            vk::Format::R8_SINT | vk::Format::R8G8_SINT | vk::Format::R8G8B8A8_SINT => {
+                vk::ClearColorValue {
+                    int32: values.map(|v| (v as i8) as i32),
+                }
+            }
+            vk::Format::R16_SINT | vk::Format::R16G16_SINT | vk::Format::R16G16B16A16_SINT => {
+                vk::ClearColorValue {
+                    int32: values.map(|v| (v as i16) as i32),
+                }
+            }
+            vk::Format::A2B10G10R10_SINT_PACK32 | vk::Format::A2R10G10B10_SINT_PACK32 => {
+                vk::ClearColorValue {
+                    int32: [
+                        (((values[0] & 0x3ff) as i32) << 22) >> 22,
+                        (((values[1] & 0x3ff) as i32) << 22) >> 22,
+                        (((values[2] & 0x3ff) as i32) << 22) >> 22,
+                        (((values[3] & 0x3) as i32) << 30) >> 30,
+                    ],
+                }
+            }
+            vk::Format::R32_SINT
+            | vk::Format::R32G32_SINT
+            | vk::Format::R32G32B32_SINT
+            | vk::Format::R32G32B32A32_SINT => vk::ClearColorValue {
+                int32: values.map(|v| v as i32),
+            },
+            vk::Format::R8_UNORM
+            | vk::Format::R8G8_UNORM
+            | vk::Format::R8G8B8A8_UNORM
+            | vk::Format::R8G8B8A8_SRGB
+            | vk::Format::B8G8R8A8_UNORM
+            | vk::Format::B8G8R8A8_SRGB
+            | vk::Format::A8B8G8R8_UNORM_PACK32
+            | vk::Format::A8B8G8R8_SRGB_PACK32 => vk::ClearColorValue {
+                float32: values.map(|v| ((v & 0xff) as f32) / 255.0),
+            },
+            vk::Format::R16_UNORM | vk::Format::R16G16_UNORM | vk::Format::R16G16B16A16_UNORM => {
+                vk::ClearColorValue {
+                    float32: values.map(|v| ((v & 0xffff) as f32) / 65_535.0),
+                }
+            }
+            vk::Format::A2B10G10R10_UNORM_PACK32 | vk::Format::A2R10G10B10_UNORM_PACK32 => {
+                vk::ClearColorValue {
+                    float32: [
+                        ((values[0] & 0x3ff) as f32) / 1023.0,
+                        ((values[1] & 0x3ff) as f32) / 1023.0,
+                        ((values[2] & 0x3ff) as f32) / 1023.0,
+                        ((values[3] & 0x3) as f32) / 3.0,
+                    ],
+                }
+            }
+            vk::Format::B5G6R5_UNORM_PACK16 => vk::ClearColorValue {
+                float32: [
+                    ((values[0] & 0x1f) as f32) / 31.0,
+                    ((values[1] & 0x3f) as f32) / 63.0,
+                    ((values[2] & 0x1f) as f32) / 31.0,
+                    1.0,
+                ],
+            },
+            vk::Format::B5G5R5A1_UNORM_PACK16 => vk::ClearColorValue {
+                float32: [
+                    ((values[0] & 0x1f) as f32) / 31.0,
+                    ((values[1] & 0x1f) as f32) / 31.0,
+                    ((values[2] & 0x1f) as f32) / 31.0,
+                    (values[3] & 0x1) as f32,
+                ],
+            },
+            vk::Format::R8_SNORM | vk::Format::R8G8_SNORM | vk::Format::R8G8B8A8_SNORM => {
+                vk::ClearColorValue {
+                    float32: values.map(|v| ((v as i8) as f32 / 127.0).clamp(-1.0, 1.0)),
+                }
+            }
+            vk::Format::R16_SNORM | vk::Format::R16G16_SNORM | vk::Format::R16G16B16A16_SNORM => {
+                vk::ClearColorValue {
+                    float32: values.map(|v| ((v as i16) as f32 / 32_767.0).clamp(-1.0, 1.0)),
+                }
+            }
+            vk::Format::R16_SFLOAT | vk::Format::R16G16_SFLOAT | vk::Format::R16G16B16A16_SFLOAT => {
+                vk::ClearColorValue {
+                    float32: values.map(|v| f16_bits_to_f32((v & 0xffff) as u16)),
+                }
+            }
+            _ => vk::ClearColorValue {
+                float32: values.map(f32::from_bits),
+            },
+        }
+    }
+
     fn format_block_dim(fmt: vk::Format) -> (u32, u32) {
         match fmt {
             vk::Format::BC1_RGB_UNORM_BLOCK
@@ -23468,23 +23813,44 @@ mod imp {
             if updated.is_empty() {
                 return;
             }
-            let Some(buf) = create_device_local_bda_buffer(st.backend.device.clone(), cap) else {
-                tracing::warn!(mb = cap >> 20, "[victory-vulkan] card pages: no card memory for the pool");
-                return;
+            let (actual_cap, buf) = match create_device_local_bda_buffer(st.backend.device.clone(), cap) {
+                Some(b) => (cap, b),
+                None => {
+                    let half = cap / 2;
+                    if half >= (64 << 20)
+                        && let Some(b) = create_device_local_bda_buffer(st.backend.device.clone(), half)
+                    {
+                        tracing::warn!(
+                            asked_mb = cap >> 20,
+                            fallback_mb = half >> 20,
+                            "[victory-vulkan] card pages: shrunk pool after VRAM allocation failure"
+                        );
+                        CARD_POOL_MB.store(half >> 20, Ordering::Release);
+                        (half, b)
+                    } else {
+                        CARD_POOL_MB.store(0, Ordering::Release);
+                        tracing::warn!(
+                            mb = cap >> 20,
+                            "[victory-vulkan] card pages: no card memory for the pool; disabling card pool so structures stay in host memory"
+                        );
+                        return;
+                    }
+                }
             };
             let id = {
                 let Ok(mut md) = st.mem_dir.lock() else { return };
-                alloc_mem_dir_copy_id(st, &mut md, buf.bda, cap as u64)
+                alloc_mem_dir_copy_id(st, &mut md, buf.bda, actual_cap as u64)
             };
             let Some(copy_id) = id else {
-                tracing::warn!("[victory-vulkan] card pages: no directory id for the pool");
+                CARD_POOL_MB.store(0, Ordering::Release);
+                tracing::warn!("[victory-vulkan] card pages: no directory id for the pool; disabling card pool");
                 return;
             };
-            tracing::info!(mb = cap >> 20, copy_id, bda = format_args!("{:#x}", buf.bda), "[victory-vulkan] card pages: pool made");
+            tracing::info!(mb = actual_cap >> 20, copy_id, bda = format_args!("{:#x}", buf.bda), "[victory-vulkan] card pages: pool made");
             *pool_guard = Some(CardPool {
                 buf,
                 copy_id,
-                cap_pages: (cap / CARD_PAGE) as u32,
+                cap_pages: (actual_cap / CARD_PAGE) as u32,
                 next: 0,
                 free: Vec::new(),
                 pages: HashMap::new(),
@@ -32050,6 +32416,13 @@ mod imp {
         );
     }
 
+    pub(crate) fn record_texback(list_id: usize, target: crate::texback::VkTarget) {
+        if !is_active() || target.resource == 0 || !target.fresh() {
+            return;
+        }
+        push_cmd(list_id, VkCmd::TexBack(target));
+    }
+
     pub(crate) fn record_copy_buffer(list_id: usize, src_va: u64, dst_va: u64, size: u64) {
         if !is_active() || src_va == 0 || dst_va == 0 || size == 0 {
             return;
@@ -35793,6 +36166,13 @@ mod imp {
         let mut batch_detile_retain = crate::vk_gpu_detile::DetileBatchRetain::default();
         let mut pending_readbacks: Vec<(usize, ReadbackStorage, usize, usize, usize, usize, usize)> =
             Vec::new();
+        let mut pending_texbacks: Vec<(
+            crate::texback::VkTarget,
+            ReadbackStorage,
+            usize,
+            usize,
+            Vec<crate::texback::VkSubresourceSpan>,
+        )> = Vec::new();
         let mut batch_upload_texs: Vec<Arc<VulkanTexture>> = Vec::new();
         let mut batch_had_tex_uploads = false;
         let batch_len: usize = lists.iter().map(|l| l.cmds.len()).sum();
@@ -36694,6 +37074,7 @@ mod imp {
                     | VkCmd::CopyTextureRegion { .. }
                     | VkCmd::CopyBufferToTexture { .. }
                     | VkCmd::ReadBackTexture { .. }
+                    | VkCmd::TexBack(_)
                     | VkCmd::ClearUavUint { .. }
                     | VkCmd::ClearUavFloat { .. }
                     | VkCmd::ClearTextureZeros { .. } => {
@@ -36966,7 +37347,7 @@ mod imp {
                         let csq = profiler.as_deref_mut().and_then(|p| p.begin_span(&mut rec));
                         flush_barriers(&mut rec, mem_bars, img_bars, st);
                         let sub = uav_clear_subresource(th, desc.as_ref());
-                        let clear_val = vk::ClearColorValue { uint32: values };
+                        let clear_val = uav_uint_clear_color_value(th.tex.format, values);
                         unsafe {
                             st.backend.device.device.cmd_clear_color_image(
                                 rec.raw(),
@@ -38629,13 +39010,16 @@ mod imp {
                     {
                         let src = batch_tex_cache.get(src_idx);
                         let s_is_depth = is_depth_format(src.tex.format);
-                        if let Some((s_mip, s_layer, aspect)) = decode_d3d12_subresource(
+                        if let Some((s_mip_full, s_layer, aspect)) = decode_d3d12_subresource(
                             src_sub,
-                            src.tex.mip_levels,
+                            src.full_mip_levels,
                             src.tex.array_layers,
                             s_is_depth,
                             src.has_stencil,
-                        ) {
+                        ) && s_mip_full >= src.base_mip
+                            && (s_mip_full - src.base_mip) < src.tex.mip_levels
+                        {
+                            let s_mip = s_mip_full - src.base_mip;
                             let sw = (src.tex.width >> s_mip).max(1);
                             let sh = (src.tex.height >> s_mip).max(1);
                             let (sx, sy, sz, bw, bh) = match src_box {
@@ -38798,6 +39182,182 @@ mod imp {
                                     row_bytes,
                                     rows,
                                     dst_pitch,
+                                ));
+                                st.vk_copies_ok.fetch_add(1, Ordering::Relaxed);
+                                recorded_gpu_work = true;
+                            }
+                        }
+                    }
+                }
+                VkCmd::TexBack(target) => {
+                    if target.fresh()
+                        && let Some((src_tex, src_base_mip, src_can_sample)) = st
+                            .textures
+                            .read()
+                            .ok()
+                            .and_then(|t| {
+                                t.get(&target.resource).map(|m| {
+                                    if m.last_used_frame.load(Ordering::Relaxed) != frame_num {
+                                        m.last_used_frame.store(frame_num, Ordering::Relaxed);
+                                    }
+                                    (Arc::clone(&m.tex), m.base_mip, m.can_sample)
+                                })
+                            })
+                        && src_tex.usage.contains(vk::ImageUsageFlags::TRANSFER_SRC)
+                    {
+                        let (planned, total_bytes, offset_align) = super::plan_texback_subresources(
+                            &target.layout,
+                            src_base_mip,
+                            src_tex.mip_levels,
+                            src_tex.width,
+                            src_tex.height,
+                            src_tex.depth,
+                            src_tex.array_layers,
+                        );
+                        if !planned.is_empty() && total_bytes > 0 {
+                            let rb_target: Option<(vk::Buffer, usize, ReadbackStorage, bool)> =
+                                if let Some((rb_buf, _rb_ptr, rb_cap)) = rb_buf_info
+                                    && let Some(ring_arc) = rb_arc.as_ref()
+                                {
+                                    let rb_half_cap = rb_cap / 2;
+                                    let rb_half_base = (rb_half & 1) * rb_half_cap;
+                                    let rb_half_end = rb_half_base + rb_half_cap;
+                                    let cur_rb = (*rb_cursor).clamp(rb_half_base, rb_half_end);
+                                    let aligned_off = cur_rb.next_multiple_of(offset_align);
+                                    if aligned_off.saturating_add(total_bytes) <= rb_half_end {
+                                        Some((
+                                            rb_buf,
+                                            aligned_off,
+                                            ReadbackStorage::Ring(Arc::clone(ring_arc)),
+                                            true,
+                                        ))
+                                    } else {
+                                        static TB_OVF_WARN: AtomicU64 = AtomicU64::new(0);
+                                        if TB_OVF_WARN.fetch_add(1, Ordering::Relaxed) < 8 {
+                                            tracing::warn!(
+                                                rb_half,
+                                                used = cur_rb.saturating_sub(rb_half_base),
+                                                total_bytes,
+                                                rb_half_cap,
+                                                "[victory-vulkan] readback half exhausted for texback; allocating one-shot buffer"
+                                            );
+                                        }
+                                        create_mapped_bda_buffer(
+                                            st.backend.device.clone(),
+                                            total_bytes.next_multiple_of(4096),
+                                        )
+                                        .map(|b| {
+                                            let buf = b.buffer;
+                                            (buf, 0, ReadbackStorage::OneShot(Arc::new(b)), false)
+                                        })
+                                    }
+                                } else {
+                                    create_mapped_bda_buffer(
+                                        st.backend.device.clone(),
+                                        total_bytes.next_multiple_of(4096),
+                                    )
+                                    .map(|b| {
+                                        let buf = b.buffer;
+                                        (buf, 0, ReadbackStorage::OneShot(Arc::new(b)), false)
+                                    })
+                                };
+                            if let Some((copy_buf, copy_off, rb_storage, advance_cursor)) = rb_target {
+                                let evicted_deferred = evict_deferred_rt(
+                                    target.resource,
+                                    deferred_color_rts,
+                                    &mut deferred_depth_rt,
+                                );
+                                let prev_layout = tex_layout_get(layouts, target.resource, &src_tex)
+                                    .unwrap_or(vk::ImageLayout::UNDEFINED);
+                                queue_tex_transition(
+                                    &mut rec,
+                                    layouts,
+                                    mem_bars,
+                                    img_bars,
+                                    target.resource,
+                                    &src_tex,
+                                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                                    st,
+                                );
+                                push_mem_barrier(
+                                    mem_bars,
+                                    vk::PipelineStageFlags2::ALL_COMMANDS,
+                                    vk::AccessFlags2::MEMORY_WRITE,
+                                    vk::PipelineStageFlags2::TRANSFER,
+                                    vk::AccessFlags2::TRANSFER_READ,
+                                );
+                                flush_barriers(&mut rec, mem_bars, img_bars, st);
+                                let aspect = if is_depth_format(src_tex.format) {
+                                    vk::ImageAspectFlags::DEPTH
+                                } else {
+                                    vk::ImageAspectFlags::COLOR
+                                };
+                                let mut regions = Vec::with_capacity(planned.len());
+                                let mut spans = Vec::with_capacity(planned.len());
+                                for p in planned {
+                                    regions.push(
+                                        vk::BufferImageCopy::default()
+                                            .buffer_offset((copy_off + p.span.offset) as u64)
+                                            .buffer_row_length(0)
+                                            .buffer_image_height(0)
+                                            .image_subresource(
+                                                vk::ImageSubresourceLayers::default()
+                                                    .aspect_mask(aspect)
+                                                    .mip_level(p.vk_mip)
+                                                    .base_array_layer(p.vk_layer)
+                                                    .layer_count(1),
+                                            )
+                                            .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
+                                            .image_extent(vk::Extent3D {
+                                                width: p.extent[0],
+                                                height: p.extent[1],
+                                                depth: p.extent[2],
+                                            }),
+                                    );
+                                    spans.push(p.span);
+                                }
+                                rec.copy_image_to_buffer(
+                                    src_tex.image,
+                                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                                    copy_buf,
+                                    &regions,
+                                );
+                                push_mem_barrier(
+                                    mem_bars,
+                                    vk::PipelineStageFlags2::TRANSFER,
+                                    vk::AccessFlags2::TRANSFER_WRITE,
+                                    vk::PipelineStageFlags2::HOST,
+                                    vk::AccessFlags2::HOST_READ,
+                                );
+                                let restore = if evicted_deferred && src_can_sample {
+                                    tex_srv_layout(&src_tex)
+                                } else if prev_layout != vk::ImageLayout::UNDEFINED {
+                                    prev_layout
+                                } else if src_can_sample {
+                                    tex_srv_layout(&src_tex)
+                                } else {
+                                    vk::ImageLayout::GENERAL
+                                };
+                                queue_tex_transition(
+                                    &mut rec,
+                                    layouts,
+                                    mem_bars,
+                                    img_bars,
+                                    target.resource,
+                                    &src_tex,
+                                    restore,
+                                    st,
+                                );
+                                batch_upload_texs.push(src_tex);
+                                if advance_cursor {
+                                    *rb_cursor = copy_off + total_bytes;
+                                }
+                                pending_texbacks.push((
+                                    target,
+                                    rb_storage,
+                                    copy_off,
+                                    total_bytes,
+                                    spans,
                                 ));
                                 st.vk_copies_ok.fetch_add(1, Ordering::Relaxed);
                                 recorded_gpu_work = true;
@@ -43054,7 +43614,8 @@ mod imp {
             let async_rb = *ASYNC_READBACK.get_or_init(|| {
                 std::env::var_os("VICTORY_VK_ASYNC_READBACK").is_none_or(|v| v != "0")
             }) && st.completions.is_some();
-            let need_wait = sync_wait || (!pending_readbacks.is_empty() && !async_rb);
+            let need_wait = sync_wait
+                || ((!pending_readbacks.is_empty() || !pending_texbacks.is_empty()) && !async_rb);
             let sub_t0 = Instant::now();
             wait_sparse_init_idle(st);
             let sparse_wait = st
@@ -43072,7 +43633,7 @@ mod imp {
             let sub_us = sub_t0.elapsed().as_micros() as u64;
             if need_wait {
                 st.vk_wait_us.fetch_add(sub_us, Ordering::Relaxed);
-                if !pending_readbacks.is_empty() {
+                if !pending_readbacks.is_empty() || !pending_texbacks.is_empty() {
                     st.vk_wait_readback_us.fetch_add(sub_us, Ordering::Relaxed);
                     st.vk_readback_waits.fetch_add(1, Ordering::Relaxed);
                 }
@@ -43284,6 +43845,36 @@ mod imp {
                                             dst_pitch,
                                         },
                                     }
+                                },
+                            ));
+                        }
+                    }
+                    if !pending_texbacks.is_empty() {
+                        if need_wait {
+                            for (target, rb, rb_off, total_bytes, spans) in pending_texbacks {
+                                if rb_off.saturating_add(total_bytes) <= rb.capacity() {
+                                    // SAFETY: GPU copy into `rb.mapped() + rb_off` just completed
+                                    // and `rb` memory is persistently mapped `HOST_COHERENT`.
+                                    let bytes = unsafe {
+                                        std::slice::from_raw_parts(
+                                            rb.mapped().add(rb_off),
+                                            total_bytes,
+                                        )
+                                    };
+                                    crate::texback::land_vulkan(&target, bytes, &spans);
+                                }
+                            }
+                        } else if let Some(hub) = &st.completions {
+                            hub.enqueue_batch(pending_texbacks.into_iter().map(
+                                |(target, rb, rb_off, total_bytes, spans)| PendingVkCompletion {
+                                    seq,
+                                    action: VkCompletionAction::TexBackLand {
+                                        target,
+                                        rb,
+                                        rb_off,
+                                        total_bytes,
+                                        spans,
+                                    },
                                 },
                             ));
                         }
@@ -43631,6 +44222,14 @@ mod imp {
         ok
     }
 
+    /// Signals the native Vulkan present loop to cleanly drop the live MVFG/OFA session
+    /// and recreate the swapchain for the newly selected `vk_mvfg::active_mode()` multiplier.
+    static MVFG_RECONFIGURE_PENDING: AtomicBool = AtomicBool::new(false);
+
+    pub(crate) fn request_mvfg_reconfigure() {
+        MVFG_RECONFIGURE_PENDING.store(true, Ordering::Release);
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn present_native_frame_on_ring(
         st: &BridgeState,
@@ -43655,8 +44254,23 @@ mod imp {
         if let Some(pp) = st.present_pacer.as_ref() {
             pp.flush_all();
         }
+        // Live MVFG mode change from F1 menu: cancel any pacer state BEFORE locking
+        // `st.swapchain`, drain GPU (Fam 0 + Fam 5 OFA), and drop the old `MvfgEngine`
+        // (and its `VkOpticalFlowSessionNV`) BEFORE recreating the swapchain.
+        let mvfg_reconfig = MVFG_RECONFIGURE_PENDING.swap(false, Ordering::AcqRel);
+        if mvfg_reconfig {
+            if let Some(pp) = st.present_pacer.as_ref() {
+                pp.cancel_all();
+                let _ = pp.take_needs_recreate();
+            }
+            // SAFETY: exclusive present thread after pacer drain; waits Fam 0 + Fam 5 idle
+            // before dropping the active `MvfgEngine` / OFA session.
+            let _ = unsafe { st.backend.device.device.device_wait_idle() };
+            *st.mvfg.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
         let mut sc_guard = st.swapchain.lock().unwrap_or_else(|e| e.into_inner());
-        if sc_guard.is_none() {
+        let sc_just_created = sc_guard.is_none();
+        if sc_just_created {
             // SAFETY: querying our own module's HINSTANCE.
             let hinstance = unsafe { GetModuleHandleW(None) }
                 .map(|h| h.0 as isize)
@@ -43704,6 +44318,60 @@ mod imp {
             flush_pre_tex_on_present_abort(st, rs, pre_tex.take());
             return false;
         };
+        static MVFG_RECONFIG_FAILS: AtomicU32 = AtomicU32::new(0);
+        if mvfg_reconfig {
+            if sc_just_created {
+                MVFG_RECONFIG_FAILS.store(0, Ordering::Relaxed);
+            } else {
+                let new_mode = crate::vk_mvfg::active_mode();
+                match sc.recreate_for_framegen(
+                    width.max(64),
+                    height.max(64),
+                    new_mode.multiplier(),
+                ) {
+                    Ok(()) => {
+                        MVFG_RECONFIG_FAILS.store(0, Ordering::Relaxed);
+                        let pm = sc.present_mode();
+                        crate::vk_mvfg::record_present_mode(pm);
+                        tracing::info!(
+                            mode = new_mode.as_str(),
+                            mult = new_mode.multiplier(),
+                            images = sc.images.len(),
+                            present_mode = ?pm,
+                            "[victory-vulkan] swapchain reconfigured live for MVFG mode"
+                        );
+                    }
+                    Err(e) => {
+                        let fails = MVFG_RECONFIG_FAILS.fetch_add(1, Ordering::Relaxed) + 1;
+                        if fails < 3 {
+                            MVFG_RECONFIGURE_PENDING.store(true, Ordering::Release);
+                            tracing::warn!(
+                                mode = new_mode.as_str(),
+                                attempt = fails,
+                                error = %format!("{e:#}"),
+                                "[victory-vulkan] swapchain recreate_for_framegen failed; retrying next frame"
+                            );
+                        } else {
+                            MVFG_RECONFIG_FAILS.store(0, Ordering::Relaxed);
+                            crate::vk_mvfg::set_active_mode(crate::vk_mvfg::MvfgMode::Off);
+                            tracing::warn!(
+                                mode = new_mode.as_str(),
+                                attempts = fails,
+                                error = %format!("{e:#}"),
+                                "[victory-vulkan] swapchain recreate_for_framegen failed 3x; falling back to MVFG off"
+                            );
+                        }
+                        drop(sc_guard);
+                        flush_pre_tex_on_present_abort(st, rs, pre_tex.take());
+                        return false;
+                    }
+                }
+            }
+        }
+        // Snapshot active MVFG mode ONCE per real frame so a live `set_active_mode()` from
+        // another thread can never split a frame mid-way between `prepare_ofa_copy`,
+        // `begin_frame_gen`, `present_extra_gen_frames`, and `on_real_present`.
+        let mvfg_mode = crate::vk_mvfg::active_mode();
         if st
             .present_pacer
             .as_ref()
@@ -43712,9 +44380,7 @@ mod imp {
             // Safe: `flush_all()` already drained the pacer before `st.swapchain` was locked.
             let _ = sc.recreate(width.max(64), height.max(64));
             crate::vk_mvfg::record_present_mode(sc.present_mode());
-            if crate::vk_mvfg::active_mode() != crate::vk_mvfg::MvfgMode::Off {
-                crate::vk_mvfg::on_frame_aborted(&st.mvfg);
-            }
+            crate::vk_mvfg::on_frame_aborted(&st.mvfg);
         }
         if sc.is_low_latency_enabled() {
             static LL2_SLEEP: OnceLock<bool> = OnceLock::new();
@@ -43754,7 +44420,9 @@ mod imp {
             }
         }
 
+        let gfx_timeline_sem = rs.ring.timeline_semaphore();
         let prof_done = rs.ring.completed_value().unwrap_or(0);
+        let sc_format = sc.format;
         let Ok(mut rec) = rs.ring.begin() else {
             if let Some(pre) = pre_tex.take()
                 && !pre.upload_cbs.is_empty()
@@ -43763,6 +44431,9 @@ mod imp {
             }
             return false;
         };
+        rs.vk_hud
+            .get_or_insert_with(crate::vk_hud::VkHud::new)
+            .begin_frame(&st.backend.device, sc_extent, sc_format, prof_done);
         if let Some(bc) = rs.breadcrumbs.as_mut() {
             bc.mark(&mut rec, frame, "list: the present", "", "");
         }
@@ -44109,7 +44780,7 @@ mod imp {
                     }
                 };
 
-            if crate::vk_mvfg::active_mode() != crate::vk_mvfg::MvfgMode::Off
+            if mvfg_mode != crate::vk_mvfg::MvfgMode::Off
                 && let Some(ref b) = base_tex
             {
                 let mut ofa_wait: Option<victory_vulkan::TimelineWait> = None;
@@ -44124,6 +44795,8 @@ mod imp {
                     &mut rec,
                     b,
                     prof_done,
+                    gfx_timeline_sem,
+                    mvfg_mode,
                 ) {
                     crate::vk_mvfg::OfaCopyPlan::NotNeeded => {}
                     crate::vk_mvfg::OfaCopyPlan::SubmitCopy { prev_ofa_wait } => {
@@ -44293,6 +44966,7 @@ mod imp {
                     over_tex.as_deref(),
                     over_rect,
                     prof_done,
+                    mvfg_mode,
                     |srec, view, w, h, fmt| {
                         crate::vk_upscale::maybe_sharpen_image_no_counter(
                             &st.backend.device,
@@ -44320,13 +44994,24 @@ mod imp {
                         )?;
                         Some((gen_snapshot_path(real_path), gsb, gbytes))
                     });
-                    finish_swapchain_present_or_snapshot(
-                        &mut rec,
-                        acq.image,
-                        sc_sub,
-                        acq.extent,
-                        pending_gen_snap.as_ref().map(|(_, sb, _)| sb),
-                    );
+                    if let Some(hud) = rs.vk_hud.as_mut() {
+                        hud.record_finish_swapchain_with_hud(
+                            &mut rec,
+                            acq.image,
+                            sc_sub,
+                            acq.extent,
+                            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                            pending_gen_snap.as_ref().map(|(_, sb, _)| (sb.buffer, 0)),
+                        );
+                    } else {
+                        finish_swapchain_present_or_snapshot(
+                            &mut rec,
+                            acq.image,
+                            sc_sub,
+                            acq.extent,
+                            pending_gen_snap.as_ref().map(|(_, sb, _)| sb),
+                        );
+                    }
                     let Ok(gen_seq) = rec.submit_with_waits(
                         ofa_wait.as_slice(),
                         Some((
@@ -44366,6 +45051,9 @@ mod imp {
                         cleanup_snaps_on_early_exit(rs, &mut snap, &mut gen_snap);
                         return false;
                     };
+                    if let Some(hud) = rs.vk_hud.as_mut() {
+                        hud.mark_submitted(gen_seq);
+                    }
                     // Immediately track `pres_tex_staging` / `pres_upload_texs` / detile / cbs
                     // against `gen_seq` BEFORE any fallible post-gen calls (zero GPU UAF!).
                     track_pres_uploads_for_seq(
@@ -44382,6 +45070,7 @@ mod imp {
                         gen_snap = Some((gpath, gsb, gbytes, acq.extent, gen_seq));
                     }
                     crate::vk_mvfg::finish_gen_present(&st.mvfg, sc, &acq, gen_seq);
+                    let hud_ref = &mut rs.vk_hud;
                     let (extra_ok, extra_seq, extra_deferred) =
                         crate::vk_mvfg::present_extra_gen_frames(
                             &st.mvfg,
@@ -44395,6 +45084,7 @@ mod imp {
                             sc_sub,
                             gen_count,
                             gen_seq,
+                            mvfg_mode,
                             st.present_pacer.as_ref(),
                             |srec, view, w, h, fmt| {
                                 crate::vk_upscale::maybe_sharpen_image_no_counter(
@@ -44407,7 +45097,35 @@ mod imp {
                                     fmt,
                                 )
                             },
+                            |hrec, img, ext| {
+                                if let Some(hud) = hud_ref.as_mut() {
+                                    hud.record_finish_swapchain_with_hud(
+                                        hrec,
+                                        img,
+                                        sc_sub,
+                                        ext,
+                                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                                        None,
+                                    );
+                                } else {
+                                    hrec.image_barrier(
+                                        img,
+                                        sc_sub,
+                                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                                        vk::ImageLayout::PRESENT_SRC_KHR,
+                                        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                                        vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                                        vk::PipelineStageFlags2::BOTTOM_OF_PIPE,
+                                        vk::AccessFlags2::NONE,
+                                    );
+                                }
+                            },
                         );
+                    if extra_seq > 0
+                        && let Some(hud) = rs.vk_hud.as_mut()
+                    {
+                        hud.mark_submitted(extra_seq);
+                    }
                     mvfg_any_extra_deferred = extra_deferred;
                     let last_mvfg_seq = gen_seq.max(extra_seq);
                     mvfg_anchor_seq = last_mvfg_seq;
@@ -44444,7 +45162,7 @@ mod imp {
                     rec = next_rec;
                 }
             } else {
-                if crate::vk_mvfg::active_mode() != crate::vk_mvfg::MvfgMode::Off {
+                if mvfg_mode != crate::vk_mvfg::MvfgMode::Off {
                     crate::vk_mvfg::on_real_frame_no_mvfg(&st.mvfg);
                 }
                 acq = match sc.acquire_next() {
@@ -44582,15 +45300,26 @@ mod imp {
                 );
             }
             flush_barriers(&mut rec, &mut rs.mem_bars, &mut rs.img_bars, st);
-            finish_swapchain_present_or_snapshot(
-                &mut rec,
-                acq.image,
-                sc_sub,
-                acq.extent,
-                snap.as_ref().map(|(_, sb, _)| sb),
-            );
+            if let Some(hud) = rs.vk_hud.as_mut() {
+                hud.record_finish_swapchain_with_hud(
+                    &mut rec,
+                    acq.image,
+                    sc_sub,
+                    acq.extent,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    snap.as_ref().map(|(_, sb, _)| (sb.buffer, 0)),
+                );
+            } else {
+                finish_swapchain_present_or_snapshot(
+                    &mut rec,
+                    acq.image,
+                    sc_sub,
+                    acq.extent,
+                    snap.as_ref().map(|(_, sb, _)| sb),
+                );
+            }
         } else {
-            if crate::vk_mvfg::active_mode() != crate::vk_mvfg::MvfgMode::Off {
+            if mvfg_mode != crate::vk_mvfg::MvfgMode::Off {
                 crate::vk_mvfg::on_real_frame_no_mvfg(&st.mvfg);
             }
             acq = match sc.acquire_next() {
@@ -44683,13 +45412,24 @@ mod imp {
                 None,
             );
             rec.end_rendering();
-            finish_swapchain_present_or_snapshot(
-                &mut rec,
-                acq.image,
-                sc_sub,
-                acq.extent,
-                snap.as_ref().map(|(_, sb, _)| sb),
-            );
+            if let Some(hud) = rs.vk_hud.as_mut() {
+                hud.record_finish_swapchain_with_hud(
+                    &mut rec,
+                    acq.image,
+                    sc_sub,
+                    acq.extent,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    snap.as_ref().map(|(_, sb, _)| (sb.buffer, 0)),
+                );
+            } else {
+                finish_swapchain_present_or_snapshot(
+                    &mut rec,
+                    acq.image,
+                    sc_sub,
+                    acq.extent,
+                    snap.as_ref().map(|(_, sb, _)| sb),
+                );
+            }
         }
 
         if let Ok(present_seq) = rec.submit_with_semaphores(
@@ -44700,6 +45440,9 @@ mod imp {
             )),
             Some((acq.render_finished, vk::PipelineStageFlags2::ALL_COMMANDS)),
         ) {
+            if let Some(hud) = rs.vk_hud.as_mut() {
+                hud.mark_submitted(present_seq);
+            }
             st.last_submit_seq.store(present_seq, Ordering::Release);
             st.last_render_submit_ms
                 .store(crate::host::now_ms(), Ordering::Release);
@@ -44737,7 +45480,7 @@ mod imp {
             let deferred_ok = if use_async_pacer
                 && let Some(pp) = st.present_pacer.as_ref()
             {
-                let target_delay_us = crate::vk_mvfg::async_target_delay_us(&st.mvfg);
+                let target_delay_us = crate::vk_mvfg::async_target_delay_us(&st.mvfg, mvfg_mode);
                 pp.enqueue(crate::vk_mvfg::AsyncPresentJob {
                     image_index: acq.image_index,
                     render_finished_raw: victory_vulkan::vk::Handle::as_raw(acq.render_finished),
@@ -45048,9 +45791,7 @@ mod imp {
                 return true;
             }
         } else {
-            if crate::vk_mvfg::active_mode() != crate::vk_mvfg::MvfgMode::Off {
-                crate::vk_mvfg::on_frame_aborted(&st.mvfg);
-            }
+            crate::vk_mvfg::on_frame_aborted(&st.mvfg);
             if let Some((_, gsb, _, _, gseq)) = gen_snap.take() {
                 let _ = rs.ring.wait_timeout(gseq, 20_000_000_000);
                 destroy_staging_buffer(&st.backend.device, gsb);
@@ -45175,12 +45916,17 @@ mod imp {
             .ok()
             .and_then(|g| g.as_ref().map(|f| f.read_ema()))
             .unwrap_or([0.0; 4]);
-        let rec_ms = st.vk_rec_us.swap(0, Ordering::Relaxed) as f64 / 1000.0;
-        let sub_ms = st.vk_submit_us.swap(0, Ordering::Relaxed) as f64 / 1000.0;
+        let delta_us_ms = |counter: &AtomicU64, last: &AtomicU64| -> f64 {
+            let cur = counter.load(Ordering::Relaxed);
+            let prev = last.swap(cur, Ordering::Relaxed);
+            cur.saturating_sub(prev) as f64 / 1000.0
+        };
+        let rec_ms = delta_us_ms(&st.vk_rec_us, &st.last_report_rec_us);
+        let sub_ms = delta_us_ms(&st.vk_submit_us, &st.last_report_submit_us);
         let up_ms = st.vk_upload_us.swap(0, Ordering::Relaxed) as f64 / 1000.0;
         let up_flushes = st.vk_upload_flushes.swap(0, Ordering::Relaxed);
-        let pres_ms = st.vk_present_us.swap(0, Ordering::Relaxed) as f64 / 1000.0;
-        let wait_ms = st.vk_wait_us.swap(0, Ordering::Relaxed) as f64 / 1000.0;
+        let pres_ms = delta_us_ms(&st.vk_present_us, &st.last_report_present_us);
+        let wait_ms = delta_us_ms(&st.vk_wait_us, &st.last_report_wait_us);
         let wait_pres_ms = st.vk_wait_present_us.swap(0, Ordering::Relaxed) as f64 / 1000.0;
         let wait_rb_ms = st.vk_wait_readback_us.swap(0, Ordering::Relaxed) as f64 / 1000.0;
         let wait_up_ms = st.vk_wait_upload_us.swap(0, Ordering::Relaxed) as f64 / 1000.0;
@@ -45203,9 +45949,9 @@ mod imp {
         let slab_ch = st.mapped_slabs.read().map_or(0, |s| s.len());
         let slab_recl_cnt = st.slab_reclaimed_count.load(Ordering::Relaxed);
         let slab_recl_mb = st.slab_reclaimed_bytes.load(Ordering::Relaxed) >> 20;
-        let preimp_ms = st.vk_preimport_us.swap(0, Ordering::Relaxed) as f64 / 1000.0;
-        let prep_ms = st.vk_submit_prep_us.swap(0, Ordering::Relaxed) as f64 / 1000.0;
-        let ws_ms = st.vk_watch_sync_us.swap(0, Ordering::Relaxed) as f64 / 1000.0;
+        let preimp_ms = delta_us_ms(&st.vk_preimport_us, &st.last_report_preimport_us);
+        let prep_ms = delta_us_ms(&st.vk_submit_prep_us, &st.last_report_submit_prep_us);
+        let ws_ms = delta_us_ms(&st.vk_watch_sync_us, &st.last_report_watch_sync_us);
         let ws_reg = st.vk_wsync_regions.swap(0, Ordering::Relaxed);
         let ws_nw = st.vk_wsync_need_watch.swap(0, Ordering::Relaxed);
         let ws_unw = st.vk_wsync_unwatched.swap(0, Ordering::Relaxed);
@@ -45403,6 +46149,56 @@ mod imp {
             hwnd_surface,
             "[victory-vulkan] live telemetry"
         );
+    }
+
+    /// Lock-free Vulkan telemetry snapshot for the Wave 7B native HUD (`FPS` line / `F3` panel).
+    #[allow(dead_code)] // Consumed by Wave 7B vk_hud / host panel & menu
+    pub(crate) fn hud_telemetry_snapshot() -> Option<super::VkHudTelemetrySnapshot> {
+        let st = BRIDGE.get().and_then(|o| o.as_ref())?;
+        let mvfg = crate::vk_mvfg::telemetry_snapshot();
+        let vram_res_t = crate::vk_vram_residency::telemetry_snapshot();
+        let vram_res_bytes = crate::vk_vram_residency::manager()
+            .map_or(0, |m| m.allocated_vram_bytes()) as u64;
+        let vram_used_bytes =
+            (vram_res_external_vram_bytes() as u64).saturating_add(vram_res_bytes);
+        let vram_budget_bytes = crate::vk_vram_residency::vram_budget_bytes() as u64;
+        let rt_t = crate::vk_rt::telemetry_snapshot();
+        let pso_cached = st.pipelines.try_read().map_or_else(
+            |_| {
+                (st.pso_compute_ok.load(Ordering::Relaxed)
+                    + st.pso_mesh_ok.load(Ordering::Relaxed)
+                    + st.pso_graphics_ok.load(Ordering::Relaxed)) as usize
+            },
+            |r| r.len(),
+        );
+        Some(super::VkHudTelemetrySnapshot {
+            rec_us: st.vk_rec_us.load(Ordering::Relaxed),
+            submit_us: st.vk_submit_us.load(Ordering::Relaxed),
+            present_us: st.vk_present_us.load(Ordering::Relaxed),
+            wait_us: st.vk_wait_us.load(Ordering::Relaxed),
+            submit_prep_us: st.vk_submit_prep_us.load(Ordering::Relaxed),
+            preimport_us: st.vk_preimport_us.load(Ordering::Relaxed),
+            watch_sync_us: st.vk_watch_sync_us.load(Ordering::Relaxed),
+            draws: st.vk_draws_ok.load(Ordering::Relaxed),
+            mesh_draws: st.vk_mesh_draws_ok.load(Ordering::Relaxed),
+            dispatches: st.vk_dispatches_exec.load(Ordering::Relaxed),
+            pso_cached,
+            pso_slow_pending: st.pso_slow_pending.load(Ordering::Relaxed) as u64,
+            skip_draw_pso: st.skip_draw_pso.load(Ordering::Relaxed),
+            vram_used_bytes,
+            vram_budget_bytes,
+            tex_mb: st.tex_bytes_live.load(Ordering::Relaxed) >> 20,
+            vram_slab_mb: (st.vram_shadow_bytes.load(Ordering::Relaxed) >> 20)
+                + vram_res_t.total_vram_mb as u64,
+            rt_active: rt_t.active,
+            rt_mode: if rt_t.active { rt_t.mode } else { "off" },
+            rt_blas: rt_t.blas_live as u64,
+            rt_tlas: rt_t.tlas_tied as u64,
+            sharpen: crate::vk_upscale::sharpen_strength(),
+            ll2: st.ll2_active.load(Ordering::Relaxed),
+            present_mode: mvfg.present_mode,
+            mvfg,
+        })
     }
 }
 
@@ -45844,6 +46640,7 @@ mod imp {
         _dst_pitch: usize,
     ) {
     }
+    pub(crate) fn record_texback(_list_id: usize, _target: crate::texback::VkTarget) {}
     pub(crate) fn record_copy_buffer(_list_id: usize, _src_va: u64, _dst_va: u64, _size: u64) {}
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_dispatch(
@@ -45956,6 +46753,10 @@ mod imp {
         _mw_us: u64,
     ) {
     }
+    pub(crate) fn hud_telemetry_snapshot() -> Option<super::VkHudTelemetrySnapshot> {
+        None
+    }
+    pub(crate) fn request_mvfg_reconfigure() {}
 }
 
 pub(crate) use imp::{
@@ -45985,7 +46786,8 @@ pub(crate) use imp::{
     record_copy_buffer_to_texture, record_copy_resource,
     record_copy_texture_region, record_dispatch, record_dispatch_indirect, record_draw,
     record_ambient_air, record_ambient_radiance, record_ambient_resolve, record_ambient_specular,
-    record_barrier, record_barrier_ex, record_read_back_texture, register_code_table, rt_is_working,
+    record_barrier, record_barrier_ex, record_read_back_texture, record_texback, register_code_table,
+    request_mvfg_reconfigure, rt_is_working,
     vk_gpu_addr_epoch,
     vk_memory_views_base, vk_rt_counts_info, vk_rt_views_base, wait_for_completions,
     wait_for_completions_reason, wait_for_value_write,
@@ -45993,7 +46795,7 @@ pub(crate) use imp::{
 };
 #[allow(unused_imports)]
 pub(crate) use imp::{
-    has_hardware_rt, on_constant_view, on_descriptor_view, on_descriptor_view_cacheable,
+    has_hardware_rt, hud_telemetry_snapshot, on_constant_view, on_descriptor_view, on_descriptor_view_cacheable,
     on_host_memory_freeing, on_lists_submitted, vk_is_single_contiguous_gpu_range,
     vk_rt_table_bda, write_acceleration_structure_slot, write_cached_descriptor_slot,
 };
@@ -46411,5 +47213,173 @@ mod changed_runs_tests {
             super::imp::gen_snapshot_path(Path::new("/tmp/noext")),
             Path::new("/tmp/noext-gen.png")
         );
+    }
+
+    #[test]
+    fn plan_texback_subresources_water_formats_and_base_mip() {
+        use victory_formats::texture::{Desc, Dimension, Layout, Swizzle};
+
+        let make_layout = |dim, w, h, d, mips, elem_bytes| {
+            Layout::new(&Desc {
+                dimension: dim,
+                width: w,
+                height: h,
+                depth: d,
+                mips,
+                samples: 1,
+                element_bytes: elem_bytes,
+                block: 1,
+                swizzle: Swizzle::SW_64KB_S,
+            })
+            .expect("valid layout")
+        };
+
+        // 1. 256x256 R32_FLOAT (f41, 4 B/px) — ocean height map
+        let l_r32f = make_layout(Dimension::Tex2d, 256, 256, 1, 1, 4);
+        let (p, total, align) = super::plan_texback_subresources(&l_r32f, 0, 1, 256, 256, 1, 1);
+        assert_eq!(align, 16);
+        assert_eq!(total, 256 * 256 * 4);
+        assert_eq!(p.len(), 1);
+        assert_eq!((p[0].span.mip, p[0].span.slice, p[0].span.offset), (0, 0, 0));
+        assert_eq!((p[0].span.row_pitch, p[0].span.slice_pitch), (256 * 4, 256 * 256 * 4));
+        assert_eq!((p[0].vk_mip, p[0].vk_layer, p[0].extent), (0, 0, [256, 256, 1]));
+
+        // 2. 256x256 R32G32_FLOAT (f16, 8 B/px) — ocean displacement map
+        let l_r32g32f = make_layout(Dimension::Tex2d, 256, 256, 1, 1, 8);
+        let (p, total, align) = super::plan_texback_subresources(&l_r32g32f, 0, 1, 256, 256, 1, 1);
+        assert_eq!(align, 16);
+        assert_eq!(total, 256 * 256 * 8);
+        assert_eq!(p.len(), 1);
+        assert_eq!((p[0].span.row_pitch, p[0].span.slice_pitch), (256 * 8, 256 * 256 * 8));
+
+        // 3. 64x64 R32G32_FLOAT (f16, 8 B/px) — 32x water query targets
+        let l_q64 = make_layout(Dimension::Tex2d, 64, 64, 1, 1, 8);
+        let (p, total, align) = super::plan_texback_subresources(&l_q64, 0, 1, 64, 64, 1, 1);
+        assert_eq!(align, 16);
+        assert_eq!(total, 64 * 64 * 8);
+        assert_eq!(p.len(), 1);
+        assert_eq!((p[0].span.row_pitch, p[0].span.slice_pitch), (64 * 8, 64 * 64 * 8));
+
+        // 4. 128x128 R16G16_UINT (f36, 4 B/px) — shallow-water 3-slice array ring
+        let l_r16g16u = make_layout(Dimension::Tex2d, 128, 128, 3, 1, 4);
+        let (p, total, align) = super::plan_texback_subresources(&l_r16g16u, 0, 1, 128, 128, 1, 3);
+        assert_eq!(align, 16);
+        assert_eq!(total, 3 * 128 * 128 * 4);
+        assert_eq!(p.len(), 3);
+        for s in 0..3u32 {
+            assert_eq!(p[s as usize].span.mip, 0);
+            assert_eq!(p[s as usize].span.slice, s);
+            assert_eq!(p[s as usize].vk_layer, s);
+            assert_eq!(p[s as usize].span.offset, (s as usize) * 128 * 128 * 4);
+            assert_eq!(p[s as usize].span.offset % align, 0);
+        }
+
+        // 5. Mip-trimmed texture (`base_mip = 1` on a 256x256 9-mip R32_FLOAT texture -> mips 1..=8)
+        // Includes tiny tail mips (2x2 = 16 B, 1x1 = 4 B) verifying 16-byte buffer offset alignment!
+        let l_full = make_layout(Dimension::Tex2d, 256, 256, 1, 9, 4);
+        let (p, total, align) = super::plan_texback_subresources(&l_full, 1, 8, 128, 128, 1, 1);
+        assert_eq!(align, 16);
+        assert_eq!(p.len(), 8);
+        assert_eq!(p[0].span.mip, 1);
+        assert_eq!(p[0].vk_mip, 0);
+        assert_eq!(p[0].extent, [128, 128, 1]);
+        assert_eq!(p[0].span.offset, 0);
+        assert_eq!(p[7].span.mip, 8);
+        assert_eq!(p[7].vk_mip, 7);
+        assert_eq!(p[7].extent, [1, 1, 1]);
+        assert_eq!(p[7].span.row_pitch, 4);
+        assert_eq!(p[7].span.slice_pitch, 4);
+        for copy in &p {
+            assert_eq!(copy.span.offset % 16, 0, "VUID bufferOffset alignment");
+            assert!(copy.span.offset + copy.span.slice_pitch <= total);
+        }
+
+        // 6. 3D texture: `slice` MUST be 0 with full `extent[2] = depth >> mip` per mip.
+        let l_3d = make_layout(Dimension::Tex3d, 32, 32, 8, 2, 4);
+        let (p, total, _) = super::plan_texback_subresources(&l_3d, 0, 2, 32, 32, 8, 1);
+        assert_eq!(p.len(), 2);
+        assert_eq!((p[0].span.mip, p[0].span.slice, p[0].extent), (0, 0, [32, 32, 8]));
+        assert_eq!((p[1].span.mip, p[1].span.slice, p[1].extent), (1, 0, [16, 16, 4]));
+        assert_eq!(total, (32 * 32 * 8 + 16 * 16 * 4) * 4);
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn uav_uint_clear_color_value_matches_format_families() {
+        use victory_vulkan::vk;
+
+        // UINT -> uint32
+        let u = super::imp::uav_uint_clear_color_value(vk::Format::R16G16_UINT, [1, 2, 3, 4]);
+        assert_eq!(unsafe { u.uint32 }, [1, 2, 3, 4]);
+
+        // SINT -> int32 (with two's-complement sign extension of lower 8/16/10/2 bits per D3D12 spec)
+        let s32 = super::imp::uav_uint_clear_color_value(
+            vk::Format::R32_SINT,
+            [u32::MAX, 7, 0, 0x8000_0000],
+        );
+        assert_eq!(unsafe { s32.int32 }, [-1, 7, 0, i32::MIN]);
+        let s8 = super::imp::uav_uint_clear_color_value(
+            vk::Format::R8G8B8A8_SINT,
+            [0x00ff, 0x0080, 0x017f, 0x0100],
+        );
+        assert_eq!(unsafe { s8.int32 }, [-1, -128, 127, 0]);
+        let s16 = super::imp::uav_uint_clear_color_value(
+            vk::Format::R16G16_SINT,
+            [0x0000_ffff, 0x0000_8000, 0x0001_7fff, 0],
+        );
+        assert_eq!(unsafe { s16.int32 }, [-1, -32_768, 32_767, 0]);
+        let s10 = super::imp::uav_uint_clear_color_value(
+            vk::Format::A2B10G10R10_SINT_PACK32,
+            [0x3ff, 0x200, 0x1ff, 0x3],
+        );
+        assert_eq!(unsafe { s10.int32 }, [-1, -512, 511, -1]);
+
+        // UNORM8 -> bit-masked low 8 bits normalized to float32 (`0x180 & 0xff == 0x80`, `0x200 & 0xff == 0`)
+        let un8 = super::imp::uav_uint_clear_color_value(
+            vk::Format::R8G8B8A8_UNORM,
+            [0, 255, 0x200, 0x180],
+        );
+        let un8f = unsafe { un8.float32 };
+        assert!((un8f[0] - 0.0).abs() < 1e-6);
+        assert!((un8f[1] - 1.0).abs() < 1e-6);
+        assert!((un8f[2] - 0.0).abs() < 1e-6);
+        assert!((un8f[3] - (128.0 / 255.0)).abs() < 1e-6);
+
+        // UNORM16 -> bit-masked low 16 bits normalized to float32
+        let un16 = super::imp::uav_uint_clear_color_value(
+            vk::Format::R16G16_UNORM,
+            [0x1_0000, 0x1_ffff, 0, 0],
+        );
+        let un16f = unsafe { un16.float32 };
+        assert!((un16f[0] - 0.0).abs() < 1e-6);
+        assert!((un16f[1] - 1.0).abs() < 1e-6);
+
+        // SNORM8 -> signed normalized float32
+        let sn8 = super::imp::uav_uint_clear_color_value(
+            vk::Format::R8G8B8A8_SNORM,
+            [0, 127, 0x80, 0xFF],
+        );
+        let sn8f = unsafe { sn8.float32 };
+        assert!((sn8f[0] - 0.0).abs() < 1e-6);
+        assert!((sn8f[1] - 1.0).abs() < 1e-6);
+        assert!((sn8f[2] - (-1.0)).abs() < 1e-6);
+        assert!((sn8f[3] - (-1.0 / 127.0)).abs() < 1e-6);
+
+        // SFLOAT32 & SFLOAT16 -> float32
+        let f32v = super::imp::uav_uint_clear_color_value(
+            vk::Format::R32G32_SFLOAT,
+            [0, 0x3f80_0000, 0xc000_0000, 0],
+        );
+        let f32f = unsafe { f32v.float32 };
+        assert_eq!(f32f[0], 0.0);
+        assert_eq!(f32f[1], 1.0);
+        assert_eq!(f32f[2], -2.0);
+
+        let f16v = super::imp::uav_uint_clear_color_value(
+            vk::Format::R16G16B16A16_SFLOAT,
+            [0x0000, 0x3c00, 0xc000, 0x3800],
+        );
+        let f16f = unsafe { f16v.float32 };
+        assert_eq!(f16f, [0.0, 1.0, -2.0, 0.5]);
     }
 }

@@ -16,8 +16,6 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F3, VK_F7, VK_F8};
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 use super::font::{colours, glyph};
 use super::{Host, HostList, transition};
@@ -30,7 +28,7 @@ const GLYPH: (u32, u32) = (5, 7);
 const CELL: (u32, u32) = (6, 9);
 /// Characters in a line, lines, and the box's rim in dots.
 const COLUMNS: u32 = 40;
-const LINES: u32 = 13;
+const LINES: u32 = 14;
 const RIM: u32 = 3;
 
 /// Graphs under the text (FPS, the game's CPU, its memory, the card's
@@ -56,41 +54,26 @@ pub(super) fn shown() -> &'static AtomicBool {
     SHOWN.get_or_init(|| AtomicBool::new(asked()))
 }
 
-/// F3 was pressed since the last call, with one of our windows in front.
+/// F3 was pressed since the last call, with one of our windows in front
+/// (latched every 10 ms by `menu::watch_keys` so taps are never dropped at low FPS).
 fn pressed() -> bool {
-    static DOWN: AtomicBool = AtomicBool::new(false);
-    // SAFETY: a plain query.
-    let down = unsafe { GetAsyncKeyState(i32::from(VK_F3)) } < 0;
-    if DOWN.swap(down, Ordering::Relaxed) || !down {
-        return false;
-    }
-    let mut process = 0;
-    // SAFETY: plain queries; room for the answer.
-    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
-    process == std::process::id()
+    super::menu::watch_keys();
+    super::menu::take_f3_pressed()
 }
 
 /// F8 or F7 was pressed since the last call, with one of our windows in
 /// front: the flush it asks for (`crate::resource::ask_flush`).
 fn flush_pressed() -> Option<u8> {
-    static DOWN: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
-    let mut asked = None;
-    let keys = [
-        (VK_F8, crate::resource::FLUSH_SOFT),
-        (VK_F7, crate::resource::FLUSH_HARD),
-    ];
-    for (was, (key, kind)) in DOWN.iter().zip(keys) {
-        // SAFETY: a plain query.
-        let down = unsafe { GetAsyncKeyState(i32::from(key)) } < 0;
-        if !was.swap(down, Ordering::Relaxed) && down {
-            asked = Some(kind);
-        }
+    super::menu::watch_keys();
+    let f8 = super::menu::take_f8_pressed();
+    let f7 = super::menu::take_f7_pressed();
+    if f7 {
+        Some(crate::resource::FLUSH_HARD)
+    } else if f8 {
+        Some(crate::resource::FLUSH_SOFT)
+    } else {
+        None
     }
-    let kind = asked?;
-    let mut process = 0;
-    // SAFETY: plain queries; room for the answer.
-    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
-    (process == std::process::id()).then_some(kind)
 }
 
 /// A box's characters in a line, and lines.
@@ -126,8 +109,21 @@ pub(super) const fn panel_high(scale: u32) -> u32 {
     size(PANEL, scale).1
 }
 
+/// Placement and repaint state of a HUD layer for backend-agnostic Vulkan blitting.
+#[cfg(feature = "vulkan")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HudPaint {
+    pub(crate) x: u32,
+    pub(crate) y: u32,
+    pub(crate) w: u32,
+    pub(crate) h: u32,
+    pub(crate) bpp: usize,
+    pub(crate) dirty: bool,
+    pub(crate) tag: u64,
+}
+
 /// The box's size in pixels, a dot being `scale` of them each way.
-const fn size(shape: Shape, scale: u32) -> (u32, u32) {
+pub(super) const fn size(shape: Shape, scale: u32) -> (u32, u32) {
     (
         (shape.columns * CELL.0 + 2 * RIM) * scale,
         (shape.lines * CELL.1 + shape.graphs * (GRAPH + GRAPH_GAP) + 2 * RIM) * scale,
@@ -181,14 +177,28 @@ fn graph_lit(graphs: &[Vec<f32>], shape: Shape, x: u32, below: u32) -> bool {
     within + high >= GRAPH - 1
 }
 
-/// The box as rows of `pitch` bytes.
-fn painted(lines: &[String], graphs: &[Vec<f32>], shape: Shape, scale: u32, colours: [&[u8]; 2], pitch: usize) -> Vec<u8> {
-    let (width, height) = size(shape, scale);
+/// Paints the top `max_height` pixels (clamped to `size(shape, scale).1`) of the box
+/// as rows of `pitch` bytes into `out` (reusing its allocation).
+pub(super) fn painted_into(
+    lines: &[String],
+    graphs: &[Vec<f32>],
+    shape: Shape,
+    scale: u32,
+    colours: [&[u8]; 2],
+    pitch: usize,
+    max_height: u32,
+    out: &mut Vec<u8>,
+) {
+    let (width, full_height) = size(shape, scale);
+    let height = full_height.min(max_height);
     let bytes = colours[0].len();
-    let mut out = vec![0; pitch * height as usize];
-    for y in 0..height / scale {
+    out.clear();
+    out.resize(pitch * height as usize, 0);
+    let dot_rows = height / scale;
+    let dot_cols = width / scale;
+    for y in 0..dot_rows {
         let top = pitch * (y * scale) as usize;
-        for x in 0..width / scale {
+        for x in 0..dot_cols {
             let colour = colours[usize::from(lit(lines, graphs, shape, x, y))];
             for i in 0..scale {
                 let at = top + (x * scale + i) as usize * bytes;
@@ -199,6 +209,12 @@ fn painted(lines: &[String], graphs: &[Vec<f32>], shape: Shape, scale: u32, colo
             out.copy_within(top..top + pitch, top + i * pitch);
         }
     }
+}
+
+/// The box as rows of `pitch` bytes.
+fn painted(lines: &[String], graphs: &[Vec<f32>], shape: Shape, scale: u32, colours: [&[u8]; 2], pitch: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    painted_into(lines, graphs, shape, scale, colours, pitch, u32::MAX, &mut out);
     out
 }
 
@@ -245,7 +261,7 @@ impl Counters {
 
 /// The process's memory in bytes: in physical memory, and committed
 /// (private bytes).
-pub(super) fn process_memory() -> (u64, u64) {
+pub(crate) fn process_memory() -> (u64, u64) {
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut c = PROCESS_MEMORY_COUNTERS {
@@ -379,6 +395,234 @@ fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, output: (u3
     ]
 }
 
+/// Per-frame Vulkan counter deltas over one `Panel` sampling window.
+#[derive(Clone, Copy, Debug, Default)]
+struct VkPanelDeltas {
+    rec_ms: f64,
+    sub_ms: f64,
+    pres_ms: f64,
+    wait_ms: f64,
+    prep_ms: f64,
+    preimp_ms: f64,
+    wsync_ms: f64,
+    draws: f64,
+    mesh_draws: f64,
+    dispatches: f64,
+    skip_pso: f64,
+    out_fps: f64,
+    d_gen: u64,
+    d_ofa: u64,
+    d_bypass: u64,
+}
+
+impl VkPanelDeltas {
+    fn between(
+        before: &crate::vulkan_bridge::VkHudTelemetrySnapshot,
+        now: &crate::vulkan_bridge::VkHudTelemetrySnapshot,
+        frames: f64,
+        secs: f64,
+    ) -> Self {
+        let frames = frames.max(1.0);
+        let secs = secs.max(1e-6);
+        let ms_per = |a: u64, b: u64| a.saturating_sub(b) as f64 / 1e3 / frames;
+        let per = |a: u64, b: u64| a.saturating_sub(b) as f64 / frames;
+        let d_gen = now.mvfg.generated_frames.saturating_sub(before.mvfg.generated_frames);
+        let d_ofa = now.mvfg.ofa_frames.saturating_sub(before.mvfg.ofa_frames);
+        let d_bypass = now.mvfg.bypass_frames.saturating_sub(before.mvfg.bypass_frames);
+        Self {
+            rec_ms: ms_per(now.rec_us, before.rec_us),
+            sub_ms: ms_per(now.submit_us, before.submit_us),
+            pres_ms: ms_per(now.present_us, before.present_us),
+            wait_ms: ms_per(now.wait_us, before.wait_us),
+            prep_ms: ms_per(now.submit_prep_us, before.submit_prep_us),
+            preimp_ms: ms_per(now.preimport_us, before.preimport_us),
+            wsync_ms: ms_per(now.watch_sync_us, before.watch_sync_us),
+            draws: per(now.draws, before.draws),
+            mesh_draws: per(now.mesh_draws, before.mesh_draws),
+            dispatches: per(now.dispatches, before.dispatches),
+            skip_pso: per(now.skip_draw_pso, before.skip_draw_pso),
+            out_fps: (frames + d_gen as f64) / secs,
+            d_gen,
+            d_ofa,
+            d_bypass,
+        }
+    }
+}
+
+/// Keeps a Vulkan panel row strictly within `COLUMNS` (40) characters and valid font glyphs.
+fn clamp_panel_line(line: String) -> String {
+    line.chars().take(COLUMNS as usize).collect()
+}
+
+/// The 14-line Vulkan native stats panel text (every line `<= 40` chars, valid `font::glyph` chars).
+#[allow(clippy::too_many_arguments)]
+fn text_vk(
+    d: &VkPanelDeltas,
+    snap: &crate::vulkan_bridge::VkHudTelemetrySnapshot,
+    ms: f64,
+    worst: f64,
+    cost: f64,
+    hud_us: u32,
+    pc: Pc,
+    private_ram: u64,
+    output: (u32, u32),
+) -> Vec<String> {
+    let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+    let ms_c = |v: f64| if v.is_finite() { v.clamp(0.0, 999.9) } else { 0.0 };
+    let fps = ms_c(1e3 / ms.max(0.001));
+    let frame_ms = ms_c(ms);
+    let worst_ms = if worst.is_finite() { worst.clamp(0.0, 9999.0) } else { 0.0 };
+    let console = match crate::console::current() {
+        crate::console::Console::SeriesS => "SERIES S",
+        crate::console::Console::SeriesX => "SERIES X",
+    };
+    let line2 = if output.0 > 0 && output.1 > 0 {
+        format!("VULKAN NATIVE  {console}  {}X{}", output.0, output.1)
+    } else {
+        format!("VULKAN NATIVE  {console}")
+    };
+    let mvfg_line = match snap.mvfg.mode {
+        crate::vk_mvfg::MvfgMode::Off => "MVFG OFF".to_owned(),
+        mode => {
+            let mult = mode.multiplier();
+            let cuts = snap.mvfg.scene_cuts.min(99_999);
+            if snap.mvfg.gate_active || (d.d_gen == 0 && d.d_bypass > 0) {
+                let s = format!("MVFG {mult}X BYPASS  OUT {fps:.1} FPS  CUTS {cuts}");
+                if s.len() <= COLUMNS as usize {
+                    s
+                } else {
+                    format!("MVFG {mult}X BYPASS  CUTS {cuts}")
+                }
+            } else {
+                let backend = if d.d_ofa > 0 || (d.d_gen == 0 && snap.mvfg.ofa_frames > 0) {
+                    "OFA"
+                } else {
+                    "CMP"
+                };
+                let out = ms_c(if d.out_fps > 0.0 { d.out_fps } else { fps * f64::from(mult) });
+                let s = format!("MVFG {mult}X {backend}  OUT {out:.1} FPS  CUTS {cuts}");
+                if s.len() <= COLUMNS as usize {
+                    s
+                } else {
+                    format!("MVFG {mult}X {backend}  OUT {out:.1}  CUTS {cuts}")
+                }
+            }
+        }
+    };
+    let sharp = if snap.sharpen > 0.001 {
+        format!("{:.2}", snap.sharpen.clamp(0.0, 1.0))
+    } else {
+        "OFF".to_owned()
+    };
+    let ll2 = if snap.ll2 { "ON" } else { "OFF" };
+    let pm = snap.present_mode.to_ascii_uppercase();
+    let line4 = {
+        let s = format!("SHARPEN {sharp}  LL2 {ll2}  PM {pm}");
+        if s.len() <= COLUMNS as usize {
+            s
+        } else {
+            format!("SHARPEN {sharp} LL2 {ll2} PM {pm}")
+        }
+    };
+    let line5 = if snap.rt_active {
+        let mode = snap.rt_mode.to_ascii_uppercase();
+        let blas = snap.rt_blas.min(99_999);
+        let tlas = snap.rt_tlas.min(9_999);
+        let s = format!("RT {mode}  BLAS {blas}  TLAS {tlas}");
+        if s.len() <= COLUMNS as usize {
+            s
+        } else {
+            format!("RT {mode} BLAS {blas} TLAS {tlas}")
+        }
+    } else {
+        "RT OFF".to_owned()
+    };
+    let line6 = {
+        let (r, s, p, w) = (ms_c(d.rec_ms), ms_c(d.sub_ms), ms_c(d.pres_ms), ms_c(d.wait_ms));
+        let wide = format!("REC {r:.1}  SUB {s:.1}  PRES {p:.1}  WAIT {w:.1}");
+        if wide.len() <= COLUMNS as usize {
+            wide
+        } else {
+            format!("REC {r:.1} SUB {s:.1} PRES {p:.1} WAIT {w:.1}")
+        }
+    };
+    let line7 = {
+        let (pr, pi, ws) = (ms_c(d.prep_ms), ms_c(d.preimp_ms), ms_c(d.wsync_ms));
+        let wide = format!("PREP {pr:.1}  PREIMP {pi:.1}  WSYNC {ws:.1} MS");
+        if wide.len() <= COLUMNS as usize {
+            wide
+        } else {
+            format!("PREP {pr:.1} PREIMP {pi:.1} WSYNC {ws:.1} MS")
+        }
+    };
+    let line8 = format!(
+        "DRAWS {:.0}  MESH {:.0}  DISP {:.0}",
+        d.draws.clamp(0.0, 99_999.0),
+        d.mesh_draws.clamp(0.0, 99_999.0),
+        d.dispatches.clamp(0.0, 99_999.0),
+    );
+    let line9 = format!(
+        "RAM {:.1} GB  FREE {:.1}/{:.0} GB",
+        gb(private_ram).clamp(0.0, 999.9),
+        gb(pc.free).clamp(0.0, 999.9),
+        gb(pc.total).clamp(0.0, 9999.0),
+    );
+    let vram_used = gb(snap.vram_used_bytes).clamp(0.0, 999.9);
+    let vram_budget = gb(snap.vram_budget_bytes).clamp(0.0, 999.9);
+    let tex_gb = (snap.tex_mb as f64 / 1024.0).clamp(0.0, 999.9);
+    let slab_gb = (snap.vram_slab_mb as f64 / 1024.0).clamp(0.0, 999.9);
+    let line10 = {
+        let wide = format!("VRAM {vram_used:.1}/{vram_budget:.1} GB  TEX {tex_gb:.1}  SLAB {slab_gb:.1}");
+        if wide.len() <= COLUMNS as usize {
+            wide
+        } else {
+            format!("VRAM {vram_used:.1}/{vram_budget:.1}G TEX {tex_gb:.1} SLAB {slab_gb:.1}")
+        }
+    };
+    let line11 = format!("CPU GAME {:.0}%  PC {:.0}%", pc.cpu_game.clamp(0.0, 100.0), pc.cpu_pc.clamp(0.0, 100.0));
+    let line12 = {
+        let pso = snap.pso_cached.min(99_999);
+        let pend = snap.pso_slow_pending.min(9_999);
+        let skip = d.skip_pso.clamp(0.0, 9_999.0);
+        let hud = hud_us.min(9_999);
+        let wide = format!("PSO {pso}  PEND {pend}  SKIP {skip:.0}  HUD {hud} US");
+        if wide.len() <= COLUMNS as usize {
+            wide
+        } else {
+            format!("PSO {pso} PEND {pend} SKIP {skip:.0} HUD {hud} US")
+        }
+    };
+    let line13 = if snap.mvfg.mode != crate::vk_mvfg::MvfgMode::Off && snap.mvfg.pace_p50_ms > 0.0 {
+        format!(
+            "MVFG PACE P50 {:.1}  P95 {:.1} MS",
+            ms_c(snap.mvfg.pace_p50_ms),
+            ms_c(snap.mvfg.pace_p95_ms),
+        )
+    } else {
+        format!(
+            "COMMIT LEFT {:.1} GB  PANEL {:.0} US",
+            gb(pc.commit_left).clamp(0.0, 999.9),
+            cost.clamp(0.0, 9_999.0),
+        )
+    };
+    vec![
+        clamp_panel_line(format!("FPS {fps:.1}  FRAME {frame_ms:.1} MS  WORST {worst_ms:.0}")),
+        clamp_panel_line(line2),
+        clamp_panel_line(mvfg_line),
+        clamp_panel_line(line4),
+        clamp_panel_line(line5),
+        clamp_panel_line(line6),
+        clamp_panel_line(line7),
+        clamp_panel_line(line8),
+        clamp_panel_line(line9),
+        clamp_panel_line(line10),
+        clamp_panel_line(line11),
+        clamp_panel_line(line12),
+        clamp_panel_line(line13),
+        LEGEND.to_owned(),
+    ]
+}
+
 /// The buffers of a box that size and format.
 pub(super) struct Buffers {
     shape: Shape,
@@ -496,7 +740,7 @@ impl Buffers {
 }
 
 /// The panel of a presenter.
-pub(super) struct Panel {
+pub(crate) struct Panel {
     since: Instant,
     frames: u32,
     last: Instant,
@@ -504,6 +748,7 @@ pub(super) struct Panel {
     /// What this took since the last text.
     cost: Duration,
     before: Counters,
+    vk_before: Option<crate::vulkan_bridge::VkHudTelemetrySnapshot>,
     lines: Vec<String>,
     changed: bool,
     buffers: Option<Buffers>,
@@ -517,7 +762,7 @@ pub(super) struct Panel {
 }
 
 impl Panel {
-    pub(super) fn new() -> Panel {
+    pub(crate) fn new() -> Panel {
         let now = Instant::now();
         Panel {
             since: now,
@@ -526,6 +771,7 @@ impl Panel {
             worst: 0.0,
             cost: Duration::ZERO,
             before: Counters::default(),
+            vk_before: None,
             lines: Vec::new(),
             changed: false,
             buffers: None,
@@ -536,8 +782,14 @@ impl Panel {
         }
     }
 
-    /// The PC's numbers now, and a sample for each graph.
-    fn sample(&mut self, fps: f64, host: &Host) -> Pc {
+    /// Updates the swapchain output size used by the Vulkan panel header row.
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn set_output(&mut self, width: u32, height: u32) {
+        self.output = (width, height);
+    }
+
+    /// The PC's numbers now, and a sample for each graph using explicit VRAM `(used, budget)`.
+    fn sample_with_vram(&mut self, fps: f64, used: u64, budget: u64) -> Pc {
         let now = (cpu_times(), Instant::now());
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
         let (cpu_game, cpu_pc) = match self.cpu.replace(now) {
@@ -546,7 +798,6 @@ impl Panel {
         };
         let (free, total, commit_left) = pc_memory();
         let (_, private) = process_memory();
-        let [budget, used, ..] = host.video_memory().unwrap_or_default();
         let ratio = |a: u64, b: u64| if b == 0 { 0.0 } else { a as f32 / b as f32 };
         let samples = [(fps / 60.0) as f32, (cpu_game / 100.0) as f32, ratio(private, total), ratio(used, budget)];
         for (graph, sample) in self.history.iter_mut().zip(samples) {
@@ -558,9 +809,15 @@ impl Panel {
         Pc { cpu_game, cpu_pc, free, total, commit_left }
     }
 
+    /// The PC's numbers now, and a sample for each graph.
+    fn sample(&mut self, fps: f64, host: &Host) -> Pc {
+        let [budget, used, ..] = host.video_memory().unwrap_or_default();
+        self.sample_with_vram(fps, used, budget)
+    }
+
     /// A frame was presented; `line`: the counters go back to 0 right behind
     /// this call. (Not shown it asks for the key's state and no more.)
-    pub(super) fn frame(&mut self, line: bool) {
+    pub(crate) fn frame(&mut self, line: bool) {
         if let Some(kind) = flush_pressed() {
             crate::resource::ask_flush(kind);
         }
@@ -569,13 +826,23 @@ impl Panel {
         }
         if !shown().load(Ordering::Relaxed) {
             self.frames = 0;
+            self.vk_before = None;
             return;
         }
         let now = Instant::now();
         if self.frames == 0 && now - self.last > 2 * EVERY {
             // (Shown from here on.)
             (self.since, self.last, self.worst, self.before) = (now, now, 0.0, Counters::now());
+            self.vk_before = crate::vulkan_bridge::bypass_d3d12()
+                .then(crate::vulkan_bridge::hud_telemetry_snapshot)
+                .flatten();
             self.frames = 0;
+        }
+        if self.frames == 0
+            && self.vk_before.is_none()
+            && crate::vulkan_bridge::bypass_d3d12()
+        {
+            self.vk_before = crate::vulkan_bridge::hud_telemetry_snapshot();
         }
         self.frames += 1;
         self.worst = self.worst.max((now - self.last).as_secs_f64() * 1e3);
@@ -584,18 +851,74 @@ impl Panel {
         if elapsed < EVERY && !(line && elapsed * 2 >= EVERY) {
             return;
         }
-        let Some(host) = super::host() else { return };
         let frames = f64::from(self.frames);
+        let cost = self.cost.as_secs_f64() * 1e6 / frames;
+        let ms = elapsed.as_secs_f64() * 1e3 / frames;
+        let fps = 1e3 / ms.max(0.001);
+        if crate::vulkan_bridge::bypass_d3d12() {
+            let Some(snap) = crate::vulkan_bridge::hud_telemetry_snapshot() else { return };
+            let before = self.vk_before.unwrap_or(snap);
+            let deltas = VkPanelDeltas::between(&before, &snap, frames, elapsed.as_secs_f64());
+            self.vk_before = Some(snap);
+            let pc = self.sample_with_vram(fps, snap.vram_used_bytes, snap.vram_budget_bytes);
+            let (_, private) = process_memory();
+            let hud_us = super::menu::vk_hud_last_record_us();
+            self.lines = text_vk(&deltas, &snap, ms, self.worst, cost, hud_us, pc, private, self.output);
+            self.changed = true;
+            (self.since, self.frames, self.worst) = (now, 0, 0.0);
+            self.cost = now.elapsed();
+            return;
+        }
+        let Some(host) = super::host() else { return };
         let counters = Counters::now();
         let c = counters.since(self.before, frames);
         self.before = counters;
-        let cost = self.cost.as_secs_f64() * 1e6 / frames;
-        let ms = elapsed.as_secs_f64() * 1e3 / frames;
-        let pc = self.sample(1e3 / ms.max(0.001), host);
+        let pc = self.sample(fps, host);
         self.lines = text(&c, ms, self.worst, cost, pc, self.output, host);
         self.changed = true;
         (self.since, self.frames, self.worst) = (now, 0, 0.0);
         self.cost = now.elapsed();
+    }
+
+    /// Queries placement and dirty state for Vulkan CPU HUD painting (does not clear dirty yet).
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn vk_state(
+        &mut self,
+        (width, height): (u32, u32),
+        bpp: usize,
+    ) -> Option<HudPaint> {
+        self.output = (width, height);
+        if !shown().load(Ordering::Relaxed) || self.lines.is_empty() || width == 0 || height == 0 {
+            return None;
+        }
+        let sc = scale(height);
+        let (w, h) = size(PANEL, sc);
+        Some(HudPaint {
+            x: 0,
+            y: 0,
+            w,
+            h,
+            bpp,
+            dirty: self.changed,
+            tag: 0,
+        })
+    }
+
+    /// Paints the panel into `out` (tight row pitch `w * bpp`) and clears its dirty flag.
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn vk_paint(
+        &mut self,
+        height: u32,
+        colours: [&[u8]; 2],
+        out: &mut Vec<u8>,
+    ) {
+        let began = Instant::now();
+        let sc = scale(height);
+        let (w, h) = size(PANEL, sc);
+        let pitch = w as usize * colours[0].len();
+        painted_into(&self.lines, &self.history, PANEL, sc, colours, pitch, h, out);
+        self.changed = false;
+        self.cost += began.elapsed();
     }
 
     /// Records the copy of the box onto `back`, a buffer of the swap chain of
@@ -642,7 +965,7 @@ const NOTICE_COLUMNS: u32 = 52;
 /// for the first [`NOTICE_FOR`] of a run (`crate::streamline::notice`), and
 /// what HDR output was chosen and why (`crate::hdr::notice`); in every
 /// build, nothing without a notice.
-pub(super) struct Notice {
+pub(crate) struct Notice {
     lines: Vec<String>,
     shape: Shape,
     since: Option<Instant>,
@@ -652,7 +975,7 @@ pub(super) struct Notice {
 }
 
 impl Notice {
-    pub(super) fn new() -> Notice {
+    pub(crate) fn new() -> Notice {
         // The first start of a new victory.exe says first that it restarts by itself (menu.rs).
         let warmup = super::menu::warmup_seconds().map(super::menu::warmup_notice).unwrap_or_default();
         // What the start itself has to say comes before both, with an empty line after it.
@@ -661,10 +984,16 @@ impl Notice {
             start.push(String::new());
         }
         // HDR last: made in `presenter` after the swap chain answered, so it says what the chain is.
+        // On Vulkan Native (`VICTORY_VK_BYPASS_D3D12=1`), omit D3D12 Streamline/DLSS/FSR notices.
+        let sl_notice = if crate::vulkan_bridge::bypass_d3d12() {
+            Vec::new()
+        } else {
+            crate::streamline::notice()
+        };
         let lines: Vec<String> = start
             .into_iter()
             .chain(warmup)
-            .chain(crate::streamline::notice())
+            .chain(sl_notice)
             .chain(crate::hdr::notice())
             .map(|l| l.to_ascii_uppercase())
             .collect();
@@ -706,6 +1035,53 @@ impl Notice {
         let at = (width.saturating_sub(w) / 2, 24 * scale);
         buffers.copy(&list.list, back, at, (width, height));
     }
+
+    /// Queries placement and dirty state for Vulkan CPU HUD painting.
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn vk_state(
+        &mut self,
+        (width, height): (u32, u32),
+        bpp: usize,
+    ) -> Option<HudPaint> {
+        if self.done || width == 0 || height == 0 {
+            return None;
+        }
+        let since = *self.since.get_or_insert_with(Instant::now);
+        if since.elapsed() > NOTICE_FOR {
+            self.done = true;
+            return None;
+        }
+        let sc = scale(height);
+        let (w, h) = size(self.shape, sc);
+        if w == 0 || h == 0 {
+            self.done = true;
+            return None;
+        }
+        Some(HudPaint {
+            x: width.saturating_sub(w) / 2,
+            y: 24 * sc,
+            w,
+            h,
+            bpp,
+            dirty: !self.written,
+            tag: 0,
+        })
+    }
+
+    /// Paints the startup notice into `out` (tight row pitch `w * bpp`).
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn vk_paint(
+        &mut self,
+        height: u32,
+        colours: [&[u8]; 2],
+        out: &mut Vec<u8>,
+    ) {
+        let sc = scale(height);
+        let (w, h) = size(self.shape, sc);
+        let pitch = w as usize * colours[0].len();
+        painted_into(&self.lines, &[], self.shape, sc, colours, pitch, h, out);
+        self.written = true;
+    }
 }
 
 /// Whether the performance explainer is shown (`VICTORY_ADVISOR=1`; the settings menu's
@@ -721,19 +1097,10 @@ const ADVISOR: Shape = Shape { columns: 68, lines: 9, graphs: 0 };
 const ADVICE_LINES: usize = 7;
 
 /// F2 was pressed since the last call, with one of our windows in front: the explainer is
-/// shown or hidden.
+/// shown or hidden (latched every 10 ms by `menu::watch_keys`).
 fn f2_pressed() -> bool {
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_F2;
-    static DOWN: AtomicBool = AtomicBool::new(false);
-    // SAFETY: a plain query.
-    let down = unsafe { GetAsyncKeyState(i32::from(VK_F2)) } < 0;
-    if DOWN.swap(down, Ordering::Relaxed) || !down {
-        return false;
-    }
-    let mut process = 0;
-    // SAFETY: plain queries; room for the answer.
-    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
-    process == std::process::id()
+    super::menu::watch_keys();
+    super::menu::take_f2_pressed()
 }
 
 /// How long the explainer is shown on the first start of a build, whether it is asked for.
@@ -782,6 +1149,8 @@ struct Sample {
     rays: bool,
     dlss: Option<&'static str>,
     framegen: u32,
+    /// Native Vulkan bypass backend active (recommends MVFG / Sharpen / Render Scale, not DLSS).
+    vk_native: bool,
 }
 
 /// The explainer's lines for `s`: a headline, then each cause with what helps.
@@ -795,7 +1164,15 @@ fn advice(s: &Sample) -> Vec<String> {
     };
     let capped = s.cap > 0.0 && s.fps >= s.cap * 0.95;
     let gpu = s.gpu_ms >= s.ms * 0.85 || s.wait_ms >= s.ms * 0.25;
-    let gpu_help = if s.rays {
+    let gpu_help = if s.vk_native {
+        if s.rays {
+            "TURN OFF RAY TRACING IN F1, OR LOWER RENDER SCALE"
+        } else if s.framegen < 2 {
+            "TURN ON VULKAN FRAMEGEN (MVFG) OR LOWER RENDER SCALE IN F1"
+        } else {
+            "LOWER RENDER SCALE OR ADJUST VULKAN SHARPEN IN F1"
+        }
+    } else if s.rays {
         "TURN OFF RAY TRACING IN F1, OR PICK A LOWER DLSS MODE"
     } else if matches!(s.dlss, Some("quality" | "dlaa") | None) {
         "SET DLSS TO BALANCED OR PERFORMANCE IN F1"
@@ -807,9 +1184,14 @@ fn advice(s: &Sample) -> Vec<String> {
     let gpu_line = |lead: &str| format!("{lead}: YOUR GPU IS FULLY BUSY ({:.0} OF EVERY {:.0} MS)", s.gpu_ms, s.ms);
     if s.making > 0 {
         // The processor is making them: what it says of the CPU then is the compiling.
+        let shader_help = if s.vk_native {
+            "WAIT, VULKAN PIPELINES ARE CACHED AUTOMATICALLY FOR NEXT RUN"
+        } else {
+            "WAIT, IT CLEARS BY ITSELF. RUN THE PRELOAD BEFORE PLAYING"
+        };
         add(
             format!("LIMIT: {} SHADERS STILL COMPILING (STUTTER, MISSING OBJECTS)", s.making),
-            "WAIT, IT CLEARS BY ITSELF. RUN THE PRELOAD BEFORE PLAYING",
+            shader_help,
         );
         if gpu {
             add(gpu_line("ALSO"), gpu_help);
@@ -819,7 +1201,13 @@ fn advice(s: &Sample) -> Vec<String> {
     } else if gpu {
         add(gpu_line("LIMIT"), gpu_help);
     } else {
-        let help = if s.framegen < 2 {
+        let help = if s.vk_native {
+            if s.framegen < 2 {
+                "TURN ON VULKAN FRAMEGEN IN F1. LOWER SCALE WILL NOT HELP"
+            } else {
+                "CLOSE BACKGROUND APPS. LOWER RENDER SCALE WILL NOT HELP"
+            }
+        } else if s.framegen < 2 {
             "TURN ON FRAME GENERATION IN F1. LOWER GRAPHICS WILL NOT HELP"
         } else {
             "CLOSE BACKGROUND APPS. LOWER GRAPHICS WILL NOT HELP"
@@ -828,9 +1216,14 @@ fn advice(s: &Sample) -> Vec<String> {
         add(format!("LIMIT: YOUR CPU (THE GPU WAITS {idle:.0} OF EVERY {:.0} MS)", s.ms), help);
     }
     if s.budget > 0.0 && s.vram >= s.budget * 0.97 {
+        let vram_help = if s.vk_native {
+            "LOWER RENDER SCALE IN F1, OR CLOSE APPS THAT USE THE GPU"
+        } else {
+            "A LOWER DLSS MODE, OR CLOSE APPS THAT USE THE GPU"
+        };
         add(
             format!("ALSO: VIDEO MEMORY IS FULL ({:.1} OF {:.1} GB)", s.vram, s.budget),
-            "A LOWER DLSS MODE, OR CLOSE APPS THAT USE THE GPU",
+            vram_help,
         );
     }
     if s.making == 0 && s.dropped >= 1.0 {
@@ -845,10 +1238,11 @@ fn advice(s: &Sample) -> Vec<String> {
 /// The explainer at the top in the middle (`VICTORY_ADVISOR=1`, or F1): what limits the frame
 /// rate now (shaders being made, video memory, the card, the processor or the cap) and what
 /// helps, made again twice a second from the stats panel's counters.
-pub(super) struct Advisor {
+pub(crate) struct Advisor {
     since: Instant,
     frames: u32,
     before: Counters,
+    vk_before: Option<crate::vulkan_bridge::VkHudTelemetrySnapshot>,
     lines: Vec<String>,
     changed: bool,
     buffers: Option<Buffers>,
@@ -865,11 +1259,12 @@ impl Advisor {
         advisor_shown().load(Ordering::Relaxed) || self.first
     }
 
-    pub(super) fn new() -> Advisor {
+    pub(crate) fn new() -> Advisor {
         Advisor {
             since: Instant::now(),
             frames: 0,
             before: Counters::default(),
+            vk_before: None,
             lines: Vec::new(),
             changed: false,
             buffers: None,
@@ -880,7 +1275,7 @@ impl Advisor {
     }
 
     /// A frame was presented.
-    pub(super) fn frame(&mut self) {
+    pub(crate) fn frame(&mut self) {
         if f2_pressed() {
             // On during the first start's minute: kept on. Off: off, that minute too.
             let on = !self.on();
@@ -894,30 +1289,61 @@ impl Advisor {
         }
         if !self.on() {
             self.frames = 0;
+            self.vk_before = None;
             return;
         }
         let now = Instant::now();
         if self.frames == 0 {
             (self.since, self.before) = (now, Counters::now());
+            self.vk_before = crate::vulkan_bridge::bypass_d3d12()
+                .then(crate::vulkan_bridge::hud_telemetry_snapshot)
+                .flatten();
         }
         self.frames += 1;
         let elapsed = now - self.since;
         if elapsed < EVERY || self.frames < 2 {
             return;
         }
-        let Some(host) = super::host() else { return };
         let frames = f64::from(self.frames - 1);
+        let ms = elapsed.as_secs_f64() * 1e3 / frames;
+        let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+        let cap = std::env::var("VICTORY_MENU_FPS").ok().and_then(|v| v.parse::<f64>().ok()).filter(|&c| c < 1000.0);
+        if crate::vulkan_bridge::bypass_d3d12() {
+            let Some(snap) = crate::vulkan_bridge::hud_telemetry_snapshot() else { return };
+            let before = self.vk_before.unwrap_or(snap);
+            let deltas = VkPanelDeltas::between(&before, &snap, frames, elapsed.as_secs_f64());
+            self.vk_before = Some(snap);
+            let wait_ms = deltas.wait_ms.min(ms);
+            let gpu_ms = if wait_ms >= ms * 0.25 { ms } else { wait_ms };
+            let sample = Sample {
+                fps: 1e3 / ms.max(0.001),
+                ms,
+                gpu_ms,
+                wait_ms,
+                making: snap.pso_slow_pending,
+                dropped: deltas.skip_pso,
+                vram: gb(snap.vram_used_bytes),
+                budget: gb(snap.vram_budget_bytes),
+                cap: cap.unwrap_or(0.0),
+                rays: snap.rt_active,
+                dlss: None,
+                framegen: snap.mvfg.mode.multiplier(),
+                vk_native: true,
+            };
+            self.lines = advice(&sample);
+            self.changed = true;
+            (self.since, self.frames) = (now, 1);
+            return;
+        }
+        let Some(host) = super::host() else { return };
         let counters = Counters::now();
         let c = counters.since(self.before, frames);
         self.before = counters;
-        let ms = elapsed.as_secs_f64() * 1e3 / frames;
         let [budget, used, _, _] = host.video_memory().unwrap_or_default();
-        let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
         let dlss = crate::streamline::upscaled_lately().map(|(mode, ..)| mode);
         let dlss = dlss.and_then(|m| {
             ["quality", "balanced", "performance", "ultraperformance", "dlaa"].into_iter().find(|k| m.eq_ignore_ascii_case(k))
         });
-        let cap = std::env::var("VICTORY_MENU_FPS").ok().and_then(|v| v.parse::<f64>().ok()).filter(|&c| c < 1000.0);
         let sample = Sample {
             fps: 1e3 / ms.max(0.001),
             ms,
@@ -931,10 +1357,59 @@ impl Advisor {
             rays: std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1"),
             dlss,
             framegen: crate::streamline::shown_per_frame(),
+            vk_native: false,
         };
         self.lines = advice(&sample);
         self.changed = true;
         (self.since, self.frames) = (now, 1);
+    }
+
+    /// Queries placement and dirty state for Vulkan CPU HUD painting.
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn vk_state(
+        &mut self,
+        (width, height): (u32, u32),
+        bpp: usize,
+        notice: bool,
+    ) -> Option<HudPaint> {
+        if notice || !self.on() || self.lines.is_empty() || width == 0 || height == 0 {
+            return None;
+        }
+        if self.first && self.first_since.is_none() {
+            self.first_since = Some(Instant::now());
+        }
+        let sc = scale(height);
+        let (w, h) = size(ADVISOR, sc);
+        Some(HudPaint {
+            x: width.saturating_sub(w) / 2,
+            y: 0,
+            w,
+            h,
+            bpp,
+            dirty: self.changed,
+            tag: u64::from(self.first && !advisor_shown().load(Ordering::Relaxed)),
+        })
+    }
+
+    /// Paints the advisor into `out` (tight row pitch `w * bpp`) and clears its dirty flag.
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn vk_paint(
+        &mut self,
+        height: u32,
+        colours: [&[u8]; 2],
+        out: &mut Vec<u8>,
+    ) {
+        let sc = scale(height);
+        let (w, h) = size(ADVISOR, sc);
+        let pitch = w as usize * colours[0].len();
+        let mut lines = self.lines.clone();
+        lines.resize(ADVICE_LINES, String::new());
+        if self.first && !advisor_shown().load(Ordering::Relaxed) {
+            lines.extend(FIRST_START.map(str::to_owned));
+        }
+        lines.resize(ADVISOR.lines as usize, String::new());
+        painted_into(&lines, &[], ADVISOR, sc, colours, pitch, h, out);
+        self.changed = false;
     }
 
     /// Records the copy of the box onto `back` (as [`Panel::draw`]), at the top in the middle;
@@ -980,7 +1455,7 @@ impl Advisor {
 
 impl Notice {
     /// Whether the start's notice is still due.
-    pub(super) fn showing(&self) -> bool {
+    pub(crate) fn showing(&self) -> bool {
         !self.done
     }
 }
@@ -1149,6 +1624,127 @@ mod tests {
         for line in lines.iter().chain(&cpu).chain(&busy).chain(&skipped).chain(&capped).chain(&compiling).chain(&first) {
             assert!(line.len() <= ADVISOR.columns as usize, "{line}");
             assert!(line.bytes().all(|b| b == b' ' || glyph(b) != glyph(b'~')), "{line}");
+        }
+    }
+
+    #[test]
+    fn vulkan_panel_lines_fit_and_have_valid_glyphs() {
+        use crate::vk_mvfg::{MvfgMode, MvfgTelemetry};
+        let pc = Pc {
+            cpu_game: 34.0,
+            cpu_pc: 48.0,
+            free: 18u64 << 30,
+            total: 32u64 << 30,
+            commit_left: 24u64 << 30,
+        };
+        let deltas = VkPanelDeltas {
+            rec_ms: 11.2,
+            sub_ms: 0.4,
+            pres_ms: 0.9,
+            wait_ms: 14.1,
+            prep_ms: 1.8,
+            preimp_ms: 0.7,
+            wsync_ms: 9.4,
+            draws: 1420.0,
+            mesh_draws: 680.0,
+            dispatches: 210.0,
+            skip_pso: 3.0,
+            out_fps: 54.8,
+            d_gen: 14,
+            d_ofa: 14,
+            d_bypass: 0,
+        };
+        let cases = [
+            (MvfgMode::Off, false, 0, 0, false, "off", 0.0f32, "mailbox"),
+            (MvfgMode::X2, false, 14, 14, true, "native-card", 0.35, "fifo"),
+            (MvfgMode::X2, false, 14, 0, true, "native", 0.50, "fifo_relaxed"),
+            (MvfgMode::X2, true, 0, 0, true, "check-guided", 0.70, "immediate"),
+            (MvfgMode::X3, false, 28, 28, true, "native-card", 1.00, "fifo"),
+        ];
+        for (mode, gate, gen_frames, ofa, rt_active, rt_mode, sharpen, pm) in cases {
+            let snap = crate::vulkan_bridge::VkHudTelemetrySnapshot {
+                rec_us: 100_000,
+                submit_us: 10_000,
+                present_us: 20_000,
+                wait_us: 50_000,
+                submit_prep_us: 30_000,
+                preimport_us: 15_000,
+                watch_sync_us: 25_000,
+                draws: 14_200,
+                mesh_draws: 6_800,
+                dispatches: 2_100,
+                pso_cached: 3395,
+                pso_slow_pending: 12,
+                skip_draw_pso: 30,
+                vram_used_bytes: (52u64 << 30) / 10,
+                vram_budget_bytes: 8u64 << 30,
+                tex_mb: 1945,
+                vram_slab_mb: 1228,
+                rt_active,
+                rt_mode,
+                rt_blas: 412,
+                rt_tlas: 1,
+                sharpen,
+                ll2: true,
+                present_mode: pm,
+                mvfg: MvfgTelemetry {
+                    mode,
+                    generated_frames: gen_frames,
+                    scene_cuts: 12,
+                    ofa_frames: ofa,
+                    bypass_frames: u64::from(gate) * 10,
+                    gate_active: gate,
+                    present_mode: pm,
+                    pace_p50_ms: if mode == MvfgMode::Off { 0.0 } else { 18.2 },
+                    pace_p95_ms: if mode == MvfgMode::Off { 0.0 } else { 21.4 },
+                },
+            };
+            let mut d = deltas;
+            d.d_gen = gen_frames;
+            d.d_ofa = ofa;
+            d.d_bypass = u64::from(gate) * 10;
+            let lines = text_vk(&d, &snap, 36.5, 48.0, 22.0, 28, pc, 9u64 << 30, (1920, 1080));
+            assert_eq!(lines.len(), LINES as usize);
+            assert_eq!(lines.last().unwrap(), LEGEND);
+            for line in &lines {
+                assert!(line.len() <= COLUMNS as usize, "too wide: {line}");
+                assert!(
+                    line.bytes().all(|b| b == b' ' || glyph(b.to_ascii_uppercase()) != glyph(b'#')),
+                    "invalid glyph in: {line}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn vulkan_advisor_recommends_mvfg_and_render_scale_not_dlss() {
+        let base = Sample {
+            fps: 24.0,
+            ms: 41.6,
+            gpu_ms: 40.0,
+            wait_ms: 15.0,
+            budget: 8.0,
+            vram: 7.9,
+            rays: true,
+            framegen: 1,
+            vk_native: true,
+            ..Sample::default()
+        };
+        let cases = [
+            base,
+            Sample { rays: false, ..base },
+            Sample { rays: false, framegen: 2, ..base },
+            Sample { gpu_ms: 4.0, wait_ms: 4.0, framegen: 1, ..base },
+            Sample { gpu_ms: 4.0, wait_ms: 4.0, framegen: 2, ..base },
+            Sample { making: 25, ..base },
+        ];
+        for s in cases {
+            let lines = advice(&s);
+            for line in &lines {
+                assert!(!line.contains("DLSS"), "Vulkan advisor mentioned DLSS: {line}");
+                assert!(line.len() <= ADVISOR.columns as usize, "too wide: {line}");
+                assert!(line.bytes().all(|b| b == b' ' || glyph(b) != glyph(b'~')), "bad glyph: {line}");
+            }
         }
     }
 }

@@ -4412,6 +4412,15 @@ struct Deferred {
     back_wanted: Vec<crate::texback::Target>,
     /// Those copies, whose texels go to title memory once the list has run.
     texture_backs: Vec<crate::texback::Back>,
+    /// Title texture readback targets (`VICTORY_TEXTURE_BACK`) registered eagerly
+    /// at write time under Vulkan bypass so tickets track pre-close `replaced` /
+    /// `remapped` / `released` invalidations without touching freed `Resource`s at
+    /// `HostList::close()`.
+    vk_back_wanted: Vec<crate::texback::VkTarget>,
+    /// Guest title memory ranges `[start, end)` written asynchronously by Vulkan
+    /// texture readbacks (`VkCmd::TexBack` / `VkCmd::ReadBackTexture`), treated
+    /// identically to `backs`/`texture_backs` by `joinable_vk`.
+    vk_texback_ranges: Vec<(usize, usize)>,
     /// Whether the indirect-work budget is zeroed for this recording (a
     /// step on the CPU, or in the list for the card's copy).
     budget_zeroed: bool,
@@ -4494,6 +4503,8 @@ impl Deferred {
         self.backs.clear();
         self.back_wanted.clear();
         self.texture_backs.clear();
+        self.vk_back_wanted.clear();
+        self.vk_texback_ranges.clear();
         self.budget_zeroed = false;
         self.indirect_readable = 0;
         self.framegen_camera = Default::default();
@@ -6063,6 +6074,7 @@ struct VkListKey {
     writes_len: usize,
     backs_len: usize,
     tex_backs_len: usize,
+    vk_texback_ranges_len: usize,
 }
 
 impl VkListKey {
@@ -6075,6 +6087,7 @@ impl VkListKey {
             writes_len: d.writes.len(),
             backs_len: d.backs.len(),
             tex_backs_len: d.texture_backs.len(),
+            vk_texback_ranges_len: d.vk_texback_ranges.len(),
         }
     }
 
@@ -6103,9 +6116,12 @@ impl VkListSummary {
         copy_is_gpu_only: &impl Fn(usize, usize, usize) -> bool,
     ) -> (VkListKey, Self) {
         let key = VkListKey::from_ptr_and_deferred(ptr, d);
-        let has_backs = !d.backs.is_empty() || !d.texture_backs.is_empty();
-        let mut cpu_raw: Vec<(usize, usize)> =
-            Vec::with_capacity(d.writes.len() + d.backs.len() + d.texture_backs.len());
+        let has_backs = !d.backs.is_empty()
+            || !d.texture_backs.is_empty()
+            || !d.vk_texback_ranges.is_empty();
+        let mut cpu_raw: Vec<(usize, usize)> = Vec::with_capacity(
+            d.writes.len() + d.backs.len() + d.texture_backs.len() + d.vk_texback_ranges.len(),
+        );
         cpu_raw.extend(d.writes.iter().map(|&(at, _, bytes)| (at, at + bytes)));
         cpu_raw.extend(
             d.backs
@@ -6113,6 +6129,7 @@ impl VkListSummary {
                 .map(|&(_, at, [row, rows, pitch])| (at, at + rows.saturating_sub(1) * pitch + row)),
         );
         cpu_raw.extend(d.texture_backs.iter().map(crate::texback::Back::range));
+        cpu_raw.extend(d.vk_texback_ranges.iter().copied());
         let mut cpu_written = Vec::new();
         if !cpu_raw.is_empty() {
             join_ranges(&mut cpu_written, cpu_raw);
@@ -6502,6 +6519,7 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
         written.extend(deferred.writes.iter().map(|&(at, _, bytes)| (at, at + bytes)));
         written.extend(deferred.backs.iter().map(|&(_, at, [row, rows, pitch])| (at, at + rows.saturating_sub(1) * pitch + row)));
         written.extend(deferred.texture_backs.iter().map(crate::texback::Back::range));
+        written.extend(deferred.vk_texback_ranges.iter().copied());
     }
     let mut joined = Vec::new();
     join_ranges(&mut joined, written);
@@ -11945,6 +11963,20 @@ impl HostList {
         self.left_open[0].store(0, Ordering::Release);
         self.flush_indirect();
         if crate::vulkan_bridge::bypass_d3d12() {
+            let vk_wanted = std::mem::take(&mut self.deferred().vk_back_wanted);
+            if !vk_wanted.is_empty() {
+                let mut ranges = Vec::with_capacity(vk_wanted.len());
+                for target in vk_wanted {
+                    if !target.fresh() {
+                        continue;
+                    }
+                    ranges.push(target.range());
+                    crate::vulkan_bridge::record_texback(self.vk_id(), target);
+                }
+                if !ranges.is_empty() {
+                    self.deferred().vk_texback_ranges.extend(ranges);
+                }
+            }
             self.card_budget_out();
             if !coming_at_submit() {
                 self.take_coming();
@@ -12670,6 +12702,44 @@ impl HostList {
         }
     }
 
+    /// Under Vulkan bypass, eagerly registers a `VkTarget` for a texture write
+    /// (UAV, render target, UAV clear, or texture copy destination) while the
+    /// title `Resource` is guaranteed live, so tickets catch any `released` /
+    /// `replaced` / `remapped` invalidation before `HostList::close()`. Fast
+    /// lock-free return for non-wanted textures.
+    pub(crate) fn vk_texture_written(&self, resource: usize) {
+        if resource == 0 || !crate::texback::wanted(resource as crate::object::This) {
+            return;
+        }
+        {
+            let deferred = self.deferred();
+            if deferred
+                .vk_back_wanted
+                .iter()
+                .any(|t| t.resource == resource && t.fresh())
+            {
+                return;
+            }
+        }
+        // Build `VkTarget` outside `self.deferred()` lock to avoid lock nesting
+        // with `watch::title_memory_reading()` and `texback::TICKETS`.
+        let Some(target) = crate::texback::VkTarget::new(resource as crate::object::This) else {
+            return;
+        };
+        let mut deferred = self.deferred();
+        if let Some(entry) = deferred
+            .vk_back_wanted
+            .iter_mut()
+            .find(|t| t.resource == resource)
+        {
+            if !entry.fresh() {
+                *entry = target;
+            }
+        } else {
+            deferred.vk_back_wanted.push(target);
+        }
+    }
+
     /// A draw or dispatch being prepared writes title texture `resource`
     /// through unordered access: if it is of a kind copied back
     /// ([`crate::texback`]), the list copies it when it closes.
@@ -13023,7 +13093,9 @@ impl HostList {
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
                 && deferred.backs.is_empty()
-                && deferred.texture_backs.is_empty())
+                && deferred.texture_backs.is_empty()
+                && deferred.vk_back_wanted.is_empty()
+                && deferred.vk_texback_ranges.is_empty())
             {
                 return false;
             }
@@ -13272,6 +13344,15 @@ impl HostList {
     /// the list is reset.
     pub(crate) fn defer_read_back(&self, buffer: crate::texback::ReadBack, dst: *mut u8, [row, rows, pitch]: [usize; 3]) {
         self.deferred().backs.push((buffer, dst as usize, [row, rows, pitch]));
+    }
+
+    /// Records a guest title memory range `[start, end)` that a Vulkan readback
+    /// (`VkCmd::ReadBackTexture`) on this list writes after GPU completion, so
+    /// `joinable_vk` treats it identically to `deferred.backs`.
+    pub(crate) fn defer_vk_read_back_range(&self, start: usize, end: usize) {
+        if start != 0 && end > start {
+            self.deferred().vk_texback_ranges.push((start, end));
+        }
     }
 
     #[cfg(test)]
@@ -21412,6 +21493,39 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         let key1_after = super::VkListKey::from_ptr_and_deferred(2, &lists[1]);
         assert_ne!(key1_before, key1_after);
         assert_eq!(cache.take_base_gpu_only(7, key1_after), None);
+    }
+
+    #[test]
+    fn vk_join_cache_splits_on_vk_texback_ranges_and_clears_on_reset() {
+        let mut ahead = super::Deferred::default();
+        let mut next = super::Deferred::default();
+        next.copies.push(super::Step::Copy(0x30_0000, 0x40_0000, 0x1000));
+
+        let mut cache = super::VkJoinCache::default();
+        assert!(cache.joinable_vk_deferred(1, &[(10, &ahead)], &[(20, &next)], |_, _, _| true));
+
+        // Recording a Vulkan texback range must invalidate the cached key and force a split,
+        // matching `deferred.backs` / `deferred.texture_backs`.
+        ahead.vk_texback_ranges.push((0x60_0000, 0x64_0000));
+        ahead
+            .vk_back_wanted
+            .push(crate::texback::VkTarget::test_range(0xdead, 0x60_0000, 0x64_0000));
+        assert!(ahead.vk_back_wanted[0].fresh());
+        crate::texback::replaced(0x60_0000);
+        assert!(!ahead.vk_back_wanted[0].fresh(), "pre-close replacement must stale eager VkTarget");
+        assert!(!cache.joinable_vk_deferred(1, &[(10, &ahead)], &[(20, &next)], |_, _, _| true));
+
+        // Summary must include `vk_texback_ranges` in `has_backs`, `cpu_written`, and `all_written`.
+        let (_, summary) = super::VkListSummary::build_from_deferred(10, &ahead, &|_, _, _| true);
+        assert!(summary.has_backs);
+        assert_eq!(summary.cpu_written, vec![(0x60_0000, 0x64_0000)]);
+        assert_eq!(summary.all_written, vec![(0x60_0000, 0x64_0000)]);
+
+        // `Deferred::clear()` clears both `vk_back_wanted` and `vk_texback_ranges` and allows joining again.
+        ahead.clear();
+        assert!(ahead.vk_back_wanted.is_empty());
+        assert!(ahead.vk_texback_ranges.is_empty());
+        assert!(cache.joinable_vk_deferred(1, &[(10, &ahead)], &[(20, &next)], |_, _, _| true));
     }
 
     #[test]

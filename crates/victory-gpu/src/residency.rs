@@ -181,6 +181,7 @@ fn volume_space(root: &str) -> Option<(u64, u64)> {
 // The texture sweep may run for seconds inside a single submitted frame.
 static NEXT_COMMIT_SAMPLE: AtomicU64 = AtomicU64::new(0);
 static AVAILABLE_COMMIT: AtomicU64 = AtomicU64::new(u64::MAX);
+static AVAILABLE_PHYSICAL: AtomicU64 = AtomicU64::new(u64::MAX);
 static RETRY_UPLOAD_AT: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn allocation_error(error: &windows::core::Error) {
@@ -205,7 +206,7 @@ pub(crate) fn upload_refused() -> bool {
     crate::host::coarse_ms() < RETRY_UPLOAD_AT.load(Ordering::Relaxed)
 }
 
-fn sample_commit(now: u64) -> u64 {
+fn sample_memory(now: u64) -> (u64, u64) {
     let next = NEXT_COMMIT_SAMPLE.load(Ordering::Relaxed);
     if now >= next
         && NEXT_COMMIT_SAMPLE
@@ -214,8 +215,13 @@ fn sample_commit(now: u64) -> u64 {
         && let Some(status) = memory_status()
     {
         AVAILABLE_COMMIT.store(available_commit(&status), Ordering::Relaxed);
+        AVAILABLE_PHYSICAL.store(status.ullAvailPhys, Ordering::Relaxed);
     }
-    AVAILABLE_COMMIT.load(Ordering::Relaxed)
+    (AVAILABLE_PHYSICAL.load(Ordering::Relaxed), AVAILABLE_COMMIT.load(Ordering::Relaxed))
+}
+
+fn sample_commit(now: u64) -> u64 {
+    sample_memory(now).1
 }
 
 /// Whether the shared GPU memory budget is under 10 GiB (7.2 GB on a
@@ -309,10 +315,14 @@ fn scaled_default_with(small_ram: bool, found: Option<u64>, small: u64, large: u
 
 fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
     if was {
-        physical < 5 * GIB || commit < 6 * GIB
+        physical < 2560 * MIB || commit < 4096 * MIB
     } else {
-        physical <= 3 * GIB || commit <= 4 * GIB
+        physical <= 1536 * MIB || commit <= 3072 * MIB
     }
+}
+
+fn is_hard_commit_pressure(physical: u64, commit: u64) -> bool {
+    commit <= 4096 * MIB || physical <= 1024 * MIB
 }
 
 /// How full the PC's memory that the card may use is (the shared group of the
@@ -492,6 +502,8 @@ pub(crate) fn shared_refused(size: u64) {
 pub(crate) fn refresh() {
     let Some(status) = memory_status() else { return };
     let (physical, commit) = (status.ullAvailPhys, available_commit(&status));
+    AVAILABLE_PHYSICAL.store(physical, Ordering::Relaxed);
+    AVAILABLE_COMMIT.store(commit, Ordering::Relaxed);
     // The shared group: its budget and use now, and the room they put us in.
     // No answer from the system (or the guard off) leaves the room as it was.
     if guard_on()
@@ -626,6 +638,19 @@ pub(crate) fn critical_commit() -> bool {
     now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) || sample_commit(now) < 1536 * MIB || shared_room() == SharedRoom::Critical
 }
 
+/// True only when commit headroom (`<= 4096 MiB`) or physical free RAM
+/// (`<= 1024 MiB`) is genuinely tight (or after a recent `E_OUTOFMEMORY` /
+/// `SharedRoom::Critical`), keeping `VICTORY_TEXTURE_CATCHUP=1` alive on
+/// 32 GiB hosts that still have > 4 GiB commit and > 1 GiB free physical RAM.
+pub(crate) fn hard_commit_pressure() -> bool {
+    let now = crate::host::coarse_ms();
+    if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) || shared_room() == SharedRoom::Critical {
+        return true;
+    }
+    let (physical, commit) = sample_memory(now);
+    is_hard_commit_pressure(physical, commit)
+}
+
 /// A soft per-frame admission limit. A single texture can cross it. The
 /// queue retains unserved slots so they can be retried on later frames.
 pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited: bool, staging: u64) -> u64 {
@@ -677,12 +702,25 @@ mod tests {
 
     #[test]
     fn either_constraint_enters_pressure_and_both_must_recover() {
-        assert!(next_pressure(false, 12 * GIB, 4 * GIB));
-        assert!(next_pressure(false, 3 * GIB, 16 * GIB));
-        assert!(next_pressure(true, 4 * GIB, 7 * GIB));
-        assert!(next_pressure(true, 6 * GIB, 5 * GIB));
-        assert!(!next_pressure(true, 5 * GIB, 6 * GIB));
-        assert!(!next_pressure(false, 4 * GIB, 5 * GIB));
+        // Enter at physical <= 1536 MiB OR commit <= 3072 MiB.
+        assert!(next_pressure(false, 12 * GIB, 3072 * MIB));
+        assert!(next_pressure(false, 1536 * MIB, 16 * GIB));
+        // 32 GiB Wine host with 3047 MiB physical free and 10,620 MiB commit does NOT latch pressure.
+        assert!(!next_pressure(false, 3047 * MIB, 10620 * MIB));
+        assert!(!next_pressure(false, 1537 * MIB, 3073 * MIB));
+        // Clear only once physical >= 2560 MiB AND commit >= 4096 MiB.
+        assert!(next_pressure(true, 2559 * MIB, 7 * GIB));
+        assert!(next_pressure(true, 6 * GIB, 4095 * MIB));
+        assert!(!next_pressure(true, 2560 * MIB, 4096 * MIB));
+    }
+
+    #[test]
+    fn hard_commit_pressure_thresholds_protect_catchup_without_oom() {
+        assert!(!is_hard_commit_pressure(3047 * MIB, 10620 * MIB));
+        assert!(!is_hard_commit_pressure(1025 * MIB, 4097 * MIB));
+        assert!(is_hard_commit_pressure(1024 * MIB, 10620 * MIB));
+        assert!(is_hard_commit_pressure(3047 * MIB, 4096 * MIB));
+        assert!(is_hard_commit_pressure(983 * MIB, 10620 * MIB));
     }
 
     /// The room's lines on the budget of a 16 GB PC (7463 MiB), counted in
@@ -746,7 +784,7 @@ mod tests {
     /// the switch enters pressure on it, the guard is under its floor too.
     #[test]
     fn the_guard_is_under_its_floor_where_the_pressure_switch_enters() {
-        for commit in [0, GIB, 4 * GIB - 1] {
+        for commit in [0, GIB, 3072 * MIB] {
             let f = crate::memguard::figures_of(64 * GIB, 64 * GIB, commit, 0);
             let floors = crate::memguard::floors_of(None, None, None);
             assert_ne!(crate::memguard::decide(0, 0, Some(f), floors), crate::memguard::Verdict::Allow);

@@ -1471,7 +1471,9 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
             // SAFETY: an open list and live textures.
-            if !crate::vulkan_bridge::bypass_d3d12() {
+            if crate::vulkan_bridge::bypass_d3d12() {
+                list.vk_texture_written(dst as usize);
+            } else {
                 unsafe { list.list.CopyResource(to, from) };
             }
             // As for a region copy (`crate::resource::placed_twins`).
@@ -1500,7 +1502,9 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
                     crate::vulkan_bridge::record_copy_resource(list.vk_id(), src as usize, twin as usize);
                 }
                 // SAFETY: an open list; live textures laid out alike.
-                if !crate::vulkan_bridge::bypass_d3d12() {
+                if crate::vulkan_bridge::bypass_d3d12() {
+                    list.vk_texture_written(twin as usize);
+                } else {
                     unsafe { list.list.CopyResource(other, from) };
                 }
             }
@@ -1776,7 +1780,11 @@ extern "system" fn copy_texture_region(
         }
         // SAFETY: an open list; both locations in the host's layout, naming
         // live resources; the box is the title's (same layout).
-        if !crate::vulkan_bridge::bypass_d3d12() {
+        if crate::vulkan_bridge::bypass_d3d12() {
+            if dst.kind != FOOTPRINT {
+                list.vk_texture_written(dst.resource as usize);
+            }
+        } else {
             unsafe {
                 list.list.CopyTextureRegion(
                     (&raw const to_location).cast(),
@@ -1843,7 +1851,11 @@ extern "system" fn copy_texture_region(
                 }
             }
             // SAFETY: as above; the twin is laid out as the destination.
-            if !crate::vulkan_bridge::bypass_d3d12() {
+            if crate::vulkan_bridge::bypass_d3d12() {
+                if dst.kind != FOOTPRINT {
+                    list.vk_texture_written(twin as usize);
+                }
+            } else {
                 unsafe {
                     list.list.CopyTextureRegion(
                         (&raw const location).cast(),
@@ -1898,6 +1910,11 @@ fn read_back(
     let bytes = pitch * (rows - 1) + row;
     let data = buffer_range(dst.resource, dst.footprint.offset, bytes).ok_or("a destination outside its buffer")?;
     if crate::vulkan_bridge::bypass_d3d12() {
+        if let Some(texture) = crate::resource::host_resource(src.resource)
+            && crate::texture::title_written(texture)
+        {
+            crate::texture::upload(list, src.resource, texture);
+        }
         let sbox = (!source_box.is_null()).then(|| unsafe { *source_box });
         crate::vulkan_bridge::record_read_back_texture(
             list.vk_id(),
@@ -1908,6 +1925,10 @@ fn read_back(
             row as usize,
             rows as usize,
             pitch as usize,
+        );
+        list.defer_vk_read_back_range(
+            data as usize,
+            (data as usize).saturating_add(bytes as usize),
         );
         return Ok(());
     }
@@ -2105,6 +2126,7 @@ extern "system" fn clear_rtv(
                 *color,
                 vk_rects,
             );
+            list.vk_texture_written(record.resource as usize);
             return;
         }
         let rtv = host.rtv(Some(texture), rtv_desc.as_ref());
@@ -2373,6 +2395,7 @@ fn clear_uav_on_host(
                 );
             }
         }
+        list.vk_texture_written(resource as usize);
         crate::external::output_written(resource);
         return true;
     }

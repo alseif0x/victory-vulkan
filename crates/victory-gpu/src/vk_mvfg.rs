@@ -40,7 +40,12 @@
 //! - `LARP_MVFG_OFF`: optional comma-separated debug flags (`nogap,noedge,noshade,nocore,noboth`).
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{AcqRel, Acquire, Relaxed, Release}};
+use std::sync::atomic::{
+    AtomicBool, AtomicU8, AtomicU32, AtomicU64,
+    Ordering::{AcqRel, Acquire, Relaxed, Release},
+};
+#[cfg(feature = "vulkan")]
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -68,6 +73,74 @@ pub const ADAPTIVE_GATE_ENTER_CONSEC: u32 = 3;
 
 /// Consecutive frames above `min_fps + 2.5` required to exit hard bypass.
 pub const ADAPTIVE_GATE_EXIT_CONSEC: u32 = 4;
+
+/// Maximum transient hardware OFA retry attempts per `(width, height)` before backing off
+/// until the scene resolution changes.
+pub const OFA_MAX_TRANSIENT_RETRIES: u32 = 5;
+
+/// Base cooldown in frames for transient OFA error backoff (`60 * 2^attempt`).
+pub const OFA_RETRY_BASE_FRAMES: u64 = 60;
+
+/// Bounded exponential-backoff controller for transient hardware OFA creation/runtime
+/// errors (e.g. VRAM pressure during `vkCreateOpticalFlowSessionNV`).
+///
+/// Permanent hardware incompatibility is latched separately (`ofa_disabled`); transient
+/// errors retry up to [`OFA_MAX_TRANSIENT_RETRIES`] times at `now + 60 * 2^attempt` frames
+/// per `(width, height)`, resetting automatically on any resolution change or successful
+/// OFA execution.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OfaRetryState {
+    pub last_dims: (u32, u32),
+    pub attempts: u32,
+    pub retry_after_frame: u64,
+}
+
+impl OfaRetryState {
+    pub const fn new() -> Self {
+        Self {
+            last_dims: (0, 0),
+            attempts: 0,
+            retry_after_frame: 0,
+        }
+    }
+
+    /// Computes the backoff delay in frames (`60 * 2^attempt`, saturating) for failure index `attempt`.
+    #[inline]
+    pub const fn backoff_frames(attempt: u32) -> u64 {
+        let shift = if attempt > 20 { 20 } else { attempt };
+        OFA_RETRY_BASE_FRAMES.saturating_mul(1u64 << shift)
+    }
+
+    /// Resets attempt counter and cooldown whenever `(width, height)` changes.
+    pub fn on_resolution(&mut self, width: u32, height: u32) {
+        if self.last_dims != (width, height) {
+            self.last_dims = (width, height);
+            self.attempts = 0;
+            self.retry_after_frame = 0;
+        }
+    }
+
+    /// Returns true if an OFA creation attempt is currently permitted at `now_frame`.
+    #[inline]
+    pub const fn can_attempt(&self, now_frame: u64) -> bool {
+        self.attempts <= OFA_MAX_TRANSIENT_RETRIES && now_frame >= self.retry_after_frame
+    }
+
+    /// Records a transient creation/runtime failure at `now_frame` and schedules the next
+    /// retry at `now_frame + 60 * 2^attempt`. Returns `(new_attempts, retry_after_frame)`.
+    pub fn record_failure(&mut self, now_frame: u64) -> (u32, u64) {
+        let delay = Self::backoff_frames(self.attempts);
+        self.retry_after_frame = now_frame.saturating_add(delay);
+        self.attempts = self.attempts.saturating_add(1);
+        (self.attempts, self.retry_after_frame)
+    }
+
+    /// Clears transient failure backoff after a healthy hardware OFA execution.
+    pub fn record_success(&mut self) {
+        self.attempts = 0;
+        self.retry_after_frame = 0;
+    }
+}
 
 /// Default blend weight for photometrically-verified external `VK_NV_optical_flow` vectors.
 pub const DEFAULT_OFA_BLEND: f32 = 0.85;
@@ -188,16 +261,45 @@ pub fn parse_mvfg_mode(
     }
 }
 
-/// Active MVFG mode cached from process environment (`VICTORY_VK_FRAMEGEN` /
-/// `VICTORY_FRAMEGEN` / `LARP_MVFG`). Defaults to `MvfgMode::Off`.
+const MODE_CODE_OFF: u8 = 0;
+const MODE_CODE_X2: u8 = 2;
+const MODE_CODE_X3: u8 = 3;
+
+static ACTIVE_MODE_INIT: OnceLock<()> = OnceLock::new();
+static ACTIVE_MODE_VAL: AtomicU8 = AtomicU8::new(MODE_CODE_OFF);
+static ACTIVE_MODE_GEN: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "vulkan")]
+static MVFG_ENGINE_LIVE_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+const fn mode_to_u8(mode: MvfgMode) -> u8 {
+    match mode {
+        MvfgMode::Off => MODE_CODE_OFF,
+        MvfgMode::X2 => MODE_CODE_X2,
+        MvfgMode::X3 => MODE_CODE_X3,
+    }
+}
+
+#[inline]
+const fn mode_from_u8(code: u8) -> MvfgMode {
+    match code {
+        MODE_CODE_X2 => MvfgMode::X2,
+        MODE_CODE_X3 => MvfgMode::X3,
+        _ => MvfgMode::Off,
+    }
+}
+
+/// Active MVFG mode initialized from process environment (`VICTORY_VK_FRAMEGEN` /
+/// `VICTORY_FRAMEGEN` / `LARP_MVFG`, default `MvfgMode::Off`) and live-updatable via
+/// [`set_active_mode`].
 #[inline]
 pub fn active_mode() -> MvfgMode {
-    static MODE: OnceLock<MvfgMode> = OnceLock::new();
-    *MODE.get_or_init(|| {
+    ACTIVE_MODE_INIT.get_or_init(|| {
         let vk = std::env::var("VICTORY_VK_FRAMEGEN").ok();
         let fg = std::env::var("VICTORY_FRAMEGEN").ok();
         let larp = std::env::var("LARP_MVFG").ok();
         let m = parse_mvfg_mode(vk.as_deref(), fg.as_deref(), larp.as_deref());
+        ACTIVE_MODE_VAL.store(mode_to_u8(m), Release);
         if m != MvfgMode::Off {
             tracing::info!(
                 mode = m.as_str(),
@@ -208,8 +310,28 @@ pub fn active_mode() -> MvfgMode {
                 "[victory-vulkan] native MVFG frame generation enabled"
             );
         }
-        m
-    })
+    });
+    mode_from_u8(ACTIVE_MODE_VAL.load(Acquire))
+}
+
+/// Monotonic generation counter bumped whenever [`set_active_mode`] changes the live mode.
+#[inline]
+#[allow(dead_code)] // Read under `vulkan` and unit tests
+pub(crate) fn active_mode_gen() -> u64 {
+    ACTIVE_MODE_GEN.load(Acquire)
+}
+
+/// Live-updates the active MVFG mode (e.g. from the Wave 7B in-game `F1` menu).
+/// Bumps [`active_mode_gen`] on any real mode change so temporal history & OFA inputs
+/// reset cleanly on re-entry while keeping the live OFA session intact (Fix B1).
+#[allow(dead_code)] // Consumed by Wave 7B live F1 menu
+pub(crate) fn set_active_mode(mode: MvfgMode) {
+    // Ensure initial env parse runs once first so a later `active_mode()` never overwrites this.
+    let _ = active_mode();
+    let code = mode_to_u8(mode);
+    if ACTIVE_MODE_VAL.swap(code, AcqRel) != code {
+        ACTIVE_MODE_GEN.fetch_add(1, Release);
+    }
 }
 
 /// Parses `VICTORY_VK_MVFG_CUT_THRESH` (clamped to `[0.01, 1.0]`, default `0.14`).
@@ -250,14 +372,36 @@ pub fn parse_min_fps(raw: Option<&str>) -> f32 {
     }
 }
 
-/// Active adaptive gate minimum native FPS threshold cached from `VICTORY_VK_MVFG_MIN_FPS`.
+static MIN_FPS_INIT: OnceLock<()> = OnceLock::new();
+static MIN_FPS_BITS: AtomicU32 = AtomicU32::new(0);
+
+#[inline]
+fn sanitize_min_fps(v: f32) -> f32 {
+    if !v.is_finite() || v <= 0.0 {
+        0.0
+    } else {
+        v.clamp(6.5, 240.0)
+    }
+}
+
+/// Active adaptive gate minimum native FPS threshold initialized from `VICTORY_VK_MVFG_MIN_FPS`
+/// and live-updatable via [`set_min_fps_threshold`].
 #[inline]
 pub fn min_fps_threshold() -> f32 {
-    static MIN_FPS: OnceLock<f32> = OnceLock::new();
-    *MIN_FPS.get_or_init(|| {
+    MIN_FPS_INIT.get_or_init(|| {
         let raw = std::env::var("VICTORY_VK_MVFG_MIN_FPS").ok();
-        parse_min_fps(raw.as_deref())
-    })
+        let v = parse_min_fps(raw.as_deref());
+        MIN_FPS_BITS.store(v.to_bits(), Release);
+    });
+    f32::from_bits(MIN_FPS_BITS.load(Acquire))
+}
+
+/// Live-updates the adaptive gate minimum native FPS threshold (e.g. from the Wave 7B `F1` menu).
+/// Values `<= 0.0` or non-finite disable the gate; positive values clamp to `6.5..=240.0`.
+#[allow(dead_code)] // Consumed by Wave 7B live F1 menu
+pub(crate) fn set_min_fps_threshold(min_fps: f32) {
+    let _ = min_fps_threshold();
+    MIN_FPS_BITS.store(sanitize_min_fps(min_fps).to_bits(), Release);
 }
 
 /// Whether paced sub-frame presentation timing is enabled (`VICTORY_VK_MVFG_PACE`, default true).
@@ -718,6 +862,16 @@ impl MvfgAdaptiveGate {
         self.min_fps
     }
 
+    /// Live-updates the adaptive gate threshold (`<= 0.0` or non-finite disables the gate).
+    pub fn set_min_fps(&mut self, min_fps: f32) {
+        let next = sanitize_min_fps(min_fps);
+        if (self.min_fps - next).abs() > f32::EPSILON {
+            self.min_fps = next;
+            self.low_streak = 0;
+            self.high_streak = 0;
+        }
+    }
+
     #[inline]
     pub fn is_bypassed(&self) -> bool {
         self.bypassed
@@ -732,9 +886,17 @@ impl MvfgAdaptiveGate {
     /// Must be called unconditionally on every real frame (including while bypassed).
     pub fn update(&mut self, native_fps: f32) -> AdaptiveGateDecision {
         if self.min_fps <= 0.0 || !native_fps.is_finite() {
+            let transitioned = if self.min_fps <= 0.0 && self.bypassed {
+                self.bypassed = false;
+                self.low_streak = 0;
+                self.high_streak = 0;
+                true
+            } else {
+                false
+            };
             return AdaptiveGateDecision {
                 bypassed: false,
-                transitioned: false,
+                transitioned,
                 fps_quality: 1.0,
             };
         }
@@ -1412,14 +1574,15 @@ mod vk_impl {
         }
     }
 
-    /// Spawns the dedicated `"vk-present-pacer"` worker thread when MVFG + async pacing are
-    /// enabled; returns `None` when disabled or if thread creation fails.
+    /// Spawns the dedicated `"vk-present-pacer"` worker thread when async pacing is
+    /// enabled (idles on `Condvar` at 0% CPU when MVFG is `Off`, ready for live `F1`
+    /// toggles); returns `None` when pacing is disabled or if thread creation fails.
     pub(crate) fn spawn_async_present_pacer(
         dev: Arc<VulkanDevice>,
         swapchain: Arc<Mutex<Option<VulkanSwapchain>>>,
         mvfg: Arc<Mutex<Option<MvfgEngine>>>,
     ) -> Option<AsyncPresentPacer> {
-        if active_mode() == MvfgMode::Off || !pacing_enabled() || !async_pacer_enabled() {
+        if !pacing_enabled() || !async_pacer_enabled() {
             return None;
         }
         match AsyncPresentPacer::spawn_with_hooks(VkPresentPacerHooks {
@@ -1928,6 +2091,9 @@ mod vk_impl {
         last_gen_seq: u64,
         last_ofa_seq: u64,
         disable_hints_next: bool,
+        /// True when the current frame seeded `inputs[curr_idx]` inline on the real-frame CB
+        /// so `on_real_present` updates `last_gen_seq` accurately.
+        inline_seeded_this_frame: bool,
     }
 
     /// Native Vulkan 1.3 MVFG Compute Engine.
@@ -1976,8 +2142,16 @@ mod vk_impl {
         ofa: Option<OfaState>,
         /// Retired OFA sessions kept alive until both graphics `seq` and OFA `last_ofa_seq` finish.
         retired_ofa: VecDeque<(u64, OfaState)>,
-        /// Latched true when OFA is unsupported, disabled (`VICTORY_VK_OFA_FG=0`), or failed init.
+        /// Latched true ONLY for permanent HW incompatibility (`!is_supported`, `Ok(None)`,
+        /// or unsupported flow format / missing bidirectional support).
         ofa_disabled: bool,
+        /// Bounded exponential-backoff state for transient OFA creation/runtime failures.
+        ofa_retry: OfaRetryState,
+        /// Monotonic real-frame counter incremented on every `apply_adaptive_gate_tick`.
+        frame_counter: u64,
+        /// Last observed `ACTIVE_MODE_GEN` so live `set_active_mode` transitions cleanly reset
+        /// temporal history & OFA input flags without destroying the live OFA session.
+        last_mode_gen: u64,
         /// True when `dispatch_ofa` succeeded for the current frame pair (`Fam 5 -> Fam 0`).
         ofa_frame_ready: bool,
         /// True when the active frame pair's flow was backed by hardware OFA (for `ofa_frames` telemetry).
@@ -2175,6 +2349,7 @@ mod vk_impl {
             let ofa_disabled = !OpticalFlowEngine::is_supported(&device);
 
             tracing::info!("[victory-vulkan] MvfgEngine initialized (6 native Vulkan 1.3 compute pipelines)");
+            MVFG_ENGINE_LIVE_COUNT.fetch_add(1, Release);
 
             Ok(Self {
                 device,
@@ -2209,6 +2384,9 @@ mod vk_impl {
                 ofa: None,
                 retired_ofa: VecDeque::new(),
                 ofa_disabled,
+                ofa_retry: OfaRetryState::new(),
+                frame_counter: 0,
+                last_mode_gen: ACTIVE_MODE_GEN.load(Acquire),
                 ofa_frame_ready: false,
                 last_pair_used_ofa: false,
                 last_used_seq: 0,
@@ -2230,6 +2408,28 @@ mod vk_impl {
         /// Current VRAM budget of live resolution-dependent resources (if allocated).
         pub fn vram_budget(&self) -> Option<MvfgVramBudget> {
             self.res.as_ref().map(|r| r.budget)
+        }
+
+        /// Resets temporal history and OFA input flags whenever `set_active_mode` has
+        /// changed the live MVFG mode (`ACTIVE_MODE_GEN` advanced), keeping the live
+        /// `VkOpticalFlowSessionNV` intact (Fix B1).
+        fn sync_mode_gen(&mut self) {
+            let cur_gen = ACTIVE_MODE_GEN.load(Acquire);
+            if self.last_mode_gen != cur_gen {
+                self.last_mode_gen = cur_gen;
+                self.ofa_frame_ready = false;
+                self.last_pair_used_ofa = false;
+                self.pending_cut_slot = None;
+                if let Some(r) = self.res.as_mut() {
+                    r.history_valid = false;
+                    r.pair_prepared = false;
+                }
+                if let Some(ofa) = self.ofa.as_mut() {
+                    ofa.input_initialized = [false, false];
+                    ofa.disable_hints_next = true;
+                    ofa.inline_seeded_this_frame = false;
+                }
+            }
         }
 
         /// Drops retired resource sets and OFA sessions whose GPU work has completed
@@ -2268,10 +2468,65 @@ mod vk_impl {
             }
         }
 
-        /// Lazy-initializes (or recreates on resize) the dedicated hardware bidirectional
+        /// Synchronously drains all in-flight Fam 0 (`gfx_timeline_sem`) and Fam 5 (`wait_idle`)
+        /// references to `self.ofa` and `self.retired_ofa`, then drops them so
+        /// `vkDestroyOpticalFlowSessionNV` + `vkFreeMemory` complete BEFORE allocating a new
+        /// OFA session (Fix B2: eliminates NVIDIA concurrent-session VRAM/limit failures).
+        fn destroy_all_ofa_sync(&mut self, gfx_timeline_sem: vk::Semaphore) {
+            if self.ofa.is_none() && self.retired_ofa.is_empty() {
+                return;
+            }
+            let mut max_gfx_seq = 0u64;
+            if let Some(o) = self.ofa.as_ref() {
+                max_gfx_seq = max_gfx_seq.max(self.last_used_seq).max(o.last_gen_seq);
+            }
+            for (seq, o) in &self.retired_ofa {
+                max_gfx_seq = max_gfx_seq.max(*seq).max(o.last_gen_seq);
+            }
+            if max_gfx_seq > 0 {
+                if gfx_timeline_sem != vk::Semaphore::null() {
+                    let cur = unsafe {
+                        self.device
+                            .device
+                            .get_semaphore_counter_value(gfx_timeline_sem)
+                            .unwrap_or(0)
+                    };
+                    if cur < max_gfx_seq {
+                        let sems = [gfx_timeline_sem];
+                        let vals = [max_gfx_seq];
+                        let wait_info = vk::SemaphoreWaitInfo::default()
+                            .semaphores(&sems)
+                            .values(&vals);
+                        let _ = unsafe {
+                            self.device
+                                .device
+                                .wait_semaphores(&wait_info, 5_000_000_000)
+                        };
+                    }
+                } else {
+                    let _ = unsafe { self.device.device.device_wait_idle() };
+                }
+            }
+            if let Some(o) = self.ofa.as_ref() {
+                let _ = o.engine.wait_idle();
+            }
+            for (_, o) in &self.retired_ofa {
+                let _ = o.engine.wait_idle();
+            }
+            self.ofa = None;
+            self.retired_ofa.clear();
+        }
+
+        /// Lazy-initializes (or recreates on genuine resize) the dedicated hardware bidirectional
         /// `VK_NV_optical_flow` (`Fam 5`) engine + 2 ping-pong `OpticalFlowImage` inputs.
-        /// Falls back cleanly to compute-only optical flow on any error or unsupported hardware.
-        fn ensure_ofa(&mut self, width: u32, height: u32) -> Option<&mut OfaState> {
+        /// Latches `self.ofa_disabled = true` ONLY on permanent hardware incompatibility;
+        /// transient creation/allocation errors use bounded exponential backoff (`ofa_retry`).
+        fn ensure_ofa(
+            &mut self,
+            width: u32,
+            height: u32,
+            gfx_timeline_sem: vk::Semaphore,
+        ) -> Option<&mut OfaState> {
             if self.ofa_disabled || !OpticalFlowEngine::is_supported(&self.device) {
                 self.ofa_disabled = true;
                 return None;
@@ -2281,7 +2536,16 @@ mod vk_impl {
                 .as_ref()
                 .is_none_or(|o| o.width != width || o.height != height);
             if need_new {
-                self.retire_ofa();
+                self.ofa_retry.on_resolution(width, height);
+                if !self.ofa_retry.can_attempt(self.frame_counter) {
+                    if self.ofa.is_some() {
+                        self.destroy_all_ofa_sync(gfx_timeline_sem);
+                    }
+                    return None;
+                }
+                // Fix B2: synchronously wait + destroy any live or retired OFA session BEFORE
+                // calling `OpticalFlowEngine::try_new` so zero concurrent sessions overlap.
+                self.destroy_all_ofa_sync(gfx_timeline_sem);
                 let mut cfg = OpticalFlowConfig::frame_gen(width, height);
                 cfg.bidirectional = true;
                 cfg.preferred_flow_format = Some(vk::Format::R16G16_S10_5_NV);
@@ -2322,14 +2586,21 @@ mod vk_impl {
                                     last_gen_seq: 0,
                                     last_ofa_seq: 0,
                                     disable_hints_next: true,
+                                    inline_seeded_this_frame: false,
                                 });
                             }
                             (Err(e), _) | (_, Err(e)) => {
+                                let (attempt, retry_after_frame) =
+                                    self.ofa_retry.record_failure(self.frame_counter);
                                 tracing::warn!(
                                     error = %format!("{e:#}"),
-                                    "[victory-vulkan] OFA input image allocation failed; using compute MVFG fallback"
+                                    width,
+                                    height,
+                                    attempt,
+                                    max_retries = OFA_MAX_TRANSIENT_RETRIES,
+                                    retry_after_frame,
+                                    "[victory-vulkan] OFA input image allocation failed; compute fallback until retry cooldown"
                                 );
-                                self.ofa_disabled = true;
                                 return None;
                             }
                         }
@@ -2339,11 +2610,17 @@ mod vk_impl {
                         return None;
                     }
                     Err(e) => {
+                        let (attempt, retry_after_frame) =
+                            self.ofa_retry.record_failure(self.frame_counter);
                         tracing::warn!(
                             error = %format!("{e:#}"),
-                            "[victory-vulkan] hardware OFA init failed; using compute MVFG fallback"
+                            width,
+                            height,
+                            attempt,
+                            max_retries = OFA_MAX_TRANSIENT_RETRIES,
+                            retry_after_frame,
+                            "[victory-vulkan] hardware OFA init failed; compute fallback until retry cooldown"
                         );
-                        self.ofa_disabled = true;
                         return None;
                     }
                 }
@@ -2360,16 +2637,18 @@ mod vk_impl {
             curr_scene: &VulkanTexture,
             dst: &OpticalFlowImage,
             dst_was_initialized: bool,
+            had_prior_work: bool,
         ) {
             let raw = &dev.device;
             let same_fmt_dims = curr_scene.format == dst.format
                 && curr_scene.width == dst.width
                 && curr_scene.height == dst.height;
 
-            // Under Vulkan Sync2, chain with `prev_ofa_wait` (`stage_mask = TRANSFER`) by
-            // using `src_stage = TRANSFER` when transitioning an already-initialized OFA input
-            // out of `GENERAL` (a `TOP_OF_PIPE` barrier does not order against a `TRANSFER` wait).
-            let dst_src_stage = if dst_was_initialized {
+            // Under Vulkan Sync2, chain with `prev_ofa_wait` (`stage_mask = TRANSFER`) and any
+            // preceding `COMPUTE_SHADER | TRANSFER -> TRANSFER` memory barrier by using
+            // `src_stage = TRANSFER` when transitioning an already-initialized or previously-used
+            // OFA input image (a `TOP_OF_PIPE` barrier does not order against a `TRANSFER` scope).
+            let dst_src_stage = if dst_was_initialized || had_prior_work {
                 vk::PipelineStageFlags2::TRANSFER
             } else {
                 vk::PipelineStageFlags2::TOP_OF_PIPE
@@ -3641,6 +3920,7 @@ mod vk_impl {
 
     impl Drop for MvfgEngine {
         fn drop(&mut self) {
+            MVFG_ENGINE_LIVE_COUNT.fetch_sub(1, Release);
             self.ofa = None;
             self.retired_ofa.clear();
             self.res = None;
@@ -3715,6 +3995,9 @@ mod vk_impl {
     }
 
     fn apply_adaptive_gate_tick(eng: &mut MvfgEngine) -> AdaptiveGateDecision {
+        eng.frame_counter = eng.frame_counter.saturating_add(1);
+        // Sync live threshold updates (e.g. from Wave 7B in-game F1 menu).
+        eng.gate.set_min_fps(min_fps_threshold());
         // CRITICAL: always update real-frame cadence EMA even while bypassed or on scene cut,
         // else `ema_interval_us` freezes below `min_fps` and the adaptive gate never re-opens.
         eng.pacer.on_real_frame(Instant::now());
@@ -3730,10 +4013,12 @@ mod vk_impl {
                 r.history_valid = false;
                 r.pair_prepared = false;
             }
+            // Fix B1: keep the live `VkOpticalFlowSessionNV` alive across bypass transitions
+            // instead of destroying & recreating it under tight VRAM.
             if let Some(ofa) = eng.ofa.as_mut() {
+                ofa.input_initialized = [false, false];
                 ofa.disable_hints_next = true;
             }
-            eng.retire_ofa();
             tracing::info!(
                 bypassed = dec.bypassed,
                 native_fps = format_args!("{:.1}", eng.pacer.native_fps()),
@@ -3776,8 +4061,9 @@ mod vk_impl {
         rec: &mut CommandRecorder<'_>,
         curr_scene: &VulkanTexture,
         completed_seq: u64,
+        gfx_timeline_sem: vk::Semaphore,
+        mode: MvfgMode,
     ) -> OfaCopyPlan {
-        let mode = active_mode();
         if mode == MvfgMode::Off || MVFG_GIVEN_UP.load(Relaxed) {
             return OfaCopyPlan::NotNeeded;
         }
@@ -3787,6 +4073,7 @@ mod vk_impl {
             return OfaCopyPlan::NotNeeded;
         };
 
+        eng.sync_mode_gen();
         eng.reclaim_retired(completed_seq);
         eng.ofa_frame_ready = false;
 
@@ -3817,12 +4104,7 @@ mod vk_impl {
         }
 
         let has_history = eng.res.as_ref().is_some_and(|r| r.history_valid);
-        // Never re-seed inline on an `OfaState` with prior Fam 5 work (e.g. HDR toggle at
-        // the same dimensions): retire it cleanly behind `last_ofa_seq` and allocate fresh inputs.
-        if !has_history && eng.ofa.as_ref().is_some_and(|o| o.last_ofa_seq > 0) {
-            eng.retire_ofa();
-        }
-        let Some(ofa) = eng.ensure_ofa(w, h) else {
+        let Some(ofa) = eng.ensure_ofa(w, h, gfx_timeline_sem) else {
             return OfaCopyPlan::NotNeeded;
         };
         if saw_cut {
@@ -3832,20 +4114,57 @@ mod vk_impl {
         let curr_idx = ofa.curr_idx;
         let prev_idx = curr_idx ^ 1;
         let cmd = rec.raw();
+        let had_prior_work = ofa.last_gen_seq > 0 || ofa.last_ofa_seq > 0;
 
         if !has_history || !ofa.input_initialized[prev_idx] {
-            // Frame 1 (or right after resize): seed `ofa.inputs[curr_idx]` inline in the
-            // real frame's CB alongside `prev_scene` / `prev_luma` (zero extra submit).
+            // Reset input validity BEFORE `wait_host` so a rare timeout after an HDR toggle
+            // or history reset can never leave stale pre-reset `input_initialized` flags set.
+            if !has_history {
+                ofa.input_initialized = [false, false];
+                ofa.disable_hints_next = true;
+            }
+            // Fix B1: keep `OfaState` alive across bypass transitions, HDR/history resets, and
+            // frame aborts. Synchronize against any still-in-flight `Fam 5` OFA execution
+            // (0 µs when already completed after >= 3 bypass frames; < 0.5 ms worst case)
+            // before overwriting `ofa.inputs[curr_idx]`.
+            if ofa.last_ofa_seq > 0
+                && ofa.engine.completed_value().unwrap_or(0) < ofa.last_ofa_seq
+                && let Err(e) = ofa.engine.wait_host(ofa.last_ofa_seq, 50_000_000)
+            {
+                tracing::warn!(
+                    error = %format!("{e:#}"),
+                    last_ofa_seq = ofa.last_ofa_seq,
+                    "[victory-vulkan] OFA inline re-seed wait timed out; deferring to next frame"
+                );
+                return OfaCopyPlan::NotNeeded;
+            }
+            if had_prior_work {
+                // Ensure prior Fam 0 compute/transfer work touching OFA resources finishes
+                // before the inline re-seed copy (zero Fam 0 / Fam 5 WAR race).
+                let mem_bar = [vk::MemoryBarrier2::default()
+                    .src_stage_mask(
+                        vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::TRANSFER,
+                    )
+                    .src_access_mask(vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::TRANSFER_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                    .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)];
+                let dep = vk::DependencyInfo::default().memory_barriers(&mem_bar);
+                unsafe { dev.device.cmd_pipeline_barrier2(cmd, &dep) };
+            }
+            // Frame 1 (or right after resize/bypass/abort): seed `ofa.inputs[curr_idx]` inline in
+            // the real frame's CB alongside `prev_scene` / `prev_luma` (zero extra submit).
             MvfgEngine::record_copy_to_ofa_input(
                 dev,
                 cmd,
                 curr_scene,
                 &ofa.inputs[curr_idx],
                 ofa.input_initialized[curr_idx],
+                had_prior_work,
             );
             ofa.input_initialized[curr_idx] = true;
             ofa.curr_idx ^= 1;
             ofa.disable_hints_next = true;
+            ofa.inline_seeded_this_frame = true;
             rec.invalidate_external_bindings();
             return OfaCopyPlan::NotNeeded;
         }
@@ -3868,6 +4187,7 @@ mod vk_impl {
             curr_scene,
             &ofa.inputs[curr_idx],
             ofa.input_initialized[curr_idx],
+            had_prior_work,
         );
         ofa.input_initialized[curr_idx] = true;
         rec.invalidate_external_bindings();
@@ -3920,22 +4240,24 @@ mod vk_impl {
                 ofa.last_ofa_seq = ofa_seq;
                 ofa.disable_hints_next = false;
                 ofa.curr_idx ^= 1;
+                let wait = ofa
+                    .engine
+                    .timeline_wait(ofa_seq, vk::PipelineStageFlags2::COMPUTE_SHADER);
                 eng.ofa_frame_ready = true;
-                (
-                    Some(
-                        ofa.engine
-                            .timeline_wait(ofa_seq, vk::PipelineStageFlags2::COMPUTE_SHADER),
-                    ),
-                    host_wait_us,
-                )
+                eng.ofa_retry.record_success();
+                (Some(wait), host_wait_us)
             }
             Err(e) => {
+                let (attempt, retry_after_frame) =
+                    eng.ofa_retry.record_failure(eng.frame_counter);
                 tracing::warn!(
                     error = %format!("{e:#}"),
-                    "[victory-vulkan] hardware OFA execute failed; falling back to compute MVFG"
+                    attempt,
+                    max_retries = OFA_MAX_TRANSIENT_RETRIES,
+                    retry_after_frame,
+                    "[victory-vulkan] hardware OFA execute failed; compute fallback until retry cooldown"
                 );
                 eng.ofa_frame_ready = false;
-                eng.ofa_disabled = true;
                 eng.retire_ofa();
                 (None, host_wait_us)
             }
@@ -3965,9 +4287,9 @@ mod vk_impl {
         over_tex: Option<&VulkanTexture>,
         over_rect: [f32; 4],
         completed_seq: u64,
+        mode: MvfgMode,
         mut sharpen: impl FnMut(&mut CommandRecorder<'_>, vk::ImageView, u32, u32, vk::Format) -> Option<vk::ImageView>,
     ) -> usize {
-        let mode = active_mode();
         if mode == MvfgMode::Off || MVFG_GIVEN_UP.load(Relaxed) {
             return 0;
         }
@@ -3981,6 +4303,7 @@ mod vk_impl {
                 return 0;
             };
 
+            eng.sync_mode_gen();
             if eng.frame_bypassed {
                 return 0;
             }
@@ -4156,13 +4479,14 @@ mod vk_impl {
         sc_sub: vk::ImageSubresourceRange,
         gen_count: usize,
         prev_gen_seq: u64,
+        mode: MvfgMode,
         async_pacer: Option<&AsyncPresentPacer>,
         mut sharpen: impl FnMut(&mut CommandRecorder<'_>, vk::ImageView, u32, u32, vk::Format) -> Option<vk::ImageView>,
+        mut finish_hud: impl FnMut(&mut CommandRecorder<'_>, vk::Image, vk::Extent2D),
     ) -> (bool, u64, bool) {
         if gen_count <= 1 {
             return (true, 0, false);
         }
-        let mode = active_mode();
         let alphas = mode.alpha_schedule();
         let over_view = over_tex.map(|t| t.view);
         let timeline_raw = ring.timeline_semaphore().as_raw();
@@ -4235,16 +4559,7 @@ mod vk_impl {
                 over_view,
                 over_rect,
             );
-            rec_k.image_barrier(
-                acq_k.image,
-                sc_sub,
-                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                vk::ImageLayout::PRESENT_SRC_KHR,
-                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-                vk::PipelineStageFlags2::BOTTOM_OF_PIPE,
-                vk::AccessFlags2::NONE,
-            );
+            finish_hud(&mut rec_k, acq_k.image, acq_k.extent);
             let Ok(extra_seq) = rec_k.submit_with_semaphores(
                 Some((
                     acq_k.image_available,
@@ -4299,8 +4614,10 @@ mod vk_impl {
 
     /// Returns the target async pacing delay (in µs) for the active MVFG mode based on the
     /// smoothed real-frame interval EMA.
-    pub(crate) fn async_target_delay_us(mvfg_mu: &Mutex<Option<MvfgEngine>>) -> u64 {
-        let mode = active_mode();
+    pub(crate) fn async_target_delay_us(
+        mvfg_mu: &Mutex<Option<MvfgEngine>>,
+        mode: MvfgMode,
+    ) -> u64 {
         if mode == MvfgMode::Off {
             return 0;
         }
@@ -4352,17 +4669,20 @@ mod vk_impl {
         record_pace_now: bool,
     ) {
         record_present_mode(present_mode);
-        if active_mode() == MvfgMode::Off {
+        // Fast-path skip ONLY when no `MvfgEngine` exists (0 lock overhead when MVFG has never
+        // been initialized). Whenever an engine is live, ALWAYS record `last_used_seq` and
+        // `ofa.last_gen_seq` even if `set_active_mode(Off)` raced mid-frame!
+        if MVFG_ENGINE_LIVE_COUNT.load(Acquire) == 0 {
             return;
         }
         let mut guard = mvfg_mu.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(eng) = guard.as_mut() {
             eng.last_used_seq = eng.last_used_seq.max(present_seq);
             if let Some(ofa) = eng.ofa.as_mut()
-                && ofa.last_gen_seq == 0
+                && (ofa.last_gen_seq == 0 || std::mem::take(&mut ofa.inline_seeded_this_frame))
             {
-                // Frame 1 populated `ofa.inputs[0]` inline in `present_seq`.
-                ofa.last_gen_seq = present_seq;
+                // Frame 1 or inline re-seed populated `ofa.inputs[...]` inline in `present_seq`.
+                ofa.last_gen_seq = ofa.last_gen_seq.max(present_seq);
             }
             if record_pace_now {
                 eng.pacer.on_any_present(Instant::now());
@@ -4371,10 +4691,13 @@ mod vk_impl {
         }
     }
 
-    /// Resets MVFG temporal history and safely retires any live `OfaState` after an aborted
-    /// mid-frame present (e.g. swapchain resize / Alt-Tab / submit error) so inline reseeding
-    /// never overwrites `ofa.inputs` while prior `Fam 5` OFA work is still in flight.
+    /// Resets MVFG temporal history and marks live `OfaState` inputs uninitialized after an
+    /// aborted mid-frame present (e.g. swapchain resize / Alt-Tab / submit error) while keeping
+    /// the live `VkOpticalFlowSessionNV` intact (Fix B1).
     pub(crate) fn on_frame_aborted(mvfg_mu: &Mutex<Option<MvfgEngine>>) {
+        if MVFG_ENGINE_LIVE_COUNT.load(Acquire) == 0 {
+            return;
+        }
         let mut guard = mvfg_mu.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(eng) = guard.as_mut() {
             eng.ofa_frame_ready = false;
@@ -4384,7 +4707,11 @@ mod vk_impl {
                 r.history_valid = false;
                 r.pair_prepared = false;
             }
-            eng.retire_ofa();
+            if let Some(ofa) = eng.ofa.as_mut() {
+                ofa.input_initialized = [false, false];
+                ofa.disable_hints_next = true;
+                ofa.inline_seeded_this_frame = false;
+            }
         }
     }
 }
@@ -5018,5 +5345,126 @@ mod tests {
         assert_eq!(state.presented.lock().unwrap().len(), prev_len);
 
         pacer.shutdown_and_join();
+    }
+
+    #[test]
+    fn ofa_retry_backoff_cap_and_resolution_reset() {
+        assert_eq!(OfaRetryState::backoff_frames(0), 60);
+        assert_eq!(OfaRetryState::backoff_frames(1), 120);
+        assert_eq!(OfaRetryState::backoff_frames(2), 240);
+        assert_eq!(OfaRetryState::backoff_frames(3), 480);
+        assert_eq!(OfaRetryState::backoff_frames(4), 960);
+
+        let mut retry = OfaRetryState::new();
+        retry.on_resolution(1920, 1080);
+        let mut frame = 100u64;
+        assert!(retry.can_attempt(frame));
+
+        // Initial attempt + 5 retries = 6 transient failures before exhaustion at (1920, 1080).
+        let expected_delays = [60u64, 120, 240, 480, 960];
+        for (i, &delay) in expected_delays.iter().enumerate() {
+            let (attempts, retry_at) = retry.record_failure(frame);
+            assert_eq!(attempts, (i as u32) + 1);
+            assert_eq!(retry_at, frame + delay);
+            assert!(!retry.can_attempt(retry_at - 1), "cooldown must block before retry_at");
+            assert!(retry.can_attempt(retry_at), "retry #{} must unlock at exact retry_at", i + 1);
+            frame = retry_at;
+        }
+        // 5th retry also fails -> attempts == 6 (> OFA_MAX_TRANSIENT_RETRIES) -> exhausted.
+        let (attempts, _) = retry.record_failure(frame);
+        assert_eq!(attempts, OFA_MAX_TRANSIENT_RETRIES + 1);
+        assert!(!retry.can_attempt(u64::MAX / 2), "must stop retrying after max 5 retries");
+
+        // Same resolution does NOT reset backoff.
+        retry.on_resolution(1920, 1080);
+        assert!(!retry.can_attempt(u64::MAX / 2));
+
+        // Resolution change immediately resets attempt count & cooldown!
+        retry.on_resolution(1280, 720);
+        assert_eq!(retry.attempts, 0);
+        assert_eq!(retry.retry_after_frame, 0);
+        assert!(retry.can_attempt(frame));
+
+        // Returning to 1920x1080 also resets cleanly, and `record_success` clears partial backoff.
+        let _ = retry.record_failure(frame);
+        assert!(!retry.can_attempt(frame + 1));
+        retry.record_success();
+        assert_eq!(retry.attempts, 0);
+        assert_eq!(retry.retry_after_frame, 0);
+        assert!(retry.can_attempt(frame + 1));
+    }
+
+    #[test]
+    fn live_set_active_mode_and_min_fps_threshold_sync() {
+        struct RestoreGuard {
+            mode: MvfgMode,
+            min_fps: f32,
+        }
+        impl Drop for RestoreGuard {
+            fn drop(&mut self) {
+                set_active_mode(self.mode);
+                set_min_fps_threshold(self.min_fps);
+            }
+        }
+        let _restore = RestoreGuard {
+            mode: active_mode(),
+            min_fps: min_fps_threshold(),
+        };
+
+        set_active_mode(MvfgMode::Off);
+        let gen0 = active_mode_gen();
+        // Redundant set to same mode must NOT bump generation.
+        set_active_mode(MvfgMode::Off);
+        assert_eq!(active_mode_gen(), gen0);
+
+        set_active_mode(MvfgMode::X2);
+        assert_eq!(active_mode(), MvfgMode::X2);
+        assert_eq!(active_mode_gen(), gen0 + 1);
+
+        set_active_mode(MvfgMode::X3);
+        assert_eq!(active_mode(), MvfgMode::X3);
+        assert_eq!(active_mode_gen(), gen0 + 2);
+
+        set_active_mode(MvfgMode::Off);
+        assert_eq!(active_mode(), MvfgMode::Off);
+        assert_eq!(active_mode_gen(), gen0 + 3);
+
+        // Live min-FPS updates clamp & sanitize identically to env parsing.
+        set_min_fps_threshold(24.0);
+        assert!((min_fps_threshold() - 24.0).abs() < 1e-6);
+        set_min_fps_threshold(0.0);
+        assert_eq!(min_fps_threshold(), 0.0);
+        set_min_fps_threshold(-5.0);
+        assert_eq!(min_fps_threshold(), 0.0);
+        set_min_fps_threshold(f32::NAN);
+        assert_eq!(min_fps_threshold(), 0.0);
+        set_min_fps_threshold(3.0);
+        assert!((min_fps_threshold() - 6.5).abs() < 1e-6);
+        set_min_fps_threshold(500.0);
+        assert!((min_fps_threshold() - 240.0).abs() < 1e-6);
+
+        // `MvfgAdaptiveGate::set_min_fps` live-updates thresholds and exits bypass cleanly when set to 0.
+        let mut gate = MvfgAdaptiveGate::new(16.0);
+        for _ in 0..ADAPTIVE_GATE_WARMUP_FRAMES {
+            let _ = gate.update(30.0);
+        }
+        for _ in 0..ADAPTIVE_GATE_ENTER_CONSEC {
+            let _ = gate.update(10.0);
+        }
+        assert!(gate.is_bypassed());
+        gate.set_min_fps(0.0);
+        assert_eq!(gate.min_fps(), 0.0);
+        let d = gate.update(10.0);
+        assert!(!d.bypassed);
+        assert!(d.transitioned, "disabling gate live while bypassed must signal transition");
+        assert!(!gate.is_bypassed());
+
+        // Raising threshold live takes effect on subsequent ticks.
+        gate.set_min_fps(24.0);
+        assert!((gate.min_fps() - 24.0).abs() < 1e-6);
+        assert!(!gate.update(20.0).bypassed);
+        assert!(!gate.update(20.0).bypassed);
+        let enter2 = gate.update(20.0);
+        assert!(enter2.bypassed && enter2.transitioned);
     }
 }
