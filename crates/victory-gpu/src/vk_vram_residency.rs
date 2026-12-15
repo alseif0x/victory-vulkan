@@ -362,6 +362,8 @@ static RESERVATIONS: RwLock<ReservationTable> = RwLock::new(ReservationTable {
 
 static HAS_ALIAS_POOL: AtomicBool = AtomicBool::new(false);
 static HAS_GRAPHICS_HEAP: AtomicBool = AtomicBool::new(false);
+static HAS_COPYBACK: AtomicBool = AtomicBool::new(false);
+static COPYBACK_RANGES: RwLock<RangeList> = RwLock::new(RangeList { ranges: Vec::new() });
 /// Canonical 174 MiB title graphics-heap buffer span `[start, end)` registered via
 /// `CreatePlacedResourceX` (`on_buffer_registered`) or `port::place_for`.
 static GRAPHICS_HEAP_BUF_START: AtomicUsize = AtomicUsize::new(0);
@@ -378,6 +380,107 @@ static RESIDENCY_GEN: AtomicU64 = AtomicU64::new(1);
 #[inline]
 pub fn any_resident() -> bool {
     RESIDENT_COUNT.load(Ordering::Acquire) > 0
+}
+
+/// Returns `true` if `[va, va + len)` overlaps any active `ResidencyClass::CopyBack`
+/// GPU->CPU readback buffer range. Lock-free fast reject when no copyback buffers exist.
+#[inline]
+pub fn is_copyback_overlap(va: u64, len: u64) -> bool {
+    if len == 0 || !HAS_COPYBACK.load(Ordering::Acquire) {
+        return false;
+    }
+    let lo = va as usize;
+    let hi = va.saturating_add(len).min(usize::MAX as u64) as usize;
+    COPYBACK_RANGES.read().map_or(true, |r| r.overlaps(lo, hi))
+}
+
+#[cfg(any(test, all(windows, feature = "vulkan")))]
+fn note_copyback_added(start: usize, len: usize) {
+    let mut cb = COPYBACK_RANGES.write().unwrap_or_else(|e| e.into_inner());
+    cb.add(start, len);
+    HAS_COPYBACK.store(!cb.ranges.is_empty(), Ordering::Release);
+}
+
+#[cfg(any(test, all(windows, feature = "vulkan")))]
+fn note_copyback_removed(start: usize, len: usize) {
+    let mut cb = COPYBACK_RANGES.write().unwrap_or_else(|e| e.into_inner());
+    cb.remove_overlapping(start, len);
+    HAS_COPYBACK.store(!cb.ranges.is_empty(), Ordering::Release);
+}
+
+/// Lock-free check whether `[at, at + len)` is completely contained within the
+/// single active Class-2 `HeapFeed` `DEVICE_LOCAL` buffer.
+#[inline]
+pub fn heapfeed_contains(at: usize, len: usize) -> bool {
+    if len == 0 {
+        return false;
+    }
+    let Some(hi) = at.checked_add(len) else {
+        return false;
+    };
+    let hf_end = HEAPFEED_END.load(Ordering::Acquire);
+    if hf_end == 0 {
+        return false;
+    }
+    let hf_start = HEAPFEED_START.load(Ordering::Acquire);
+    hf_start != 0
+        && hf_start <= at
+        && hi <= hf_end
+        && HEAPFEED_END.load(Ordering::Acquire) == hf_end
+}
+
+/// Returns `true` if `[va, va + len)` is completely contained inside a **single**
+/// contiguous `DEVICE_LOCAL` resident buffer entry (any of the 5 residency classes).
+/// Lock-free when empty or inside `HeapFeed`.
+#[inline]
+pub fn is_resident(va: u64, len: u64) -> bool {
+    if len == 0 || !any_resident() {
+        return false;
+    }
+    let (Ok(lo), Ok(req)) = (usize::try_from(va), usize::try_from(len)) else {
+        return false;
+    };
+    if lo.checked_add(req).is_none() {
+        return false;
+    }
+    if heapfeed_contains(lo, req) {
+        return true;
+    }
+    #[cfg(all(windows, feature = "vulkan"))]
+    {
+        vk_impl::manager().is_some_and(|m| m.is_single_entry_resident(lo, req))
+    }
+    #[cfg(not(all(windows, feature = "vulkan")))]
+    {
+        false
+    }
+}
+
+/// Returns `true` if `[va, va + len)` is completely contained inside a **single**
+/// strictly GPU-owned `DEVICE_LOCAL` resident entry (`HeapFeed` or `AliasPool`).
+/// Safe for default GPU-only buffer copies without CPU mirroring.
+#[inline]
+pub fn is_gpu_owned_resident(va: u64, len: u64) -> bool {
+    if len == 0 || !any_resident() {
+        return false;
+    }
+    let (Ok(lo), Ok(req)) = (usize::try_from(va), usize::try_from(len)) else {
+        return false;
+    };
+    if lo.checked_add(req).is_none() {
+        return false;
+    }
+    if heapfeed_contains(lo, req) {
+        return true;
+    }
+    #[cfg(all(windows, feature = "vulkan"))]
+    {
+        vk_impl::manager().is_some_and(|m| m.is_single_gpu_owned_resident(lo, req))
+    }
+    #[cfg(not(all(windows, feature = "vulkan")))]
+    {
+        false
+    }
 }
 
 /// Returns the current monotonic VRAM residency mutation generation (`>= 1`).
@@ -450,6 +553,25 @@ pub fn graphics_heap_buffer_span(at: usize, len: usize) -> Option<(usize, usize)
 pub fn on_xmem_virtual_alloc(base: usize, len: usize, kind: u32, flags: u64, protect: u32) {
     if base == 0 || len == 0 {
         return;
+    }
+    // 1-time startup diagnostic for large `MEM_RESERVE` (>= 16 MiB) allocations so we can
+    // confirm the exact console `(alloc_type, protect, flags)` tuple for Class 1 `AliasPool`.
+    static LARGE_RESERVE_LOGGED: AtomicUsize = AtomicUsize::new(0);
+    const MEM_RESERVE_BIT: u32 = 0x2000;
+    if (kind & MEM_RESERVE_BIT) != 0 && len >= (16 << 20) {
+        if LARGE_RESERVE_LOGGED.load(Ordering::Relaxed) < 16
+            && LARGE_RESERVE_LOGGED.fetch_add(1, Ordering::Relaxed) < 16
+        {
+            tracing::info!(
+                va = format_args!("{base:#x}"),
+                size = format_args!("{len:#x}"),
+                mb = len >> 20,
+                alloc_type = format_args!("{kind:#x}"),
+                protect = format_args!("{protect:#x}"),
+                flags = format_args!("{flags:#x}"),
+                "[victory-vram] XMemVirtualAlloc MEM_RESERVE >=16MiB"
+            );
+        }
     }
     let is_alias = (kind, flags, protect) == XMEM_ALIAS_POOL;
     let is_wc = (kind, flags, protect) == XMEM_WC_HEAP
@@ -1138,10 +1260,10 @@ pub fn subtract_intervals(
 
 /// Default bounded CPU mirror cache size in MiB for `DEVICE_LOCAL` VRAM slabs
 /// (`slab.mapped.is_null()`). Controlled by `VICTORY_VK_VRAM_MIRROR_MB` (`0` disables).
-/// 1024 MiB = 16384 × 64 KiB pages = 16 MiB/shard across 64 shards.
-pub const DEFAULT_VRAM_MIRROR_MB: usize = 1024;
+/// 1536 MiB = 24576 × 64 KiB pages = 24 MiB/shard across 64 shards (host RAM only, 0 VRAM cost).
+pub const DEFAULT_VRAM_MIRROR_MB: usize = 1536;
 
-/// Reads `VICTORY_VK_VRAM_MIRROR_MB` (default `1024` MiB = 16384 × 64 KiB pages, max `1024` MiB).
+/// Reads `VICTORY_VK_VRAM_MIRROR_MB` (default `1536` MiB = 24576 × 64 KiB pages, max `2048` MiB).
 pub fn vram_mirror_max_pages() -> usize {
     static PAGES: OnceLock<usize> = OnceLock::new();
     *PAGES.get_or_init(|| {
@@ -1149,7 +1271,7 @@ pub fn vram_mirror_max_pages() -> usize {
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
             .unwrap_or(DEFAULT_VRAM_MIRROR_MB)
-            .min(1024);
+            .min(2048);
         (mb << 20) / 65_536
     })
 }
@@ -1381,6 +1503,39 @@ fn mirror_shard_idx(slab_raw: u64, page_idx: usize) -> usize {
         & (MIRROR_SHARDS as u64 - 1)) as usize
 }
 
+/// Fast non-cryptographic hasher for internal `(slab_raw, dst_off)` mirror shard keys.
+#[derive(Default)]
+struct MirrorFxHasher {
+    hash: u64,
+}
+
+impl std::hash::Hasher for MirrorFxHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.hash = self.hash.rotate_left(5) ^ (b as u64);
+            self.hash = self.hash.wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.write_u64(i as u64);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+}
+
+type MirrorIndexMap = HashMap<(u64, usize), usize, std::hash::BuildHasherDefault<MirrorFxHasher>>;
+
 struct ClockEntry {
     key: (u64, usize),
     data: Arc<[u8]>,
@@ -1391,7 +1546,7 @@ struct ClockEntry {
 
 struct MirrorShard {
     max_pages: usize,
-    index: HashMap<(u64, usize), usize>,
+    index: MirrorIndexMap,
     entries: Vec<Option<ClockEntry>>,
     free_slots: Vec<usize>,
     clock_hand: usize,
@@ -1409,7 +1564,10 @@ impl MirrorShard {
     fn new(max_pages: usize) -> Self {
         Self {
             max_pages,
-            index: HashMap::with_capacity(max_pages.min(128)),
+            index: MirrorIndexMap::with_capacity_and_hasher(
+                max_pages.min(128),
+                std::hash::BuildHasherDefault::default(),
+            ),
             entries: Vec::with_capacity(max_pages.min(128)),
             free_slots: Vec::new(),
             clock_hand: 0,
@@ -1707,6 +1865,14 @@ impl MirrorShardSlot {
             lf_bytes_saved: AtomicU64::new(0),
         }
     }
+
+    /// Bumps `mut_gen` while `self.mtx` is held: avoids an atomic RMW (`lock xadd`)
+    /// because `self.mtx` strictly serializes all writers to `mut_gen`.
+    #[inline]
+    fn bump_mut_gen_locked(&self) {
+        let next = self.mut_gen.load(Ordering::Relaxed).wrapping_add(1);
+        self.mut_gen.store(next, Ordering::Release);
+    }
 }
 
 /// Bounded 64-way sharded O(1) clock-hand 64 KiB page mirror cache enabling parallel
@@ -1862,7 +2028,7 @@ impl VramSlabMirrorCache {
         } else {
             shard.insert_entry(key, buf, valid_len);
         }
-        shard_slot.mut_gen.fetch_add(1, Ordering::Release);
+        shard_slot.bump_mut_gen_locked();
     }
 
     /// Copies `now` into `free_buf` (or a freshly allocated 64 KiB `Arc<[u8]>`) with ZERO locks
@@ -1921,22 +2087,24 @@ impl VramSlabMirrorCache {
         let shard_slot = &self.shards[s_idx];
         let key = (slab_raw, dst_off);
 
-        // Phase 1: brief shard lock to snapshot `Arc<[u8]>` on hit, or pop a recycled buf on miss.
-        let probe: Result<(Arc<[u8]>, u64, u64), Option<Arc<[u8]>>> = {
+        // Phase 1: brief shard lock to snapshot `(idx, Arc<[u8]>)` on hit, or pop a recycled buf on miss.
+        let probe: Result<(usize, Arc<[u8]>, u64, u64), Option<Arc<[u8]>>> = {
             let mut shard = shard_slot.mtx.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(&idx) = shard.index.get(&key)
                 && let Some(slot) = shard.entries[idx].as_mut()
                 && slot.valid_len == now.len()
             {
-                slot.ref_bit = true;
+                if !slot.ref_bit {
+                    slot.ref_bit = true;
+                }
                 let mut_gen0 = shard_slot.mut_gen.load(Ordering::Relaxed);
-                Ok((Arc::clone(&slot.data), slot.version, mut_gen0))
+                Ok((idx, Arc::clone(&slot.data), slot.version, mut_gen0))
             } else {
                 Err(shard.try_pop_free_buf())
             }
         };
 
-        let (was_arc, ver0, mut_gen0) = match probe {
+        let (idx, was_arc, ver0, mut_gen0) = match probe {
             Ok(hit) => hit,
             Err(free_buf) => {
                 Self::seed_unlocked(shard_slot, key, now, free_buf);
@@ -1962,10 +2130,11 @@ impl VramSlabMirrorCache {
             }
             let free_buf = {
                 let mut shard = shard_slot.mtx.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(&idx) = shard.index.get(&key)
-                    && let Some(slot) = shard.entries[idx].as_ref()
-                    && slot.version == ver0
-                    && slot.valid_len == now.len()
+                if shard
+                    .entries
+                    .get(idx)
+                    .and_then(|e| e.as_ref())
+                    .is_some_and(|s| s.key == key && s.version == ver0 && s.valid_len == now.len())
                 {
                     shard.hits += 1;
                     shard.false_dirty += 1;
@@ -1984,21 +2153,20 @@ impl VramSlabMirrorCache {
         let staged: usize = runs_out.iter().map(|&(_, len)| len).sum();
         let free_buf: Option<Arc<[u8]>> = if staged <= INLINE_PATCH_MAX_BYTES {
             let mut shard = shard_slot.mtx.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(&idx) = shard.index.get(&key)
-                && shard.entries[idx]
-                    .as_ref()
-                    .is_some_and(|s| s.version == ver0 && s.valid_len == now.len())
+            if shard
+                .entries
+                .get(idx)
+                .and_then(|e| e.as_ref())
+                .is_some_and(|s| s.key == key && s.version == ver0 && s.valid_len == now.len())
             {
-                if Arc::strong_count(&shard.entries[idx].as_ref().unwrap().data) == 1 {
-                    let ver = shard.bump_ver();
-                    let slot = shard.entries[idx].as_mut().unwrap();
-                    let data_mut =
-                        Arc::get_mut(&mut slot.data).expect("unique Arc under shard mutex");
+                let ver = shard.bump_ver();
+                let slot = shard.entries[idx].as_mut().unwrap();
+                if let Some(data_mut) = Arc::get_mut(&mut slot.data) {
                     for &(off, len) in runs_out.iter() {
                         data_mut[off..off + len].copy_from_slice(&now[off..off + len]);
                     }
                     slot.version = ver;
-                    shard_slot.mut_gen.fetch_add(1, Ordering::Release);
+                    shard_slot.bump_mut_gen_locked();
                     shard.hits += 1;
                     shard.bytes_saved += now.len().saturating_sub(staged) as u64;
                     return MirrorDiffStatus::Changed;
@@ -2016,11 +2184,11 @@ impl VramSlabMirrorCache {
             }
         } else {
             let mut shard = shard_slot.mtx.lock().unwrap_or_else(|e| e.into_inner());
-            let still_same = shard.index.get(&key).is_some_and(|&idx| {
-                shard.entries[idx]
-                    .as_ref()
-                    .is_some_and(|s| s.version == ver0 && s.valid_len == now.len())
-            });
+            let still_same = shard
+                .entries
+                .get(idx)
+                .and_then(|e| e.as_ref())
+                .is_some_and(|s| s.key == key && s.version == ver0 && s.valid_len == now.len());
             let fb = shard.try_pop_free_buf();
             drop(shard);
             if !still_same {
@@ -2035,10 +2203,11 @@ impl VramSlabMirrorCache {
         let mut buf = free_buf.unwrap_or_else(MirrorShard::alloc_fresh_buf);
         Arc::get_mut(&mut buf).expect("unique mirror buf")[..now.len()].copy_from_slice(now);
         let mut shard = shard_slot.mtx.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(&idx) = shard.index.get(&key)
-            && shard.entries[idx]
-                .as_ref()
-                .is_some_and(|s| s.version == ver0 && s.valid_len == now.len())
+        if shard
+            .entries
+            .get(idx)
+            .and_then(|e| e.as_ref())
+            .is_some_and(|s| s.key == key && s.version == ver0 && s.valid_len == now.len())
         {
             let ver = shard.bump_ver();
             let shard_ref = &mut *shard;
@@ -2046,7 +2215,7 @@ impl VramSlabMirrorCache {
             let old = std::mem::replace(&mut slot.data, buf);
             slot.version = ver;
             MirrorShard::recycle_buf(&mut shard_ref.free_bufs, old);
-            shard_slot.mut_gen.fetch_add(1, Ordering::Release);
+            shard_slot.bump_mut_gen_locked();
             shard_ref.hits += 1;
             shard_ref.bytes_saved += now.len().saturating_sub(staged) as u64;
             return MirrorDiffStatus::Changed;
@@ -2054,12 +2223,12 @@ impl VramSlabMirrorCache {
         // Raced during unlocked copy: install `buf` directly as a seed and report StageFull!
         runs_out.clear();
         shard.misses += 1;
-        if let Some(&idx) = shard.index.get(&key)
-            && shard.entries[idx].is_some()
+        if let Some(&cur_idx) = shard.index.get(&key)
+            && shard.entries[cur_idx].is_some()
         {
             let ver = shard.bump_ver();
             let shard_ref = &mut *shard;
-            let slot = shard_ref.entries[idx].as_mut().unwrap();
+            let slot = shard_ref.entries[cur_idx].as_mut().unwrap();
             let old = std::mem::replace(&mut slot.data, buf);
             slot.valid_len = now.len();
             slot.ref_bit = true;
@@ -2068,7 +2237,7 @@ impl VramSlabMirrorCache {
         } else {
             shard.insert_entry(key, buf, now.len());
         }
-        shard_slot.mut_gen.fetch_add(1, Ordering::Release);
+        shard_slot.bump_mut_gen_locked();
         MirrorDiffStatus::StageFull
     }
 
@@ -2195,111 +2364,133 @@ impl VramSlabMirrorCache {
         let key = (slab_raw, dst_off);
 
         if try_direct {
-            let probe: Option<(Arc<[u8]>, u64, u64)> = {
+            let probe: Result<(usize, Arc<[u8]>, u64, u64), Option<Arc<[u8]>>> = {
                 let mut shard = shard_slot.mtx.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(&idx) = shard.index.get(&key)
                     && let Some(slot) = shard.entries[idx].as_mut()
                     && slot.valid_len == nbytes
                 {
-                    slot.ref_bit = true;
+                    if !slot.ref_bit {
+                        slot.ref_bit = true;
+                    }
                     let mut_gen0 = shard_slot.mut_gen.load(Ordering::Relaxed);
-                    Some((Arc::clone(&slot.data), slot.version, mut_gen0))
+                    Ok((idx, Arc::clone(&slot.data), slot.version, mut_gen0))
                 } else {
-                    None
+                    Err(shard.try_pop_free_buf())
                 }
             };
-            if let Some((was_arc, ver0, mut_gen0)) = probe {
-                // ZERO locks held while touching guest memory!
-                let changed_ready = match direct_diff(&was_arc[..nbytes], &mut now_buf[..nbytes]) {
-                    Some(DirectDiffResult::Unchanged) => {
-                        drop(was_arc);
-                        std::sync::atomic::compiler_fence(Ordering::SeqCst);
-                        if shard_slot.mut_gen.load(Ordering::Acquire) == mut_gen0 {
-                            shard_slot.lf_hits.fetch_add(1, Ordering::Relaxed);
-                            shard_slot.lf_false_dirty.fetch_add(1, Ordering::Relaxed);
-                            shard_slot
-                                .lf_bytes_saved
-                                .fetch_add(nbytes as u64, Ordering::Relaxed);
-                            return MirrorDiffStatus::Unchanged;
+            match probe {
+                Ok((idx, was_arc, ver0, mut_gen0)) => {
+                    // ZERO locks held while touching guest memory!
+                    let direct_outcome = match direct_diff(&was_arc[..nbytes], &mut now_buf[..nbytes]) {
+                        Some(DirectDiffResult::Unchanged) => {
+                            drop(was_arc);
+                            Some(false)
                         }
-                        let mut shard = shard_slot.mtx.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some(&idx) = shard.index.get(&key)
-                            && let Some(slot) = shard.entries[idx].as_ref()
-                            && slot.version == ver0
-                            && slot.valid_len == nbytes
-                        {
-                            shard.hits += 1;
-                            shard.false_dirty += 1;
-                            shard.bytes_saved += nbytes as u64;
-                            return MirrorDiffStatus::Unchanged;
+                        Some(DirectDiffResult::ChangedMask(mask)) => {
+                            // Single-pass AVX2 mask: `gap_bytes = 0` ensures EVERY byte in every
+                            // emitted `(off, len)` run was freshly written into `now_buf` (zero
+                            // unwritten gap blocks!).
+                            mirror_runs_from_64b_mask(&mask, nbytes, runs_out);
+                            drop(was_arc);
+                            Some(!runs_out.is_empty())
                         }
-                        // Entry was invalidated/evicted/re-seeded concurrently: fall back cleanly.
-                        false
-                    }
-                    Some(DirectDiffResult::ChangedMask(mask)) => {
-                        // Single-pass AVX2 mask: `gap_bytes = 0` ensures EVERY byte in every
-                        // emitted `(off, len)` run was freshly written into `now_buf` (zero
-                        // unwritten gap blocks!).
-                        mirror_runs_from_64b_mask(&mask, nbytes, runs_out);
-                        drop(was_arc);
-                        true
-                    }
-                    Some(DirectDiffResult::ChangedFrom(first_off)) if first_off < nbytes => {
-                        diff_fn(
-                            &was_arc[first_off..nbytes],
-                            &now_buf[first_off..nbytes],
-                            runs_out,
-                        );
-                        if first_off > 0 {
-                            for (off, _) in runs_out.iter_mut() {
-                                *off += first_off;
+                        Some(DirectDiffResult::ChangedFrom(first_off)) if first_off < nbytes => {
+                            diff_fn(
+                                &was_arc[first_off..nbytes],
+                                &now_buf[first_off..nbytes],
+                                runs_out,
+                            );
+                            if first_off > 0 {
+                                for (off, _) in runs_out.iter_mut() {
+                                    *off += first_off;
+                                }
                             }
+                            // Drop our `Arc` clone BEFORE re-locking so `strong_count` returns to 1.
+                            drop(was_arc);
+                            Some(!runs_out.is_empty())
                         }
-                        // Drop our `Arc` clone BEFORE re-locking so `strong_count` returns to 1.
-                        drop(was_arc);
-                        true
-                    }
-                    Some(DirectDiffResult::ChangedFrom(_)) | None => {
-                        drop(was_arc);
-                        false
-                    }
-                };
-                if changed_ready {
-                    let mut shard = shard_slot.mtx.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(&idx) = shard.index.get(&key)
-                        && shard.entries[idx]
-                            .as_ref()
-                            .is_some_and(|s| s.version == ver0 && s.valid_len == nbytes)
-                    {
-                        if runs_out.is_empty() {
-                            shard.hits += 1;
-                            shard.false_dirty += 1;
-                            shard.bytes_saved += nbytes as u64;
-                            return MirrorDiffStatus::Unchanged;
+                        Some(DirectDiffResult::ChangedFrom(_)) | None => {
+                            drop(was_arc);
+                            None
                         }
-                        let ver = shard.bump_ver();
-                        let shard_ref = &mut *shard;
-                        let slot = shard_ref.entries[idx].as_mut().unwrap();
-                        let data_mut = MirrorShard::make_slot_data_mut(
-                            &mut shard_ref.free_bufs,
-                            &mut slot.data,
-                            nbytes,
-                        );
-                        let mut staged = 0usize;
-                        for &(off, len) in runs_out.iter() {
-                            data_mut[off..off + len]
-                                .copy_from_slice(&now_buf[off..off + len]);
-                            staged += len;
+                    };
+                    match direct_outcome {
+                        Some(false) => {
+                            // Lock-free Unchanged fast path when shard had no concurrent mutations.
+                            std::sync::atomic::compiler_fence(Ordering::SeqCst);
+                            if shard_slot.mut_gen.load(Ordering::Acquire) == mut_gen0 {
+                                shard_slot.lf_hits.fetch_add(1, Ordering::Relaxed);
+                                shard_slot.lf_false_dirty.fetch_add(1, Ordering::Relaxed);
+                                shard_slot
+                                    .lf_bytes_saved
+                                    .fetch_add(nbytes as u64, Ordering::Relaxed);
+                                return MirrorDiffStatus::Unchanged;
+                            }
+                            let mut shard = shard_slot.mtx.lock().unwrap_or_else(|e| e.into_inner());
+                            if shard
+                                .entries
+                                .get(idx)
+                                .and_then(|e| e.as_ref())
+                                .is_some_and(|s| {
+                                    s.key == key && s.version == ver0 && s.valid_len == nbytes
+                                })
+                            {
+                                shard.hits += 1;
+                                shard.false_dirty += 1;
+                                shard.bytes_saved += nbytes as u64;
+                                return MirrorDiffStatus::Unchanged;
+                            }
+                            // Entry was invalidated/evicted/re-seeded concurrently: fall back cleanly.
                         }
-                        slot.version = ver;
-                        shard_slot.mut_gen.fetch_add(1, Ordering::Release);
-                        shard_ref.hits += 1;
-                        shard_ref.bytes_saved += nbytes.saturating_sub(staged) as u64;
-                        return MirrorDiffStatus::Changed;
+                        Some(true) => {
+                            let mut shard = shard_slot.mtx.lock().unwrap_or_else(|e| e.into_inner());
+                            if shard
+                                .entries
+                                .get(idx)
+                                .and_then(|e| e.as_ref())
+                                .is_some_and(|s| {
+                                    s.key == key && s.version == ver0 && s.valid_len == nbytes
+                                })
+                            {
+                                let ver = shard.bump_ver();
+                                let shard_ref = &mut *shard;
+                                let slot = shard_ref.entries[idx].as_mut().unwrap();
+                                let data_mut = if let Some(m) = Arc::get_mut(&mut slot.data) {
+                                    m
+                                } else {
+                                    MirrorShard::make_slot_data_mut(
+                                        &mut shard_ref.free_bufs,
+                                        &mut slot.data,
+                                        nbytes,
+                                    )
+                                };
+                                let mut staged = 0usize;
+                                for &(off, len) in runs_out.iter() {
+                                    data_mut[off..off + len]
+                                        .copy_from_slice(&now_buf[off..off + len]);
+                                    staged += len;
+                                }
+                                slot.version = ver;
+                                shard_slot.bump_mut_gen_locked();
+                                shard_ref.hits += 1;
+                                shard_ref.bytes_saved += nbytes.saturating_sub(staged) as u64;
+                                return MirrorDiffStatus::Changed;
+                            }
+                            // Entry changed while unlocked: drop lock, clear runs, fall back to full read.
+                            drop(shard);
+                            runs_out.clear();
+                        }
+                        None => {}
                     }
-                    // Entry changed while unlocked: drop lock, clear runs, fall back to full read.
-                    drop(shard);
+                }
+                Err(free_buf) => {
+                    // Cold miss / size mismatch: read guest unlocked and seed directly with
+                    // `free_buf` (eliminates a redundant second shard lookup + lock cycle).
                     runs_out.clear();
+                    read_fallback(&mut now_buf[..nbytes]);
+                    Self::seed_unlocked(shard_slot, key, &now_buf[..nbytes], free_buf);
+                    return MirrorDiffStatus::StageFull;
                 }
             }
         }
@@ -4266,6 +4457,38 @@ mod vk_impl {
                 .map_or(false, |m| m.is_fully_covered(lo, hi))
         }
 
+        /// Returns `true` iff `[va, va + len)` lies completely within one single
+        /// contiguous `DEVICE_LOCAL` `ResidencyEntry` (guaranteeing one `vk::Buffer`).
+        #[inline]
+        pub fn is_single_entry_resident(&self, va: usize, len: usize) -> bool {
+            if len == 0 || !any_resident() {
+                return false;
+            }
+            if heapfeed_contains(va, len) {
+                return true;
+            }
+            self.map
+                .read()
+                .map_or(false, |m| m.lookup(va, len).is_some())
+        }
+
+        /// Returns `true` iff `[va, va + len)` lies completely within one single
+        /// strictly GPU-owned `ResidencyEntry` (`HeapFeed` or `AliasPool`).
+        #[inline]
+        pub fn is_single_gpu_owned_resident(&self, va: usize, len: usize) -> bool {
+            if len == 0 || !any_resident() {
+                return false;
+            }
+            if heapfeed_contains(va, len) {
+                return true;
+            }
+            self.map.read().map_or(false, |m| {
+                m.lookup(va, len).is_some_and(|e| {
+                    matches!(e.class, ResidencyClass::HeapFeed | ResidencyClass::AliasPool)
+                })
+            })
+        }
+
         /// Ensures `[va, va + len)` is promoted into `DEVICE_LOCAL` VRAM if it belongs to
         /// Class 1 (`AliasPool`) or Class 2 (`HeapFeed`), returning the hit if resident.
         pub fn lookup_or_promote(&self, va: usize, len: usize, is_uav: bool) -> Option<ResidentHit> {
@@ -4532,6 +4755,9 @@ mod vk_impl {
                     copyback: cb_state.clone(),
                 });
                 if ok {
+                    if class == ResidencyClass::CopyBack {
+                        note_copyback_added(start, len);
+                    }
                     RESIDENT_COUNT.store(map.len(), Ordering::Release);
                     RESIDENCY_GEN.fetch_add(1, Ordering::AcqRel);
                 }
@@ -4936,7 +5162,10 @@ mod vk_impl {
                 });
                 if should_remove {
                     let e = map.remove_exact(start);
-                    if e.is_some() {
+                    if let Some(ref entry) = e {
+                        if entry.class == ResidencyClass::CopyBack {
+                            note_copyback_removed(entry.start, entry.len());
+                        }
                         RESIDENT_COUNT.store(map.len(), Ordering::Release);
                         RESIDENCY_GEN.fetch_add(1, Ordering::AcqRel);
                     }
@@ -4965,6 +5194,11 @@ mod vk_impl {
                 let mut map = self.map.write().unwrap_or_else(|e| e.into_inner());
                 let r = map.remove_overlapping(at, len);
                 if !r.is_empty() {
+                    for entry in &r {
+                        if entry.class == ResidencyClass::CopyBack {
+                            note_copyback_removed(entry.start, entry.len());
+                        }
+                    }
                     RESIDENT_COUNT.store(map.len(), Ordering::Release);
                     RESIDENCY_GEN.fetch_add(1, Ordering::AcqRel);
                 }
@@ -6154,7 +6388,7 @@ mod tests {
 
     #[test]
     fn vram_slab_mirror_cache_diffs_false_dirty_and_evicts_lru() {
-        assert_eq!(DEFAULT_VRAM_MIRROR_MB, 1024);
+        assert_eq!(DEFAULT_VRAM_MIRROR_MB, 1536);
         // `MIRROR_SHARDS * 2` total pages across `MIRROR_SHARDS` (64) shards -> 2 pages per shard.
         // Pages 0, `MIRROR_SHARDS`, `MIRROR_SHARDS * 2` all hash to the exact same shard!
         let cache = VramSlabMirrorCache::new(MIRROR_SHARDS * 2);
@@ -7863,5 +8097,21 @@ mod tests {
         }
         // Monotonic `next_seq` preserved across all 4 double-buffered swaps (4 * 64 = 256).
         assert_eq!(q.next_seq, 256);
+    }
+
+    #[test]
+    fn is_copyback_overlap_tracks_added_and_removed_ranges() {
+        let base = 0x7f00_1000_0000usize;
+        let len = 0x20000usize;
+        assert!(!is_copyback_overlap(base as u64, len as u64));
+        note_copyback_added(base, len);
+        assert!(is_copyback_overlap(base as u64, 64));
+        assert!(is_copyback_overlap((base - 64) as u64, 128));
+        assert!(is_copyback_overlap((base + len - 64) as u64, 128));
+        assert!(!is_copyback_overlap((base - 64) as u64, 64));
+        assert!(!is_copyback_overlap((base + len) as u64, 64));
+        assert!(!is_copyback_overlap(base as u64, 0));
+        note_copyback_removed(base, len);
+        assert!(!is_copyback_overlap(base as u64, len as u64));
     }
 }

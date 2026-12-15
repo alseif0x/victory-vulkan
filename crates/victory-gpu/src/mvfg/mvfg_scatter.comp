@@ -5,6 +5,10 @@
 // splat footprint so foreground moving objects win priority via imageAtomicMax, leaving
 // clean disocclusion holes (`scatter_keys == 0u`) for pyramid fill and resolve.
 //
+// Static-subtitle guard: temporally static high-contrast cells (`|lumaA - lumaB| < 0.015`
+// with small flow) are never overwritten by faster neighboring background vectors during
+// edge dilation.
+//
 // Compiled with:
 //   glslangValidator -V --target-env vulkan1.3 mvfg_scatter.comp -o mvfg_scatter.spv
 //   spirv-val --target-env vulkan1.3 mvfg_scatter.spv
@@ -27,21 +31,33 @@ layout(push_constant) uniform ScatterParams {
 
 layout(set = 0, binding = 0) uniform texture2D flow_bwd;
 layout(set = 0, binding = 1) uniform texture2D luma_curr;
-layout(set = 0, binding = 2, r32ui) uniform uimage2D scatter_keys;
-layout(set = 0, binding = 3, rgba16f) writeonly uniform image2D warp_lvl0;
+layout(set = 0, binding = 2) uniform texture2D luma_prev;
+layout(set = 0, binding = 3, r32ui) uniform uimage2D scatter_keys;
+layout(set = 0, binding = 4, rgba16f) writeonly uniform image2D warp_lvl0;
 
 // 3x3 edge-aware foreground dilation (mirrors mvfg.hlsl pass 1 `prep`):
 // on strong luma/motion discontinuities, prefer the high-confidence neighbor with the
-// strongest motion so foreground silhouettes scatter cleanly without background streaking.
+// strongest motion so foreground silhouettes scatter cleanly without background streaking,
+// while protecting temporally static cells (baked subtitles / static UI overlays).
 vec3 dilate_flow(ivec2 o, ivec2 max_p) {
     vec4 center = texelFetch(flow_bwd, o, 0);
     if ((flags & F_NOEDGE) != 0u) {
         return center.xyz;
     }
 
-    float best_score = center.z * (1.0 + 0.15 * length(center.xy));
+    vec2 curr_lg = texelFetch(luma_curr, o, 0).rg;
+    vec2 prev_lg = texelFetch(luma_prev, o, 0).rg;
+    float luma_diff = abs(curr_lg.r - prev_lg.r);
+    float center_speed = length(center.xy);
+
+    // Guard temporally static pixels (e.g. baked subtitles) against background vector bleed.
+    if (luma_diff < 0.015 && center_speed < 0.5) {
+        return center.xyz;
+    }
+
+    float best_score = center.z * (1.0 + 0.15 * center_speed);
     vec3 best = center.xyz;
-    float center_grad = texelFetch(luma_curr, o, 0).g;
+    float center_grad = curr_lg.g;
 
     if (center_grad > 0.06) {
         for (int dy = -1; dy <= 1; ++dy) {

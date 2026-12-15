@@ -1,8 +1,9 @@
 // mvfg_resolve.comp - Direct Vulkan 1.3 GLSL port of mvfg.hlsl pass 6 (Resolve).
 //
-// Performs occlusion-aware bidirectional warp + disocclusion hole-fill + border fade +
-// static-shading / subtitle protection + temporal confidence blend, with automatic
-// GPU-side scene-cut fallback to clean frame B repeat (zero ghosting).
+// Performs discontinuity-aware bilinear flow lookup + occlusion-aware bidirectional warp +
+// disocclusion hole-fill + border fade + static-shading / subtitle protection (including
+// thin 1-2 px strokes & disocclusion holes) + tight FB-consistency & single-frame
+// disagreement bias, with automatic GPU-side scene-cut fallback to clean frame B repeat.
 //
 // Compiled with:
 //   glslangValidator -V --target-env vulkan1.3 mvfg_resolve.comp -o mvfg_resolve.spv
@@ -125,6 +126,82 @@ float confA(ivec2 q) {
     return texelFetch(flow_fwd, clamp(q, ivec2(0), ivec2(fsz) - ivec2(1)), 0).z;
 }
 
+float luma_of(vec3 c) {
+    return dot(c, vec3(0.299, 0.587, 0.114));
+}
+
+// Continuous Gaussian flow + full-res luma-edge-guided 2x2 bilinear lookup on `warp_lvl0`:
+// eliminates 4x4 block cutouts across both slow facial motion and fast foreground motion
+// while keeping silhouette edges and subtitles razor-sharp.
+vec4 sample_warp_smooth(vec2 p_center, vec2 sc, ivec2 max_f, vec4 vc, float lumaA_p, float lumaB_p) {
+    vec2 fc = p_center / sc - 0.5;
+    ivec2 i0 = ivec2(floor(fc));
+    vec2 f = clamp(fc - vec2(i0), vec2(0.0), vec2(1.0));
+    float vc_len = length(vc.xy);
+
+    vec3 acc = vec3(0.0);
+    float wsum = 0.0;
+    for (int dy = 0; dy <= 1; ++dy) {
+        float wy = (dy == 0) ? (1.0 - f.y) : f.y;
+        for (int dx = 0; dx <= 1; ++dx) {
+            float wx = (dx == 0) ? (1.0 - f.x) : f.x;
+            ivec2 q = clamp(i0 + ivec2(dx, dy), ivec2(0), max_f);
+            vec4 s = texelFetch(warp_lvl0, q, 0);
+            if (s.w < 0.5) {
+                s = texelFetch(flow_bwd, q, 0);
+            }
+            // Smooth continuous Gaussian flow similarity (no hard binary cutoff snapping to 4x4).
+            float dv = length(s.xy - vc.xy);
+            float sigma_v = max(1.0, 0.38 * max(vc_len, length(s.xy)));
+            float flow_w = exp(-(dv * dv) / (2.0 * sigma_v * sigma_v));
+
+            // Full-res luma edge similarity: min(dlA, dlB) hugs static/slow 1-px edges
+            // (faces, eyes, subtitles) without creating false seams on displaced fast motion.
+            ivec2 q_px = ivec2((vec2(q) + 0.5) * sc);
+            float dlA = abs(luma_of(fetch_a(q_px).rgb) - lumaA_p);
+            float dlB = abs(luma_of(fetch_b(q_px).rgb) - lumaB_p);
+            float dl = min(dlA, dlB);
+            float luma_w = 0.15 + 0.85 * exp(-(dl * dl) / (2.0 * 28.0 * 28.0));
+
+            float w = wx * wy * flow_w * luma_w * max(s.z, 0.15);
+            acc += s.xyz * w;
+            wsum += w;
+        }
+    }
+    if (wsum > 1e-4) {
+        return vec4(acc / wsum, vc.w);
+    }
+    return vc;
+}
+
+// Smooth flow-aware 2x2 bilinear lookup on `flow_fwd` (-flow_fwd = mA, z = confA)
+// to prevent 4x4 block quantization jumps in the forward-backward consistency check.
+vec3 sample_mA_smooth(vec2 qA, vec2 sc, ivec2 max_f, vec2 v_xy) {
+    vec2 fc = qA / sc - 0.5;
+    ivec2 i0 = ivec2(floor(fc));
+    vec2 f = clamp(fc - vec2(i0), vec2(0.0), vec2(1.0));
+    float sigma_v = max(1.0, 0.35 * length(v_xy));
+    float inv_2s2 = 0.5 / (sigma_v * sigma_v);
+
+    vec3 acc = vec3(0.0);
+    float wsum = 0.0;
+    for (int dy = 0; dy <= 1; ++dy) {
+        float wy = (dy == 0) ? (1.0 - f.y) : f.y;
+        for (int dx = 0; dx <= 1; ++dx) {
+            float wx = (dx == 0) ? (1.0 - f.x) : f.x;
+            ivec2 q = clamp(i0 + ivec2(dx, dy), ivec2(0), max_f);
+            vec4 s = texelFetch(flow_fwd, q, 0);
+            vec2 ma = -s.xy;
+            float dv = length(ma - v_xy);
+            float fw = 0.02 + 0.98 * exp(-(dv * dv) * inv_2s2);
+            float w = wx * wy * fw;
+            acc += vec3(ma, s.z) * w;
+            wsum += w;
+        }
+    }
+    return acc / max(wsum, 1e-5);
+}
+
 void main() {
     uvec2 gid = gl_GlobalInvocationID.xy;
     if (gid.x >= osz.x || gid.y >= osz.y) {
@@ -139,14 +216,24 @@ void main() {
         return;
     }
 
+    vec4 a0 = fetch_a(p);
+    vec4 b0 = fetch_b(p);
+    float lumaA_p = luma_of(a0.rgb);
+    float lumaB_p = luma_of(b0.rgb);
+    vec3 dd = abs(a0.rgb - b0.rgb);
+    float du = max(dd.r, max(dd.g, dd.b));
+
     vec2 sc = vec2(osz) / max(vec2(fsz), vec2(1.0));
-    ivec2 r = clamp(ivec2(vec2(p) / sc), ivec2(0), ivec2(fsz) - ivec2(1));
-    // Smooth bilinear lookup of pyramid-filled flow when valid, keeping scatter_keys exact.
+    ivec2 max_f = ivec2(fsz) - ivec2(1);
+    ivec2 r = clamp(ivec2(vec2(p) / sc), ivec2(0), max_f);
     vec4 v = texelFetch(warp_lvl0, r, 0);
     if (v.w < 0.5) {
         v = texelFetch(flow_bwd, r, 0);
     }
     bool hole = imageLoad(scatter_keys, r).r == 0u;
+    if (!hole) {
+        v = sample_warp_smooth(vec2(p) + 0.5, sc, max_f, v, lumaA_p, lumaB_p);
+    }
 
     // 1. Border-exit gap extrapolation (mvfg.hlsl lines 282-314).
     bool offB = false;
@@ -166,7 +253,7 @@ void main() {
                 if (q.y > rlim.y - 0.5) s = min(s, (pr.y - (rlim.y - 0.5)) / min(d.y, -1e-3));
                 q = pr - max(s, 0.0) * d;
             }
-            ivec2 iq = clamp(ivec2(q), ivec2(0), ivec2(fsz) - ivec2(1));
+            ivec2 iq = clamp(ivec2(q), ivec2(0), max_f);
             vec2 n = mB(iq);
             if (out_ && length(n - M) < 0.25 * length(M) + 1.0) {
                 offB = true;
@@ -187,7 +274,7 @@ void main() {
         for (int it = 0; it < 5; ++it) {
             vec2 q = (vec2(p) + 0.5) / sc + alpha * cm;
             bool in_ = all(greaterThanEqual(q, vec2(0.0))) && all(lessThan(q, vec2(fsz)));
-            ivec2 iq = clamp(ivec2(q), ivec2(0), ivec2(fsz) - ivec2(1));
+            ivec2 iq = clamp(ivec2(q), ivec2(0), max_f);
             vec2 am = mA(iq);
             float ac = confA(iq);
             float rr = length(am - cm);
@@ -208,7 +295,7 @@ void main() {
         v.xyz = (best_score >= 0.0) ? best : near_;
     }
 
-    // 3. Bidirectional warp sampling & occlusion-aware confidence weighting.
+    // 3. Bidirectional warp sampling & tight occlusion-aware confidence weighting.
     vec2 m = v.xy * sc;
     vec2 c = vec2(p) + 0.5;
     vec2 qA = c + alpha * m;
@@ -224,16 +311,21 @@ void main() {
     bool visB = !hole && inB;
     float softA = 1.0;
     vec2 mA_land = vec2(1e4, 1e4);
+    float len_v = length(v.xy);
+    // Keep tight 0.75 cell (3 full-res px) FB-error gate for slow facial motion (|v| <= 2.0),
+    // scaling smoothly with speed (capped at 4.5 cells) so clean 20-40 px hand swings don't
+    // falsely fail FB consistency on alternating 4x4 blocks.
+    float lim_m = clamp(0.35 * len_v, 0.75, 4.5);
+    float fb_err = 0.0;
 
     if (visA) {
-        ivec2 ra = clamp(ivec2(qA / sc), ivec2(0), ivec2(fsz) - ivec2(1));
-        mA_land = mA(ra);
-        float fb_err = length(mA_land - v.xy);
-        float lim_m = max(1.5, 0.55 * length(v.xy));
+        vec3 mA_s = sample_mA_smooth(qA, sc, max_f, v.xy);
+        mA_land = mA_s.xy;
+        fb_err = length(mA_land - v.xy);
         if (visB) {
-            softA = 1.0 - clamp((fb_err - lim_m) / (0.5 * lim_m), 0.0, 1.0);
+            softA = 1.0 - smoothstep(lim_m, lim_m * 1.75, fb_err);
         } else {
-            softA = clamp(confA(ra), 0.15, 1.0);
+            softA = clamp(mA_s.z, 0.15, 1.0);
         }
     }
 
@@ -247,12 +339,22 @@ void main() {
 
     float wNone = (inA != inB) ? (inA ? 1.0 : 0.0) : (1.0 - alpha);
     float wA = ((shA + shB) > 0.0) ? (shA / (shA + shB)) : wNone;
-    vec4 o = cA * wA + cB * (1.0 - wA);
 
-    vec4 a0 = fetch_a(p);
-    vec4 b0 = fetch_b(p);
-    vec3 dd = abs(a0.rgb - b0.rgb);
-    float du = max(dd.r, max(dd.g, dd.b));
+    // Strong-disagreement single-frame bias: when warped A and B disagree sharply
+    // (blinking eyes, moving lips, non-rigid animation, specular pops), bias cleanly
+    // toward the temporally nearer frame instead of a ghostly 50/50 blend.
+    float dw_warp = 0.0;
+    if (visA && visB) {
+        vec3 dw3 = abs(cA.rgb - cB.rgb);
+        dw_warp = max(dw3.r, max(dw3.g, dw3.b));
+        float ghost_k = clamp((dw_warp - 28.0) / 36.0, 0.0, 1.0);
+        float unc_k = clamp((0.75 - v.z) / 0.45, 0.0, 1.0);
+        float bias_k = ghost_k * max(unc_k, clamp((dw_warp - 48.0) / 32.0, 0.0, 1.0));
+        float single_wA = (alpha < 0.5) ? 1.0 : 0.0;
+        wA = mix(wA, single_wA, bias_k);
+    }
+
+    vec4 o = cA * wA + cB * (1.0 - wA);
 
     // 4. Static-shading guard (contact shadows / vignettes staying put on screen).
     if ((flags & F_NOSHADE) == 0u) {
@@ -298,16 +400,91 @@ void main() {
         o = a0 * (1.0 - alpha) + b0 * alpha;
     }
 
-    // 6. Baked-in static text/subtitle protection (mvfg.hlsl lines 458-471).
-    bool text_here = false;
-    if (du < 2.5 && length(m) > 2.0) {
-        int ns = 0;
-        for (int k = 0; k < 4; ++k) {
-            ivec2 n = p + ((k == 0) ? ivec2(2, 0) : (k == 1) ? ivec2(-2, 0) : (k == 2) ? ivec2(0, 2) : ivec2(0, -2));
-            vec3 dn = abs(fetch_a(n).rgb - fetch_b(n).rgb);
-            ns += (max(dn.r, max(dn.g, dn.b)) < 2.5) ? 1 : 0;
+    // 5b. C0-continuous high-chaos fallback to clean unwarped Frame B (`b0`):
+    // When optical flow severely fails (large FB error, low flow confidence < 0.35,
+    // chaotic 3x3 warp neighborhood, or severe fast-motion photometric mismatch),
+    // smoothly blend toward clean unwarped Frame B across all affected cells instead
+    // of hard-flipping 4x4 blocks between warped A and warped B.
+    vec2 pos_f = c / sc - 0.5;
+    ivec2 r_c = clamp(ivec2(floor(pos_f + 0.5)), ivec2(0), max_f);
+    float w_tot = 0.0;
+    float w_inlier = 0.0;
+    float w_dev = 0.0;
+    float w_lowconf = 0.0;
+    float w_spd = 0.0;
+    for (int dy = -1; dy <= 1; ++dy) {
+        float ty = max(0.0, 1.5 - abs(float(r_c.y + dy) - pos_f.y));
+        for (int dx = -1; dx <= 1; ++dx) {
+            float tx = max(0.0, 1.5 - abs(float(r_c.x + dx) - pos_f.x));
+            float tw = tx * ty;
+            if (tw <= 0.0) {
+                continue;
+            }
+            ivec2 q = clamp(r_c + ivec2(dx, dy), ivec2(0), max_f);
+            vec4 s = texelFetch(warp_lvl0, q, 0);
+            if (s.w < 0.5) {
+                s = texelFetch(flow_bwd, q, 0);
+            }
+            float s_len = length(s.xy);
+            float dv = length(s.xy - v.xy);
+            float tol_w = max(1.2, 0.30 * max(len_v, s_len));
+            float inl = 1.0 - smoothstep(tol_w * 0.5, tol_w * 1.5, dv);
+            w_tot += tw;
+            w_inlier += tw * inl;
+            w_dev += tw * dv;
+            w_lowconf += tw * (1.0 - smoothstep(0.15, 0.42, s.z));
+            w_spd += tw * s_len;
         }
-        text_here = ns >= 3;
+    }
+    float inv_wt = 1.0 / max(w_tot, 1e-4);
+    float local_inlier = w_inlier * inv_wt;
+    float local_avg_dev = w_dev * inv_wt;
+    float local_lowconf = w_lowconf * inv_wt;
+    float local_avg_speed = w_spd * inv_wt;
+
+    float fast_k = smoothstep(1.5, 3.5, len_v);
+    float eff_fast_k = max(fast_k, smoothstep(2.0, 4.5, local_avg_speed));
+
+    float fb_severe = visA
+        ? smoothstep(max(2.2, lim_m * 1.35), max(4.2, lim_m * 2.50), fb_err)
+        : 0.0;
+    float fb_chaos = fb_severe * max(fast_k, max(smoothstep(3.0, 5.5, fb_err), smoothstep(28.0, 64.0, dw_warp)));
+
+    float eff_lowconf = max(1.0 - smoothstep(0.12, 0.35, v.z), local_lowconf * 0.85);
+    float conf_chaos = eff_lowconf * max(eff_fast_k, smoothstep(18.0, 44.0, dw_warp));
+
+    float spatial_raw = (1.0 - smoothstep(0.20, 0.48, local_inlier))
+        * smoothstep(1.5, 4.0, local_avg_dev);
+    float spatial_gate = max(
+        fast_k * max(smoothstep(lim_m * 0.6, lim_m * 1.4, fb_err), smoothstep(16.0, 40.0, dw_warp)),
+        smoothstep(36.0, 72.0, dw_warp)
+    );
+    float spatial_chaos = spatial_raw * spatial_gate;
+
+    float photo_chaos = fast_k
+        * smoothstep(44.0, 88.0, dw_warp)
+        * max(1.0 - smoothstep(0.35, 0.75, v.z), smoothstep(lim_m * 0.65, lim_m * 1.35, fb_err));
+
+    float chaos_k = clamp(max(max(fb_chaos, conf_chaos), max(spatial_chaos, photo_chaos)), 0.0, 1.0);
+    if (chaos_k > 0.0) {
+        o.rgb = mix(o.rgb, b0.rgb, chaos_k);
+    }
+
+    // 6. Baked-in static text/subtitle protection (thin 1-2 px strokes + AA halos + hole-safe fallback).
+    bool text_here = false;
+    if (du < 3.5 && length(m) > 1.5) {
+        int ns1 = 0;
+        int ns2 = 0;
+        for (int k = 0; k < 4; ++k) {
+            ivec2 d1 = (k == 0) ? ivec2(1, 0) : (k == 1) ? ivec2(-1, 0) : (k == 2) ? ivec2(0, 1) : ivec2(0, -1);
+            vec3 dn1 = abs(fetch_a(p + d1).rgb - fetch_b(p + d1).rgb);
+            ns1 += (max(dn1.r, max(dn1.g, dn1.b)) < 3.5) ? 1 : 0;
+
+            ivec2 d2 = d1 * 2;
+            vec3 dn2 = abs(fetch_a(p + d2).rgb - fetch_b(p + d2).rgb);
+            ns2 += (max(dn2.r, max(dn2.g, dn2.b)) < 3.5) ? 1 : 0;
+        }
+        text_here = (ns1 >= 2) || (ns2 >= 3);
     }
     if (text_here) {
         o = (a0 + b0) * 0.5;
@@ -318,15 +495,27 @@ void main() {
         if (du < 0.25 * dw && du < 24.0 && dw > 48.0) {
             o = a0 * (1.0 - alpha) + b0 * alpha;
         }
+    } else {
+        // Disocclusion hole (!visB or !visA) over static baked subtitle / overlay.
+        vec3 dwv = abs(o.rgb - 0.5 * (a0.rgb + b0.rgb));
+        float dw = max(dwv.r, max(dwv.g, dwv.b));
+        if (du < 0.25 * dw && du < 12.0 && dw > 48.0) {
+            o = a0 * (1.0 - alpha) + b0 * alpha;
+        }
     }
 
-    // Low-confidence temporal safety blend: if overall flow confidence is very low and warped
-    // samples disagree strongly, blend cleanly toward temporal crossfade to avoid warping tears.
-    if (v.z < 0.25) {
+    // 7. Low-confidence temporal safety blend (raised threshold for subtitle pop-in/pop-out
+    //    and non-rigid facial motion; skips static text and yields to smooth chaos_k fallback).
+    if (!text_here && v.z < 0.42) {
         vec3 dwv = abs(cA.rgb - cB.rgb);
         float dw = max(dwv.r, max(dwv.g, dwv.b));
-        float safe_k = clamp((0.25 - v.z) * 4.0, 0.0, 1.0) * clamp((dw - 24.0) / 48.0, 0.0, 1.0);
-        o.rgb = mix(o.rgb, a0.rgb * (1.0 - alpha) + b0.rgb * alpha, safe_k);
+        float safe_k = clamp((0.42 - v.z) / 0.30, 0.0, 1.0)
+            * clamp((dw - 20.0) / 40.0, 0.0, 1.0)
+            * (1.0 - chaos_k);
+        vec3 fallback_rgb = (du > 36.0)
+            ? ((alpha < 0.5) ? a0.rgb : b0.rgb)
+            : (a0.rgb * (1.0 - alpha) + b0.rgb * alpha);
+        o.rgb = mix(o.rgb, fallback_rgb, safe_k);
     }
 
     imageStore(out_img, p, out_of(o.rgb, b0.a));

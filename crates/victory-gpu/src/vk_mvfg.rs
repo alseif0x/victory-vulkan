@@ -38,7 +38,7 @@
 //! - `LARP_MVFG_OFF`: optional comma-separated debug flags (`nogap,noedge,noshade,nocore,noboth`).
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 /// Number of pyramid levels in the MVFG luma / flow / scatter-fill hierarchy.
@@ -49,10 +49,18 @@ pub const MVFG_PYR_LEVELS: usize = 5;
 pub const MVFG_GROUP_SIZE: u32 = 8;
 
 /// Default scene-cut detection threshold (`VICTORY_VK_MVFG_CUT_THRESH`).
-pub const DEFAULT_CUT_THRESH: f32 = 0.18;
+/// Lowered from `0.18` -> `0.14` to cleanly catch same-room shot/reverse-shot cuts.
+pub const DEFAULT_CUT_THRESH: f32 = 0.14;
 
 /// Default blend weight for photometrically-verified external `VK_NV_optical_flow` vectors.
 pub const DEFAULT_OFA_BLEND: f32 = 0.85;
+
+/// Exact S10.5 (`VK_FORMAT_R16G16_S10_5_NV`) scale converting raw signed 16-bit fixed-point
+/// texels (`int16 / 32.0` full-res pixels) to quarter-res 4×4 L0 flow grid cells (`1 / 128`).
+pub const OFA_S10_5_L0_SCALE: f32 = 1.0 / 128.0;
+
+/// Number of asynchronous scene-cut telemetry readback ring slots (4 × 16 B = 64 B).
+pub const CUT_READBACK_SLOTS: usize = 4;
 
 // Shader flag bits matching `mvfg_resolve.comp` / `mvfg_scatter.comp` / `mvfg.hlsl`.
 pub const MVFG_FLAG_HDR: u32 = 2;
@@ -68,6 +76,7 @@ pub const FLOW_FLAG_HAS_COARSE: u32 = 1;
 pub const FLOW_FLAG_HAS_OFA: u32 = 2;
 pub const FLOW_FLAG_IS_FORWARD: u32 = 4;
 pub const FLOW_FLAG_OFA_INVERT: u32 = 8;
+pub const FLOW_FLAG_OFA_DIRECT: u32 = 16;
 
 /// Precompiled, `spirv-val --target-env vulkan1.3` verified SPIR-V compute shaders.
 pub const MVFG_LUMA_DOWN_SPV: &[u8] = include_bytes!("mvfg/mvfg_luma_down.spv");
@@ -231,6 +240,7 @@ pub fn parse_debug_flags(raw: Option<&str>) -> u32 {
     flags
 }
 
+#[cfg(feature = "vulkan")]
 fn debug_flags() -> u32 {
     static FLAGS: OnceLock<u32> = OnceLock::new();
     *FLAGS.get_or_init(|| parse_debug_flags(std::env::var("LARP_MVFG_OFF").ok().as_deref()))
@@ -251,9 +261,37 @@ pub fn compute_pyramid_sizes(width: u32, height: u32) -> [[u32; 2]; MVFG_PYR_LEV
     sizes
 }
 
+/// Computes exact `VK_FORMAT_R16G16_S10_5_NV` -> Level 0 flow-grid scale factors for
+/// a `scene_w × scene_h` frame and `l0_size` flow grid.
+///
+/// S10.5 stores `int16 / 32.0` full-res pixels; dividing by the L0 cell stride
+/// `scene / l0_size` (`4.0` for 1920×1080 -> 480×270) yields `[1/128, 1/128]`.
+#[inline]
+pub fn ofa_s10_5_scale(scene_w: u32, scene_h: u32, l0_size: [u32; 2]) -> [f32; 2] {
+    let sx = (scene_w.max(1) as f32) / (l0_size[0].max(1) as f32);
+    let sy = (scene_h.max(1) as f32) / (l0_size[1].max(1) as f32);
+    [1.0 / (32.0 * sx), 1.0 / (32.0 * sy)]
+}
+
+/// Decodes a raw `VK_FORMAT_R16G16_S10_5_NV` integer texel `(raw_x, raw_y)` into
+/// Level 0 flow-grid cells, matching `mvfg_flow_est.comp::fetch_ofa_mv`.
+///
+/// Silicon-verified `VK_NV_optical_flow` convention with `execute(prev=REFERENCE, curr=INPUT)`:
+/// - `flow_vector_image()` (`FLOW_VECTOR`) points `curr (B) -> prev (A)` = `flow_bwd` (`-dx`).
+/// - `backward_flow_vector_image()` (`BACKWARD_FLOW_VECTOR`) points `prev (A) -> curr (B)` = `flow_fwd` (`+dx`).
+#[inline]
+pub fn decode_ofa_s10_5_to_l0(raw_x: i16, raw_y: i16, scale: [f32; 2], invert_sign: bool) -> [f32; 2] {
+    let sign = if invert_sign { -1.0 } else { 1.0 };
+    [
+        f32::from(raw_x) * scale[0] * sign,
+        f32::from(raw_y) * scale[1] * sign,
+    ]
+}
+
 /// Pure-CPU reference scene-cut metric matching `mvfg_scene_cut.comp`:
-/// `metric = mean(|lumaA - lumaB|) + 0.35 * mean(|gradA - gradB|)`.
-/// Returns `(is_cut, metric)`.
+/// triggers on `mad + 0.35 * gmad > cut_thresh`, changed-cell ratio (`|da| > 0.08`)
+/// exceeding `0.50 * (cut_thresh / 0.14)`, or global mean luma shift exceeding
+/// `0.10 * (cut_thresh / 0.14)`. Returns `(is_cut, metric)`.
 pub fn evaluate_scene_cut(
     prev_coarse: &[[f32; 2]],
     curr_coarse: &[[f32; 2]],
@@ -269,13 +307,77 @@ pub fn evaluate_scene_cut(
     }
     let mut luma_diff = 0.0f32;
     let mut grad_diff = 0.0f32;
+    let mut luma_a = 0.0f32;
+    let mut luma_b = 0.0f32;
+    let mut changed = 0u32;
     for i in 0..n {
-        luma_diff += (prev_coarse[i][0] - curr_coarse[i][0]).abs();
+        let da = (prev_coarse[i][0] - curr_coarse[i][0]).abs();
+        luma_diff += da;
         grad_diff += (prev_coarse[i][1] - curr_coarse[i][1]).abs();
+        luma_a += prev_coarse[i][0];
+        luma_b += curr_coarse[i][0];
+        if da > 0.08 {
+            changed += 1;
+        }
     }
     let denom = n as f32;
-    let metric = (luma_diff / denom) + 0.35 * (grad_diff / denom);
-    (metric > cut_thresh, metric)
+    let mad = luma_diff / denom;
+    let gmad = grad_diff / denom;
+    let mean_shift = (luma_b - luma_a).abs() / denom;
+    let changed_ratio = (changed as f32) / denom;
+    let metric = mad + 0.35 * gmad;
+
+    let scale = cut_thresh / DEFAULT_CUT_THRESH;
+    let ratio_thresh = (0.50 * scale).clamp(0.20, 0.95);
+    let shift_thresh = (0.10 * scale).clamp(0.03, 0.60);
+    let is_cut = metric > cut_thresh || changed_ratio > ratio_thresh || mean_shift > shift_thresh;
+    (is_cut, metric)
+}
+
+/// Pure-Rust 4-slot ring state machine backing `CutReadbackRing`.
+/// Guards against overwriting a slot whose GPU copy has not yet completed.
+#[derive(Clone, Debug, Default)]
+pub struct CutReadbackSlots {
+    pub slot_seq: [u64; CUT_READBACK_SLOTS],
+    pub slot_pending: [bool; CUT_READBACK_SLOTS],
+    pub next_slot: usize,
+}
+
+impl CutReadbackSlots {
+    /// Claims the next free (non-pending) slot, or returns `None` if all 4 slots are
+    /// still in flight on the GPU so the caller safely skips recording the telemetry copy.
+    pub fn acquire_slot(&mut self) -> Option<usize> {
+        for offset in 0..CUT_READBACK_SLOTS {
+            let slot = (self.next_slot + offset) % CUT_READBACK_SLOTS;
+            if !self.slot_pending[slot] {
+                self.next_slot = (slot + 1) % CUT_READBACK_SLOTS;
+                return Some(slot);
+            }
+        }
+        None
+    }
+
+    /// Marks `slot` as in flight until `seq` completes on the GPU timeline.
+    pub fn mark_submitted(&mut self, slot: usize, seq: u64) {
+        debug_assert!(slot < CUT_READBACK_SLOTS);
+        self.slot_seq[slot] = seq;
+        self.slot_pending[slot] = true;
+    }
+
+    /// Invokes `on_done(slot)` for every pending slot with `completed_seq >= slot_seq[slot]`.
+    pub fn harvest(&mut self, completed_seq: u64, mut on_done: impl FnMut(usize)) {
+        for slot in 0..CUT_READBACK_SLOTS {
+            if self.slot_pending[slot] && completed_seq >= self.slot_seq[slot] {
+                self.slot_pending[slot] = false;
+                on_done(slot);
+            }
+        }
+    }
+
+    /// Returns the number of slots currently pending GPU completion.
+    pub fn pending_count(&self) -> usize {
+        self.slot_pending.iter().filter(|&&p| p).count()
+    }
 }
 
 /// Exact VRAM resource budget breakdown for `MvfgEngine` at a given scene resolution.
@@ -357,32 +459,38 @@ impl MvfgVramBudget {
 /// Optional configuration for external hardware optical flow (`VK_NV_optical_flow`).
 #[derive(Clone, Copy, Debug)]
 pub struct OfaFlowConfig {
-    /// Multiplier converting raw OFA texels into MVFG flow-level (`w/4 × h/4`) pixels.
-    /// For RTX 3070 Ti `VK_NV_optical_flow` 4×4 grid converted to full-res pixels,
-    /// `[0.25, 0.25]` converts full-res pixel deltas to 4×4 flow-grid units; for S10.5
-    /// normalized values, scale accordingly.
+    /// Multiplier converting raw S10.5 (`VK_FORMAT_R16G16_S10_5_NV`) int16 OFA texels
+    /// (`int16 / 32.0` full-res px) into MVFG Level 0 (`w/4 × h/4`) flow-grid cells.
+    /// Exact default is `[1.0 / 128.0, 1.0 / 128.0]`.
     pub scale: [f32; 2],
     /// Blend weight in `0.0..=1.0` when OFA vector passes photometric verification.
     pub blend: f32,
-    /// Set true if the external OFA field points `A -> B` instead of `B -> A`.
+    /// Set true only if an external OFA field has inverted sign relative to MVFG's convention.
     pub invert_sign: bool,
 }
 
 impl Default for OfaFlowConfig {
     fn default() -> Self {
         Self {
-            scale: [0.25, 0.25],
+            scale: [OFA_S10_5_L0_SCALE, OFA_S10_5_L0_SCALE],
             blend: DEFAULT_OFA_BLEND,
             invert_sign: false,
         }
     }
 }
 
-/// Sub-frame presentation pacer using an EMA of the real title frame interval.
+const PACE_RING_LEN: usize = 64;
+
+/// Non-blocking frame cadence tracker measuring inter-real-frame EMA and rolling
+/// output present interval percentiles (`pace_ms = p50/p95`) with ZERO thread sleep.
 #[derive(Clone, Debug)]
 pub struct MvfgPacer {
     last_real_present: Option<Instant>,
     ema_interval_us: f64,
+    last_any_present: Option<Instant>,
+    present_intervals_us: [u64; PACE_RING_LEN],
+    present_cursor: usize,
+    present_samples: usize,
 }
 
 impl Default for MvfgPacer {
@@ -396,6 +504,10 @@ impl MvfgPacer {
         Self {
             last_real_present: None,
             ema_interval_us: 16_667.0,
+            last_any_present: None,
+            present_intervals_us: [0; PACE_RING_LEN],
+            present_cursor: 0,
+            present_samples: 0,
         }
     }
 
@@ -410,9 +522,39 @@ impl MvfgPacer {
         self.last_real_present = Some(now);
     }
 
-    /// Target delay between sub-frame presentations for `mode`, leaving 15%
-    /// headroom for swapchain acquire/compose so we never miss the real frame's
-    /// deadline. Capped at 16.67 ms per sub-frame.
+    /// Records any swapchain present (generated or real) to measure true output
+    /// display cadence (`p50` / `p95` ms) without sleeping.
+    pub fn on_any_present(&mut self, now: Instant) {
+        if let Some(prev) = self.last_any_present {
+            let dt_us = now.saturating_duration_since(prev).as_micros() as u64;
+            let clamped = dt_us.clamp(100, 250_000);
+            self.present_intervals_us[self.present_cursor] = clamped;
+            self.present_cursor = (self.present_cursor + 1) % PACE_RING_LEN;
+            if self.present_samples < PACE_RING_LEN {
+                self.present_samples += 1;
+            }
+        }
+        self.last_any_present = Some(now);
+    }
+
+    /// Returns `(p50_ms, p95_ms)` over the recent output present intervals,
+    /// or `(0.0, 0.0)` before at least two presents have occurred.
+    pub fn pace_p50_p95_ms(&self) -> (f64, f64) {
+        let n = self.present_samples;
+        if n == 0 {
+            return (0.0, 0.0);
+        }
+        let mut sorted = [0u64; PACE_RING_LEN];
+        sorted[..n].copy_from_slice(&self.present_intervals_us[..n]);
+        sorted[..n].sort_unstable();
+        let p50 = sorted[(n - 1) / 2] as f64 / 1000.0;
+        let p95_idx = (n * 95).div_ceil(100).saturating_sub(1).min(n - 1);
+        let p95 = sorted[p95_idx] as f64 / 1000.0;
+        (p50, p95)
+    }
+
+    /// Ideal target sub-frame interval for `mode` (diagnostic / non-blocking reference;
+    /// `vk_mvfg` NEVER calls `thread::sleep` on `victory-submit` / `victory-vk-rec`).
     pub fn sub_frame_delay(&self, mode: MvfgMode) -> Duration {
         let mult = mode.multiplier();
         if mult <= 1 {
@@ -508,20 +650,70 @@ fn pod_bytes<T: Copy>(val: &T) -> &[u8] {
 }
 
 // ===========================================================================
-// Telemetry Counters (`mvfg=off|2x|3x,gen=N,cuts=M`)
+// Telemetry Counters (`mvfg=off,gen=0,cuts=0` or `2x,gen=N,ofa=K,cuts=M,pm=<mode>`)
 // ===========================================================================
+
+const PM_UNKNOWN: u32 = 0;
+const PM_IMMEDIATE: u32 = 1;
+const PM_MAILBOX: u32 = 2;
+const PM_FIFO: u32 = 3;
+const PM_FIFO_RELAXED: u32 = 4;
+const PM_OTHER: u32 = 5;
 
 static MVFG_GEN_FRAMES: AtomicU64 = AtomicU64::new(0);
 static MVFG_SCENE_CUTS: AtomicU64 = AtomicU64::new(0);
 static MVFG_OFA_FRAMES: AtomicU64 = AtomicU64::new(0);
+static MVFG_PRESENT_MODE_CODE: AtomicU32 = AtomicU32::new(PM_UNKNOWN);
+static MVFG_PACE_P50_US: AtomicU64 = AtomicU64::new(0);
+static MVFG_PACE_P95_US: AtomicU64 = AtomicU64::new(0);
+
+fn present_mode_code_str(code: u32) -> &'static str {
+    match code {
+        PM_IMMEDIATE => "immediate",
+        PM_MAILBOX => "mailbox",
+        PM_FIFO => "fifo",
+        PM_FIFO_RELAXED => "fifo_relaxed",
+        PM_OTHER => "other",
+        PM_UNKNOWN | _ => "unknown",
+    }
+}
+
+/// Returns the canonical short name of the active swapchain present mode.
+#[inline]
+pub fn present_mode_name() -> &'static str {
+    present_mode_code_str(MVFG_PRESENT_MODE_CODE.load(Relaxed))
+}
+
+#[cfg(feature = "vulkan")]
+pub(crate) fn record_present_mode(mode: victory_vulkan::vk::PresentModeKHR) {
+    use victory_vulkan::vk::PresentModeKHR;
+    let code = match mode {
+        PresentModeKHR::IMMEDIATE => PM_IMMEDIATE,
+        PresentModeKHR::MAILBOX => PM_MAILBOX,
+        PresentModeKHR::FIFO => PM_FIFO,
+        PresentModeKHR::FIFO_RELAXED => PM_FIFO_RELAXED,
+        _ => PM_OTHER,
+    };
+    MVFG_PRESENT_MODE_CODE.store(code, Relaxed);
+}
+
+#[cfg(feature = "vulkan")]
+fn publish_pace_telemetry(pacer: &MvfgPacer) {
+    let (p50_ms, p95_ms) = pacer.pace_p50_p95_ms();
+    MVFG_PACE_P50_US.store((p50_ms * 1000.0) as u64, Relaxed);
+    MVFG_PACE_P95_US.store((p95_ms * 1000.0) as u64, Relaxed);
+}
 
 /// Snapshot of live MVFG counters.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MvfgTelemetry {
     pub mode: MvfgMode,
     pub generated_frames: u64,
     pub scene_cuts: u64,
     pub ofa_frames: u64,
+    pub present_mode: &'static str,
+    pub pace_p50_ms: f64,
+    pub pace_p95_ms: f64,
 }
 
 /// Reads the live MVFG telemetry snapshot.
@@ -531,12 +723,40 @@ pub fn telemetry_snapshot() -> MvfgTelemetry {
         generated_frames: MVFG_GEN_FRAMES.load(Relaxed),
         scene_cuts: MVFG_SCENE_CUTS.load(Relaxed),
         ofa_frames: MVFG_OFA_FRAMES.load(Relaxed),
+        present_mode: present_mode_name(),
+        pace_p50_ms: MVFG_PACE_P50_US.load(Relaxed) as f64 / 1000.0,
+        pace_p95_ms: MVFG_PACE_P95_US.load(Relaxed) as f64 / 1000.0,
     }
 }
 
-/// Formats the compact telemetry field: `off|2x|3x,gen=N,cuts=M`.
+/// Formats the compact telemetry field:
+/// - When disabled: `off,gen=0,cuts=0`
+/// - When active: `2x,gen=N,ofa=K,cuts=M,pm=<present_mode>` (with `,pace_ms=p50/p95` when live).
 pub fn format_telemetry(t: MvfgTelemetry) -> String {
-    format!("{},gen={},cuts={}", t.mode.as_str(), t.generated_frames, t.scene_cuts)
+    if t.mode == MvfgMode::Off {
+        return format!("off,gen={},cuts={}", t.generated_frames, t.scene_cuts);
+    }
+    if t.pace_p50_ms > 0.0 {
+        format!(
+            "{},gen={},ofa={},cuts={},pm={},pace_ms={:.1}/{:.1}",
+            t.mode.as_str(),
+            t.generated_frames,
+            t.ofa_frames,
+            t.scene_cuts,
+            t.present_mode,
+            t.pace_p50_ms,
+            t.pace_p95_ms,
+        )
+    } else {
+        format!(
+            "{},gen={},ofa={},cuts={},pm={}",
+            t.mode.as_str(),
+            t.generated_frames,
+            t.ofa_frames,
+            t.scene_cuts,
+            t.present_mode,
+        )
+    }
 }
 
 /// Returns the formatted live telemetry string for `vulkan_bridge` logs.
@@ -556,8 +776,9 @@ mod vk_impl {
 
     use anyhow::{Context, Result, bail};
     use victory_vulkan::{
-        AcquiredImage, CommandRecorder, CommandRing, PlaneCompositor, TextureDesc, TextureKind,
-        VulkanDevice, VulkanSwapchain, VulkanTexture, vk,
+        AcquiredImage, CommandRecorder, CommandRing, OpticalFlowConfig, OpticalFlowEngine,
+        OpticalFlowImage, PlaneCompositor, TextureDesc, TextureKind, TimelineWait, VulkanDevice,
+        VulkanSwapchain, VulkanTexture, vk,
     };
 
     use super::*;
@@ -570,7 +791,6 @@ mod vk_impl {
     const RING_SETS_SCATTER: usize = 64;
     const RING_SETS_PYR: usize = 128;
     const RING_SETS_RESOLVE: usize = 32;
-    const RETIRE_RING_LEN: usize = 4;
 
     static MVFG_GIVEN_UP: AtomicBool = AtomicBool::new(false);
 
@@ -616,6 +836,8 @@ mod vk_impl {
             vk::Format::R16G16B16A16_SFLOAT
                 | vk::Format::R32G32B32A32_SFLOAT
                 | vk::Format::B10G11R11_UFLOAT_PACK32
+                | vk::Format::R8G8B8A8_SRGB
+                | vk::Format::B8G8R8A8_SRGB
         )
     }
 
@@ -663,15 +885,14 @@ mod vk_impl {
         }
     }
 
-    /// Tiny 2-slot host-visible buffer for non-blocking GPU->CPU scene-cut telemetry readback.
+    /// 4-slot host-visible buffer for non-blocking GPU->CPU scene-cut telemetry readback
+    /// (`4 × 16 B = 64 B`). Skips recording a copy whenever all 4 slots are still in flight.
     struct CutReadbackRing {
         dev: Arc<VulkanDevice>,
         buffer: vk::Buffer,
         memory: vk::DeviceMemory,
         mapped: *mut u32,
-        slot_seq: [u64; 2],
-        slot_pending: [bool; 2],
-        next_slot: usize,
+        slots: CutReadbackSlots,
     }
 
     // SAFETY: `mapped` points to coherent device memory owned exclusively by `CutReadbackRing`.
@@ -680,8 +901,9 @@ mod vk_impl {
     impl CutReadbackRing {
         fn new(dev: Arc<VulkanDevice>) -> Option<Self> {
             let raw = &dev.device;
+            let buf_bytes = (CUT_READBACK_SLOTS * 16) as u64;
             let buf_info = vk::BufferCreateInfo::default()
-                .size(64)
+                .size(buf_bytes)
                 .usage(vk::BufferUsageFlags::TRANSFER_DST)
                 .sharing_mode(vk::SharingMode::EXCLUSIVE);
             let buffer = unsafe { raw.create_buffer(&buf_info, None) }.ok()?;
@@ -699,7 +921,7 @@ mod vk_impl {
                         .contains(wanted)
             })?;
             let alloc_info = vk::MemoryAllocateInfo::default()
-                .allocation_size(req.size.max(64))
+                .allocation_size(req.size.max(buf_bytes))
                 .memory_type_index(mem_type);
             let memory = match unsafe { raw.allocate_memory(&alloc_info, None) } {
                 Ok(m) => m,
@@ -716,7 +938,7 @@ mod vk_impl {
                 return None;
             }
             let mapped = match unsafe {
-                raw.map_memory(memory, 0, 64, vk::MemoryMapFlags::empty())
+                raw.map_memory(memory, 0, buf_bytes, vk::MemoryMapFlags::empty())
             } {
                 Ok(p) => p.cast::<u32>(),
                 Err(_) => {
@@ -728,37 +950,38 @@ mod vk_impl {
                 }
             };
             unsafe {
-                std::ptr::write_bytes(mapped, 0, 16);
+                std::ptr::write_bytes(mapped, 0, CUT_READBACK_SLOTS * 4);
             }
             Some(Self {
                 dev,
                 buffer,
                 memory,
                 mapped,
-                slot_seq: [0; 2],
-                slot_pending: [false; 2],
-                next_slot: 0,
+                slots: CutReadbackSlots::default(),
             })
         }
 
         /// Harvests any completed async scene-cut flags without blocking.
-        fn harvest(&mut self, completed_seq: u64) {
-            for slot in 0..2 {
-                if self.slot_pending[slot] && completed_seq >= self.slot_seq[slot] {
-                    self.slot_pending[slot] = false;
-                    // SAFETY: `slot` completed on GPU (`completed_seq >= slot_seq[slot]`).
-                    let cut_flag = unsafe { *self.mapped.add(slot * 4) };
-                    if cut_flag != 0 {
-                        MVFG_SCENE_CUTS.fetch_add(1, Relaxed);
-                    }
+        /// Returns `true` if any harvested frame reported a scene cut (used to disable
+        /// hardware OFA temporal hints cleanly on the subsequent frame).
+        fn harvest(&mut self, completed_seq: u64) -> bool {
+            let mut saw_cut = false;
+            let mapped = self.mapped;
+            self.slots.harvest(completed_seq, |slot| {
+                // SAFETY: `slot` completed on GPU (`completed_seq >= slot_seq[slot]`).
+                let cut_flag = unsafe { *mapped.add(slot * 4) };
+                if cut_flag != 0 {
+                    MVFG_SCENE_CUTS.fetch_add(1, Relaxed);
+                    saw_cut = true;
                 }
-            }
+            });
+            saw_cut
         }
 
-        /// Records a 16-byte async copy from `cut_tex` (`TRANSFER_SRC_OPTIMAL`) into the next slot.
-        fn record_copy(&mut self, cmd: vk::CommandBuffer, cut_image: vk::Image) -> usize {
-            let slot = self.next_slot;
-            self.next_slot ^= 1;
+        /// Records a 16-byte async copy from `cut_tex` (`TRANSFER_SRC_OPTIMAL`) into a
+        /// free non-pending slot, or returns `None` if all 4 slots are still pending.
+        fn record_copy(&mut self, cmd: vk::CommandBuffer, cut_image: vk::Image) -> Option<usize> {
+            let slot = self.slots.acquire_slot()?;
             let region = [vk::BufferImageCopy::default()
                 .buffer_offset((slot * 16) as u64)
                 .image_subresource(
@@ -782,12 +1005,11 @@ mod vk_impl {
                     &region,
                 );
             }
-            slot
+            Some(slot)
         }
 
         fn mark_submitted(&mut self, slot: usize, seq: u64) {
-            self.slot_seq[slot] = seq;
-            self.slot_pending[slot] = true;
+            self.slots.mark_submitted(slot, seq);
         }
     }
 
@@ -833,6 +1055,10 @@ mod vk_impl {
 
         cut_tex: VulkanTexture,
         cut_tex_layout: vk::ImageLayout,
+        /// 1×1 `R16G16B16A16_SFLOAT` (`SHADER_READ_ONLY_OPTIMAL`) fallback for float `texture2D` slots.
+        dummy_float: VulkanTexture,
+        dummy_float_initialized: bool,
+        /// 1×1 `R16G16_SINT` (`GENERAL`) fallback for integer `itexture2D` OFA flow slots.
         dummy_ofa: VulkanTexture,
         dummy_ofa_initialized: bool,
 
@@ -940,10 +1166,17 @@ mod vk_impl {
                 vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC,
                 "cut_tex",
             )?;
-            let dummy_ofa = make_tex(
+            let dummy_float = make_tex(
                 1,
                 1,
                 vk::Format::R16G16B16A16_SFLOAT,
+                vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+                "dummy_float",
+            )?;
+            let dummy_ofa = make_tex(
+                1,
+                1,
+                vk::Format::R16G16_SINT,
                 vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
                 "dummy_ofa",
             )?;
@@ -983,6 +1216,8 @@ mod vk_impl {
                 warp_pyr_layouts: [vk::ImageLayout::UNDEFINED; MVFG_PYR_LEVELS],
                 cut_tex,
                 cut_tex_layout: vk::ImageLayout::UNDEFINED,
+                dummy_float,
+                dummy_float_initialized: false,
                 dummy_ofa,
                 dummy_ofa_initialized: false,
                 history_valid: false,
@@ -991,11 +1226,24 @@ mod vk_impl {
         }
     }
 
+    /// Dedicated hardware NVIDIA `VK_NV_optical_flow` (`Fam 5`) state owned by [`MvfgEngine`].
+    struct OfaState {
+        width: u32,
+        height: u32,
+        engine: OpticalFlowEngine,
+        inputs: [OpticalFlowImage; 2],
+        input_initialized: [bool; 2],
+        curr_idx: usize,
+        last_gen_seq: u64,
+        last_ofa_seq: u64,
+        disable_hints_next: bool,
+    }
+
     /// Native Vulkan 1.3 MVFG Compute Engine.
     ///
     /// Manages all 6 compute pipelines, descriptor rings, resolution-dependent
-    /// pyramid/flow/history textures, optional `VK_NV_optical_flow` input config,
-    /// sub-frame pacer, and async scene-cut telemetry readback.
+    /// pyramid/flow/history textures, optional hardware bidirectional `VK_NV_optical_flow`
+    /// (`Fam 5`) session, non-blocking cadence tracker, and 4-slot async scene-cut readback.
     pub struct MvfgEngine {
         device: Arc<VulkanDevice>,
         sampler: vk::Sampler,
@@ -1030,10 +1278,23 @@ mod vk_impl {
         pipe_resolve: vk::Pipeline,
 
         res: Option<MvfgResources>,
-        retired: VecDeque<MvfgResources>,
+        /// Retired resolution-dependent resource sets paired with their last-used graphics
+        /// timeline sequence so they are reclaimed deterministically once `done_seq >= seq`.
+        retired: VecDeque<(u64, MvfgResources)>,
+        /// Optional live hardware bidirectional `VK_NV_optical_flow` (`Fam 5`) engine.
+        ofa: Option<OfaState>,
+        /// Retired OFA sessions kept alive until both graphics `seq` and OFA `last_ofa_seq` finish.
+        retired_ofa: VecDeque<(u64, OfaState)>,
+        /// Latched true when OFA is unsupported, disabled (`VICTORY_VK_OFA_FG=0`), or failed init.
+        ofa_disabled: bool,
+        /// True when `dispatch_ofa` succeeded for the current frame pair (`Fam 5 -> Fam 0`).
+        ofa_frame_ready: bool,
+        /// True when the active frame pair's flow was backed by hardware OFA (for `ofa_frames` telemetry).
+        last_pair_used_ofa: bool,
+        /// Latest graphics timeline sequence that referenced `self.res`.
+        last_used_seq: u64,
         cut_readback: Option<CutReadbackRing>,
         pending_cut_slot: Option<usize>,
-        last_pace_delay: Duration,
         ofa_config: OfaFlowConfig,
         pacer: MvfgPacer,
     }
@@ -1093,7 +1354,8 @@ mod vk_impl {
                     b(2, vk::DescriptorType::SAMPLED_IMAGE),
                     b(3, vk::DescriptorType::SAMPLED_IMAGE),
                     b(4, vk::DescriptorType::SAMPLED_IMAGE),
-                    b(5, vk::DescriptorType::STORAGE_IMAGE),
+                    b(5, vk::DescriptorType::SAMPLED_IMAGE),
+                    b(6, vk::DescriptorType::STORAGE_IMAGE),
                 ],
                 "mvfg_flow_est",
             )?;
@@ -1101,8 +1363,9 @@ mod vk_impl {
                 &[
                     b(0, vk::DescriptorType::SAMPLED_IMAGE),
                     b(1, vk::DescriptorType::SAMPLED_IMAGE),
-                    b(2, vk::DescriptorType::STORAGE_IMAGE),
+                    b(2, vk::DescriptorType::SAMPLED_IMAGE),
                     b(3, vk::DescriptorType::STORAGE_IMAGE),
+                    b(4, vk::DescriptorType::STORAGE_IMAGE),
                 ],
                 "mvfg_scatter",
             )?;
@@ -1143,8 +1406,8 @@ mod vk_impl {
                     ty: vk::DescriptorType::SAMPLED_IMAGE,
                     descriptor_count: (RING_SETS_LUMA
                         + RING_SETS_CUT * 2
-                        + RING_SETS_FLOW * 4
-                        + RING_SETS_SCATTER * 2
+                        + RING_SETS_FLOW * 5
+                        + RING_SETS_SCATTER * 3
                         + RING_SETS_RESOLVE * 5) as u32,
                 },
                 vk::DescriptorPoolSize {
@@ -1213,6 +1476,7 @@ mod vk_impl {
             let pipe_resolve = create_compute_pipeline(&device, pl_resolve, MVFG_RESOLVE_SPV, "mvfg_resolve")?;
 
             let cut_readback = CutReadbackRing::new(device.clone());
+            let ofa_disabled = !OpticalFlowEngine::is_supported(&device);
 
             tracing::info!("[victory-vulkan] MvfgEngine initialized (6 native Vulkan 1.3 compute pipelines)");
 
@@ -1246,9 +1510,14 @@ mod vk_impl {
                 pipe_resolve,
                 res: None,
                 retired: VecDeque::new(),
+                ofa: None,
+                retired_ofa: VecDeque::new(),
+                ofa_disabled,
+                ofa_frame_ready: false,
+                last_pair_used_ofa: false,
+                last_used_seq: 0,
                 cut_readback,
                 pending_cut_slot: None,
-                last_pace_delay: Duration::ZERO,
                 ofa_config: OfaFlowConfig::default(),
                 pacer: MvfgPacer::new(),
             })
@@ -1264,20 +1533,273 @@ mod vk_impl {
             self.res.as_ref().map(|r| r.budget)
         }
 
+        /// Drops retired resource sets and OFA sessions whose GPU work has completed
+        /// (`completed_seq >= retire_seq`), preventing indefinite VRAM retention across resizes.
+        fn reclaim_retired(&mut self, completed_seq: u64) {
+            self.retired.retain(|(seq, _)| *seq > completed_seq);
+            self.retired_ofa.retain(|(seq, ofa)| {
+                let gfx_done = completed_seq >= *seq;
+                let ofa_done = ofa.last_ofa_seq == 0
+                    || ofa.engine.completed_value().unwrap_or(0) >= ofa.last_ofa_seq;
+                !(gfx_done && ofa_done)
+            });
+        }
+
         fn ensure_resources(&mut self, width: u32, height: u32, hdr: bool) -> Result<&mut MvfgResources> {
             let need_new = self.res.as_ref().is_none_or(|r| {
                 r.width != width || r.height != height || r.hdr != hdr
             });
             if need_new {
                 if let Some(old) = self.res.take() {
-                    self.retired.push_back(old);
-                    while self.retired.len() > RETIRE_RING_LEN {
-                        let _ = self.retired.pop_front();
+                    if self.last_used_seq > 0 {
+                        self.retired.push_back((self.last_used_seq, old));
                     }
                 }
                 self.res = Some(MvfgResources::new(self.device.clone(), width, height, hdr)?);
             }
             Ok(self.res.as_mut().expect("just allocated"))
+        }
+
+        fn retire_ofa(&mut self) {
+            if let Some(old) = self.ofa.take() {
+                let retire_seq = self.last_used_seq.max(old.last_gen_seq);
+                if retire_seq > 0 || old.last_ofa_seq > 0 {
+                    self.retired_ofa.push_back((retire_seq, old));
+                }
+            }
+        }
+
+        /// Lazy-initializes (or recreates on resize) the dedicated hardware bidirectional
+        /// `VK_NV_optical_flow` (`Fam 5`) engine + 2 ping-pong `OpticalFlowImage` inputs.
+        /// Falls back cleanly to compute-only optical flow on any error or unsupported hardware.
+        fn ensure_ofa(&mut self, width: u32, height: u32) -> Option<&mut OfaState> {
+            if self.ofa_disabled || !OpticalFlowEngine::is_supported(&self.device) {
+                self.ofa_disabled = true;
+                return None;
+            }
+            let need_new = self
+                .ofa
+                .as_ref()
+                .is_none_or(|o| o.width != width || o.height != height);
+            if need_new {
+                self.retire_ofa();
+                let mut cfg = OpticalFlowConfig::frame_gen(width, height);
+                cfg.bidirectional = true;
+                cfg.preferred_flow_format = Some(vk::Format::R16G16_S10_5_NV);
+                match OpticalFlowEngine::try_new(self.device.clone(), cfg) {
+                    Ok(Some(engine)) => {
+                        let flow_fmt = engine.flow_vector_format();
+                        let is_int_flow = matches!(
+                            flow_fmt,
+                            vk::Format::R16G16_S10_5_NV | vk::Format::R16G16_SINT
+                        );
+                        if !is_int_flow || engine.backward_flow_vector_image().is_none() {
+                            tracing::warn!(
+                                ?flow_fmt,
+                                has_bwd = engine.backward_flow_vector_image().is_some(),
+                                "[victory-vulkan] hardware OFA lacks bidirectional S10.5/SINT flow; using compute MVFG fallback"
+                            );
+                            self.ofa_disabled = true;
+                            return None;
+                        }
+                        match (engine.create_input_image(), engine.create_input_image()) {
+                            (Ok(in0), Ok(in1)) => {
+                                tracing::info!(
+                                    width,
+                                    height,
+                                    flow_extent = ?engine.flow_vector_extent(),
+                                    input_fmt = ?engine.input_format(),
+                                    flow_fmt = ?flow_fmt,
+                                    queue_family = engine.queue_family(),
+                                    "[victory-vulkan] MVFG wired to hardware bidirectional VK_NV_optical_flow (Fam 5)"
+                                );
+                                self.ofa = Some(OfaState {
+                                    width,
+                                    height,
+                                    engine,
+                                    inputs: [in0, in1],
+                                    input_initialized: [false, false],
+                                    curr_idx: 0,
+                                    last_gen_seq: 0,
+                                    last_ofa_seq: 0,
+                                    disable_hints_next: true,
+                                });
+                            }
+                            (Err(e), _) | (_, Err(e)) => {
+                                tracing::warn!(
+                                    error = %format!("{e:#}"),
+                                    "[victory-vulkan] OFA input image allocation failed; using compute MVFG fallback"
+                                );
+                                self.ofa_disabled = true;
+                                return None;
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        self.ofa_disabled = true;
+                        return None;
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            error = %format!("{e:#}"),
+                            "[victory-vulkan] hardware OFA init failed; using compute MVFG fallback"
+                        );
+                        self.ofa_disabled = true;
+                        return None;
+                    }
+                }
+            }
+            self.ofa.as_mut()
+        }
+
+        /// Copies or format-blits `curr_scene` (`SHADER_READ_ONLY_OPTIMAL`) into an OFA
+        /// `INPUT` image (`CONCURRENT`, transitioning `UNDEFINED|GENERAL -> TRANSFER_DST -> GENERAL`),
+        /// leaving `curr_scene` back in `SHADER_READ_ONLY_OPTIMAL`.
+        fn record_copy_to_ofa_input(
+            dev: &VulkanDevice,
+            cmd: vk::CommandBuffer,
+            curr_scene: &VulkanTexture,
+            dst: &OpticalFlowImage,
+            dst_was_initialized: bool,
+        ) {
+            let raw = &dev.device;
+            let same_fmt_dims = curr_scene.format == dst.format
+                && curr_scene.width == dst.width
+                && curr_scene.height == dst.height;
+
+            cmd_image_barrier(
+                dev,
+                cmd,
+                curr_scene.image,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                vk::AccessFlags2::SHADER_READ,
+                vk::PipelineStageFlags2::TRANSFER,
+                vk::AccessFlags2::TRANSFER_READ,
+            );
+            // Under Vulkan Sync2, chain with `prev_ofa_wait` (`stage_mask = TRANSFER`) by
+            // using `src_stage = TRANSFER` when transitioning an already-initialized OFA input
+            // out of `GENERAL` (a `TOP_OF_PIPE` barrier does not order against a `TRANSFER` wait).
+            let dst_src_stage = if dst_was_initialized {
+                vk::PipelineStageFlags2::TRANSFER
+            } else {
+                vk::PipelineStageFlags2::TOP_OF_PIPE
+            };
+            cmd_image_barrier(
+                dev,
+                cmd,
+                dst.image,
+                if dst_was_initialized {
+                    vk::ImageLayout::GENERAL
+                } else {
+                    vk::ImageLayout::UNDEFINED
+                },
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                dst_src_stage,
+                vk::AccessFlags2::NONE,
+                vk::PipelineStageFlags2::TRANSFER,
+                vk::AccessFlags2::TRANSFER_WRITE,
+            );
+
+            if same_fmt_dims {
+                let copy = [vk::ImageCopy::default()
+                    .src_subresource(
+                        vk::ImageSubresourceLayers::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .layer_count(1),
+                    )
+                    .dst_subresource(
+                        vk::ImageSubresourceLayers::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .layer_count(1),
+                    )
+                    .extent(vk::Extent3D {
+                        width: dst.width,
+                        height: dst.height,
+                        depth: 1,
+                    })];
+                unsafe {
+                    raw.cmd_copy_image(
+                        cmd,
+                        curr_scene.image,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        dst.image,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &copy,
+                    );
+                }
+            } else {
+                // Hardware format conversion (e.g. RGBA8 -> BGRA8 or HDR RGBA16F -> BGRA8 on RTX 3070 Ti).
+                let filter = if curr_scene.width == dst.width && curr_scene.height == dst.height {
+                    vk::Filter::NEAREST
+                } else {
+                    vk::Filter::LINEAR
+                };
+                let blit = [vk::ImageBlit::default()
+                    .src_subresource(
+                        vk::ImageSubresourceLayers::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .layer_count(1),
+                    )
+                    .src_offsets([
+                        vk::Offset3D { x: 0, y: 0, z: 0 },
+                        vk::Offset3D {
+                            x: curr_scene.width as i32,
+                            y: curr_scene.height as i32,
+                            z: 1,
+                        },
+                    ])
+                    .dst_subresource(
+                        vk::ImageSubresourceLayers::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .layer_count(1),
+                    )
+                    .dst_offsets([
+                        vk::Offset3D { x: 0, y: 0, z: 0 },
+                        vk::Offset3D {
+                            x: dst.width as i32,
+                            y: dst.height as i32,
+                            z: 1,
+                        },
+                    ])];
+                unsafe {
+                    raw.cmd_blit_image(
+                        cmd,
+                        curr_scene.image,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        dst.image,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &blit,
+                        filter,
+                    );
+                }
+            }
+
+            cmd_image_barrier(
+                dev,
+                cmd,
+                curr_scene.image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                vk::PipelineStageFlags2::TRANSFER,
+                vk::AccessFlags2::TRANSFER_READ,
+                vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                vk::AccessFlags2::SHADER_READ,
+            );
+            // Cross-queue handoff to Fam 5 via timeline semaphore: flush TRANSFER_WRITE in GENERAL
+            // with dst_stage = NONE (OPTICAL_FLOW_NV stage is invalid on Graphics Fam 0).
+            cmd_image_barrier(
+                dev,
+                cmd,
+                dst.image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::ImageLayout::GENERAL,
+                vk::PipelineStageFlags2::TRANSFER,
+                vk::AccessFlags2::TRANSFER_WRITE,
+                vk::PipelineStageFlags2::NONE,
+                vk::AccessFlags2::NONE,
+            );
         }
 
         fn build_luma_pyramid(
@@ -1392,18 +1914,46 @@ mod vk_impl {
             }
         }
 
-        /// Runs coarse-to-fine optical flow estimation (`B -> A` or `A -> B`),
-        /// optionally blending external `ofa_flow_image` (`VK_NV_optical_flow`) at Level 0.
-        fn estimate_flow_direction(
-            &mut self,
-            cmd: vk::CommandBuffer,
-            ofa_flow_image: Option<vk::ImageView>,
-            is_forward: bool,
-        ) {
+        /// Initializes the 1×1 `dummy_float` (`SHADER_READ_ONLY_OPTIMAL`) and 1×1 `dummy_ofa`
+        /// (`R16G16_SINT`, `GENERAL`) fallback images once per resource allocation.
+        fn ensure_dummy_textures(&mut self, cmd: vk::CommandBuffer) {
             let raw = &self.device.device;
             let res = self.res.as_mut().expect("resources initialized");
-            let pyr_sizes = res.pyr_sizes;
-
+            if !res.dummy_float_initialized {
+                cmd_image_barrier(
+                    &self.device,
+                    cmd,
+                    res.dummy_float.image,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::PipelineStageFlags2::TOP_OF_PIPE,
+                    vk::AccessFlags2::NONE,
+                    vk::PipelineStageFlags2::TRANSFER,
+                    vk::AccessFlags2::TRANSFER_WRITE,
+                );
+                let clear_val = vk::ClearColorValue { float32: [0.0; 4] };
+                unsafe {
+                    raw.cmd_clear_color_image(
+                        cmd,
+                        res.dummy_float.image,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &clear_val,
+                        &[color_subresource()],
+                    );
+                }
+                cmd_image_barrier(
+                    &self.device,
+                    cmd,
+                    res.dummy_float.image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::PipelineStageFlags2::TRANSFER,
+                    vk::AccessFlags2::TRANSFER_WRITE,
+                    vk::PipelineStageFlags2::COMPUTE_SHADER,
+                    vk::AccessFlags2::SHADER_READ,
+                );
+                res.dummy_float_initialized = true;
+            }
             if !res.dummy_ofa_initialized {
                 cmd_image_barrier(
                     &self.device,
@@ -1416,7 +1966,7 @@ mod vk_impl {
                     vk::PipelineStageFlags2::TRANSFER,
                     vk::AccessFlags2::TRANSFER_WRITE,
                 );
-                let clear_val = vk::ClearColorValue { float32: [0.0; 4] };
+                let clear_val = vk::ClearColorValue { int32: [0; 4] };
                 unsafe {
                     raw.cmd_clear_color_image(
                         cmd,
@@ -1431,7 +1981,7 @@ mod vk_impl {
                     cmd,
                     res.dummy_ofa.image,
                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::ImageLayout::GENERAL,
                     vk::PipelineStageFlags2::TRANSFER,
                     vk::AccessFlags2::TRANSFER_WRITE,
                     vk::PipelineStageFlags2::COMPUTE_SHADER,
@@ -1439,12 +1989,36 @@ mod vk_impl {
                 );
                 res.dummy_ofa_initialized = true;
             }
+        }
 
-            let dummy_view = res.dummy_ofa.view;
+        /// Runs optical flow estimation (`B -> A` or `A -> B`):
+        /// - When `ofa_direct == true` and `ofa_views == Some((ofa_bwd, ofa_fwd))` (in `GENERAL`
+        ///   layout): skips software coarse levels `l=4..1` and runs ONLY L0 refinement (`l=0`)
+        ///   initialized directly from hardware `VK_FORMAT_R16G16_S10_5_NV` vectors (~70% less
+        ///   `Fam 0` compute work).
+        /// - Otherwise runs the full `l=4..0` coarse-to-fine software compute pyramid fallback.
+        fn estimate_flow_direction(
+            &mut self,
+            cmd: vk::CommandBuffer,
+            ofa_views: Option<(vk::ImageView, vk::ImageView)>,
+            ofa_scale: [f32; 2],
+            ofa_direct: bool,
+            is_forward: bool,
+        ) {
+            self.ensure_dummy_textures(cmd);
+
+            let raw = &self.device.device;
+            let res = self.res.as_mut().expect("resources initialized");
+            let pyr_sizes = res.pyr_sizes;
+            let dummy_float_view = res.dummy_float.view;
+            let dummy_ofa_view = res.dummy_ofa.view;
+
+            let direct_l0 = ofa_direct && ofa_views.is_some();
+            let start_level = if direct_l0 { 0 } else { MVFG_PYR_LEVELS - 1 };
 
             // Coarse-to-fine: levels 4..=1 write into `warp_pyr[l]` scratch; level 0 writes
             // directly into `flow_bwd` (or `flow_fwd`).
-            for l in (0..MVFG_PYR_LEVELS).rev() {
+            for l in (0..=start_level).rev() {
                 let (dst_img, dst_view, dst_old_layout) = if l == 0 {
                     if is_forward {
                         (res.flow_fwd.image, res.flow_fwd.view, res.flow_fwd_layout)
@@ -1472,18 +2046,18 @@ mod vk_impl {
                 } else {
                     (res.curr_luma[l].view, res.prev_luma[l].view)
                 };
-                let has_coarse = l + 1 < MVFG_PYR_LEVELS;
+                let has_coarse = !direct_l0 && (l + 1 < MVFG_PYR_LEVELS);
                 let (coarse_view, coarse_sz) = if has_coarse {
                     (res.warp_pyr[l + 1].view, pyr_sizes[l + 1])
                 } else {
-                    (dummy_view, [1, 1])
+                    (dummy_float_view, [1, 1])
                 };
 
-                let use_ofa = l == 0 && ofa_flow_image.is_some();
-                let ofa_view = if use_ofa {
-                    ofa_flow_image.unwrap_or(dummy_view)
+                let use_ofa = l == 0 && ofa_views.is_some();
+                let (ofa_bwd_view, ofa_fwd_view) = if use_ofa {
+                    ofa_views.unwrap_or((dummy_ofa_view, dummy_ofa_view))
                 } else {
-                    dummy_view
+                    (dummy_ofa_view, dummy_ofa_view)
                 };
 
                 let mut flags = 0u32;
@@ -1499,6 +2073,9 @@ mod vk_impl {
                 if self.ofa_config.invert_sign {
                     flags |= FLOW_FLAG_OFA_INVERT;
                 }
+                if direct_l0 && use_ofa {
+                    flags |= FLOW_FLAG_OFA_DIRECT;
+                }
 
                 let set = self.ring_flow.next();
                 let samp_info = [vk::DescriptorImageInfo {
@@ -1513,15 +2090,19 @@ mod vk_impl {
                         image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                     }]
                 };
+                let img_gen = |view: vk::ImageView| {
+                    [vk::DescriptorImageInfo {
+                        sampler: vk::Sampler::null(),
+                        image_view: view,
+                        image_layout: vk::ImageLayout::GENERAL,
+                    }]
+                };
                 let ref_info = img_ro(ref_view);
                 let tgt_info = img_ro(tgt_view);
                 let coarse_info = img_ro(coarse_view);
-                let ofa_info = img_ro(ofa_view);
-                let dst_info = [vk::DescriptorImageInfo {
-                    sampler: vk::Sampler::null(),
-                    image_view: dst_view,
-                    image_layout: vk::ImageLayout::GENERAL,
-                }];
+                let ofa_bwd_info = img_gen(ofa_bwd_view);
+                let ofa_fwd_info = img_gen(ofa_fwd_view);
+                let dst_info = img_gen(dst_view);
                 let writes = [
                     vk::WriteDescriptorSet::default()
                         .dst_set(set)
@@ -1547,10 +2128,15 @@ mod vk_impl {
                         .dst_set(set)
                         .dst_binding(4)
                         .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                        .image_info(&ofa_info),
+                        .image_info(&ofa_bwd_info),
                     vk::WriteDescriptorSet::default()
                         .dst_set(set)
                         .dst_binding(5)
+                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                        .image_info(&ofa_fwd_info),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(set)
+                        .dst_binding(6)
                         .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
                         .image_info(&dst_info),
                 ];
@@ -1560,7 +2146,7 @@ mod vk_impl {
                 let pc = FlowEstParams {
                     level_size: pyr_sizes[l],
                     coarse_size: coarse_sz,
-                    ofa_scale: self.ofa_config.scale,
+                    ofa_scale,
                     ofa_blend: if use_ofa { self.ofa_config.blend } else { 0.0 },
                     flags,
                     max_flow,
@@ -1675,31 +2261,34 @@ mod vk_impl {
             }
 
             if record_telemetry_copy && let Some(rb) = self.cut_readback.as_mut() {
-                cmd_image_barrier(
-                    &self.device,
-                    cmd,
-                    res.cut_tex.image,
-                    vk::ImageLayout::GENERAL,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    vk::PipelineStageFlags2::COMPUTE_SHADER,
-                    vk::AccessFlags2::SHADER_WRITE,
-                    vk::PipelineStageFlags2::TRANSFER,
-                    vk::AccessFlags2::TRANSFER_READ,
-                );
-                let slot = rb.record_copy(cmd, res.cut_tex.image);
-                cmd_image_barrier(
-                    &self.device,
-                    cmd,
-                    res.cut_tex.image,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    vk::ImageLayout::GENERAL,
-                    vk::PipelineStageFlags2::TRANSFER,
-                    vk::AccessFlags2::TRANSFER_READ,
-                    vk::PipelineStageFlags2::COMPUTE_SHADER,
-                    vk::AccessFlags2::SHADER_READ,
-                );
-                res.cut_tex_layout = vk::ImageLayout::GENERAL;
-                return Some(slot);
+                // Only transition & copy if at least one of the 4 ring slots is free (non-pending).
+                if rb.slots.pending_count() < CUT_READBACK_SLOTS {
+                    cmd_image_barrier(
+                        &self.device,
+                        cmd,
+                        res.cut_tex.image,
+                        vk::ImageLayout::GENERAL,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        vk::PipelineStageFlags2::COMPUTE_SHADER,
+                        vk::AccessFlags2::SHADER_WRITE,
+                        vk::PipelineStageFlags2::TRANSFER,
+                        vk::AccessFlags2::TRANSFER_READ,
+                    );
+                    let slot = rb.record_copy(cmd, res.cut_tex.image);
+                    cmd_image_barrier(
+                        &self.device,
+                        cmd,
+                        res.cut_tex.image,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        vk::ImageLayout::GENERAL,
+                        vk::PipelineStageFlags2::TRANSFER,
+                        vk::AccessFlags2::TRANSFER_READ,
+                        vk::PipelineStageFlags2::COMPUTE_SHADER,
+                        vk::AccessFlags2::SHADER_READ,
+                    );
+                    res.cut_tex_layout = vk::ImageLayout::GENERAL;
+                    return slot;
+                }
             }
 
             cmd_image_barrier(
@@ -1730,6 +2319,7 @@ mod vk_impl {
             alpha: f32,
             force_show_b: bool,
         ) {
+            self.ensure_dummy_textures(cmd);
             let raw = &self.device.device;
             let res = self.res.as_mut().expect("resources initialized");
             let pyr_sizes = res.pyr_sizes;
@@ -1785,6 +2375,11 @@ mod vk_impl {
                     image_view: res.curr_luma[0].view,
                     image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                 }];
+                let lp_info = [vk::DescriptorImageInfo {
+                    sampler: vk::Sampler::null(),
+                    image_view: res.prev_luma[0].view,
+                    image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                }];
                 let keys_info = [vk::DescriptorImageInfo {
                     sampler: vk::Sampler::null(),
                     image_view: res.scatter_keys.view,
@@ -1809,11 +2404,16 @@ mod vk_impl {
                     vk::WriteDescriptorSet::default()
                         .dst_set(set_scatter)
                         .dst_binding(2)
+                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                        .image_info(&lp_info),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(set_scatter)
+                        .dst_binding(3)
                         .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
                         .image_info(&keys_info),
                     vk::WriteDescriptorSet::default()
                         .dst_set(set_scatter)
-                        .dst_binding(3)
+                        .dst_binding(4)
                         .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
                         .image_info(&w0_info),
                 ];
@@ -2017,17 +2617,17 @@ mod vk_impl {
             let w0_info = ro(if res.warp_pyr_layouts[0] == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL {
                 res.warp_pyr[0].view
             } else {
-                res.dummy_ofa.view
+                res.dummy_float.view
             });
             let flow_b_info = ro(if res.flow_bwd_layout == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL {
                 res.flow_bwd.view
             } else {
-                res.dummy_ofa.view
+                res.dummy_float.view
             });
             let flow_f_info = ro(if res.flow_fwd_layout == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL {
                 res.flow_fwd.view
             } else {
-                res.dummy_ofa.view
+                res.dummy_float.view
             });
             let keys_info = img_gen(res.scatter_keys.view);
             let cut_info = img_gen(res.cut_tex.view);
@@ -2132,15 +2732,15 @@ mod vk_impl {
         /// `out_scene` (left in `SHADER_READ_ONLY_OPTIMAL`).
         ///
         /// Both `prev_scene` and `curr_scene` must be in `SHADER_READ_ONLY_OPTIMAL`.
-        /// If `ofa_flow_image` is `Some(view)` (in `SHADER_READ_ONLY_OPTIMAL`), external
-        /// `VK_NV_optical_flow` hardware flow vectors are photometrically verified and
-        /// blended at Level 0.
+        /// If `ofa_views` is `Some((ofa_bwd_view, ofa_fwd_view))` (both `R16G16_S10_5_NV` /
+        /// `R16G16_SINT` in `VK_IMAGE_LAYOUT_GENERAL`), runs hardware OFA-direct L0 refinement
+        /// skipping coarse software levels `l=4..1`.
         pub fn record_interpolate(
             &mut self,
             cmd: vk::CommandBuffer,
             prev_scene: &VulkanTexture,
             curr_scene: &VulkanTexture,
-            ofa_flow_image: Option<vk::ImageView>,
+            ofa_views: Option<(vk::ImageView, vk::ImageView)>,
             alpha: f32,
             out_scene: &VulkanTexture,
         ) -> Result<()> {
@@ -2153,15 +2753,17 @@ mod vk_impl {
             let w = curr_scene.width.max(16);
             let h = curr_scene.height.max(16);
             let hdr = is_linear_hdr_format(curr_scene.format) || is_linear_hdr_format(out_scene.format);
-            let _ = self.ensure_resources(w, h, hdr)?;
+            let l0_size = self.ensure_resources(w, h, hdr)?.pyr_sizes[0];
+            let ofa_scale = ofa_s10_5_scale(w, h, l0_size);
+            let ofa_direct = ofa_views.is_some();
 
             self.build_luma_pyramid(cmd, prev_scene.view, [prev_scene.width, prev_scene.height], hdr, true);
             self.build_luma_pyramid(cmd, curr_scene.view, [curr_scene.width, curr_scene.height], hdr, false);
             let _ = self.record_scene_cut(cmd, false, false);
-            self.estimate_flow_direction(cmd, ofa_flow_image, false);
-            self.estimate_flow_direction(cmd, ofa_flow_image, true);
+            self.estimate_flow_direction(cmd, ofa_views, ofa_scale, ofa_direct, false);
+            self.estimate_flow_direction(cmd, ofa_views, ofa_scale, ofa_direct, true);
 
-            if ofa_flow_image.is_some() {
+            if ofa_views.is_some() {
                 MVFG_OFA_FRAMES.fetch_add(1, Relaxed);
             }
 
@@ -2328,6 +2930,8 @@ mod vk_impl {
 
     impl Drop for MvfgEngine {
         fn drop(&mut self) {
+            self.ofa = None;
+            self.retired_ofa.clear();
             self.res = None;
             self.retired.clear();
             self.cut_readback = None;
@@ -2384,15 +2988,197 @@ mod vk_impl {
         guard.as_mut()
     }
 
+    /// Result of `prepare_ofa_copy`: indicates whether the caller must submit the
+    /// current Graphics CB (`copy_seq`) and dispatch hardware OFA on `Fam 5` before
+    /// recording `begin_frame_gen` onto a fresh Graphics CB.
+    pub(crate) enum OfaCopyPlan {
+        /// OFA split submission is not needed this frame (MVFG off, first history-seeding
+        /// frame, or hardware OFA disabled/unavailable -> compute fallback on same CB).
+        NotNeeded,
+        /// `curr_scene -> ofa.inputs[curr_idx]` was recorded onto `rec`. Caller must submit
+        /// `rec` waiting on `prev_ofa_wait` (if `Some`), track staging/uploads against the
+        /// returned `copy_seq`, then invoke `dispatch_ofa(..., copy_seq)`.
+        SubmitCopy {
+            prev_ofa_wait: Option<TimelineWait>,
+        },
+    }
+
+    /// Step 0 of the HUD-less present hook (Hardware Bidirectional OFA `Fam 5` chaining):
+    /// - Reclaims completed retired resources & OFA sessions (`done_seq >= retire_seq`).
+    /// - Harvests completed 4-slot async scene-cut telemetry (arming OFA hint reset on cuts).
+    /// - Lazy-initializes `MvfgResources` and `OfaState`.
+    /// - On Frame 1 (`!history_valid`), populates `ofa.inputs[0]` inline on `rec` and returns
+    ///   `OfaCopyPlan::NotNeeded` (zero extra submission!).
+    /// - On Frame 2+ when hardware OFA is live and `prev_idx` is initialized, copies
+    ///   `curr_scene -> ofa.inputs[curr_idx]` onto `rec` and returns `OfaCopyPlan::SubmitCopy`
+    ///   so `Fam 0 copy -> Fam 5 OFA -> Fam 0 MVFG` chains via timeline semaphores with ZERO CPU wait!
+    pub(crate) fn prepare_ofa_copy(
+        dev: &Arc<VulkanDevice>,
+        mvfg_mu: &Mutex<Option<MvfgEngine>>,
+        rec: &mut CommandRecorder<'_>,
+        curr_scene: &VulkanTexture,
+        completed_seq: u64,
+    ) -> OfaCopyPlan {
+        let mode = active_mode();
+        if mode == MvfgMode::Off || MVFG_GIVEN_UP.load(Relaxed) {
+            return OfaCopyPlan::NotNeeded;
+        }
+        if curr_scene.kind != TextureKind::Tex2D
+            || curr_scene.width < 32
+            || curr_scene.height < 32
+            || !curr_scene.usage.contains(vk::ImageUsageFlags::TRANSFER_SRC)
+        {
+            return OfaCopyPlan::NotNeeded;
+        }
+
+        let mut guard = mvfg_mu.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(eng) = ensure_engine(dev, &mut guard) else {
+            return OfaCopyPlan::NotNeeded;
+        };
+
+        eng.reclaim_retired(completed_seq);
+        eng.ofa_frame_ready = false;
+
+        let saw_cut = eng
+            .cut_readback
+            .as_mut()
+            .is_some_and(|rb| rb.harvest(completed_seq));
+
+        let w = curr_scene.width;
+        let h = curr_scene.height;
+        let hdr = is_linear_hdr_format(curr_scene.format);
+        if let Err(e) = eng.ensure_resources(w, h, hdr) {
+            tracing::warn!(error = %format!("{e:#}"), "[victory-vulkan] MVFG resource allocation failed");
+            return OfaCopyPlan::NotNeeded;
+        }
+
+        let has_history = eng.res.as_ref().is_some_and(|r| r.history_valid);
+        // Never re-seed inline on an `OfaState` with prior Fam 5 work (e.g. HDR toggle at
+        // the same dimensions): retire it cleanly behind `last_ofa_seq` and allocate fresh inputs.
+        if !has_history && eng.ofa.as_ref().is_some_and(|o| o.last_ofa_seq > 0) {
+            eng.retire_ofa();
+        }
+        let Some(ofa) = eng.ensure_ofa(w, h) else {
+            return OfaCopyPlan::NotNeeded;
+        };
+        if saw_cut {
+            ofa.disable_hints_next = true;
+        }
+
+        let curr_idx = ofa.curr_idx;
+        let prev_idx = curr_idx ^ 1;
+        let cmd = rec.raw();
+
+        if !has_history || !ofa.input_initialized[prev_idx] {
+            // Frame 1 (or right after resize): seed `ofa.inputs[curr_idx]` inline in the
+            // real frame's CB alongside `prev_scene` / `prev_luma` (zero extra submit).
+            MvfgEngine::record_copy_to_ofa_input(
+                dev,
+                cmd,
+                curr_scene,
+                &ofa.inputs[curr_idx],
+                ofa.input_initialized[curr_idx],
+            );
+            ofa.input_initialized[curr_idx] = true;
+            ofa.curr_idx ^= 1;
+            ofa.disable_hints_next = true;
+            rec.invalidate_external_bindings();
+            return OfaCopyPlan::NotNeeded;
+        }
+
+        // Execution barrier ensuring prior `gen_seq` compute reads of OFA flow outputs and
+        // any prior OFA input writes on Fam 0 complete before `copy_seq` signals Fam 5.
+        let mem_bar = [vk::MemoryBarrier2::default()
+            .src_stage_mask(
+                vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::TRANSFER,
+            )
+            .src_access_mask(vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::TRANSFER_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+            .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)];
+        let dep = vk::DependencyInfo::default().memory_barriers(&mem_bar);
+        unsafe { dev.device.cmd_pipeline_barrier2(cmd, &dep) };
+
+        MvfgEngine::record_copy_to_ofa_input(
+            dev,
+            cmd,
+            curr_scene,
+            &ofa.inputs[curr_idx],
+            ofa.input_initialized[curr_idx],
+        );
+        ofa.input_initialized[curr_idx] = true;
+        rec.invalidate_external_bindings();
+
+        let prev_ofa_wait = (ofa.last_ofa_seq > 0)
+            .then(|| ofa.engine.timeline_wait(ofa.last_ofa_seq, vk::PipelineStageFlags2::TRANSFER));
+        OfaCopyPlan::SubmitCopy { prev_ofa_wait }
+    }
+
+    /// Dispatches hardware bidirectional `VK_NV_optical_flow` on dedicated `Fam 5` waiting
+    /// in hardware on `copy_seq` (and prior `last_gen_seq`) with ZERO CPU stall.
+    /// Returns a `TimelineWait` for Graphics `Fam 0`'s `COMPUTE_SHADER` stage to wait on.
+    /// On error, retires OFA cleanly and returns `None` so `begin_frame_gen` falls back
+    /// transparently to the software compute pyramid on the very same frame.
+    pub(crate) fn dispatch_ofa(
+        mvfg_mu: &Mutex<Option<MvfgEngine>>,
+        gfx_timeline_sem: vk::Semaphore,
+        copy_seq: u64,
+    ) -> Option<TimelineWait> {
+        let mut guard = mvfg_mu.lock().unwrap_or_else(|e| e.into_inner());
+        let eng = guard.as_mut()?;
+        eng.last_used_seq = eng.last_used_seq.max(copy_seq);
+        let ofa = eng.ofa.as_mut()?;
+
+        let curr_idx = ofa.curr_idx;
+        let prev_idx = curr_idx ^ 1;
+        let prev_view = ofa.inputs[prev_idx].view;
+        let curr_view = ofa.inputs[curr_idx].view;
+        let disable_hints = ofa.disable_hints_next;
+
+        // `copy_seq` is strictly monotonic after `last_gen_seq` on `gfx_timeline_sem` and
+        // carries a COMPUTE_SHADER->TRANSFER barrier, so waiting on `copy_seq.max(last_gen_seq)`
+        // guarantees both copy completion (RAW) and prior flow-read completion (WAR).
+        let wait_seq = copy_seq.max(ofa.last_gen_seq);
+        let waits = [TimelineWait::new(
+            gfx_timeline_sem,
+            wait_seq,
+            vk::PipelineStageFlags2::OPTICAL_FLOW_NV,
+        )];
+
+        match ofa.engine.execute(prev_view, curr_view, &waits, disable_hints) {
+            Ok(ofa_seq) => {
+                ofa.last_ofa_seq = ofa_seq;
+                ofa.disable_hints_next = false;
+                ofa.curr_idx ^= 1;
+                eng.ofa_frame_ready = true;
+                Some(
+                    ofa.engine
+                        .timeline_wait(ofa_seq, vk::PipelineStageFlags2::COMPUTE_SHADER),
+                )
+            }
+            Err(e) => {
+                tracing::warn!(
+                    error = %format!("{e:#}"),
+                    "[victory-vulkan] hardware OFA execute failed; falling back to compute MVFG"
+                );
+                eng.ofa_frame_ready = false;
+                eng.ofa_disabled = true;
+                eng.retire_ofa();
+                None
+            }
+        }
+    }
+
     /// Step 1 of the HUD-less present hook:
     /// - When `VICTORY_VK_FRAMEGEN=0`: returns `0` immediately.
-    /// - On first frame (or resolution change): seeds `prev_scene` history on `rec`
-    ///   and returns `0` so the real frame presents normally.
-    /// - On subsequent frames: builds `curr_luma`, runs GPU scene-cut detection +
-    ///   bidirectional optical flow (with optional `ofa_flow_image`), generates
-    ///   interpolated frame 0 (`alpha = 0.5` for 2×, `1/3` for 3×), and composites
-    ///   the crisp live `over_tex` HUD on top into `acq`. Returns the total number
-    ///   of generated frames (`1` for 2×, `2` for 3×).
+    /// - On first frame (or resolution change): seeds `prev_scene` / `prev_luma` history on
+    ///   `rec` and returns `0` so the real frame presents normally.
+    /// - On subsequent frames: builds `curr_luma`, runs GPU scene-cut detection + bidirectional
+    ///   optical flow (hardware OFA-direct L0 refine when `Fam 5` OFA ran, else full compute
+    ///   pyramid fallback), resolves interpolated frame 0 (`alpha = 0.5` for 2×, `1/3` for 3×),
+    ///   applies matching NIS post-sharpening (`sharpen`) to eliminate 30 Hz flicker, and
+    ///   composites the crisp live `over_tex` HUD on top into `acq` (left in
+    ///   `COLOR_ATTACHMENT_OPTIMAL` so caller can record optional dual-frame snapshot +
+    ///   `PRESENT_SRC_KHR` transition). Returns total generated frames (`1` for 2×, `2` for 3×).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn begin_frame_gen(
         dev: &Arc<VulkanDevice>,
@@ -2404,9 +3190,8 @@ mod vk_impl {
         base_rect: [f32; 4],
         over_tex: Option<&VulkanTexture>,
         over_rect: [f32; 4],
-        sc_sub: vk::ImageSubresourceRange,
         completed_seq: u64,
-        ofa_flow_image: Option<vk::ImageView>,
+        mut sharpen: impl FnMut(&mut CommandRecorder<'_>, vk::ImageView, u32, u32, vk::Format) -> Option<vk::ImageView>,
     ) -> usize {
         let mode = active_mode();
         if mode == MvfgMode::Off || MVFG_GIVEN_UP.load(Relaxed) {
@@ -2416,134 +3201,168 @@ mod vk_impl {
             return 0;
         }
 
-        let mut guard = mvfg_mu.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(eng) = ensure_engine(dev, &mut guard) else {
-            return 0;
+        let (out_view, out_w, out_h, out_fmt, gen_count) = {
+            let mut guard = mvfg_mu.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(eng) = ensure_engine(dev, &mut guard) else {
+                return 0;
+            };
+
+            eng.reclaim_retired(completed_seq);
+
+            // Harvest any completed async scene-cut telemetry without stalling.
+            if let Some(rb) = eng.cut_readback.as_mut()
+                && rb.harvest(completed_seq)
+                && let Some(ofa) = eng.ofa.as_mut()
+            {
+                ofa.disable_hints_next = true;
+            }
+
+            let w = curr_scene.width;
+            let h = curr_scene.height;
+            let hdr = is_linear_hdr_format(curr_scene.format);
+            if let Err(e) = eng.ensure_resources(w, h, hdr) {
+                tracing::warn!(error = %format!("{e:#}"), "[victory-vulkan] MVFG resource allocation failed");
+                return 0;
+            }
+
+            eng.pacer.on_real_frame(Instant::now());
+
+            // First frame (or resolution change): seed history from curr_scene and present real frame.
+            let has_history = eng.res.as_ref().is_some_and(|r| r.history_valid);
+            if !has_history {
+                let cmd = rec.raw();
+                eng.record_update_history(cmd, curr_scene, false);
+                rec.invalidate_external_bindings();
+                return 0;
+            }
+
+            let alphas = mode.alpha_schedule();
+            let alpha0 = alphas[0];
+            let l0_size = eng.res.as_ref().expect("resources live").pyr_sizes[0];
+
+            // Silicon-verified VK_NV_optical_flow direction mapping with execute(prev=REF, curr=IN):
+            // - flow_vector_image()          = curr(B) -> prev(A) = ofa_bwd (binding 4)
+            // - backward_flow_vector_image() = prev(A) -> curr(B) = ofa_fwd (binding 5)
+            let use_ofa = std::mem::take(&mut eng.ofa_frame_ready);
+            let ofa_views = if use_ofa {
+                eng.ofa.as_ref().and_then(|ofa| {
+                    let bwd = ofa.engine.flow_vector_image().view;
+                    let fwd = ofa.engine.backward_flow_vector_image()?.view;
+                    Some((bwd, fwd))
+                })
+            } else {
+                None
+            };
+            let ofa_direct = ofa_views.is_some();
+            let ofa_scale = ofa_s10_5_scale(w, h, l0_size);
+            eng.last_pair_used_ofa = ofa_direct;
+
+            // Prepare luma pyramid, GPU scene-cut detector, and bidirectional flow ONCE per pair.
+            let cut_slot = {
+                let cmd = rec.raw();
+                eng.build_luma_pyramid(cmd, curr_scene.view, [w, h], hdr, false);
+                let slot = eng.record_scene_cut(cmd, false, true);
+                eng.estimate_flow_direction(cmd, ofa_views, ofa_scale, ofa_direct, false);
+                eng.estimate_flow_direction(cmd, ofa_views, ofa_scale, ofa_direct, true);
+                slot
+            };
+            eng.pending_cut_slot = cut_slot;
+
+            let (prev_view, out_img, out_view, out_old_layout, out_w, out_h, out_fmt) = {
+                let r = eng.res.as_mut().expect("resources live");
+                r.pair_prepared = true;
+                (
+                    r.prev_scene.view,
+                    r.out_scene.image,
+                    r.out_scene.view,
+                    r.out_scene_layout,
+                    r.out_scene.width,
+                    r.out_scene.height,
+                    r.out_scene.format,
+                )
+            };
+            {
+                let cmd = rec.raw();
+                eng.record_warp_and_resolve(
+                    cmd,
+                    prev_view,
+                    curr_scene.view,
+                    out_img,
+                    out_view,
+                    out_old_layout,
+                    alpha0,
+                    false,
+                );
+            }
+            if let Some(r) = eng.res.as_mut() {
+                r.out_scene_layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+            }
+            (out_view, out_w, out_h, out_fmt, alphas.len())
         };
-
-        // Harvest any completed async scene-cut telemetry without stalling.
-        if let Some(rb) = eng.cut_readback.as_mut() {
-            rb.harvest(completed_seq);
-        }
-
-        let w = curr_scene.width;
-        let h = curr_scene.height;
-        let hdr = is_linear_hdr_format(curr_scene.format);
-        if let Err(e) = eng.ensure_resources(w, h, hdr) {
-            tracing::warn!(error = %format!("{e:#}"), "[victory-vulkan] MVFG resource allocation failed");
-            return 0;
-        }
-
-        eng.pacer.on_real_frame(Instant::now());
-        eng.last_pace_delay = if pacing_enabled() {
-            eng.pacer.sub_frame_delay(mode)
-        } else {
-            Duration::ZERO
-        };
-
-        // First frame (or resolution change): seed history from curr_scene and present real frame.
-        let has_history = eng.res.as_ref().is_some_and(|r| r.history_valid);
-        if !has_history {
-            let cmd = rec.raw();
-            eng.record_update_history(cmd, curr_scene, false);
-            rec.invalidate_external_bindings();
-            return 0;
-        }
-
-        let alphas = mode.alpha_schedule();
-        let alpha0 = alphas[0];
-
-        // Prepare luma pyramid, GPU scene-cut detector, and bidirectional flow ONCE per pair.
-        let cut_slot = {
-            let cmd = rec.raw();
-            eng.build_luma_pyramid(cmd, curr_scene.view, [w, h], hdr, false);
-            let slot = eng.record_scene_cut(cmd, false, true);
-            eng.estimate_flow_direction(cmd, ofa_flow_image, false);
-            eng.estimate_flow_direction(cmd, ofa_flow_image, true);
-            slot
-        };
-        if ofa_flow_image.is_some() {
-            MVFG_OFA_FRAMES.fetch_add(1, Relaxed);
-        }
-        eng.pending_cut_slot = cut_slot;
-
-        let (prev_view, out_img, out_view, out_old_layout) = {
-            let r = eng.res.as_mut().expect("resources live");
-            r.pair_prepared = true;
-            (r.prev_scene.view, r.out_scene.image, r.out_scene.view, r.out_scene_layout)
-        };
-        {
-            let cmd = rec.raw();
-            eng.record_warp_and_resolve(
-                cmd,
-                prev_view,
-                curr_scene.view,
-                out_img,
-                out_view,
-                out_old_layout,
-                alpha0,
-                false,
-            );
-        }
-        if let Some(r) = eng.res.as_mut() {
-            r.out_scene_layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
-        }
         rec.invalidate_external_bindings();
 
-        // HUD-less re-composite: crisp live `over_tex` overlaid on interpolated 3D `out_view`.
+        // Run matching NIS sharpening on `out_scene` (without bumping PRESENT_FRAME_COUNTER)
+        // so generated and real frames have identical sharpness (zero 30 Hz flicker).
+        let sharp_out_view = sharpen(rec, out_view, out_w, out_h, out_fmt);
+
+        // HUD-less re-composite: crisp live `over_tex` overlaid on sharpened interpolated 3D scene.
+        // Leaves `acq.image` in `COLOR_ATTACHMENT_OPTIMAL` for caller snapshot / PRESENT_SRC_KHR.
         comp.compose(
             rec,
             acq.view,
             acq.extent,
-            Some(out_view),
+            sharp_out_view.or(Some(out_view)),
             base_rect,
             over_tex.map(|t| t.view),
             over_rect,
         );
-        rec.image_barrier(
-            acq.image,
-            sc_sub,
-            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-            vk::ImageLayout::PRESENT_SRC_KHR,
-            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-            vk::PipelineStageFlags2::BOTTOM_OF_PIPE,
-            vk::AccessFlags2::NONE,
-        );
-        alphas.len()
+        gen_count
     }
 
-    /// Step 2 of the HUD-less present hook: presents generated frame 0, records its
-    /// timeline sequence for async scene-cut readback, and paces before the next frame.
+    /// Step 2 of the HUD-less present hook: presents generated frame 0 out-of-band (accurate
+    /// `VK_NV_low_latency2` markers, ZERO `thread::sleep`!), records `gen_seq` for OFA WAR
+    /// protection and 4-slot scene-cut readback, and updates telemetry counters.
     pub(crate) fn finish_gen_present(
         mvfg_mu: &Mutex<Option<MvfgEngine>>,
         sc: &mut VulkanSwapchain,
         acq: &AcquiredImage,
         gen_seq: u64,
     ) {
-        let pace_delay = {
+        let used_ofa = {
             let mut guard = mvfg_mu.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(eng) = guard.as_mut() {
+                eng.last_used_seq = eng.last_used_seq.max(gen_seq);
+                if let Some(ofa) = eng.ofa.as_mut() {
+                    ofa.last_gen_seq = ofa.last_gen_seq.max(gen_seq);
+                }
                 if let Some(slot) = eng.pending_cut_slot.take()
                     && let Some(rb) = eng.cut_readback.as_mut()
                 {
                     rb.mark_submitted(slot, gen_seq);
                 }
-                eng.last_pace_delay
+                eng.last_pair_used_ofa
             } else {
-                Duration::ZERO
+                false
             }
         };
-        let _ = sc.present(acq.image_index, acq.render_finished);
+        record_present_mode(sc.present_mode());
+        let _ = sc.present_out_of_band(acq.image_index, acq.render_finished);
         MVFG_GEN_FRAMES.fetch_add(1, Relaxed);
-        if pace_delay >= Duration::from_micros(500) {
-            std::thread::sleep(pace_delay);
+        if used_ofa {
+            MVFG_OFA_FRAMES.fetch_add(1, Relaxed);
+        }
+        let mut guard = mvfg_mu.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(eng) = guard.as_mut() {
+            eng.pacer.on_any_present(Instant::now());
+            publish_pace_telemetry(&eng.pacer);
         }
     }
 
-    /// Step 3 of the HUD-less present hook (3× mode only): generates, HUD-less composites,
-    /// presents, and paces remaining interpolated frames (`k = 1..gen_count`, e.g. `alpha = 2/3`)
-    /// reusing the already-computed bidirectional optical flow.
+    /// Step 3 of the HUD-less present hook (3× mode only): generates, NIS-sharpens, HUD-less
+    /// composites, and presents out-of-band remaining interpolated frames (`k = 1..gen_count`,
+    /// e.g. `alpha = 2/3`) reusing the already-computed bidirectional optical flow with ZERO sleep.
+    /// Returns `(ok, last_extra_seq)` where `last_extra_seq` is the highest timeline sequence
+    /// submitted by extra frames (`0` if none were submitted).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn present_extra_gen_frames(
         mvfg_mu: &Mutex<Option<MvfgEngine>>,
@@ -2556,18 +3375,20 @@ mod vk_impl {
         over_rect: [f32; 4],
         sc_sub: vk::ImageSubresourceRange,
         gen_count: usize,
-    ) -> bool {
+        mut sharpen: impl FnMut(&mut CommandRecorder<'_>, vk::ImageView, u32, u32, vk::Format) -> Option<vk::ImageView>,
+    ) -> (bool, u64) {
         if gen_count <= 1 {
-            return true;
+            return (true, 0);
         }
         let alphas = active_mode().alpha_schedule();
         let over_view = over_tex.map(|t| t.view);
+        let mut last_extra_seq = 0u64;
         for &alpha in alphas.iter().skip(1) {
             let Ok(acq_k) = sc.acquire_next() else {
-                return false;
+                return (false, last_extra_seq);
             };
             let Ok(mut rec_k) = ring.begin() else {
-                return false;
+                return (false, last_extra_seq);
             };
             rec_k.image_barrier(
                 acq_k.image,
@@ -2579,19 +3400,22 @@ mod vk_impl {
                 vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
                 vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
             );
-            let (out_view, pace_delay) = {
+            let (out_view, out_w, out_h, out_fmt, used_ofa) = {
                 let mut guard = mvfg_mu.lock().unwrap_or_else(|e| e.into_inner());
                 let Some(eng) = guard.as_mut() else {
-                    return false;
+                    return (false, last_extra_seq);
                 };
                 let Some(r) = eng.res.as_ref() else {
-                    return false;
+                    return (false, last_extra_seq);
                 };
-                let (prev_view, out_img, out_view, out_old_layout) = (
+                let (prev_view, out_img, out_view, out_old_layout, out_w, out_h, out_fmt) = (
                     r.prev_scene.view,
                     r.out_scene.image,
                     r.out_scene.view,
                     r.out_scene_layout,
+                    r.out_scene.width,
+                    r.out_scene.height,
+                    r.out_scene.format,
                 );
                 {
                     let cmd = rec_k.raw();
@@ -2609,14 +3433,15 @@ mod vk_impl {
                 if let Some(r) = eng.res.as_mut() {
                     r.out_scene_layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
                 }
-                (out_view, eng.last_pace_delay)
+                (out_view, out_w, out_h, out_fmt, eng.last_pair_used_ofa)
             };
             rec_k.invalidate_external_bindings();
+            let sharp_out_view = sharpen(&mut rec_k, out_view, out_w, out_h, out_fmt);
             comp.compose(
                 &mut rec_k,
                 acq_k.view,
                 acq_k.extent,
-                Some(out_view),
+                sharp_out_view.or(Some(out_view)),
                 base_rect,
                 over_view,
                 over_rect,
@@ -2631,26 +3456,33 @@ mod vk_impl {
                 vk::PipelineStageFlags2::BOTTOM_OF_PIPE,
                 vk::AccessFlags2::NONE,
             );
-            if rec_k
-                .submit_with_semaphores(
-                    Some((
-                        acq_k.image_available,
-                        vk::PipelineStageFlags2::TRANSFER
-                            | vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                    )),
-                    Some((acq_k.render_finished, vk::PipelineStageFlags2::ALL_COMMANDS)),
-                )
-                .is_err()
-            {
-                return false;
-            }
-            let _ = sc.present(acq_k.image_index, acq_k.render_finished);
+            let Ok(extra_seq) = rec_k.submit_with_semaphores(
+                Some((
+                    acq_k.image_available,
+                    vk::PipelineStageFlags2::TRANSFER
+                        | vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                )),
+                Some((acq_k.render_finished, vk::PipelineStageFlags2::ALL_COMMANDS)),
+            ) else {
+                return (false, last_extra_seq);
+            };
+            last_extra_seq = last_extra_seq.max(extra_seq);
+            let _ = sc.present_out_of_band(acq_k.image_index, acq_k.render_finished);
             MVFG_GEN_FRAMES.fetch_add(1, Relaxed);
-            if pace_delay >= Duration::from_micros(500) {
-                std::thread::sleep(pace_delay);
+            if used_ofa {
+                MVFG_OFA_FRAMES.fetch_add(1, Relaxed);
+            }
+            let mut guard = mvfg_mu.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(eng) = guard.as_mut() {
+                eng.last_used_seq = eng.last_used_seq.max(extra_seq);
+                if let Some(ofa) = eng.ofa.as_mut() {
+                    ofa.last_gen_seq = ofa.last_gen_seq.max(extra_seq);
+                }
+                eng.pacer.on_any_present(Instant::now());
+                publish_pace_telemetry(&eng.pacer);
             }
         }
-        true
+        (true, last_extra_seq)
     }
 
     /// Step 4 of the HUD-less present hook: transitions the freshly acquired real-frame
@@ -2682,13 +3514,57 @@ mod vk_impl {
         }
         rec.invalidate_external_bindings();
     }
+
+    /// Records completion metadata for the real-frame present: updates `last_used_seq` (and
+    /// initial OFA `last_gen_seq` on Frame 1), cadence telemetry (`pace_ms`), and active
+    /// swapchain present mode.
+    pub(crate) fn on_real_present(
+        mvfg_mu: &Mutex<Option<MvfgEngine>>,
+        present_seq: u64,
+        present_mode: vk::PresentModeKHR,
+    ) {
+        record_present_mode(present_mode);
+        if active_mode() == MvfgMode::Off {
+            return;
+        }
+        let mut guard = mvfg_mu.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(eng) = guard.as_mut() {
+            eng.last_used_seq = eng.last_used_seq.max(present_seq);
+            if let Some(ofa) = eng.ofa.as_mut()
+                && ofa.last_gen_seq == 0
+            {
+                // Frame 1 populated `ofa.inputs[0]` inline in `present_seq`.
+                ofa.last_gen_seq = present_seq;
+            }
+            eng.pacer.on_any_present(Instant::now());
+            publish_pace_telemetry(&eng.pacer);
+        }
+    }
+
+    /// Resets MVFG temporal history and safely retires any live `OfaState` after an aborted
+    /// mid-frame present (e.g. swapchain resize / Alt-Tab / submit error) so inline reseeding
+    /// never overwrites `ofa.inputs` while prior `Fam 5` OFA work is still in flight.
+    pub(crate) fn on_frame_aborted(mvfg_mu: &Mutex<Option<MvfgEngine>>) {
+        let mut guard = mvfg_mu.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(eng) = guard.as_mut() {
+            eng.ofa_frame_ready = false;
+            eng.last_pair_used_ofa = false;
+            eng.pending_cut_slot = None;
+            if let Some(r) = eng.res.as_mut() {
+                r.history_valid = false;
+                r.pair_prepared = false;
+            }
+            eng.retire_ofa();
+        }
+    }
 }
 
 #[cfg(feature = "vulkan")]
 pub use vk_impl::MvfgEngine;
 #[cfg(feature = "vulkan")]
 pub(crate) use vk_impl::{
-    begin_frame_gen, finish_gen_present, prepare_real_frame, present_extra_gen_frames,
+    OfaCopyPlan, begin_frame_gen, dispatch_ofa, finish_gen_present, on_frame_aborted,
+    on_real_present, prepare_ofa_copy, prepare_real_frame, present_extra_gen_frames,
 };
 
 // ===========================================================================
@@ -2787,9 +3663,91 @@ mod tests {
         assert!(is_cut, "abrupt scene change must trigger cut (metric={metric})");
         assert!(metric > DEFAULT_CUT_THRESH);
 
+        // Same-room shot/reverse-shot cut (Counselor <-> Lucia): identical average room
+        // brightness (mean_shift == 0) and metric (~0.10 < 0.14), but >50% of coarse cells
+        // change by |da| > 0.08 -> triggers cut cleanly via changed-cell ratio!
+        let mut curr_reverse_shot = prev.clone();
+        for i in 0..300 {
+            let delta = if i % 2 == 0 { 0.10 } else { -0.10 };
+            curr_reverse_shot[i][0] += delta;
+        }
+        let (rev_cut, rev_metric) =
+            evaluate_scene_cut(&prev, &curr_reverse_shot, DEFAULT_CUT_THRESH, false);
+        assert!(
+            rev_cut,
+            "same-room shot/reverse-shot (>50% changed cells) must trigger cut (metric={rev_metric})"
+        );
+        assert!(rev_metric < DEFAULT_CUT_THRESH);
+
+        // Global brightness / flash shift (mean_shift > 0.10) triggers cut even with low grad delta.
+        let curr_flash = vec![[0.52f32, 0.15]; 510];
+        let (flash_cut, _) = evaluate_scene_cut(&prev, &curr_flash, DEFAULT_CUT_THRESH, false);
+        assert!(flash_cut, "global mean_shift > 0.10 must trigger cut");
+
         // Explicit force_cut always returns true even for identical frames.
         let (forced, _) = evaluate_scene_cut(&prev, &prev, DEFAULT_CUT_THRESH, true);
         assert!(forced);
+    }
+
+    #[test]
+    fn ofa_s10_5_scale_and_direction_convention() {
+        // 1920x1080 -> 480x270 L0 grid: S10.5 (1/32 px) / 4 px/cell = 1/128 exactly.
+        let l0 = compute_pyramid_sizes(1920, 1080)[0];
+        let scale = ofa_s10_5_scale(1920, 1080, l0);
+        assert!((scale[0] - OFA_S10_5_L0_SCALE).abs() < 1e-7);
+        assert!((scale[1] - OFA_S10_5_L0_SCALE).abs() < 1e-7);
+        assert!((OfaFlowConfig::default().scale[0] - (1.0 / 128.0)).abs() < 1e-7);
+
+        // Silicon-verified RTX 3070 Ti convention (object shifts +16 full-res px right, A -> B):
+        // - FLOW_VECTOR (curr B -> prev A, ofa_bwd): -16 px = -512 in S10.5 -> -4.0 L0 cells.
+        // - BACKWARD_FLOW_VECTOR (prev A -> curr B, ofa_fwd): +16 px = +512 in S10.5 -> +4.0 L0 cells.
+        let bwd_l0 = decode_ofa_s10_5_to_l0(-512, 0, scale, false);
+        let fwd_l0 = decode_ofa_s10_5_to_l0(512, 0, scale, false);
+        assert!((bwd_l0[0] - (-4.0)).abs() < 1e-5);
+        assert!((fwd_l0[0] - 4.0).abs() < 1e-5);
+        // Verify resolve midpoint consistency at alpha = 0.5:
+        // pixel at x_mid = 108 (27 cells), m = bwd_l0 * 4 = -16 px -> qA = 100, qB = 116;
+        // mA = -fwd_l0 = -4.0 -> fb_err = |mA - bwd_l0| = 0.0!
+        let fb_err = ((-fwd_l0[0]) - bwd_l0[0]).abs();
+        assert!(fb_err < 1e-6);
+
+        // Optional sign inversion flips cleanly.
+        let inv = decode_ofa_s10_5_to_l0(256, -128, scale, true);
+        assert!((inv[0] - (-2.0)).abs() < 1e-5);
+        assert!((inv[1] - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn cut_readback_ring_four_slots_and_pending_guard() {
+        let mut ring = CutReadbackSlots::default();
+        assert_eq!(CUT_READBACK_SLOTS, 4);
+        assert_eq!(ring.pending_count(), 0);
+
+        // Acquire and submit all 4 slots in flight.
+        for i in 0..4usize {
+            let slot = ring.acquire_slot().expect("free slot available");
+            assert_eq!(slot, i);
+            ring.mark_submitted(slot, (i as u64 + 1) * 10);
+        }
+        assert_eq!(ring.pending_count(), 4);
+
+        // 5th acquire while all 4 are pending MUST return None (no overwrite hazard!).
+        assert_eq!(ring.acquire_slot(), None);
+
+        // Harvesting up to seq=25 frees slots 0 (seq=10) and 1 (seq=20), keeps 2 & 3 pending.
+        let mut done = Vec::new();
+        ring.harvest(25, |s| done.push(s));
+        assert_eq!(done, vec![0, 1]);
+        assert_eq!(ring.pending_count(), 2);
+
+        // Acquiring now reuses freed slots 0 and 1, skipping still-pending slots 2 and 3.
+        let s0 = ring.acquire_slot().expect("slot 0 freed");
+        assert_eq!(s0, 0);
+        ring.mark_submitted(s0, 50);
+        let s1 = ring.acquire_slot().expect("slot 1 freed");
+        assert_eq!(s1, 1);
+        ring.mark_submitted(s1, 60);
+        assert_eq!(ring.acquire_slot(), None);
     }
 
     #[test]
@@ -2830,6 +3788,19 @@ mod tests {
         let d3 = pacer.sub_frame_delay(MvfgMode::X3);
         assert!(d2 > d3 && d3 > Duration::from_millis(5));
         assert!(d2 <= Duration::from_micros(16_667));
+
+        // Output cadence percentile measurement (60 Hz = 16.67 ms per presented frame).
+        assert_eq!(pacer.pace_p50_p95_ms(), (0.0, 0.0));
+        let mut t = t0;
+        pacer.on_any_present(t);
+        for i in 1..=40u64 {
+            let step_us = if i % 13 == 0 { 22_000 } else { 16_667 };
+            t += Duration::from_micros(step_us);
+            pacer.on_any_present(t);
+        }
+        let (p50, p95) = pacer.pace_p50_p95_ms();
+        assert!((p50 - 16.667).abs() < 0.2, "p50={p50}");
+        assert!(p95 >= 21.5 && p95 <= 22.5, "p95={p95}");
     }
 
     #[test]
@@ -2856,15 +3827,32 @@ mod tests {
             mode: MvfgMode::X2,
             generated_frames: 42,
             scene_cuts: 3,
-            ofa_frames: 0,
+            ofa_frames: 42,
+            present_mode: "fifo_relaxed",
+            pace_p50_ms: 0.0,
+            pace_p95_ms: 0.0,
         });
-        assert_eq!(s, "2x,gen=42,cuts=3");
+        assert_eq!(s, "2x,gen=42,ofa=42,cuts=3,pm=fifo_relaxed");
+
+        let s_paced = format_telemetry(MvfgTelemetry {
+            mode: MvfgMode::X2,
+            generated_frames: 42,
+            scene_cuts: 3,
+            ofa_frames: 42,
+            present_mode: "fifo_relaxed",
+            pace_p50_ms: 16.7,
+            pace_p95_ms: 17.4,
+        });
+        assert_eq!(s_paced, "2x,gen=42,ofa=42,cuts=3,pm=fifo_relaxed,pace_ms=16.7/17.4");
 
         let off = format_telemetry(MvfgTelemetry {
             mode: MvfgMode::Off,
             generated_frames: 0,
             scene_cuts: 0,
             ofa_frames: 0,
+            present_mode: "immediate",
+            pace_p50_ms: 0.0,
+            pace_p95_ms: 0.0,
         });
         assert_eq!(off, "off,gen=0,cuts=0");
     }

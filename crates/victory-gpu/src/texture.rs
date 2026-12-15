@@ -319,9 +319,13 @@ static PLANES: [std::sync::atomic::AtomicU64; 3] =
 /// (when unpublished/aliased) and after the hash found a blind change.
 const HOT_FRAMES: u64 = 64;
 
-/// Initial hot window for a published, non-aliased, never-blind-changed
-/// guarded texture before it drops to [`HASH_EVERY_COLD`].
-const HOT_FRAMES_INIT: u64 = 16;
+/// Initial hot window for a published, cleanly guarded, non-aliased,
+/// never-blind-changed texture before it drops to [`HASH_EVERY_COLD`].
+const HOT_FRAMES_INIT: u64 = 2;
+
+/// Initial hot window for published aliased or non-clean-guarded textures
+/// before dropping to [`HASH_EVERY_COLD`].
+const HOT_FRAMES_INIT_ALIASED: u64 = 16;
 
 /// Blind-hash cadence (frames) for hot, unpublished/aliased, or previously
 /// blind-changed guarded textures.
@@ -332,17 +336,22 @@ const HASH_EVERY: u64 = 8;
 const HASH_EVERY_COLD: u64 = 64;
 
 /// Returns `(hash_every, effective_hot_until)` for a guarded view-memory texture:
-/// - Cold unwritten textures that are published (guarded with no aliased view
-///   beside them), have never had a blind change (`!last.blind_changed`), and are
-///   past their initial [`HOT_FRAMES_INIT`] (16-frame) window hash every
-///   [`HASH_EVERY_COLD`] (64) frames instead of every 8 frames.
-/// - Textures within their initial 16 frames, or unpublished/aliased textures,
-///   or textures that ever exhibited a blind change keep [`HASH_EVERY`] (8) and
-///   full `last.hot_until`.
+/// - Cold unwritten textures that are published, cleanly guarded, non-aliased,
+///   and have never had a blind change (`!last.blind_changed`) drop to
+///   [`HASH_EVERY_COLD`] (64) after [`HOT_FRAMES_INIT`] (2) frames.
+/// - Published aliased (or not-yet-clean-guarded) textures keep
+///   [`HOT_FRAMES_INIT_ALIASED`] (16) frames before dropping to cold cadence.
+/// - Unpublished textures or textures that ever exhibited a blind change keep
+///   [`HASH_EVERY`] (8) and full `last.hot_until`.
 #[inline]
-fn guard_hash_policy(last: &Last, published: bool, frame: u64) -> (u64, u64) {
+fn guard_hash_policy(last: &Last, published: bool, clean_unaliased: bool, frame: u64) -> (u64, u64) {
     if published && !last.blind_changed {
-        let init_until = last.first_frame.saturating_add(HOT_FRAMES_INIT);
+        let init_window = if clean_unaliased {
+            HOT_FRAMES_INIT
+        } else {
+            HOT_FRAMES_INIT_ALIASED
+        };
+        let init_until = last.first_frame.saturating_add(init_window);
         let eff_hot = last.hot_until.min(init_until);
         let every = if frame >= init_until {
             HASH_EVERY_COLD
@@ -2570,14 +2579,30 @@ impl Staging {
         if self.once.load(Relaxed) && last.hash.is_some() {
             return true;
         }
-        if last.asked != 0 && last.asked >= max_w && last.hot_until != 0 {
+        if last.asked != 0 && last.hot_until != 0 && self.read > 0 {
             let start = self.memory as usize;
-            let (hash_every, hot_until) = guard_hash_policy(&last, true, frame);
-            let would_skip = (look_once() && looked_already(last.looked, frame))
-                || ((!hot_textures() || frame >= hot_until)
-                    && !frame.wrapping_add(turn_phase(start)).is_multiple_of(hash_every));
-            if would_skip && crate::watch::published(start, start.saturating_add(self.read)) {
-                return true;
+            let end = start.saturating_add(self.read);
+            let aliased = crate::watch::is_aliased(start, end);
+            let (lock_free_clean, clean_unaliased) = if last.asked >= max_w {
+                let pub_ok = crate::watch::published(start, end);
+                let cu = pub_ok && !aliased && crate::watch::all_blocks_clean(start as u64, self.read);
+                (pub_ok, cu)
+            } else if !aliased
+                && crate::watch::range_clean_unwritten_since(start as u64, self.read, last.asked)
+            {
+                (true, true)
+            } else {
+                (false, false)
+            };
+            if lock_free_clean {
+                let (hash_every, hot_until) =
+                    guard_hash_policy(&last, true, clean_unaliased, frame);
+                let would_skip = (look_once() && looked_already(last.looked, frame))
+                    || ((!hot_textures() || frame >= hot_until)
+                        && !frame.wrapping_add(turn_phase(start)).is_multiple_of(hash_every));
+                if would_skip {
+                    return true;
+                }
             }
         }
         false
@@ -2833,11 +2858,23 @@ impl Staging {
         let mut blind_look = None;
         // The guard saw a write since the last check.
         let mut seen = false;
+        let aliased = !alone && crate::watch::is_aliased(start, start + size);
+        let mut lock_free_clean = false;
         if !alone
             && *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
             && let Some((now, any_written)) = if is_published
                 && last.asked != 0
-                && last.asked >= crate::watch::written_max_w()
+                && (last.asked >= crate::watch::written_max_w() || {
+                    let ok = !aliased
+                        && size > 0
+                        && crate::watch::range_clean_unwritten_since(
+                            start as u64,
+                            size,
+                            last.asked,
+                        );
+                    lock_free_clean = ok;
+                    ok
+                })
             {
                 Some((last.asked, false))
             } else {
@@ -2854,7 +2891,13 @@ impl Staging {
                 last.first_frame = frame;
                 last.hot_until = frame.saturating_add(HOT_FRAMES);
             }
-            let (hash_every, hot_until) = guard_hash_policy(last, is_published, frame);
+            let clean_unaliased = is_published
+                && !aliased
+                && unwritten
+                && (lock_free_clean
+                    || (size > 0 && crate::watch::all_blocks_clean(start as u64, size)));
+            let (hash_every, hot_until) =
+                guard_hash_policy(last, is_published, clean_unaliased, frame);
             let turn = frame.wrapping_add(phase).is_multiple_of(hash_every);
             let hot = hot_textures() && frame < hot_until;
             if !exact && unwritten && !turn && !hot {
@@ -5151,29 +5194,65 @@ mod alias_copy_tests {
 
 #[cfg(test)]
 mod guard_hash_policy_tests {
-    use super::{HASH_EVERY, HASH_EVERY_COLD, HOT_FRAMES, HOT_FRAMES_INIT, Last, guard_hash_policy, turn_phase};
+    use super::{
+        HASH_EVERY, HASH_EVERY_COLD, HOT_FRAMES, HOT_FRAMES_INIT, HOT_FRAMES_INIT_ALIASED, Last,
+        guard_hash_policy, turn_phase,
+    };
 
     #[test]
-    fn cold_unwritten_published_textures_drop_to_64_frame_cadence_after_16_frames() {
+    fn cold_unwritten_published_textures_drop_to_64_frame_cadence_after_init_window() {
         let mut last = Last {
             first_frame: 100,
             hot_until: 100 + HOT_FRAMES,
             blind_changed: false,
             ..Default::default()
         };
-        // Within initial 16-frame window: stays hot (eff_hot = 116) and HASH_EVERY = 8.
-        assert_eq!(guard_hash_policy(&last, true, 100), (HASH_EVERY, 100 + HOT_FRAMES_INIT));
-        assert_eq!(guard_hash_policy(&last, true, 115), (HASH_EVERY, 100 + HOT_FRAMES_INIT));
-        // Past 16 frames: cold published never-blind-changed texture hashes every 64 frames.
-        assert_eq!(guard_hash_policy(&last, true, 116), (HASH_EVERY_COLD, 100 + HOT_FRAMES_INIT));
-        assert_eq!(guard_hash_policy(&last, true, 500), (HASH_EVERY_COLD, 100 + HOT_FRAMES_INIT));
-        // Unpublished/aliased texture keeps HASH_EVERY = 8 and full HOT_FRAMES = 64.
-        assert_eq!(guard_hash_policy(&last, false, 116), (HASH_EVERY, 100 + HOT_FRAMES));
+        // Cleanly guarded, non-aliased, published texture: short 2-frame init window.
+        assert_eq!(
+            guard_hash_policy(&last, true, true, 100),
+            (HASH_EVERY, 100 + HOT_FRAMES_INIT)
+        );
+        assert_eq!(
+            guard_hash_policy(&last, true, true, 101),
+            (HASH_EVERY, 100 + HOT_FRAMES_INIT)
+        );
+        assert_eq!(
+            guard_hash_policy(&last, true, true, 102),
+            (HASH_EVERY_COLD, 100 + HOT_FRAMES_INIT)
+        );
+        assert_eq!(
+            guard_hash_policy(&last, true, true, 500),
+            (HASH_EVERY_COLD, 100 + HOT_FRAMES_INIT)
+        );
+        // Published aliased / non-clean-guarded texture keeps the 16-frame init window.
+        assert_eq!(
+            guard_hash_policy(&last, true, false, 102),
+            (HASH_EVERY, 100 + HOT_FRAMES_INIT_ALIASED)
+        );
+        assert_eq!(
+            guard_hash_policy(&last, true, false, 115),
+            (HASH_EVERY, 100 + HOT_FRAMES_INIT_ALIASED)
+        );
+        assert_eq!(
+            guard_hash_policy(&last, true, false, 116),
+            (HASH_EVERY_COLD, 100 + HOT_FRAMES_INIT_ALIASED)
+        );
+        // Unpublished texture keeps HASH_EVERY = 8 and full HOT_FRAMES = 64.
+        assert_eq!(
+            guard_hash_policy(&last, false, false, 116),
+            (HASH_EVERY, 100 + HOT_FRAMES)
+        );
         // Once a blind change is observed, permanently reverts to HASH_EVERY = 8 / HOT_FRAMES = 64.
         last.blind_changed = true;
         last.hot_until = 500 + HOT_FRAMES;
-        assert_eq!(guard_hash_policy(&last, true, 501), (HASH_EVERY, 500 + HOT_FRAMES));
-        assert_eq!(guard_hash_policy(&last, true, 600), (HASH_EVERY, 500 + HOT_FRAMES));
+        assert_eq!(
+            guard_hash_policy(&last, true, true, 501),
+            (HASH_EVERY, 500 + HOT_FRAMES)
+        );
+        assert_eq!(
+            guard_hash_policy(&last, true, true, 600),
+            (HASH_EVERY, 500 + HOT_FRAMES)
+        );
     }
 
     #[test]

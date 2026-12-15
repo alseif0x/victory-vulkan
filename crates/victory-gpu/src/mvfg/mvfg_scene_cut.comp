@@ -1,9 +1,13 @@
 // mvfg_scene_cut.comp - Single-workgroup GPU scene-cut detector over coarsest luma pyramid.
 //
-// Computes Mean Absolute Luma Difference (MAD) + structural gradient delta across
-// prev_coarse_luma vs curr_coarse_luma (e.g. 30x17 = 510 cells) with zero CPU sync stall.
-// Writes cut_flag (0 or 1) + floatBitsToUint(metric) into a 4x1 R32_UINT texture read
-// directly by mvfg_resolve.comp (and optionally copied asynchronously for telemetry).
+// Computes Mean Absolute Luma Difference (MAD), structural gradient delta, global mean
+// brightness shift, and changed-cell ratio (fraction of coarse cells with |da| > 0.08)
+// across prev_coarse_luma vs curr_coarse_luma (e.g. 30x17 = 510 cells) with zero CPU
+// sync stall. Catches both hard brightness flashes and same-room shot/reverse-shot cuts.
+//
+// Writes cut_flag (0 or 1), floatBitsToUint(metric), floatBitsToUint(mean_shift), and
+// floatBitsToUint(changed_ratio) into a 4x1 R32_UINT texture read directly by
+// mvfg_resolve.comp (and optionally copied asynchronously for telemetry).
 //
 // Compiled with:
 //   glslangValidator -V --target-env vulkan1.3 mvfg_scene_cut.comp -o mvfg_scene_cut.spv
@@ -15,7 +19,7 @@ layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
 layout(push_constant) uniform SceneCutParams {
     uvec2 coarse_size;
-    float cut_thresh; // default 0.18 (VICTORY_VK_MVFG_CUT_THRESH)
+    float cut_thresh; // default 0.14 (VICTORY_VK_MVFG_CUT_THRESH)
     uint flags;       // bit 0: force_cut (first frame / explicit reset)
     uint _pad0;
     uint _pad1;
@@ -31,6 +35,7 @@ shared float s_luma_diff[256];
 shared float s_grad_diff[256];
 shared float s_luma_a[256];
 shared float s_luma_b[256];
+shared uint s_changed[256];
 
 void main() {
     uint tid = gl_LocalInvocationIndex;
@@ -40,21 +45,27 @@ void main() {
     float gd = 0.0;
     float la = 0.0;
     float lb = 0.0;
+    uint changed = 0u;
 
     for (uint idx = tid; idx < total; idx += 256u) {
         ivec2 p = ivec2(int(idx % coarse_size.x), int(idx / coarse_size.x));
         vec2 a = texelFetch(prev_coarse_luma, p, 0).rg;
         vec2 b = texelFetch(curr_coarse_luma, p, 0).rg;
-        ld += abs(a.r - b.r);
+        float da = abs(a.r - b.r);
+        ld += da;
         gd += abs(a.g - b.g);
         la += a.r;
         lb += b.r;
+        if (da > 0.08) {
+            changed += 1u;
+        }
     }
 
     s_luma_diff[tid] = ld;
     s_grad_diff[tid] = gd;
     s_luma_a[tid] = la;
     s_luma_b[tid] = lb;
+    s_changed[tid] = changed;
     barrier();
 
     for (uint stride = 128u; stride > 0u; stride >>= 1u) {
@@ -63,6 +74,7 @@ void main() {
             s_grad_diff[tid] += s_grad_diff[tid + stride];
             s_luma_a[tid] += s_luma_a[tid + stride];
             s_luma_b[tid] += s_luma_b[tid + stride];
+            s_changed[tid] += s_changed[tid + stride];
         }
         barrier();
     }
@@ -72,12 +84,23 @@ void main() {
         float mad = s_luma_diff[0] / denom;
         float gmad = s_grad_diff[0] / denom;
         float mean_shift = abs(s_luma_b[0] - s_luma_a[0]) / denom;
+        float changed_ratio = float(s_changed[0]) / denom;
         float metric = mad + 0.35 * gmad;
-        bool is_cut = ((flags & 1u) != 0u) || (metric > cut_thresh);
+
+        // Auxiliary cut triggers (same-room shot/reverse-shot + global brightness jump),
+        // scaled proportionally if the user customizes VICTORY_VK_MVFG_CUT_THRESH away from 0.14.
+        float scale = cut_thresh / 0.14;
+        float ratio_thresh = clamp(0.50 * scale, 0.20, 0.95);
+        float shift_thresh = clamp(0.10 * scale, 0.03, 0.60);
+
+        bool is_cut = ((flags & 1u) != 0u)
+            || (metric > cut_thresh)
+            || (changed_ratio > ratio_thresh)
+            || (mean_shift > shift_thresh);
 
         imageStore(cut_tex, ivec2(0, 0), uvec4(is_cut ? 1u : 0u, 0u, 0u, 0u));
         imageStore(cut_tex, ivec2(1, 0), uvec4(floatBitsToUint(metric), 0u, 0u, 0u));
         imageStore(cut_tex, ivec2(2, 0), uvec4(floatBitsToUint(mean_shift), 0u, 0u, 0u));
-        imageStore(cut_tex, ivec2(3, 0), uvec4(total, 0u, 0u, 0u));
+        imageStore(cut_tex, ivec2(3, 0), uvec4(floatBitsToUint(changed_ratio), 0u, 0u, 0u));
     }
 }

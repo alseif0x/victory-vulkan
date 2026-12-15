@@ -1216,13 +1216,20 @@ pub(crate) fn remapped(at: usize, len: usize) {
     remapped_ranges([(at, len)]);
 }
 
+/// Monotonic invalidation epoch for [`MIRROR_VK_CACHE`], bumped on every
+/// `remapped_ranges` call so remapped memory can never hit a stale cached slot.
+static MIRROR_VK_CACHE_EPOCH: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
 /// Notes ranges in order while holding the texture invalidation queue once.
 pub(crate) fn remapped_ranges(spans: impl IntoIterator<Item = (usize, usize)>) {
-    use std::sync::atomic::Ordering::Relaxed;
+    use std::sync::atomic::Ordering::{Relaxed, Release};
     // The queue's lock is taken once, for the first range that touches made
     // memory; each range is recorded as `remapped` did.
     let mut ranges = None;
+    let mut any = false;
     for (at, len) in spans {
+        any = true;
         // The hooked view heap's slots there changed with no hooked write, and
         // what shows them may have (lock-free: `heap_hooks::changed`).
         crate::heap_hooks::changed(at, len);
@@ -1236,6 +1243,9 @@ pub(crate) fn remapped_ranges(spans: impl IntoIterator<Item = (usize, usize)>) {
         if ranges.record(start, end, REMAP_LIMIT) {
             STALE[2].fetch_add(1, Relaxed);
         }
+    }
+    if any {
+        MIRROR_VK_CACHE_EPOCH.fetch_add(1, Release);
     }
 }
 
@@ -6493,6 +6503,16 @@ impl HostHeap {
                         size,
                     );
                     false
+                } else if !self.sampler {
+                    self.vk_slot_null.mark_non_null(index);
+                    mirror_vk_view_cached(
+                        index,
+                        self.raw_twin_slot(index),
+                        index >= self.count,
+                        key,
+                        &view,
+                    );
+                    vk_bypass_view_kept_opt(&view).unwrap_or(false)
                 } else {
                     self.vk_slot_null.mark_non_null(index);
                     crate::vulkan_bridge::on_descriptor_view_ex(
@@ -11821,6 +11841,122 @@ pub(crate) struct Listed {
     pub(crate) ready: (u64, usize, bool),
     /// The title's slot last noted for it, and whether the draw read it.
     pub(crate) tabled: Option<(u32, bool)>,
+}
+
+/// Thread-local direct-mapped cache of [`crate::vulkan_bridge::VkCachedSlot`]
+/// keyed by `(view_key, has_raw)` for `HostHeap::mirror_inner`, avoiding full
+/// `materialize_texture_at` + view encoding on repeated copies of the same
+/// SRV record `(i, generation)` within a frame.
+///
+/// Safety invariants:
+/// - Never caches UAVs (`View::Unordered`, `View::Placed(true, ..)`) so
+///   `mark_mem_dir_writable` and `note_vram_gpu_write` side effects never skip.
+/// - Never caches `View::Placed` textures (only `View::Placed(false, res, _)`
+///   with `res[0] == 1` pure buffer SRV) or `resource::is_aliased` textures.
+/// - Invalidated automatically on every `remapped_ranges` epoch bump AND every
+///   frame boundary (`crate::frame::current()`), in addition to `vulkan_bridge`
+///   checks (`atomics.evicted`, `min_uploaded_mip`, `current_mem_unmap_gens`).
+const MIRROR_VK_CACHE_LEN: usize = 1024;
+
+type MirrorVkCacheEntry = Option<(u64, bool, crate::vulkan_bridge::VkCachedSlot)>;
+
+struct MirrorVkCache {
+    epoch: u64,
+    frame: u64,
+    entries: Box<[MirrorVkCacheEntry]>,
+}
+
+thread_local! {
+    static MIRROR_VK_CACHE: std::cell::RefCell<Option<MirrorVkCache>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[inline]
+fn mirror_vk_view_is_cacheable(view: &View) -> bool {
+    match view {
+        // Object-backed SRVs (non-aliased textures & buffer SRVs only — no UAVs).
+        View::Shader(res_id, _) => !crate::resource::is_aliased(*res_id as crate::object::This),
+        // Pure placed buffer SRVs only (`D3D12_RESOURCE_DIMENSION_BUFFER == 1`);
+        // never cache placed textures or placed UAVs.
+        View::Placed(false, res, _) => res[0] == 1,
+        _ => false,
+    }
+}
+
+fn mirror_vk_view_cached(
+    index: u32,
+    raw_slot: Option<u32>,
+    is_dynamic: bool,
+    key: u64,
+    view: &View,
+) {
+    if !mirror_vk_view_is_cacheable(view) {
+        crate::vulkan_bridge::on_descriptor_view_ex(index, raw_slot, false, is_dynamic, view);
+        return;
+    }
+    let epoch = MIRROR_VK_CACHE_EPOCH.load(Ordering::Acquire);
+    let frame = crate::frame::current();
+    let has_raw = raw_slot.is_some();
+    let bucket = ((key.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (key >> 32)) as usize)
+        & (MIRROR_VK_CACHE_LEN - 1);
+    let hit = MIRROR_VK_CACHE.with(|cell| {
+        let Ok(borrow) = cell.try_borrow() else {
+            return false;
+        };
+        let Some(cache) = borrow.as_ref() else {
+            return false;
+        };
+        if cache.epoch != epoch || cache.frame != frame {
+            return false;
+        }
+        match &cache.entries[bucket] {
+            Some((k, hr, cached)) if *k == key && *hr == has_raw => {
+                crate::vulkan_bridge::write_cached_descriptor_slot_ex(
+                    index,
+                    raw_slot,
+                    is_dynamic,
+                    cached,
+                )
+            }
+            _ => false,
+        }
+    });
+    if hit {
+        return;
+    }
+    let cached = crate::vulkan_bridge::on_descriptor_view_cacheable_ex(
+        index,
+        raw_slot,
+        is_dynamic,
+        view,
+    );
+    // Only publish into cache if no remap happened concurrently during resolution.
+    if MIRROR_VK_CACHE_EPOCH.load(Ordering::Acquire) != epoch {
+        return;
+    }
+    MIRROR_VK_CACHE.with(|cell| {
+        if let Ok(mut borrow) = cell.try_borrow_mut() {
+            let cache = borrow.get_or_insert_with(|| MirrorVkCache {
+                epoch,
+                frame,
+                entries: vec![None; MIRROR_VK_CACHE_LEN].into_boxed_slice(),
+            });
+            if cache.epoch != epoch || cache.frame != frame {
+                cache.entries.fill(None);
+                cache.epoch = epoch;
+                cache.frame = frame;
+            }
+            match cached {
+                Some(slot) => cache.entries[bucket] = Some((key, has_raw, slot)),
+                None => {
+                    if matches!(&cache.entries[bucket], Some((k, hr, _)) if *k == key && *hr == has_raw)
+                    {
+                        cache.entries[bucket] = None;
+                    }
+                }
+            }
+        }
+    });
 }
 
 struct ListView {

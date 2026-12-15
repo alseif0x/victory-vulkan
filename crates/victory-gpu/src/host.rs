@@ -4285,6 +4285,14 @@ struct CardPlan {
     upload_slot: Option<upq::Slot>,
 }
 
+/// Payload of [`Step::Run`]: either a typed `CopyMemoryToMemoryX` copy (which
+/// joins and runs GPU-only under Vulkan bypass via `VkCmd::CopyBuffer`) or an
+/// opaque CPU closure.
+enum RunStep {
+    CopyMem { dst: u64, src: u64, len: usize },
+    Closure(Box<dyn Fn() + Send>),
+}
+
 /// One piece of submission-time work, in recorded order.
 enum Step {
     /// A copy into title memory (destination, source, bytes): the title's
@@ -4297,8 +4305,8 @@ enum Step {
     /// once per submission, whichever lists ask, until a `Copy` or `Run`
     /// intervenes.
     Refresh(std::sync::Arc<crate::shadow::Shadow>, usize, usize),
-    /// Work that may write title memory.
-    Run(Box<dyn Fn() + Send>),
+    /// Work that may write title memory (typed `CopyMem` or opaque `Closure`).
+    Run(RunStep),
     /// Work that writes host memory only, and the title memory it reads
     /// (from, to; empty for none).
     Host(Box<dyn Fn() + Send>, (usize, usize)),
@@ -4323,11 +4331,11 @@ impl Step {
     /// ([`lean::census`]).
     fn kind(&self) -> lean::Kind {
         match self {
-            Step::Copy(..) => lean::Kind::Copy,
+            Step::Copy(..) | Step::Run(RunStep::CopyMem { .. }) => lean::Kind::Copy,
             Step::Fill(..) => lean::Kind::Fill,
             Step::Refresh(..) => lean::Kind::Refresh,
             Step::RefreshSet(_) => lean::Kind::RefreshSet,
-            Step::Run(_) => lean::Kind::Run,
+            Step::Run(RunStep::Closure(_)) => lean::Kind::Run,
             Step::Host(..) => lean::Kind::Host,
             Step::GpuWrite(..) => lean::Kind::GpuWrite,
             Step::Texture(_) => lean::Kind::Texture,
@@ -5720,13 +5728,13 @@ fn log_blame(frames: f64) {
 
 /// Whether flights that write `written` stop a read of `len` bytes at `src`.
 fn read_blocked(written: &[(usize, usize)], src: usize, len: usize) -> bool {
-    touches(written, src, src + len) && !fill_is_titles(src, len)
+    touches(written, src, src.saturating_add(len)) && !fill_is_titles(src, len)
 }
 
 /// Whether they stop a title buffer copy, and if so whether by its source.
 fn copy_blocked(written: &[(usize, usize)], dst: usize, src: usize, len: usize) -> Option<bool> {
     let read = read_blocked(written, src, len);
-    (read || touches(written, dst, dst + len)).then_some(read)
+    (read || touches(written, dst, dst.saturating_add(len))).then_some(read)
 }
 
 /// [`late_blocked`] against `written`, the title memory flights' shaders
@@ -5760,6 +5768,22 @@ fn blocked_with(written: &[(usize, usize)], runs: &[&HostList], count: bool, fil
                             }
                         }
                             READ_KIND.with(|k| k.set(READ_BUFFER_COPY));
+                        return Some(WHY_READ);
+                    }
+                }
+                &Step::Run(RunStep::CopyMem { dst, src, len }) => {
+                    let (dst, src) = (dst as usize, src as usize);
+                    if let Some(_read) = copy_blocked(written, dst, src, len) {
+                        if count {
+                            LATE_STATS[15].fetch_add(1, Ordering::Relaxed);
+                            #[cfg(feature = "diagnostics")]
+                            if _read {
+                                blame("a CopyMemoryToMemoryX source", written, src, len);
+                            } else {
+                                blame("a CopyMemoryToMemoryX destination", written, dst, len);
+                            }
+                        }
+                        READ_KIND.with(|k| k.set(READ_BUFFER_COPY));
                         return Some(WHY_READ);
                     }
                 }
@@ -5797,7 +5821,7 @@ fn blocked_with(written: &[(usize, usize)], runs: &[&HostList], count: bool, fil
                         return Some(WHY_READ);
                     }
                 }
-                Step::Run(_) => return Some(WHY_RUN),
+                Step::Run(RunStep::Closure(_)) => return Some(WHY_RUN),
                 Step::Placed(p) => match p.waits(written) {
                     place::Waits::No => {}
                     place::Waits::ForReaders => placed.push((p.dst, p.dst + p.len)),
@@ -5902,7 +5926,7 @@ fn joins_asked() -> (usize, usize) {
     let (env_parts, lists) = *MOST.get_or_init(|| {
         (
             of("VICTORY_JOIN_PARTS").map(|n| n.max(1)),
-            of("VICTORY_JOIN_LISTS").unwrap_or(48).max(1),
+            of("VICTORY_JOIN_LISTS").unwrap_or(96).max(1),
         )
     });
     let vk_bypass = vk_bypass_active();
@@ -5990,30 +6014,109 @@ fn vk_bypass_active() -> bool {
     crate::vulkan_bridge::bypass_d3d12() && !vk_keep_d3d12_submit()
 }
 
+/// `VICTORY_VK_GPU_ONLY_BUF_COPY`: opt-in (`=1`) for extending GPU-only buffer
+/// copies beyond strictly GPU-owned residency classes (`HeapFeed` / `AliasPool`)
+/// to any single-buffer contiguous GPU-addressable destination.
 fn vk_gpu_only_buf_copy() -> bool {
     static GPU_ONLY_BUF_COPY: OnceLock<bool> = OnceLock::new();
     *GPU_ONLY_BUF_COPY
         .get_or_init(|| std::env::var_os("VICTORY_VK_GPU_ONLY_BUF_COPY").is_some_and(|v| v == "1"))
 }
 
-/// Whether `submit_vulkan_bypass` executes a `Step::Copy` / `Step::Placed`
+/// Pure-read check whether `[dst, dst + len)` is backed by a **single contiguous**
+/// GPU-addressable Vulkan buffer (`HeapFeed`, single-entry 5-class VRAM residency,
+/// or contiguous same-`base_bda` pages stamped in `aux_memory_dir` within `buf_len`).
+#[inline]
+fn vk_dst_is_gpu_addressable(dst: usize, len: usize) -> bool {
+    if len == 0 {
+        return true;
+    }
+    if dst.checked_add(len).is_none() {
+        return false;
+    }
+    if crate::vk_vram_residency::heapfeed_contains(dst, len)
+        || crate::vk_vram_residency::is_resident(dst as u64, len as u64)
+    {
+        return true;
+    }
+    #[cfg(feature = "vulkan")]
+    {
+        let first_pg = dst >> 16;
+        let last_pg = (dst + len - 1) >> 16;
+        let needed = last_pg.saturating_sub(first_pg).saturating_add(1);
+        if needed <= 4096 {
+            let pages =
+                crate::vulkan_bridge::vk_card_pages_readonly(dst as u64, len as u64, needed);
+            if pages.len() != needed {
+                return false;
+            }
+            let Some((ref r0, off0)) = pages[0] else {
+                return false;
+            };
+            if r0.base_bda == 0 {
+                return false;
+            }
+            let intra = (dst & 0xffff) as u64;
+            let Some(end_off) = off0.checked_add(intra).and_then(|o| o.checked_add(len as u64))
+            else {
+                return false;
+            };
+            if end_off > r0.buf_len {
+                return false;
+            }
+            return pages.iter().enumerate().all(|(i, p)| {
+                matches!(
+                    p,
+                    Some((r, off))
+                        if r.base_bda == r0.base_bda
+                            && r.buf_len == r0.buf_len
+                            && off0.checked_add((i as u64) << 16) == Some(*off)
+                )
+            });
+        }
+    }
+    false
+}
+
+/// Whether `submit_vulkan_bypass` executes a `Step::Copy` / `Step::Placed` / `CopyMem`
 /// purely on the Vulkan GPU (`VkCmd::CopyBuffer`) without CPU `copy_mapped`.
+///
+/// By default only strictly GPU-owned single-buffer residency classes (`HeapFeed`
+/// / `AliasPool`) — or copies reading from `HeapFeed` into a single contiguous
+/// GPU-addressable `dst` — skip CPU execution, preventing stale reads on CPU
+/// readback/staging/mapped-shadow destinations. Setting
+/// `VICTORY_VK_GPU_ONLY_BUF_COPY=1` opts into all single-buffer GPU-addressable
+/// non-shader-heap, non-`CopyBack` destinations.
 #[inline]
 fn vk_copy_is_gpu_only(dst: usize, src: usize, len: usize) -> bool {
-    !crate::descriptor::in_shader_heap(dst, len)
-        && (vk_gpu_only_buf_copy()
-            || crate::vk_vram_residency::heapfeed_overlaps(dst, len)
-            || crate::vk_vram_residency::heapfeed_overlaps(src, len))
+    if len == 0 {
+        return true;
+    }
+    if dst.checked_add(len).is_none() || src.checked_add(len).is_none() {
+        return false;
+    }
+    if crate::descriptor::in_shader_heap(dst, len) {
+        return false;
+    }
+    if crate::vk_vram_residency::is_copyback_overlap(dst as u64, len as u64) {
+        return false;
+    }
+    if crate::vk_vram_residency::is_gpu_owned_resident(dst as u64, len as u64) {
+        return true;
+    }
+    (vk_gpu_only_buf_copy() || crate::vk_vram_residency::heapfeed_overlaps(src, len))
+        && vk_dst_is_gpu_addressable(dst, len)
 }
 
 /// Vulkan-bypass implementation of [`joinable`].
 ///
-/// Under `submit_vulkan_bypass`, GPU-only `Step::Copy` / `Step::Placed` execute
-/// strictly in command order on the single Vulkan queue (`VkCmd::CopyBuffer`)
-/// without touching guest CPU memory during Phase-1 prep, so consecutive parts
-/// containing them can join safely. CPU-executed copies (`!copy_is_gpu_only`),
-/// `Step::Run`, `ahead` readbacks (`backs`/`texture_backs`), and any CPU-read
-/// step overlapping `ahead`'s writes still split cleanly.
+/// Under `submit_vulkan_bypass`, GPU-only `Step::Copy` / `Step::Placed` /
+/// `Step::CopyMem` execute strictly in command order on the single Vulkan queue
+/// (`VkCmd::CopyBuffer`) without touching guest CPU memory during Phase-1 prep,
+/// so consecutive parts containing them can join safely. CPU-executed copies
+/// (`!copy_is_gpu_only`), opaque `Step::Run`, `ahead` readbacks
+/// (`backs`/`texture_backs`), and any CPU-read step overlapping `ahead`'s
+/// writes still split cleanly.
 fn joinable_vk(
     ahead: &[&HostList],
     next: &[&HostList],
@@ -6028,7 +6131,10 @@ fn joinable_vk(
     }
     if next.iter().any(|l| {
         l.deferred().copies.iter().any(|s| match s {
-            Step::Run(_) => true,
+            Step::Run(RunStep::Closure(_)) => true,
+            &Step::Run(RunStep::CopyMem { dst, src, len }) => {
+                !copy_is_gpu_only(dst as usize, src as usize, len)
+            }
             &Step::Copy(dst, src, len) => !copy_is_gpu_only(dst, src, len),
             Step::Placed(p) => !copy_is_gpu_only(p.dst, p.src, p.len),
             _ => false,
@@ -6056,15 +6162,21 @@ fn joinable_vk(
         .into_iter()
         .flat_map(|(_, ranges)| ranges)
         .collect();
-    // GPU-only `Step::Copy` / `Step::Placed` in `ahead` skip CPU Phase-1 execution and run
-    // on the GPU during `on_lists_submitted_parts`; include their destination ranges in
-    // `all_written` so `next`'s Phase-1 CPU reads (`Texture`/`Plane`/`Host`) never run
+    // GPU-only `Step::Copy` / `Step::CopyMem` / `Step::Placed` in `ahead` skip CPU Phase-1
+    // execution and run on the GPU during `on_lists_submitted_parts`; include their destination
+    // ranges in `all_written` so `next`'s Phase-1 CPU reads (`Texture`/`Plane`/`Host`) never run
     // before `ahead`'s GPU copy has executed.
     for list in ahead {
         for step in &list.deferred().copies {
             match step {
                 &Step::Copy(dst, src, len) if len > 0 && copy_is_gpu_only(dst, src, len) => {
                     all_raw.push((dst, dst.saturating_add(len)));
+                }
+                &Step::Run(RunStep::CopyMem { dst, src, len })
+                    if len > 0 && copy_is_gpu_only(dst as usize, src as usize, len) =>
+                {
+                    let d = dst as usize;
+                    all_raw.push((d, d.saturating_add(len)));
                 }
                 Step::Placed(p) if p.len > 0 && copy_is_gpu_only(p.dst, p.src, p.len) => {
                     all_raw.push((p.dst, p.dst.saturating_add(p.len)));
@@ -6083,6 +6195,10 @@ fn joinable_vk(
                 &Step::Copy(dst, src, len) => {
                     !cpu_written.is_empty() && copy_blocked(&cpu_written, dst, src, len).is_some()
                 }
+                &Step::Run(RunStep::CopyMem { dst, src, len }) => {
+                    !cpu_written.is_empty()
+                        && copy_blocked(&cpu_written, dst as usize, src as usize, len).is_some()
+                }
                 Step::Placed(p) => {
                     !cpu_written.is_empty()
                         && copy_blocked(&cpu_written, p.dst, p.src, p.len).is_some()
@@ -6100,7 +6216,7 @@ fn joinable_vk(
                 &Step::Fill(_, src, len, _) => {
                     !cpu_written.is_empty() && touches(&cpu_written, src, src.saturating_add(len))
                 }
-                Step::Run(_) => true,
+                Step::Run(RunStep::Closure(_)) => true,
                 Step::Refresh(..) | Step::RefreshSet(_) | Step::GpuWrite(..) => false,
             };
             if blocked {
@@ -6122,7 +6238,12 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
         let ahead: Vec<&HostList> = ahead.collect();
         return joinable_vk(&ahead, next, vk_copy_is_gpu_only);
     }
-    if next.iter().any(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Copy(..) | Step::Run(_)))) {
+    if next.iter().any(|l| {
+        l.deferred()
+            .copies
+            .iter()
+            .any(|s| matches!(s, Step::Copy(..) | Step::Run(_)))
+    }) {
         JOIN_NO[0].fetch_add(1, Ordering::Relaxed);
         return false;
     }
@@ -9430,27 +9551,139 @@ impl Host {
         let prep_t0 = Instant::now();
         let ids: Vec<usize> = runs.iter().map(|r| r.vk_id()).collect();
         let has_vk_cmds = ids.iter().any(|&id| crate::vulkan_bridge::has_recorded_cmds(id));
+        // Single reverse scan over `runs` to:
+        // 1. Detect whether any step touches the shader descriptor heap (`runs_touch_heap`) so
+        //    `begin_sync_heaps` defers past copies instead of running 2 serialized sync rounds.
+        // 2. Detect any intra-list/intra-batch GPU->CPU RAW chain (including transitive copy
+        //    chains where a later CPU-executed `Copy`/`CopyMem`/`Placed`/`Texture`/`Plane`/`Host`
+        //    or opaque `RunStep::Closure` reads a GPU-only copy's `dst`), forcing those earlier
+        //    copies onto CPU execution (`force_cpu_copies`) so Phase-1 CPU readers never consume
+        //    unexecuted GPU writes.
+        let mut runs_touch_heap = false;
+        let mut future_cpu_reads: Vec<(usize, usize)> = Vec::new();
+        let mut future_opaque = false;
+        // Flat per-step GPU-only decision computed ONCE in reverse order and reversed into
+        // forward `(list_idx, step_idx)` order to avoid TOCTOU races and redundant
+        // `vk_copy_is_gpu_only` residency/mem_dir lookups during Phase-1 prep.
+        let mut gpu_only_steps: Vec<bool> = Vec::new();
+        let mut list_step_counts: Vec<usize> = vec![0; runs.len()];
+        for (list_idx, list) in runs.iter().enumerate().rev() {
+            let d = list.deferred();
+            list_step_counts[list_idx] = d.copies.len();
+            if d.run_touches_heap_any {
+                runs_touch_heap = true;
+            }
+            for step in d.copies.iter().rev() {
+                let mut is_gpu_only = false;
+                match step {
+                    &Step::Copy(dst, src, len) => {
+                        if crate::descriptor::in_shader_heap(dst, len) {
+                            runs_touch_heap = true;
+                        }
+                        let dst_end = dst.saturating_add(len);
+                        let read_later = future_opaque
+                            || (len > 0
+                                && future_cpu_reads
+                                    .iter()
+                                    .any(|&(lo, hi)| dst < hi && lo < dst_end));
+                        let base_gpu_only = vk_copy_is_gpu_only(dst, src, len);
+                        is_gpu_only = base_gpu_only && !read_later;
+                        if !is_gpu_only && len > 0 {
+                            future_cpu_reads.push((src, src.saturating_add(len)));
+                        }
+                    }
+                    &Step::Run(RunStep::CopyMem { dst, src, len }) => {
+                        let (dst, src) = (dst as usize, src as usize);
+                        if crate::descriptor::in_shader_heap(dst, len) {
+                            runs_touch_heap = true;
+                        }
+                        let dst_end = dst.saturating_add(len);
+                        let read_later = future_opaque
+                            || (len > 0
+                                && future_cpu_reads
+                                    .iter()
+                                    .any(|&(lo, hi)| dst < hi && lo < dst_end));
+                        let base_gpu_only = vk_copy_is_gpu_only(dst, src, len);
+                        is_gpu_only = base_gpu_only && !read_later;
+                        if !is_gpu_only && len > 0 {
+                            future_cpu_reads.push((src, src.saturating_add(len)));
+                        }
+                    }
+                    Step::Placed(p) => {
+                        if crate::descriptor::in_shader_heap(p.dst, p.len) {
+                            runs_touch_heap = true;
+                        }
+                        let dst_end = p.dst.saturating_add(p.len);
+                        let read_later = future_opaque
+                            || (p.len > 0
+                                && future_cpu_reads
+                                    .iter()
+                                    .any(|&(lo, hi)| p.dst < hi && lo < dst_end));
+                        let base_gpu_only = vk_copy_is_gpu_only(p.dst, p.src, p.len);
+                        is_gpu_only = base_gpu_only && !read_later;
+                        if !is_gpu_only && p.len > 0 {
+                            future_cpu_reads.push((p.src, p.src.saturating_add(p.len)));
+                        }
+                    }
+                    Step::Run(RunStep::Closure(_)) => {
+                        runs_touch_heap = true;
+                        future_opaque = true;
+                    }
+                    Step::Texture(staging) => {
+                        let (at, len) = staging.memory();
+                        if len > 0 {
+                            future_cpu_reads.push((at, at.saturating_add(len)));
+                        }
+                    }
+                    &Step::Plane((at, len), _) => {
+                        if len > 0 {
+                            future_cpu_reads.push((at, at.saturating_add(len)));
+                        }
+                    }
+                    &Step::Host(_, (from, to)) if from < to => {
+                        future_cpu_reads.push((from, to));
+                    }
+                    _ => {}
+                }
+                gpu_only_steps.push(is_gpu_only);
+            }
+        }
+        gpu_only_steps.reverse();
+        let mut list_step_offsets: Vec<usize> = Vec::with_capacity(runs.len());
+        let mut step_cursor = 0usize;
+        for &count in &list_step_counts {
+            list_step_offsets.push(step_cursor);
+            step_cursor += count;
+        }
+        let step_is_gpu_only = |list_idx: usize, step_idx: usize| -> bool {
+            list_step_offsets
+                .get(list_idx)
+                .and_then(|&off| gpu_only_steps.get(off + step_idx))
+                .copied()
+                .unwrap_or(false)
+        };
         // Skip waking/stalling `victory-heap-sync` on empty upload-only lists (35–40×/frame)
         // OR when zero hooked/waited/unhooked heap slots are dirty (`sync_heaps_needed()`);
         // when real work is present, honor `heap_marks` only if `mark` is still ahead of
         // `sync_done()` so a stale mark can never skip syncing dirty shader heaps.
-        let heaps_synced = if has_vk_cmds && crate::descriptor::sync_heaps_needed() {
-            let mark = crate::heap_marks::needed();
-            if mark != 0 {
-                Some(crate::descriptor::begin_sync_heaps_after(mark))
+        let heaps_synced =
+            if !runs_touch_heap && has_vk_cmds && crate::descriptor::sync_heaps_needed() {
+                let mark = crate::heap_marks::needed();
+                if mark != 0 {
+                    Some(crate::descriptor::begin_sync_heaps_after(mark))
+                } else {
+                    Some(crate::descriptor::begin_sync_heaps())
+                }
             } else {
-                Some(crate::descriptor::begin_sync_heaps())
-            }
-        } else {
-            None
-        };
+                None
+            };
         let mut batch = Batch::reused();
         let (mut copies_us, mut up_us, mut tx_us) = (0u64, 0u64, 0u64);
         let mut prep_touched_heap = false;
-        let gpu_only_buf_copy = vk_gpu_only_buf_copy();
         // Batch `Step::Texture` and `prelude_uploads` across consecutive lists in `runs`
-        // (flushing only on `Copy`/`Run`/`Placed` or texture-dependent `Step::Host` boundaries)
-        // so all remaining synchronous texture refreshes run in ONE parallel `batch.refresh_textures()`.
+        // (flushing only on CPU-executed `Copy`/`CopyMem`/`Run`/`Placed` or texture-dependent
+        // `Step::Host` boundaries) so all remaining synchronous texture refreshes run in ONE
+        // parallel `batch.refresh_textures()`.
         let mut pending_prelude: Vec<usize> = Vec::new();
         let flush_textures_and_preludes = |batch: &mut Batch,
                                            pending_prelude: &mut Vec<usize>,
@@ -9472,18 +9705,19 @@ impl Host {
             }
         };
         for (list_idx, list) in runs.iter().enumerate() {
-            // Check whether this list contains any ordering boundary (`Copy`/`Run`/`Placed` or
-            // a texture-dependent `Step::Host`) while holding no other `deferred()` lock: if so,
-            // flush prior lists' textures and `prelude_uploads` up front so `pending_prelude` is
-            // empty before we hold `list.deferred()` (preventing self-deadlock if the title
-            // submits the same list twice in one call).
+            // Check whether this list contains any ordering boundary (`Copy`/`CopyMem`/`Run`/`Placed`
+            // executing on CPU, or a texture-dependent `Step::Host`) while holding no other
+            // `deferred()` lock: if so, flush prior lists' textures and `prelude_uploads` up front
+            // so `pending_prelude` is empty before we hold `list.deferred()` (preventing
+            // self-deadlock if the title submits the same list twice in one call).
             let has_boundary = !pending_prelude.is_empty() && {
                 let deferred = list.deferred();
                 !deferred.host_needs_textures.is_empty()
-                    || deferred.copies.iter().any(|step| match step {
-                        &Step::Copy(dst, src, len) => !vk_copy_is_gpu_only(dst, src, len),
-                        Step::Run(..) => true,
-                        Step::Placed(p) => !vk_copy_is_gpu_only(p.dst, p.src, p.len),
+                    || deferred.copies.iter().enumerate().any(|(step_idx, step)| match step {
+                        Step::Copy(..)
+                        | Step::Run(RunStep::CopyMem { .. })
+                        | Step::Placed(_) => !step_is_gpu_only(list_idx, step_idx),
+                        Step::Run(RunStep::Closure(_)) => true,
                         _ => false,
                     })
             };
@@ -9501,16 +9735,10 @@ impl Host {
             for (step_idx, step) in deferred.copies.iter().enumerate() {
                 match step {
                     &Step::Copy(dst, src, len) => {
-                        let in_heap = crate::descriptor::in_shader_heap(dst, len);
-                        // When Class-2 `HeapFeed` owns the 174 MiB graphics heap in VRAM,
-                        // `VkCmd::CopyBuffer` executes copies touching `HeapFeed` directly on
-                        // the GPU in exact command order (skipping CPU `copy_mapped` so stale
-                        // GPU-written `HeapFeed` RAM is never copied onto `dst`).
-                        if !in_heap
-                            && (gpu_only_buf_copy
-                                || crate::vk_vram_residency::heapfeed_overlaps(dst, len)
-                                || crate::vk_vram_residency::heapfeed_overlaps(src, len))
-                        {
+                        // GPU-only buffer copies execute strictly in command order on the Vulkan
+                        // queue (`VkCmd::CopyBuffer`), skipping redundant CPU `copy_mapped`,
+                        // `watch::wrote`, and premature `refresh_textures_captured`.
+                        if step_is_gpu_only(list_idx, step_idx) {
                             continue;
                         }
                         if batch.due_overlaps(dst, len) {
@@ -9518,7 +9746,7 @@ impl Host {
                             batch.refresh_textures_captured();
                             tx_us += t0.elapsed().as_micros() as u64;
                         }
-                        if in_heap {
+                        if crate::descriptor::in_shader_heap(dst, len) {
                             prep_touched_heap = true;
                             if crate::heap_marks::on() {
                                 crate::heap_marks::prep_wrote();
@@ -9528,7 +9756,33 @@ impl Host {
                         crate::watch::wrote(dst, len);
                         crate::vk_vram_residency::heapfeed_layer_wrote(dst, len);
                     }
-                    Step::Run(work) => {
+                    &Step::Run(RunStep::CopyMem { dst, src, len }) => {
+                        let (d, s) = (dst as usize, src as usize);
+                        if step_is_gpu_only(list_idx, step_idx) {
+                            continue;
+                        }
+                        if batch.due_overlaps(d, len) {
+                            let t0 = Instant::now();
+                            batch.refresh_textures_captured();
+                            tx_us += t0.elapsed().as_micros() as u64;
+                        }
+                        if crate::descriptor::in_shader_heap(d, len) {
+                            prep_touched_heap = true;
+                            if crate::heap_marks::on() {
+                                crate::heap_marks::prep_wrote();
+                            }
+                        }
+                        if len > 0
+                            && crate::texture::committed(s as *const u8, len)
+                            && crate::texture::committed(d as *const u8, len)
+                        {
+                            // SAFETY: both ranges are committed title memory.
+                            unsafe { std::ptr::copy(s as *const u8, d as *mut u8, len) };
+                            crate::watch::wrote(d, len);
+                            crate::vk_vram_residency::heapfeed_layer_wrote(d, len);
+                        }
+                    }
+                    Step::Run(RunStep::Closure(work)) => {
                         let run_dst = deferred
                             .run_dsts
                             .iter()
@@ -9587,12 +9841,7 @@ impl Host {
                         fill();
                     }
                     Step::Placed(p) => {
-                        let in_heap = crate::descriptor::in_shader_heap(p.dst, p.len);
-                        if !in_heap
-                            && (gpu_only_buf_copy
-                                || crate::vk_vram_residency::heapfeed_overlaps(p.dst, p.len)
-                                || crate::vk_vram_residency::heapfeed_overlaps(p.src, p.len))
-                        {
+                        if step_is_gpu_only(list_idx, step_idx) {
                             continue;
                         }
                         if batch.due_overlaps(p.dst, p.len) {
@@ -9600,7 +9849,7 @@ impl Host {
                             batch.refresh_textures_captured();
                             tx_us += t0.elapsed().as_micros() as u64;
                         }
-                        if in_heap {
+                        if crate::descriptor::in_shader_heap(p.dst, p.len) {
                             prep_touched_heap = true;
                             if crate::heap_marks::on() {
                                 crate::heap_marks::prep_wrote();
@@ -13201,21 +13450,24 @@ impl HostList {
     #[allow(dead_code)]
     pub(crate) fn defer(&self, work: impl Fn() + Send + 'static) {
         let mut deferred = self.deferred();
-        deferred.copies.push(Step::Run(Box::new(work)));
+        deferred.copies.push(Step::Run(RunStep::Closure(Box::new(work))));
         deferred.run_touches_heap_any = true;
         deferred.title_written();
         drop(deferred);
         self.changed_something();
     }
 
-    /// Like [`HostList::defer`], recording the exact `(step_idx, dst, len)` of
-    /// `CopyMemoryToMemoryX` so `submit_vulkan_bypass` and `run_deferred` handle
-    /// each `Step::Run` individually.
-    pub(crate) fn defer_copy_memory(&self, dst: usize, len: usize, work: impl Fn() + Send + 'static) {
+    /// Defers a typed `CopyMemoryToMemoryX(dst, src, len)` step so Vulkan bypass
+    /// can execute GPU-only copies in command order and join across submits.
+    pub(crate) fn defer_copy_memory(&self, dst: u64, src: u64, len: usize) {
+        if len == 0
+            || (dst as usize).checked_add(len).is_none()
+            || (src as usize).checked_add(len).is_none()
+        {
+            return;
+        }
         let mut deferred = self.deferred();
-        let step_idx = deferred.copies.len();
-        deferred.copies.push(Step::Run(Box::new(work)));
-        deferred.run_dsts.push((step_idx, dst, len));
+        deferred.copies.push(Step::Run(RunStep::CopyMem { dst, src, len }));
         deferred.title_written();
         drop(deferred);
         self.changed_something();
@@ -13438,7 +13690,35 @@ impl HostList {
                     batch.add_set(set);
                     continue;
                 }
-                Step::Run(work) | Step::Host(work, _) => {
+                &Step::Run(RunStep::CopyMem { dst, src, len }) => {
+                    let (d, s) = (dst as usize, src as usize);
+                    let started = std::time::Instant::now();
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        copies += 1;
+                    }
+                    batch.fill();
+                    let over = lean::title_write_range().then(|| crate::watch::written_ranges(d, len));
+                    batch.title_written(lean::Cause::Copy, over.as_deref());
+                    if crate::heap_marks::on() && crate::descriptor::in_shader_heap(d, len) {
+                        crate::heap_marks::prep_wrote();
+                    }
+                    if len > 0
+                        && crate::texture::committed(s as *const u8, len)
+                        && crate::texture::committed(d as *const u8, len)
+                    {
+                        // SAFETY: both ranges are committed title memory.
+                        unsafe { std::ptr::copy(s as *const u8, d as *mut u8, len) };
+                        crate::watch::wrote(d, len);
+                        crate::vk_vram_residency::heapfeed_layer_wrote(d, len);
+                    }
+                    batch.kept_checked();
+                    if send::own() {
+                        crate::shadow::send_copied(d, len);
+                    }
+                    (started, len)
+                }
+                Step::Run(RunStep::Closure(work)) | Step::Host(work, _) => {
                     batch.fill();
                     #[cfg(feature = "diagnostics")]
                     let started = std::time::Instant::now();
@@ -20742,9 +21022,16 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert!(super::joinable_vk(&[&ahead], &[&next_copy], |_, _, _| true));
         assert!(!super::joinable_vk(&[&ahead], &[&next_copy], |_, _, _| false));
 
-        // Step::Run always splits.
+        // Step::CopyMem joins when GPU-only, splits when CPU-executed, and blocks
+        // subsequent CPU readers (`Step::Plane`/`Step::Host`) overlapping its `dst`.
+        let next_copymem = host.new_list().unwrap();
+        next_copymem.defer_copy_memory(0x31_0000, 0x41_0000, 0x1000);
+        assert!(super::joinable_vk(&[&ahead], &[&next_copymem], |_, _, _| true));
+        assert!(!super::joinable_vk(&[&ahead], &[&next_copymem], |_, _, _| false));
+
+        // Opaque Step::Run(Closure) always splits.
         let next_run = host.new_list().unwrap();
-        next_run.deferred().copies.push(super::Step::Run(Box::new(|| {})));
+        next_run.deferred().copies.push(super::Step::Run(super::RunStep::Closure(Box::new(|| {}))));
         assert!(!super::joinable_vk(&[&ahead], &[&next_run], |_, _, _| true));
 
         // Deferred CPU memory write (`WriteBufferImmediate`) overlapping copy src splits.
@@ -20776,7 +21063,15 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         next_gpu_read.defer_copy(0x90_0000 as *mut u8, 0x70_0000 as *const u8, 0x1000);
         assert!(super::joinable_vk(&[&ahead], &[&next_gpu_read], |_, _, _| true));
 
-        for list in [&ahead, &next_copy, &next_run, &next_plane, &next_host, &next_gpu_read] {
+        // GPU-only `Step::CopyMem` in `ahead` also populates `all_raw` so CPU readers split.
+        let ahead_cm = host.new_list().unwrap();
+        ahead_cm.defer_copy_memory(0xa0_0000, 0xb0_0000, 0x2000);
+        let next_cm_host = host.new_list().unwrap();
+        next_cm_host.deferred().copies.push(super::Step::Host(Box::new(|| {}), (0xa0_0800, 0xa0_1000)));
+        assert!(!super::joinable_vk(&[&ahead_cm], &[&next_cm_host], |_, _, _| true));
+        assert!(super::joinable_vk(&[&ahead_cm], &[&next_gpu_read], |_, _, _| true));
+
+        for list in [&ahead, &next_copy, &next_copymem, &next_run, &next_plane, &next_host, &next_gpu_read, &ahead_cm, &next_cm_host] {
             list.close();
             list.reset();
         }
@@ -20841,7 +21136,12 @@ mod image_wiring_tests {
         assert!(steps_write_title_memory(&steps));
         // A copy on the CPU, and work that may write anywhere.
         assert!(steps_write_title_memory(&[Step::Copy(0x40_0000, 0x50_0000, 16)]));
-        assert!(steps_write_title_memory(&[Step::Run(Box::new(|| {}))]));
+        assert!(steps_write_title_memory(&[Step::Run(super::RunStep::CopyMem {
+            dst: 0x40_0000,
+            src: 0x50_0000,
+            len: 16,
+        })]));
+        assert!(steps_write_title_memory(&[Step::Run(super::RunStep::Closure(Box::new(|| {})))]));
         assert!(!steps_write_title_memory(&[]));
         assert!(!writes_title_memory(&[]));
     }

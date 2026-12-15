@@ -227,6 +227,33 @@ struct Written {
 
 static WRITTEN_MAX_W: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Shift in 64 KiB pages per lock-free written-generation bucket (`1 << 4 = 16` pages = 1 MiB).
+const WRITTEN_BUCKET_SHIFT: usize = 4;
+/// Number of hashed 1 MiB buckets (`4096 × 8 B = 32 KiB`, fits in L1 cache).
+const WRITTEN_BUCKETS: usize = 1 << 12;
+/// Monotonic maximum asking recorded in [`Written`] per hashed 1 MiB address bucket.
+/// Written only under `JOURNAL` mutex (no atomic RMW needed); read lock-free with `Acquire`.
+static WRITTEN_BUCKET_MAX: [AtomicU64; WRITTEN_BUCKETS] =
+    [const { AtomicU64::new(0) }; WRITTEN_BUCKETS];
+
+#[inline]
+fn written_buckets_clean_since(first_page: usize, last_page: usize, since: u64) -> bool {
+    if since == 0 || first_page >= last_page {
+        return false;
+    }
+    let first_b = first_page >> WRITTEN_BUCKET_SHIFT;
+    let last_b = (last_page - 1) >> WRITTEN_BUCKET_SHIFT;
+    if last_b - first_b >= 64 {
+        return since >= WRITTEN_MAX_W.load(Ordering::Acquire);
+    }
+    for b in first_b..=last_b {
+        if WRITTEN_BUCKET_MAX[b & (WRITTEN_BUCKETS - 1)].load(Ordering::Acquire) > since {
+            return false;
+        }
+    }
+    true
+}
+
 impl Written {
     /// The pages of a piece: 32 MiB of title memory, a 4 KiB array.
     const PAGES: usize = 512;
@@ -253,6 +280,10 @@ impl Written {
             .entry(piece)
             .or_insert_with(|| (0, vec![0u64; Self::PAGES].into_boxed_slice()));
         self.max_w = self.max_w.max(now);
+        let b = (page >> WRITTEN_BUCKET_SHIFT) & (WRITTEN_BUCKETS - 1);
+        if now > WRITTEN_BUCKET_MAX[b].load(Ordering::Relaxed) {
+            WRITTEN_BUCKET_MAX[b].store(now, Ordering::Release);
+        }
         WRITTEN_MAX_W.fetch_max(now, std::sync::atomic::Ordering::Release);
         entry.0 = entry.0.max(now);
         std::mem::replace(&mut entry.1[at], now)
@@ -1569,7 +1600,10 @@ pub(crate) fn any_write_after(
             tally(2, 1);
             crate::faultbook::note(crate::faultbook::What::Known, first, last, 0);
         }
-        if since > 0 && since >= WRITTEN_MAX_W.load(std::sync::atomic::Ordering::Acquire) {
+        if since > 0
+            && (since >= WRITTEN_MAX_W.load(std::sync::atomic::Ordering::Acquire)
+                || written_buckets_clean_since(first, last, since))
+        {
             return Some((since, false));
         }
         let j = journal();
@@ -2644,6 +2678,108 @@ pub(crate) fn is_absent_block(block: usize) -> bool {
     ABSENT.any(block, block + 1)
 }
 
+/// Lock-free conservative bitset of 64 KiB blocks confirmed to be in `g.clean`
+/// AND `g.protected`, covered across all aliases, and NOT in `BESIDE`,
+/// `OPENING`, or `TOLD`.
+///
+/// STRICT CONSERVATIVE INVARIANT:
+/// - Cleared BEFORE opening, unguarding, removing from `g.clean`, or marking
+///   `BESIDE` / `OPENING` / `TOLD`.
+/// - Set ONLY AFTER `VirtualProtect` and alias `cover()` succeed and the block
+///   is committed to `g.clean`, followed by a post-set re-check against
+///   concurrent lock-free faults/beside writes.
+/// - False negatives (`false` when actually clean) are always safe; false
+///   positives are forbidden.
+static CLEAN_BITS: Bits = Bits::new();
+
+/// Publishes `CLEAN_BITS` for `[from, to)` after both `VirtualProtect` and
+/// alias `cover()` have committed `g.clean`. Retracts any bit if a concurrent
+/// lock-free fault (`OPENING`/`TOLD`) or `put_beside` (`BESIDE`) raced.
+fn publish_clean_bits(g: &Guards, from: usize, to: usize) {
+    for block in from..to {
+        if g.clean.contains(block)
+            && g.protected.contains(block)
+            && !BESIDE.any(block, block + 1)
+            && !unsettled(block, block + 1)
+        {
+            CLEAN_BITS.set(block);
+            if BESIDE.any(block, block + 1) || unsettled(block, block + 1) {
+                CLEAN_BITS.clear(block);
+            }
+        } else {
+            CLEAN_BITS.clear(block);
+        }
+    }
+}
+
+/// Lock-free check whether every 64 KiB block overlapping `[va, va + len)` is
+/// definitely guarded and clean (`CLEAN_BITS` set and NOT in `BESIDE`,
+/// `OPENING`, or `TOLD`). Returns `false` for empty ranges, overflow, or any
+/// address outside the bitset range.
+#[inline]
+pub fn all_blocks_clean(va: u64, len: usize) -> bool {
+    if len == 0 {
+        return false;
+    }
+    let Ok(start) = usize::try_from(va) else {
+        return false;
+    };
+    let Some(end) = start.checked_add(len) else {
+        return false;
+    };
+    let first = start / BLOCK;
+    let last = end.div_ceil(BLOCK);
+    let max_blocks = Bits::PIECES * Bits::WORDS * 64;
+    if first >= last || last > max_blocks {
+        return false;
+    }
+    crate::heap_hooks::tell_watch();
+    CLEAN_BITS.all(first, last)
+        && !BESIDE.any(first, last)
+        && !OPENING.any(first, last)
+        && !TOLD.any(first, last)
+}
+
+/// Lock-free check whether `[va, va + len)` is published, completely clean
+/// (`all_blocks_clean`), non-aliased, and has had zero journal writes in its
+/// 1 MiB buckets since `since`. Safe for texture refresh shortcuts without
+/// taking `JOURNAL` or `GUARDS` locks.
+#[inline]
+pub(crate) fn range_clean_unwritten_since(va: u64, len: usize, since: u64) -> bool {
+    if since == 0 || len == 0 || !light() {
+        return false;
+    }
+    let Ok(start) = usize::try_from(va) else {
+        return false;
+    };
+    let Some(end) = start.checked_add(len) else {
+        return false;
+    };
+    let first = start / BLOCK;
+    let last = end.div_ceil(BLOCK);
+    let max_blocks = Bits::PIECES * Bits::WORDS * 64;
+    if first >= last || last > max_blocks {
+        return false;
+    }
+    crate::heap_hooks::tell_watch();
+    !ALIASED.any(first, last)
+        && CLEAN_BITS.all(first, last)
+        && PUBLISHED.all(first, last)
+        && !BESIDE.any(first, last)
+        && !OPENING.any(first, last)
+        && !TOLD.any(first, last)
+        && written_buckets_clean_since(first, last, since)
+}
+
+/// Lock-free check whether any 64 KiB block in `[start, end)` is tracked as aliased.
+#[inline]
+pub(crate) fn is_aliased(start: usize, end: usize) -> bool {
+    if start >= end {
+        return false;
+    }
+    ALIASED.any(start / BLOCK, end.div_ceil(BLOCK))
+}
+
 /// The blocks the title's bytes were put in beside their guards
 /// ([`put_beside`]) and that no asking has told as written since. Such a
 /// block is as it was else: read-only, clean, and an asking that finds its
@@ -2857,6 +2993,7 @@ fn open_unlocked(block: usize) -> bool {
     if OPENING.swap_on(block) {
         return false;
     }
+    CLEAN_BITS.clear(block);
     // (Looked at after the bit above is set: see `ALIASED`.)
     let others: Vec<usize> = if ALIASED.any(block, block + 1) {
         if !open_one_view() {
@@ -2870,6 +3007,7 @@ fn open_unlocked(block: usize) -> bool {
     };
     // All told as written before the first can be.
     for &other in &others {
+        CLEAN_BITS.clear(other);
         TOLD.set(other);
         BESIDE.set(other);
     }
@@ -2977,11 +3115,13 @@ fn settle(g: &mut Guards) {
             g.unalias(block);
         }
         for &other in &others {
+            CLEAN_BITS.clear(other);
             g.clean.remove(other);
             PUBLISHED.clear(other);
             crate::heap_hooks::note_unguarded_block(other);
         }
         if g.protected.remove(block) {
+            CLEAN_BITS.clear(block);
             g.clean.remove(block);
             PUBLISHED.clear(block);
             PROTECTED.clear(block);
@@ -3059,6 +3199,9 @@ pub(crate) fn put_beside(block: usize, weight: u32, put: impl FnOnce(usize)) -> 
     let Some((page, shown)) = crate::inplace::beside_page(block * BLOCK) else {
         return Beside::Cannot;
     };
+    for view in shown.iter().filter(|&&view| view != 0) {
+        CLEAN_BITS.clear(view / BLOCK);
+    }
     put(page.wrapping_sub(block * BLOCK));
     count.fetch_add(weight, Relaxed);
     for view in shown.iter().filter(|&&view| view != 0) {
@@ -3091,6 +3234,7 @@ pub(crate) fn written_beside(at: usize) {
         views.push(page);
     }
     for &view in &views {
+        CLEAN_BITS.clear(view / BLOCK);
         BESIDE.set(view / BLOCK);
     }
     for view in views {
@@ -3349,6 +3493,7 @@ pub fn title_memory_allocated(at: usize, len: usize) {
                 recorded = true;
             }
             if g.protected.contains(first) {
+                CLEAN_BITS.clear(first);
                 g.clean.remove(first);
                 if PUBLISHED.take(first) {
                     recorded = true;
@@ -3389,6 +3534,7 @@ pub fn title_memory_allocated(at: usize, len: usize) {
         }
         let prot_blocks: Vec<usize> = g.protected.range(first..last).collect();
         for block in prot_blocks {
+            CLEAN_BITS.clear(block);
             g.clean.remove(block);
             PUBLISHED.clear(block);
         }
@@ -4370,6 +4516,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
                 if let Some((from, to)) = cover_run.take() {
                     cover_and_mark_clean(&mut g, from, to);
                 }
+                publish_clean_bits(&g, block, block + 1);
                 continue;
             }
             if later && !covered(&g, block) {
@@ -4531,8 +4678,9 @@ fn guard_batch(ranges: &[(usize, usize)]) -> Vec<Option<Vec<usize>>> {
     }
     let rest = rest();
     let later = guard_later();
-    let mut later_runs: Vec<(usize, usize)> = Vec::new();
-    let (mut total_written, mut total_resting, mut total_runs) = (0u64, 0u64, 0u64);
+    let has_soft = soft().is_some();
+    let mut all_dirty: Vec<usize> = Vec::new();
+    let mut total_written = 0u64;
     for &i in &pending_indices {
         let (start, end) = ranges[i];
         let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
@@ -4540,7 +4688,6 @@ fn guard_batch(ranges: &[(usize, usize)]) -> Vec<Option<Vec<usize>>> {
             out[i] = Some(Vec::new());
             continue;
         }
-        let soft = soft_runs(first * BLOCK, (last - first) * BLOCK);
         let mut written = Vec::new();
         for word in first / 64..last.div_ceil(64) {
             let known = (g.clean.word(word) & !BESIDE.word(word)
@@ -4549,42 +4696,24 @@ fn guard_batch(ranges: &[(usize, usize)]) -> Vec<Option<Vec<usize>>> {
                 & !TOLD.word(word);
             written.extend(BitsOf(!known & in_word(word * 64, first, last)).map(|bit| word * 64 + bit));
         }
-        let mut run: Option<(usize, usize)> = None;
-        let mut cover_run: Option<(usize, usize)> = None;
-        for &block in &written {
-            if let Some((from, to)) = cover_run
-                && to != block
-            {
-                cover_and_mark_clean(&mut g, from, to);
-                cover_run = None;
-            }
-            if let Some((from, to)) = run
-                && to != block
-            {
-                if later {
-                    later_runs.push((from, to));
-                } else {
-                    protect(&mut g, from, to, &soft);
-                    drop(g);
-                    g = guards_timed();
-                }
-                total_runs += 1;
-                run = None;
-            }
+        total_written += written.len() as u64;
+        all_dirty.extend_from_slice(&written);
+        out[i] = Some(written);
+    }
+
+    let (mut total_resting, mut total_runs) = (0u64, 0u64);
+    let mut later_runs: Vec<(usize, usize)> = Vec::new();
+    if !all_dirty.is_empty() {
+        if all_dirty.len() > 1 {
+            all_dirty.sort_unstable();
+            all_dirty.dedup();
+        }
+        let mut to_protect: Vec<usize> = Vec::new();
+        let mut to_cover: Vec<usize> = Vec::new();
+        let mut to_later: Vec<usize> = Vec::new();
+
+        for block in all_dirty {
             if unsettled(block, block + 1) {
-                if let Some((from, to)) = cover_run.take() {
-                    cover_and_mark_clean(&mut g, from, to);
-                }
-                if let Some((from, to)) = run.take() {
-                    if later {
-                        later_runs.push((from, to));
-                    } else {
-                        protect(&mut g, from, to, &soft);
-                        drop(g);
-                        g = guards_timed();
-                    }
-                    total_runs += 1;
-                }
                 continue;
             }
             if BESIDE.take(block) {
@@ -4593,98 +4722,167 @@ fn guard_batch(ranges: &[(usize, usize)]) -> Vec<Option<Vec<usize>>> {
             // Already known unmapped inside a placeholder: reported once in `written`
             // above without issuing redundant `VirtualProtect`/`VirtualQuery` syscalls.
             if g.just_unmapped.remove(block) && g.absent.contains(block) {
-                if let Some((from, to)) = cover_run.take() {
-                    cover_and_mark_clean(&mut g, from, to);
-                }
-                if let Some((from, to)) = run.take() {
-                    if later {
-                        later_runs.push((from, to));
-                    } else {
-                        protect(&mut g, from, to, &soft);
-                        drop(g);
-                        g = guards_timed();
-                    }
-                    total_runs += 1;
-                }
                 continue;
             }
             if g.protected.contains(block) {
-                if let Some((from, to)) = run.take() {
-                    if later {
-                        later_runs.push((from, to));
-                    } else {
-                        protect(&mut g, from, to, &soft);
-                        drop(g);
-                        g = guards_timed();
-                        // Re-check after unlocking/re-acquiring `g` (which runs `settle()`):
-                        // `block` may have been opened by a fault or unmapped meanwhile.
-                        if unsettled(block, block + 1) || !g.protected.contains(block) {
-                            total_runs += 1;
-                            continue;
-                        }
-                    }
-                    total_runs += 1;
-                }
                 if g.clean.contains(block) {
-                    if let Some((from, to)) = cover_run.take() {
-                        cover_and_mark_clean(&mut g, from, to);
-                    }
+                    publish_clean_bits(&g, block, block + 1);
                     continue;
                 }
                 if later && !covered(&g, block) {
-                    if let Some((from, to)) = cover_run.take() {
-                        cover_and_mark_clean(&mut g, from, to);
-                    }
                     if !PENDING_GUARD.any(block, block + 1) {
-                        later_runs.push((block, block + 1));
+                        to_later.push(block);
                     }
                     continue;
                 }
-                cover_run = Some((cover_run.map_or(block, |r| r.0), block + 1));
+                to_cover.push(block);
             } else {
-                if let Some((from, to)) = cover_run.take() {
-                    cover_and_mark_clean(&mut g, from, to);
-                }
                 let kept_out = g.foreign.contains(&block) || g.left_alone(block);
                 if !kept_out && !g.rests(block, rest) {
-                    if !later || !PENDING_GUARD.any(block, block + 1) {
-                        run = Some((run.map_or(block, |r| r.0), block + 1));
-                    } else if let Some((from, to)) = run.take() {
-                        later_runs.push((from, to));
-                        total_runs += 1;
-                    }
-                } else {
-                    if !kept_out {
-                        total_resting += 1;
-                    }
-                    if let Some((from, to)) = run.take() {
-                        if later {
-                            later_runs.push((from, to));
-                        } else {
-                            protect(&mut g, from, to, &soft);
-                            drop(g);
-                            g = guards_timed();
+                    if later {
+                        if !PENDING_GUARD.any(block, block + 1) {
+                            to_later.push(block);
                         }
-                        total_runs += 1;
+                    } else {
+                        to_protect.push(block);
                     }
+                } else if !kept_out {
+                    total_resting += 1;
                 }
             }
         }
-        if let Some((from, to)) = cover_run {
-            cover_and_mark_clean(&mut g, from, to);
-        }
-        if let Some((from, to)) = run {
-            if later {
-                later_runs.push((from, to));
-            } else {
-                protect(&mut g, from, to, &soft);
+
+        // Coalesce sorted unique block lists into maximal contiguous runs across ALL slices.
+        let coalesce = |blocks: &[usize]| -> Vec<(usize, usize)> {
+            let mut runs: Vec<(usize, usize)> = Vec::new();
+            for &b in blocks {
+                match runs.last_mut() {
+                    Some(last) if last.1 == b => last.1 = b + 1,
+                    _ => runs.push((b, b + 1)),
+                }
+            }
+            runs
+        };
+        let cover_runs = coalesce(&to_cover);
+        let protect_runs = coalesce(&to_protect);
+        later_runs = coalesce(&to_later);
+        total_runs += later_runs.len() as u64;
+
+        // Yield `GUARDS` only every `YIELD_BLOCKS` (128 blocks = 8 MiB) instead of after
+        // every 1-block run, cutting mutex lock/unlock + `settle()` churn on gameplay submits
+        // while still letting VEH faults make progress during large streaming bursts.
+        const YIELD_BLOCKS: usize = 128;
+        let mut batch_blocks = 0usize;
+        let mut yielded = false;
+
+        for (from, to) in cover_runs {
+            if batch_blocks >= YIELD_BLOCKS {
                 drop(g);
                 g = guards_timed();
+                batch_blocks = 0;
+                yielded = true;
             }
-            total_runs += 1;
+            if !yielded && !BESIDE.any(from, to) && !unsettled(from, to) {
+                cover_and_mark_clean(&mut g, from, to);
+                batch_blocks += to - from;
+                continue;
+            }
+            // Re-validate after any `GUARDS` yield or concurrent lock-free fault/beside write:
+            // never mark a block clean if `BESIDE`, `unsettled`, `title_memory_allocated`
+            // (clears `known_view`), opened, or already cleaned concurrently.
+            let mut cur = from;
+            while cur < to {
+                while cur < to
+                    && (unsettled(cur, cur + 1)
+                        || BESIDE.any(cur, cur + 1)
+                        || !g.protected.contains(cur)
+                        || !g.known_view.contains(cur)
+                        || g.clean.contains(cur))
+                {
+                    cur += 1;
+                }
+                let sub_from = cur;
+                while cur < to
+                    && !unsettled(cur, cur + 1)
+                    && !BESIDE.any(cur, cur + 1)
+                    && g.protected.contains(cur)
+                    && g.known_view.contains(cur)
+                    && !g.clean.contains(cur)
+                {
+                    cur += 1;
+                }
+                if sub_from < cur {
+                    cover_and_mark_clean(&mut g, sub_from, cur);
+                    batch_blocks += cur - sub_from;
+                }
+            }
         }
-        total_written += written.len() as u64;
-        out[i] = Some(written);
+
+        // Compute `soft_runs` strictly UNDER `GUARDS` (matching `watch.rs:4411-4413`: a view
+        // materialized via `title_memory_made_real` under `GUARDS` must never be treated as
+        // still soft and marked guarded without `VirtualProtect`), and recompute after any
+        // `YIELD_BLOCKS` yield before calling `protect()`.
+        let mut soft: Vec<(usize, usize)> = Vec::new();
+        let mut soft_valid = false;
+        let refresh_soft_under_lock =
+            |soft: &mut Vec<(usize, usize)>, runs: &[(usize, usize)]| {
+                soft.clear();
+                for &(rf, rt) in runs {
+                    soft.extend(soft_runs(rf * BLOCK, (rt - rf) * BLOCK));
+                }
+            };
+
+        for (run_idx, &(from, to)) in protect_runs.iter().enumerate() {
+            if batch_blocks >= YIELD_BLOCKS {
+                drop(g);
+                g = guards_timed();
+                batch_blocks = 0;
+                yielded = true;
+                soft_valid = false;
+            }
+            if has_soft && !soft_valid {
+                refresh_soft_under_lock(&mut soft, &protect_runs[run_idx..]);
+                soft_valid = true;
+            }
+            if !yielded && !unsettled(from, to) {
+                protect(&mut g, from, to, &soft);
+                total_runs += 1;
+                batch_blocks += to - from;
+                continue;
+            }
+            // Re-validate after any `GUARDS` yield or concurrent lock-free fault:
+            // never re-guard an `OPENING`, already-protected, absent, foreign, resting,
+            // or `left_alone` block.
+            let mut cur = from;
+            while cur < to {
+                while cur < to
+                    && (unsettled(cur, cur + 1)
+                        || g.protected.contains(cur)
+                        || g.absent.contains(cur)
+                        || g.foreign.contains(&cur)
+                        || g.left_alone(cur)
+                        || g.rests(cur, rest))
+                {
+                    cur += 1;
+                }
+                let sub_from = cur;
+                while cur < to
+                    && !unsettled(cur, cur + 1)
+                    && !g.protected.contains(cur)
+                    && !g.absent.contains(cur)
+                    && !g.foreign.contains(&cur)
+                    && !g.left_alone(cur)
+                    && !g.rests(cur, rest)
+                {
+                    cur += 1;
+                }
+                if sub_from < cur {
+                    protect(&mut g, sub_from, cur, &soft);
+                    total_runs += 1;
+                    batch_blocks += cur - sub_from;
+                }
+            }
+        }
     }
     drop(g);
     if !later_runs.is_empty() {
@@ -4961,6 +5159,9 @@ fn protect_as(g: &mut Guards, from: usize, to: usize, soft: &[(usize, usize)], c
     crate::faultbook::note(crate::faultbook::What::Taken, from, to, 0);
     protect_here_as(g, from, to, soft, clean);
     cover(g, from, to);
+    if clean {
+        publish_clean_bits(g, from, to);
+    }
 }
 
 /// Views of one page past which its views are not guarded together.
@@ -5003,6 +5204,7 @@ fn cover_and_mark_clean(g: &mut Guards, from: usize, to: usize) {
         }
     }
     let _ = cover(g, from, to);
+    publish_clean_bits(g, from, to);
 }
 
 /// Of the blocks `[from, to)`, which are read-only by our hand where they
@@ -5047,6 +5249,7 @@ fn cover(g: &mut Guards, from: usize, to: usize) -> bool {
         }
         if failed {
             all = false;
+            CLEAN_BITS.clear(block);
             g.clean.remove(block);
             *page = usize::MAX;
         }
@@ -5058,7 +5261,7 @@ fn cover(g: &mut Guards, from: usize, to: usize) -> bool {
         pending.sort_unstable();
         pending.dedup();
     }
-    let mut any_failed = false;
+    let mut alias_runs: Vec<(usize, usize)> = Vec::new();
     let mut idx = 0;
     while idx < pending.len() {
         let run_start = pending[idx];
@@ -5068,7 +5271,21 @@ fn cover(g: &mut Guards, from: usize, to: usize) -> bool {
             run_end += 1;
             idx += 1;
         }
-        if !protect_alias_run(g, run_start, run_end, rest_dur, has_soft) {
+        alias_runs.push((run_start, run_end));
+    }
+    // Hoist `soft_runs` out of `protect_alias_run` across all coalesced alias runs.
+    let soft_all: Vec<(usize, usize)> = if has_soft {
+        let mut s = Vec::new();
+        for &(rs, re) in &alias_runs {
+            s.extend(soft_runs(rs * BLOCK, (re - rs) * BLOCK));
+        }
+        s
+    } else {
+        Vec::new()
+    };
+    let mut any_failed = false;
+    for (run_start, run_end) in alias_runs {
+        if !protect_alias_run_with_soft(g, run_start, run_end, rest_dur, has_soft, &soft_all) {
             any_failed = true;
         }
     }
@@ -5079,6 +5296,7 @@ fn cover(g: &mut Guards, from: usize, to: usize) -> bool {
             }
             if others.iter().any(|&other| !g.protected.contains(other / BLOCK)) {
                 all = false;
+                CLEAN_BITS.clear(page / BLOCK);
                 g.clean.remove(page / BLOCK);
             }
         }
@@ -5138,24 +5356,23 @@ fn protect_alias_single_vp(g: &mut Guards, block: usize) -> bool {
 }
 
 /// Coalesces a contiguous run `[from, to)` of alias blocks (already checked for
-/// `g.alias`, `!OPENING`, `!g.protected`, and `!g.left_alone`) into batched
-/// `soft_runs` and maximal contiguous `VirtualProtect` syscalls, falling back
+/// `g.alias`, `!OPENING`, `!g.protected`, and `!g.left_alone`) into maximal
+/// contiguous `VirtualProtect` syscalls using hoisted `soft` runs, falling back
 /// per-block on any `VirtualProtect` failure or non-guardable protection.
 /// Returns `true` iff every block in `[from, to)` is now protected.
-fn protect_alias_run(
+fn protect_alias_run_with_soft(
     g: &mut Guards,
     from: usize,
     to: usize,
     rest_dur: std::time::Duration,
     has_soft: bool,
+    soft: &[(usize, usize)],
 ) -> bool {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
-    let soft = if has_soft {
-        soft_runs(from * BLOCK, (to - from) * BLOCK)
-    } else {
-        Vec::new()
-    };
-    let any_soft = !soft.is_empty();
+    let any_soft = !soft.is_empty()
+        && soft
+            .iter()
+            .any(|&(at, n)| at < to * BLOCK && at + n > from * BLOCK);
     let in_books = |block: usize| {
         soft.iter()
             .any(|&(at, n)| at <= block * BLOCK && (block + 1) * BLOCK <= at + n)
@@ -5251,6 +5468,22 @@ fn protect_alias_run(
         }
     }
     all_ok
+}
+
+#[cfg(test)]
+fn protect_alias_run(
+    g: &mut Guards,
+    from: usize,
+    to: usize,
+    rest_dur: std::time::Duration,
+    has_soft: bool,
+) -> bool {
+    let soft = if has_soft {
+        soft_runs(from * BLOCK, (to - from) * BLOCK)
+    } else {
+        Vec::new()
+    };
+    protect_alias_run_with_soft(g, from, to, rest_dur, has_soft, &soft)
 }
 
 /// Makes `block` read-only: another view of a page a copy is about to take
@@ -5599,6 +5832,7 @@ fn open(g: &mut Guards, start: usize, end: usize) -> usize {
                 let other = other / BLOCK;
                 if one {
                     // Before the first can be written.
+                    CLEAN_BITS.clear(other);
                     g.clean.remove(other);
                     PUBLISHED.clear(other);
                     continue;
@@ -5624,6 +5858,7 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
     // All of them before the first can be written: a write through one is a
     // write of the others' bytes.
     for &block in blocks {
+        CLEAN_BITS.clear(block);
         g.protected.remove(block);
         g.clean.remove(block);
         PUBLISHED.clear(block);
@@ -5836,6 +6071,7 @@ pub fn title_memory_splitting(at: usize, len: usize) {
     // (The view itself too: the part that stays is read-only until then. And
     // all of them told as written before the first is writable.)
     for &other in &others {
+        CLEAN_BITS.clear(other / BLOCK);
         g.clean.remove(other / BLOCK);
         PUBLISHED.clear(other / BLOCK);
     }
@@ -6271,6 +6507,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
     }
     if first + 1 == last {
         if g.protected.remove(first) {
+            CLEAN_BITS.clear(first);
             g.clean.remove(first);
             PUBLISHED.clear(first);
             PROTECTED.clear(first);
@@ -6278,6 +6515,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
     } else if first < last {
         let blocks: Vec<usize> = g.protected.range(first..last).collect();
         for block in blocks {
+            CLEAN_BITS.clear(block);
             g.protected.remove(block);
             g.clean.remove(block);
             PUBLISHED.clear(block);
@@ -6440,6 +6678,7 @@ fn title_memory_changed(
     // Nothing of the range is known any more: told as written at the next
     // asking anyway. (A bit left would keep a hole mapped there from being
     // known by its bits.)
+    CLEAN_BITS.clear_all(range.start, range.end);
     BESIDE.clear_all(range.start, range.end);
     // Single-block fast path (common for single-page scatter remaps): zero
     // `Vec` allocations and O(log N) `opened` cleanup under `GUARDS` (#1587).
@@ -10208,5 +10447,77 @@ mod blocks_all_tests {
         assert!(!guardable(PAGE_WRITECOPY));
         assert!(!guardable(PAGE_EXECUTE_READ));
         assert!(!guardable(PAGE_EXECUTE_READWRITE));
+    }
+
+    #[test]
+    fn all_blocks_clean_enforces_bounds_and_conservative_flags() {
+        use super::{ALIASED, BESIDE, BLOCK, CLEAN_BITS, OPENING, PUBLISHED, TOLD, WRITTEN_BUCKET_MAX, WRITTEN_BUCKETS, WRITTEN_BUCKET_SHIFT};
+
+        // Bounds, empty, and overflow checks MUST return false.
+        assert!(!super::all_blocks_clean(0x1_0000_0000, 0));
+        assert!(!super::all_blocks_clean(u64::MAX - 16, 64));
+        assert!(!super::all_blocks_clean(1u64 << 50, 4096));
+
+        // Use a dedicated high-VA synthetic block span that does not collide with real mappings.
+        let b0 = 0x10_0000usize; // VA = 0x10_0000 * 64 KiB = 64 GiB
+        let va0 = (b0 * BLOCK) as u64;
+        CLEAN_BITS.clear_all(b0, b0 + 4);
+        BESIDE.clear_all(b0, b0 + 4);
+        OPENING.clear_all(b0, b0 + 4);
+        TOLD.clear_all(b0, b0 + 4);
+        PUBLISHED.clear_all(b0, b0 + 4);
+        ALIASED.clear_all(b0, b0 + 4);
+
+        assert!(!super::all_blocks_clean(va0, 3 * BLOCK));
+
+        for b in b0..b0 + 3 {
+            CLEAN_BITS.set(b);
+        }
+        assert!(super::all_blocks_clean(va0, 3 * BLOCK));
+        assert!(super::all_blocks_clean(va0 + 123, 3 * BLOCK - 200));
+        // Extending into unguarded block b0+3 MUST return false.
+        assert!(!super::all_blocks_clean(va0, 3 * BLOCK + 1));
+
+        // Any block in BESIDE, OPENING, or TOLD MUST force false immediately.
+        BESIDE.set(b0 + 1);
+        assert!(!super::all_blocks_clean(va0, 3 * BLOCK));
+        BESIDE.clear(b0 + 1);
+        assert!(super::all_blocks_clean(va0, 3 * BLOCK));
+
+        OPENING.set(b0 + 2);
+        assert!(!super::all_blocks_clean(va0, 3 * BLOCK));
+        OPENING.clear(b0 + 2);
+        assert!(super::all_blocks_clean(va0, 3 * BLOCK));
+
+        TOLD.set(b0);
+        assert!(!super::all_blocks_clean(va0, 3 * BLOCK));
+        TOLD.clear(b0);
+        assert!(super::all_blocks_clean(va0, 3 * BLOCK));
+
+        // `range_clean_unwritten_since` checks PUBLISHED, !ALIASED, and per-bucket write gen.
+        for b in b0..b0 + 3 {
+            PUBLISHED.set(b);
+        }
+        let bucket = (b0 >> WRITTEN_BUCKET_SHIFT) & (WRITTEN_BUCKETS - 1);
+        let prev_gen = WRITTEN_BUCKET_MAX[bucket].load(std::sync::atomic::Ordering::Acquire);
+        let test_gen = prev_gen.saturating_add(10);
+        WRITTEN_BUCKET_MAX[bucket].store(test_gen, std::sync::atomic::Ordering::Release);
+        assert!(!super::range_clean_unwritten_since(va0, 3 * BLOCK, test_gen - 1));
+        assert!(super::range_clean_unwritten_since(va0, 3 * BLOCK, test_gen));
+
+        // Aliased block MUST NOT pass the lock-free shortcut.
+        ALIASED.set(b0 + 1);
+        assert!(!super::range_clean_unwritten_since(va0, 3 * BLOCK, test_gen));
+        ALIASED.clear(b0 + 1);
+        assert!(super::range_clean_unwritten_since(va0, 3 * BLOCK, test_gen));
+
+        // Clearing CLEAN_BITS on any block fails both helpers.
+        CLEAN_BITS.clear(b0 + 1);
+        assert!(!super::all_blocks_clean(va0, 3 * BLOCK));
+        assert!(!super::range_clean_unwritten_since(va0, 3 * BLOCK, test_gen));
+
+        // Cleanup synthetic bits.
+        CLEAN_BITS.clear_all(b0, b0 + 4);
+        PUBLISHED.clear_all(b0, b0 + 4);
     }
 }

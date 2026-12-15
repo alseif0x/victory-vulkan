@@ -1555,7 +1555,7 @@ pub(crate) fn map_costs() -> Option<String> {
     let mapping: [u64; 17] = std::array::from_fn(|i| MAPPING[i].swap(0, Ordering::Relaxed));
     let mut soft = soft_since(&mut BEFORE.lock().unwrap_or_else(|e| e.into_inner())).to_vec();
     soft[Soft::ReadBytes as usize] >>= 10;
-    soft.push(LAZY_N.load(Ordering::Relaxed) as u64);
+    soft.push(LAZY_INDEX.count.load(Ordering::Relaxed) as u64);
     let books = lazy_views() || soft_views() != 0;
     let n: Vec<u64> = mapping.iter().chain(if books { &soft[..] } else { &[] }).copied().collect();
     let time = |i: usize| matches!(i, 2 | 3 | 4 | 6 | 8 | 10 | 12 | 14);
@@ -3011,38 +3011,199 @@ fn use_soft_views() {
 /// memory cost no wait behind a mapping call.
 static LAZY: LazyLock<RwLock<BTreeMap<usize, (usize, Slice)>>> = LazyLock::new(Default::default);
 
-/// How many views [`LAZY`] holds: none, and nothing is asked of it.
-static LAZY_N: AtomicUsize = AtomicUsize::new(0);
+/// The pieces of [`LAZY_INDEX`], as a shift of the address: 4 MiB per bit.
+const LAZY_PIECE: u32 = 22;
 
-/// How many views in [`LAZY`] touch each 256 MiB of the first 2^40 bytes
-/// (where the title's memory is): what lies in a piece with none (the
-/// title's heaps, which the GPU side reads far more often than its views)
-/// is no question to [`LAZY`], which costs a lock and a search.
-static LAZY_AT: [std::sync::atomic::AtomicU32; 1 << 12] = [const { std::sync::atomic::AtomicU32::new(0) }; 1 << 12];
+/// Number of 64-bit coarse words covering `[0, 2^40)` (1 TiB) at 4 MiB/bit
+/// (each word covers 64 × 4 MiB = 256 MiB).
+const LAZY_COARSE_WORDS: usize = 1 << 12;
 
-/// The pieces of [`LAZY_AT`], as a shift of the address.
-const LAZY_PIECE: u32 = 28;
+/// Total 4 MiB chunks covered directly by [`LazyIndex::coarse`].
+const LAZY_CHUNKS: usize = LAZY_COARSE_WORDS * 64;
 
-/// Notes in [`LAZY_AT`] that a view at `[base, base + len)` is in [`LAZY`]
-/// (`there`), or no more.
-fn lazy_at(base: usize, len: usize, there: bool) {
-    for piece in base >> LAZY_PIECE..=(base + len.max(1) - 1) >> LAZY_PIECE {
-        match LAZY_AT.get(piece) {
-            Some(n) if there => n.fetch_add(1, Ordering::AcqRel),
-            Some(n) => n.fetch_sub(1, Ordering::AcqRel),
-            None => break,
-        };
+/// Lock-free occupancy index for [`LAZY`]: `count == 0` fast path, atomic
+/// `[min_va, max_last]` range reject, and a 4 MiB-per-bit bitmap packed into
+/// 64-bit words (256 MiB per atomic load) so neither 64 KiB lookups nor
+/// multi-GiB spans spuriously fall into `LAZY.read()`.
+struct LazyIndex {
+    /// Seqlock generation (odd while `on_insert`/`on_remove` mutates bounds or
+    /// occupancy bits, even when quiescent). Any torn snapshot conservatively
+    /// returns `true` so `maybe_lazy` can never produce a false negative.
+    seq: AtomicU64,
+    /// How many views [`LAZY`] holds: none, and nothing is asked of it.
+    count: AtomicUsize,
+    /// Inclusive minimum VA across all active lazy views (`usize::MAX` when empty).
+    min_va: AtomicUsize,
+    /// Inclusive maximum last-byte VA across all active lazy views (`0` when empty).
+    max_last: AtomicUsize,
+    /// Reference count of lazy-view chunks at or above `1 << 40`.
+    overflow: AtomicUsize,
+    /// Lock-free 4 MiB occupancy bitmap over the first 2^40 bytes.
+    coarse: [AtomicU64; LAZY_COARSE_WORDS],
+    /// Exact per-4 MiB chunk reference counts (mutated only under `LAZY.write()`).
+    chunk_refs: Mutex<BTreeMap<usize, u32>>,
+}
+
+impl LazyIndex {
+    const fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            count: AtomicUsize::new(0),
+            min_va: AtomicUsize::new(usize::MAX),
+            max_last: AtomicUsize::new(0),
+            overflow: AtomicUsize::new(0),
+            coarse: [const { AtomicU64::new(0) }; LAZY_COARSE_WORDS],
+            chunk_refs: Mutex::new(BTreeMap::new()),
+        }
     }
+
+    /// Notes that a view at `[base, base + len)` was added (`there = true`) or
+    /// removed (`there = false`). Caller must serialize mutations (e.g. hold
+    /// `LAZY.write()`).
+    fn note_chunks(&self, base: usize, len: usize, there: bool) {
+        let first = base >> LAZY_PIECE;
+        let last = base.saturating_add(len.max(1) - 1) >> LAZY_PIECE;
+        let mut refs = self.chunk_refs.lock().unwrap_or_else(|e| e.into_inner());
+        let in_table_end = last.min(LAZY_CHUNKS - 1);
+        if first <= in_table_end {
+            for piece in first..=in_table_end {
+                if there {
+                    let c = refs.entry(piece).or_insert(0);
+                    if *c == 0 {
+                        self.coarse[piece >> 6].fetch_or(1u64 << (piece & 63), Ordering::Release);
+                    }
+                    *c += 1;
+                } else if let Some(c) = refs.get_mut(&piece) {
+                    *c -= 1;
+                    if *c == 0 {
+                        refs.remove(&piece);
+                        self.coarse[piece >> 6]
+                            .fetch_and(!(1u64 << (piece & 63)), Ordering::Release);
+                    }
+                }
+            }
+        }
+        if last >= LAZY_CHUNKS {
+            let over = last - first.max(LAZY_CHUNKS) + 1;
+            if there {
+                self.overflow.fetch_add(over, Ordering::AcqRel);
+            } else {
+                self.overflow.fetch_sub(over, Ordering::AcqRel);
+            }
+        }
+    }
+
+    fn on_insert(&self, base: usize, len: usize, prev_len: Option<usize>, bounds: (usize, usize)) {
+        let g0 = self.seq.load(Ordering::Relaxed);
+        self.seq.store(g0.wrapping_add(1), Ordering::Release);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        self.note_chunks(base, len, true);
+        if let Some(before) = prev_len {
+            self.note_chunks(base, before, false);
+        }
+        self.min_va.store(bounds.0, Ordering::Release);
+        self.max_last.store(bounds.1, Ordering::Release);
+        if prev_len.is_none() {
+            self.count.fetch_add(1, Ordering::AcqRel);
+        }
+        self.seq.store(g0.wrapping_add(2), Ordering::Release);
+    }
+
+    fn on_remove(&self, base: usize, len: usize, bounds: Option<(usize, usize)>) {
+        let g0 = self.seq.load(Ordering::Relaxed);
+        self.seq.store(g0.wrapping_add(1), Ordering::Release);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        match bounds {
+            Some((min_va, max_last)) => {
+                self.min_va.store(min_va, Ordering::Release);
+                self.max_last.store(max_last, Ordering::Release);
+                self.note_chunks(base, len, false);
+                self.count.fetch_sub(1, Ordering::AcqRel);
+            }
+            None => {
+                self.count.fetch_sub(1, Ordering::AcqRel);
+                self.min_va.store(usize::MAX, Ordering::Release);
+                self.max_last.store(0, Ordering::Release);
+                self.note_chunks(base, len, false);
+            }
+        }
+        self.seq.store(g0.wrapping_add(2), Ordering::Release);
+    }
+
+    /// Whether a view tracked by this index may overlap `[at, at + len)`.
+    fn maybe_lazy(&self, at: usize, len: usize) -> bool {
+        let g0 = self.seq.load(Ordering::Acquire);
+        if (g0 & 1) != 0 {
+            return true;
+        }
+        let confirm_false = || -> bool {
+            std::sync::atomic::fence(Ordering::Acquire);
+            self.seq.load(Ordering::Acquire) != g0
+        };
+        if self.count.load(Ordering::Acquire) == 0 {
+            return confirm_false();
+        }
+        let last_byte = at.saturating_add(len.max(1) - 1);
+        let min_va = self.min_va.load(Ordering::Acquire);
+        let max_last = self.max_last.load(Ordering::Acquire);
+        if min_va > max_last || last_byte < min_va || at > max_last {
+            return confirm_false();
+        }
+        let q_lo = at.max(min_va);
+        let q_hi = last_byte.min(max_last);
+        let first = q_lo >> LAZY_PIECE;
+        let last = q_hi >> LAZY_PIECE;
+        if last >= LAZY_CHUNKS {
+            if self.overflow.load(Ordering::Acquire) != 0 {
+                return true;
+            }
+            if first >= LAZY_CHUNKS {
+                return confirm_false();
+            }
+        }
+        let last = last.min(LAZY_CHUNKS - 1);
+        let first_word = first >> 6;
+        let last_word = last >> 6;
+        let hit = if first_word == last_word {
+            let lo = first & 63;
+            let hi = last & 63;
+            let mask = (!0u64 << lo) & (!0u64 >> (63 - hi));
+            (self.coarse[first_word].load(Ordering::Acquire) & mask) != 0
+        } else {
+            let first_mask = !0u64 << (first & 63);
+            if (self.coarse[first_word].load(Ordering::Acquire) & first_mask) != 0 {
+                true
+            } else {
+                let mut found = false;
+                for w in (first_word + 1)..last_word {
+                    if self.coarse[w].load(Ordering::Acquire) != 0 {
+                        found = true;
+                        break;
+                    }
+                }
+                if found {
+                    true
+                } else {
+                    let last_mask = !0u64 >> (63 - (last & 63));
+                    (self.coarse[last_word].load(Ordering::Acquire) & last_mask) != 0
+                }
+            }
+        };
+        if hit { true } else { confirm_false() }
+    }
+}
+
+static LAZY_INDEX: LazyIndex = LazyIndex::new();
+
+fn lazy_bounds(lazy: &BTreeMap<usize, (usize, Slice)>) -> Option<(usize, usize)> {
+    let (&min_va, _) = lazy.first_key_value()?;
+    let (&last_base, &(last_len, _)) = lazy.last_key_value()?;
+    Some((min_va, last_base.saturating_add(last_len.max(1) - 1)))
 }
 
 /// Whether a view in [`LAZY`] may overlap `[at, at + len)`.
 fn maybe_lazy(at: usize, len: usize) -> bool {
-    if LAZY_N.load(Ordering::Acquire) == 0 {
-        return false;
-    }
-    let (first, last) = (at >> LAZY_PIECE, at.saturating_add(len.max(1) - 1) >> LAZY_PIECE);
-    // (A range over many pieces, or past them: [`LAZY`] says.)
-    last - first >= 16 || last >= LAZY_AT.len() || LAZY_AT[first..=last].iter().any(|n| n.load(Ordering::Acquire) != 0)
+    LAZY_INDEX.maybe_lazy(at, len)
 }
 
 /// What is counted of the views in our books alone, since the start: the
@@ -3103,7 +3264,7 @@ fn soft_line(before: &mut ([u64; SOFT_FIELDS], [u64; 2]), seconds: u64) -> Optio
     let guards = victory_gpu::soft_view_guards();
     let guarded = [guards[0].wrapping_sub(before.1[0]), guards[1].wrapping_sub(before.1[1])];
     before.1 = guards;
-    let now = LAZY_N.load(Ordering::Relaxed);
+    let now = LAZY_INDEX.count.load(Ordering::Relaxed);
     if n.iter().all(|&n| n == 0) && now == 0 {
         return None;
     }
@@ -3142,13 +3303,13 @@ fn soft_line(before: &mut ([u64; SOFT_FIELDS], [u64; 2]), seconds: u64) -> Optio
 
 /// Takes the view at `at` out of [`LAZY`]; whether it was lazy.
 fn unlazy(at: usize) -> bool {
-    if LAZY_N.load(Ordering::Acquire) == 0 {
+    if LAZY_INDEX.count.load(Ordering::Acquire) == 0 {
         return false;
     }
-    let gone = LAZY.write().unwrap_or_else(|e| e.into_inner()).remove(&at);
+    let mut lazy = LAZY.write().unwrap_or_else(|e| e.into_inner());
+    let gone = lazy.remove(&at);
     if let Some((size, _)) = &gone {
-        lazy_at(at, *size, false);
-        LAZY_N.fetch_sub(1, Ordering::AcqRel);
+        LAZY_INDEX.on_remove(at, *size, lazy_bounds(&lazy));
     }
     gone.is_some()
 }
@@ -3180,13 +3341,12 @@ fn map_lazy(physical: &mut Physical, base: usize, len: usize, slice: Slice, who:
     // a refresh that guards it in between would find a placeholder of the
     // host's, take the block for not there, and leave it out of its copies
     // until the next mapping there.
-    lazy_at(base, len, true);
-    match LAZY.write().unwrap_or_else(|e| e.into_inner()).insert(base, (len, slice.clone())) {
+    {
+        let mut lazy = LAZY.write().unwrap_or_else(|e| e.into_inner());
+        let prev = lazy.insert(base, (len, slice.clone()));
+        let bounds = lazy_bounds(&lazy).expect("LAZY is non-empty right after insert");
         // (None was there: `unmap` took it out. Counted right all the same.)
-        Some((before, _)) => lazy_at(base, before, false),
-        None => {
-            LAZY_N.fetch_add(1, Ordering::AcqRel);
-        }
+        LAZY_INDEX.on_insert(base, len, prev.map(|(before, _)| before), bounds);
     }
     shown_mut().note(base, len, &slice);
     victory_gpu::title_memory_remapped(base, len);
@@ -5595,5 +5755,91 @@ mod abi {
         let tail = WorkingSetTail::with_peak(5 << 30);
         assert_eq!(tail.title_used_peak, 5 << 30);
         assert_eq!(tail.direct_storage_used, 0);
+    }
+
+    #[test]
+    fn maybe_lazy_precision_and_multi_gib_spans() {
+        let idx = LazyIndex::new();
+        let mut live: BTreeMap<usize, usize> = BTreeMap::new();
+        let bounds_of = |m: &BTreeMap<usize, usize>| -> Option<(usize, usize)> {
+            let (&min_va, _) = m.first_key_value()?;
+            let (&lb, &ll) = m.last_key_value()?;
+            Some((min_va, lb.saturating_add(ll.max(1) - 1)))
+        };
+        let insert = |m: &mut BTreeMap<usize, usize>, base: usize, len: usize| {
+            let prev = m.insert(base, len);
+            idx.on_insert(base, len, prev, bounds_of(m).unwrap());
+        };
+        let remove = |m: &mut BTreeMap<usize, usize>, base: usize| {
+            if let Some(len) = m.remove(&base) {
+                idx.on_remove(base, len, bounds_of(m));
+            }
+        };
+
+        // Empty fast path.
+        assert!(!idx.maybe_lazy(0x1_0000_0000, 64 * 1024));
+        assert!(!idx.maybe_lazy(0, 16 << 30));
+
+        // Insert a 64 KiB view at 1 GiB + 8 MiB and another at 9 GiB + 4 MiB.
+        let v1 = (1usize << 30) + (8 << 20);
+        let v2 = (9usize << 30) + (4 << 20);
+        insert(&mut live, v1, 64 * 1024);
+        insert(&mut live, v2, 64 * 1024);
+
+        // Exact hits inside each 4 MiB bucket return true.
+        assert!(idx.maybe_lazy(v1, 64 * 1024));
+        assert!(idx.maybe_lazy(v2, 64 * 1024));
+
+        // Adjacent 4 MiB chunks in the SAME 256 MiB coarse word return false!
+        assert!(!idx.maybe_lazy(v1 - (4 << 20), 64 * 1024));
+        assert!(!idx.maybe_lazy(v1 + (4 << 20), 64 * 1024));
+        assert!(!idx.maybe_lazy(v2 - (4 << 20), 64 * 1024));
+        assert!(!idx.maybe_lazy(v2 + (4 << 20), 64 * 1024));
+
+        // Outside [min_va, max_last] rejected immediately even for multi-GiB spans.
+        assert!(!idx.maybe_lazy(0x0d00_0000, 512 << 20));
+        assert!(!idx.maybe_lazy(10usize << 30, 8usize << 30));
+
+        // A 7.5 GiB span strictly BETWEEN v1 and v2 (> 4 GiB!) must return false
+        // (regression guard against old `last - first >= 16` short-circuit).
+        let mid_start = v1 + (4 << 20);
+        let mid_end = v2 - (4 << 20);
+        assert!(mid_end - mid_start > (7usize << 30));
+        assert!(!idx.maybe_lazy(mid_start, mid_end - mid_start));
+
+        // A multi-GiB span overlapping v2 returns true.
+        assert!(idx.maybe_lazy(mid_start, (v2 + 64 * 1024) - mid_start));
+
+        // Two views sharing the same 4 MiB chunk keep the bit set until both are removed.
+        let v1_sib = v1 + 128 * 1024;
+        insert(&mut live, v1_sib, 64 * 1024);
+        remove(&mut live, v1);
+        assert!(idx.maybe_lazy(v1_sib, 64 * 1024));
+        remove(&mut live, v1_sib);
+        assert!(!idx.maybe_lazy(v1, 64 * 1024));
+        assert!(!idx.maybe_lazy(v1_sib, 64 * 1024));
+        assert!(idx.maybe_lazy(v2, 64 * 1024));
+
+        // Query >= 1 TiB without any overflow views returns false.
+        let above_1t = (1usize << 40) + (8 << 20);
+        assert!(!idx.maybe_lazy(above_1t, 64 * 1024));
+        // Insert a view >= 1 TiB: overflow counter tracks it cleanly.
+        insert(&mut live, above_1t, 64 * 1024);
+        assert!(idx.maybe_lazy(above_1t, 64 * 1024));
+        remove(&mut live, above_1t);
+        assert!(!idx.maybe_lazy(above_1t, 64 * 1024));
+
+        // Remove last view -> back to empty fast path.
+        remove(&mut live, v2);
+        assert!(!idx.maybe_lazy(v2, 64 * 1024));
+        assert!(!idx.maybe_lazy(0, usize::MAX));
+
+        // Seqlock mid-write (odd generation) MUST conservatively return true.
+        let even = idx.seq.load(Ordering::Acquire);
+        assert_eq!(even & 1, 0);
+        idx.seq.store(even + 1, Ordering::Release);
+        assert!(idx.maybe_lazy(v2, 64 * 1024));
+        idx.seq.store(even + 2, Ordering::Release);
+        assert!(!idx.maybe_lazy(v2, 64 * 1024));
     }
 }

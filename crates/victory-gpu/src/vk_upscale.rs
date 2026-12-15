@@ -1242,7 +1242,7 @@ mod vk_impl {
 
     use super::*;
 
-    const RING_SETS: usize = 16;
+    const RING_SETS: usize = 32;
     const RETIRE_RING_LEN: usize = 3;
 
     static GIVEN_UP: AtomicBool = AtomicBool::new(false);
@@ -1484,23 +1484,27 @@ mod vk_impl {
             Ok(self.sharpen_dst.as_ref().expect("just allocated"))
         }
 
-        /// Runs `NVSharpen` on `base_tex` (`SHADER_READ_ONLY_OPTIMAL`), returning
-        /// a sharpened `VkImageView` in `SHADER_READ_ONLY_OPTIMAL` ready for
-        /// `PlaneCompositor::compose`.
-        fn sharpen_present_base(
+        /// Runs `NVSharpen` on an arbitrary 2D `src_view` (`SHADER_READ_ONLY_OPTIMAL`),
+        /// returning a sharpened `VkImageView` in `SHADER_READ_ONLY_OPTIMAL` ready for
+        /// `PlaneCompositor::compose`. Used identically by both real and MVFG-generated
+        /// frames to guarantee zero 30 Hz soft/sharp flicker.
+        fn sharpen_image_view(
             &mut self,
             rec: &mut CommandRecorder<'_>,
-            base_tex: &VulkanTexture,
+            src_view: vk::ImageView,
+            width: u32,
+            height: u32,
+            src_format: vk::Format,
             strength: f32,
         ) -> Option<vk::ImageView> {
-            let is_hdr = is_linear_hdr_format(base_tex.format);
+            let is_hdr = is_linear_hdr_format(src_format);
             let dst_format = if is_hdr {
                 vk::Format::R16G16B16A16_SFLOAT
             } else {
                 vk::Format::R8G8B8A8_UNORM
             };
-            let w = base_tex.width.max(1);
-            let h = base_tex.height.max(1);
+            let w = width.max(1);
+            let h = height.max(1);
 
             let (dst_img, dst_view, was_ready) = {
                 let was_ready = self.sharpen_dst_ready;
@@ -1547,7 +1551,7 @@ mod vk_impl {
             );
 
             let set = self.next_set();
-            self.update_set(set, base_tex.view, dst_view);
+            self.update_set(set, src_view, dst_view);
             let pipeline = if is_hdr {
                 self.nis_hdr_pipeline
             } else {
@@ -1599,7 +1603,7 @@ mod vk_impl {
                 tracing::info!(
                     width = w,
                     height = h,
-                    src_fmt = ?base_tex.format,
+                    src_fmt = ?src_format,
                     dst_fmt = ?dst_format,
                     hdr = is_hdr,
                     strength,
@@ -1607,6 +1611,25 @@ mod vk_impl {
                 );
             }
             Some(dst_view)
+        }
+
+        /// Runs `NVSharpen` on `base_tex` (`SHADER_READ_ONLY_OPTIMAL`), returning
+        /// a sharpened `VkImageView` in `SHADER_READ_ONLY_OPTIMAL` ready for
+        /// `PlaneCompositor::compose`.
+        fn sharpen_present_base(
+            &mut self,
+            rec: &mut CommandRecorder<'_>,
+            base_tex: &VulkanTexture,
+            strength: f32,
+        ) -> Option<vk::ImageView> {
+            self.sharpen_image_view(
+                rec,
+                base_tex.view,
+                base_tex.width,
+                base_tex.height,
+                base_tex.format,
+                strength,
+            )
         }
 
         /// Runs the built-in Vulkan compute 5-tap Catmull-Rom + CAS upscale pass.
@@ -1791,6 +1814,28 @@ mod vk_impl {
         upscaler.sharpen_present_base(rec, base, strength)
     }
 
+    /// Runs the exact same post-present NIS sharpening pass on an arbitrary 2D
+    /// `src_view` (`SHADER_READ_ONLY_OPTIMAL`) WITHOUT bumping `PRESENT_FRAME_COUNTER`.
+    /// Used by MVFG-generated frames so real and interpolated frames receive identical
+    /// `VICTORY_VK_SHARPEN` sharpening (zero 30 Hz soft/sharp flicker).
+    pub(crate) fn maybe_sharpen_image_no_counter(
+        dev: &Arc<VulkanDevice>,
+        upscaler_mu: &Mutex<Option<VkUpscaler>>,
+        rec: &mut CommandRecorder<'_>,
+        src_view: vk::ImageView,
+        width: u32,
+        height: u32,
+        src_format: vk::Format,
+    ) -> Option<vk::ImageView> {
+        let strength = sharpen_strength();
+        if strength <= 0.0 || GIVEN_UP.load(Relaxed) || width < 16 || height < 16 {
+            return None;
+        }
+        let mut guard = upscaler_mu.lock().unwrap_or_else(|e| e.into_inner());
+        let upscaler = ensure_upscaler(dev, &mut guard)?;
+        upscaler.sharpen_image_view(rec, src_view, width, height, src_format, strength)
+    }
+
     /// Executes a queued `VkCmd::Upscale` inside the active Vulkan command list.
     /// Attempts AMD FidelityFX FSR 3.1 Vulkan first (when the context has a live
     /// FSR Vulkan runtime handle), then falls back cleanly to our built-in Vulkan
@@ -1883,7 +1928,9 @@ mod vk_impl {
 }
 
 #[cfg(all(windows, feature = "vulkan"))]
-pub(crate) use vk_impl::{VkUpscaler, execute_upscale, maybe_sharpen_present_base};
+pub(crate) use vk_impl::{
+    VkUpscaler, execute_upscale, maybe_sharpen_image_no_counter, maybe_sharpen_present_base,
+};
 
 // ===========================================================================
 // Optional AMD FidelityFX FSR 3.1 Vulkan Dynamic Loader

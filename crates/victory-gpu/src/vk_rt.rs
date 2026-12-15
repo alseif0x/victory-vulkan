@@ -20,9 +20,13 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU64,
+    Ordering::{Acquire, Relaxed, Release},
+};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use victory_vulkan::rt::TlasBatchItem;
 use victory_vulkan::rt_helpers::{
     DECODE_ITEM_WORDS, LEAVES_ITEM_WORDS, RECORDS_CELL_WORDS,
 };
@@ -1249,7 +1253,35 @@ impl CompactionState {
     }
 }
 
-struct ExecRings {
+struct PendingBlas {
+    wave_idx: usize,
+    dst: vk::AccelerationStructureKHR,
+    src: Option<vk::AccelerationStructureKHR>,
+    scratch_bda: u64,
+    flags: vk::BuildAccelerationStructureFlagsKHR,
+}
+
+#[derive(Default)]
+struct ExecScratch {
+    decode_items: Vec<(u64, u64, [u32; ITEM_WORDS])>,
+    raw_words: Vec<u32>,
+    runs: Vec<(u64, u32, u32)>,
+    touched_decode_slots: Vec<usize>,
+    undecoded: Vec<bool>,
+    compact_queries: Vec<(vk::AccelerationStructureKHR, u32)>,
+    compact_handles: Vec<vk::AccelerationStructureKHR>,
+    written: Vec<u64>,
+    pending_batch: Vec<PendingBlas>,
+    batch_geoms: Vec<BlasGeometryInput>,
+    spans: Vec<(usize, usize)>,
+    vetoed: Vec<bool>,
+    table_words: Vec<u32>,
+    job_words: Vec<u32>,
+    tlas_batch: Vec<TlasBatchItem>,
+    tlas_written: Vec<u64>,
+}
+
+struct ExecRingBufs {
     half: usize,
     scratch: [RtBuffer; 2],
     scratch_cursor: u64,
@@ -1266,7 +1298,21 @@ struct ExecRings {
     cached_table: Option<(usize, u64, u64, u64, u32, u32)>, // (half, frame, gen, bda, rows, refused)
 }
 
+struct ExecRings {
+    rings: ExecRingBufs,
+    tmp: ExecScratch,
+}
+
 impl ExecRings {
+    fn new(dev: Arc<VulkanDevice>) -> anyhow::Result<Self> {
+        Ok(Self {
+            rings: ExecRingBufs::new(dev)?,
+            tmp: ExecScratch::default(),
+        })
+    }
+}
+
+impl ExecRingBufs {
     fn new(dev: Arc<VulkanDevice>) -> anyhow::Result<Self> {
         let scratch_align =
             u64::from(dev.caps.min_acceleration_structure_scratch_offset_alignment).max(256);
@@ -1478,6 +1524,7 @@ struct VkRtState {
 }
 
 static VK_RT: OnceLock<VkRtState> = OnceLock::new();
+static HAS_PENDING_COMPACTIONS: AtomicBool = AtomicBool::new(false);
 
 #[inline]
 fn rt_state() -> Option<&'static VkRtState> {
@@ -1486,6 +1533,13 @@ fn rt_state() -> Option<&'static VkRtState> {
 
 pub(crate) fn is_working() -> bool {
     rt_state().is_some()
+}
+
+/// Lock-free conservative check whether any compacted BLAS copies are queued in
+/// `CompactionState::ready_copies`. Never returns `false` while work is pending.
+#[inline]
+pub fn has_pending_compactions() -> bool {
+    HAS_PENDING_COMPACTIONS.load(Acquire)
 }
 
 /// Returns the 64-bit `VkAccelerationStructureKHR` device address of the empty TLAS
@@ -1850,7 +1904,7 @@ pub(crate) fn init(rt_mode: crate::rt::Mode, places: bool) -> bool {
         return false;
     }
 
-    let init_scratch_bda = exec_rings.scratch[0].device_address;
+    let init_scratch_bda = exec_rings.rings.scratch[0].device_address;
     let init_aabb_geom = [AabbGeometryDesc {
         aabb_bda: init_stage.device_address,
         stride: 24,
@@ -3715,6 +3769,21 @@ pub(crate) fn collect_preimport_ranges_leaves(cmd: &VkRtLeavesCmd, out: &mut Vec
 // Vulkan Command Recording (runs under `cmd_ring.lock()` in `execute_batch_chunk`)
 // ---------------------------------------------------------------------------
 
+fn log_skip_sw_bvh_once() {
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    LOGGED.call_once(|| {
+        if crate::shader_replace::has_rt_replacements() {
+            tracing::info!(
+                "[victory-vulkan][rt] VICTORY_VK_SKIP_SW_BVH=1: skipping SW BVH rt_leaves scatter pass; native TraceRayInline replacement shaders active (SLOT_MEM=0)"
+            );
+        } else {
+            tracing::warn!(
+                "[victory-vulkan][rt] VICTORY_VK_SKIP_SW_BVH=1: skipping rt_leaves scatter pass (console BLAS memory is not populated by XboxBvhBuilder; pure-RayQuery replacement shaders with SLOT_MEM=0 are required for RT hits)"
+            );
+        }
+    });
+}
+
 fn record_leaves_pass(
     rt: &VkRtState,
     exec: &mut ExecRings,
@@ -3725,18 +3794,7 @@ fn record_leaves_pass(
     recorded_gpu_work: &mut bool,
 ) -> bool {
     if crate::pipeline::vk_skip_sw_bvh() {
-        static LOGGED: std::sync::Once = std::sync::Once::new();
-        LOGGED.call_once(|| {
-            if crate::shader_replace::has_rt_replacements() {
-                tracing::info!(
-                    "[victory-vulkan][rt] VICTORY_VK_SKIP_SW_BVH=1: skipping SW BVH rt_leaves scatter pass; native TraceRayInline replacement shaders active (SLOT_MEM=0)"
-                );
-            } else {
-                tracing::warn!(
-                    "[victory-vulkan][rt] VICTORY_VK_SKIP_SW_BVH=1: skipping rt_leaves scatter pass (console BLAS memory is not populated by XboxBvhBuilder; pure-RayQuery replacement shaders with SLOT_MEM=0 are required for RT hits)"
-                );
-            }
-        });
+        log_skip_sw_bvh_once();
         return false;
     }
     let Some(tables_buf) = rt.leaves_seal_buf.as_ref() else {
@@ -3762,22 +3820,27 @@ fn record_leaves_pass(
         return false;
     }
 
+    let ExecRings { rings, tmp } = exec;
     let total_words =
         (planned.fills.len() + planned.scatters.len()) * LEAVES_ITEM_WORDS + planned.prefixes.len();
-    let mut job_words: Vec<u32> = Vec::with_capacity(total_words);
+    tmp.job_words.clear();
+    tmp.job_words.reserve(total_words);
     for item in &planned.fills {
-        job_words.extend_from_slice(item);
+        tmp.job_words.extend_from_slice(item);
     }
-    job_words.extend_from_slice(&planned.prefixes);
-    let scatter_word_off = job_words.len();
+    tmp.job_words.extend_from_slice(&planned.prefixes);
+    let scatter_word_off = tmp.job_words.len();
     for (_, _, item) in &planned.scatters {
-        job_words.extend_from_slice(item);
+        tmp.job_words.extend_from_slice(item);
     }
     // SAFETY: slice of `u32` cast to little-endian byte slice.
     let job_bytes = unsafe {
-        std::slice::from_raw_parts(job_words.as_ptr().cast::<u8>(), job_words.len() * 4)
+        std::slice::from_raw_parts(
+            tmp.job_words.as_ptr().cast::<u8>(),
+            tmp.job_words.len() * 4,
+        )
     };
-    let Some(jobs_bda) = exec.write_host_staging(&rt.dev, job_bytes, 16, false, tags) else {
+    let Some(jobs_bda) = rings.write_host_staging(&rt.dev, job_bytes, 16, false, tags) else {
         return false;
     };
 
@@ -3855,9 +3918,11 @@ fn record_seal_pass(
     if ordered.is_empty() {
         return false;
     }
-    let mut words: Vec<u32> = Vec::with_capacity(ordered.len() * 4);
+    let ExecRings { rings, tmp } = exec;
+    tmp.job_words.clear();
+    tmp.job_words.reserve(ordered.len() * 4);
     for item in &ordered {
-        words.extend_from_slice(&item.words());
+        tmp.job_words.extend_from_slice(&item.words());
         match *item {
             seal::Item::Bottom { generation: 0, .. } => seal::count(seal::LET_GO, 1),
             seal::Item::Bottom { .. } | seal::Item::Copy { .. } => seal::count(seal::SEALED, 1),
@@ -3865,10 +3930,14 @@ fn record_seal_pass(
             seal::Item::Row { whole: false, .. } => seal::count(seal::ROWS_OPEN, 1),
         }
     }
-    // SAFETY: `words` is a contiguous `[u32]` slice.
-    let bytes =
-        unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 4) };
-    let Some(items_bda) = exec.write_host_staging(&rt.dev, bytes, 16, false, tags) else {
+    // SAFETY: `tmp.job_words` is a contiguous `[u32]` slice.
+    let bytes = unsafe {
+        std::slice::from_raw_parts(
+            tmp.job_words.as_ptr().cast::<u8>(),
+            tmp.job_words.len() * 4,
+        )
+    };
+    let Some(items_bda) = rings.write_host_staging(&rt.dev, bytes, 16, false, tags) else {
         return false;
     };
 
@@ -3894,7 +3963,6 @@ fn record_seal_pass(
         }
     }
     if ran {
-        VulkanRtHelpers::cmd_barrier_compute_to_compute(rec);
         *recorded_gpu_work = true;
     }
     ran
@@ -3921,10 +3989,14 @@ pub(crate) fn execute_pending_compactions(
             return;
         };
         if comp.ready_copies.is_empty() {
+            HAS_PENDING_COMPACTIONS.store(false, Release);
             return;
         }
         let n = comp.ready_copies.len().min(COMPACTION_MAX_PER_BATCH);
         let drained: Vec<PendingCompact> = comp.ready_copies.drain(..n).collect();
+        if comp.ready_copies.is_empty() {
+            HAS_PENDING_COMPACTIONS.store(false, Release);
+        }
         drained
             .into_iter()
             .map(|c| {
@@ -4029,7 +4101,7 @@ pub(crate) fn execute_pending_compactions(
 
 pub(crate) fn execute_rt_batch(
     rec: &mut CommandRecorder<'_>,
-    batch: &VkRtBatchCmd,
+    batch: &mut VkRtBatchCmd,
     frame: u64,
     tags: &mut VkRtBatchSubmitTags,
     recorded_gpu_work: &mut bool,
@@ -4049,28 +4121,47 @@ pub(crate) fn execute_rt_batch(
         .unwrap_or_else(|e| e.into_inner())
         .bda();
 
-    // WAR + WAW + RAW barrier: ensure any prior-frame ray-query/shader reads of
-    // `tlas_slots[0..16]`, updated BLASes, and `leaves_seal_buf` (`seals` + `leaves`),
-    // as well as preceding guest `XboxBvhBuilder` compute writes, complete before
-    // this batch overwrites TLAS slots, BLAS storage, or `leaves_seal_buf`.
+    // WAR + WAW + RAW entry barrier: ensure prior ray-query/shader reads & writes,
+    // prior AS builds/copies, and prior transfers complete before this batch accesses
+    // TLAS slots, BLAS storage, `leaves_seal_buf`, or resets device-local scratch/decode rings.
+    let mut entry_src_stage = vk::PipelineStageFlags2::COMPUTE_SHADER
+        | vk::PipelineStageFlags2::VERTEX_SHADER
+        | vk::PipelineStageFlags2::FRAGMENT_SHADER
+        | vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR
+        | vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_COPY_KHR
+        | vk::PipelineStageFlags2::TRANSFER;
+    if rec.device().caps.has_mesh_shader {
+        entry_src_stage |= vk::PipelineStageFlags2::MESH_SHADER_EXT;
+    }
     rec.memory_barrier(
-        vk::PipelineStageFlags2::ALL_COMMANDS,
+        entry_src_stage,
         vk::AccessFlags2::SHADER_READ
             | vk::AccessFlags2::SHADER_WRITE
             | vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR
-            | vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR,
+            | vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR
+            | vk::AccessFlags2::TRANSFER_READ
+            | vk::AccessFlags2::TRANSFER_WRITE,
         vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR
+            | vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_COPY_KHR
             | vk::PipelineStageFlags2::COMPUTE_SHADER,
         vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR
             | vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR
             | vk::AccessFlags2::SHADER_READ
             | vk::AccessFlags2::SHADER_WRITE,
     );
+    // Entry barrier guarantees all prior GPU AS builds and decode reads have completed,
+    // so this batch gets the full 32 MiB device-local scratch + 8 MiB device-local decode
+    // rings (host-visible `job_staging` and `upload_inst` stay double-buffered until `flip()`).
+    exec.rings.reset_scratch();
+    exec.rings.reset_decode();
 
     // -----------------------------------------------------------------------
     // 1. Bottom-level builds in sub-waves that fit 8 MiB decode + 32 MiB scratch
     // -----------------------------------------------------------------------
+    let mut ran_decode = false;
+    let mut blas_needs_as_barrier = false;
     if !batch.bottoms.is_empty() {
+        let ExecRings { rings, tmp } = &mut *exec;
         let mut idx = 0usize;
         while idx < batch.bottoms.len() {
             // Collect a sub-wave whose total decode output fits remaining decode ring space
@@ -4090,16 +4181,16 @@ pub(crate) fn execute_rt_batch(
                     .sum();
                 let s_need = b
                     .scratch_size
-                    .max(exec.scratch_align)
-                    .next_multiple_of(exec.scratch_align);
+                    .max(rings.scratch_align)
+                    .next_multiple_of(rings.scratch_align);
 
                 // (From the cursor as the next part will be placed: aligned. Counted from the
                 // cursor itself, a wave could be let in that ended up to 12 bytes past the
                 // ring, and its last part was built from no decoded data at all.)
                 let avail_d = DECODE_HALF_BYTES
-                    .saturating_sub(exec.decode_cursor.next_multiple_of(DECODE_ALIGN));
+                    .saturating_sub(rings.decode_cursor.next_multiple_of(DECODE_ALIGN));
                 let avail_s = SCRATCH_HALF_BYTES
-                    .saturating_sub(exec.scratch_cursor.next_multiple_of(exec.scratch_align));
+                    .saturating_sub(rings.scratch_cursor.next_multiple_of(rings.scratch_align));
 
                 if wave_end == idx {
                     if d_need > avail_d {
@@ -4132,81 +4223,86 @@ pub(crate) fn execute_rt_batch(
                     vk::PipelineStageFlags2::COMPUTE_SHADER,
                     vk::AccessFlags2::SHADER_WRITE,
                 );
-                exec.reset_decode();
+                rings.reset_decode();
                 mark(rec, "rt: decode ring from its start", &String::new);
             }
             if need_scratch_reset {
                 VulkanRtEngine::cmd_barrier_as_build_to_as_build(rec);
-                exec.reset_scratch();
+                rings.reset_scratch();
                 mark(rec, "rt: scratch from its start", &String::new);
             }
 
-            let wave = &batch.bottoms[idx..wave_end];
-            // Prepare decoded geometry & collect decode items for this sub-wave.
-            let mut patched_geoms: Vec<Vec<TriangleGeometryDesc>> = Vec::with_capacity(wave.len());
-            let mut decode_items: Vec<(u64, u64, [u32; ITEM_WORDS])> = Vec::new();
-            let mut touched_decode_slots: Vec<usize> = Vec::new();
-
-            // Builds of this wave left out: a part of theirs found no room in the ring.
-            let mut undecoded: Vec<bool> = Vec::with_capacity(wave.len());
-            for b in wave {
-                let mut geoms = b.geoms.clone();
-                let mut short = false;
-                if !b.decode_parts.is_empty() {
-                    let cell_idx = b.decode_cell.unwrap_or(0);
-                    let slot_idx = (cell_idx as usize) / DECODE_CELLS_PER_SLOT;
-                    if !touched_decode_slots.contains(&slot_idx) {
-                        touched_decode_slots.push(slot_idx);
-                    }
-                    for dp in &b.decode_parts {
-                        let out_bytes = dp.part.out_bytes();
-                        if let Some((out_bda, dst_off)) = exec.alloc_decode(out_bytes) {
-                            if dp.is_positions {
-                                geoms[dp.geom_index].vertex_bda = out_bda;
+            // Patch decoded geometry BDAs in place & collect decode items for this sub-wave.
+            tmp.decode_items.clear();
+            tmp.touched_decode_slots.clear();
+            tmp.undecoded.clear();
+            {
+                let wave_mut = &mut batch.bottoms[idx..wave_end];
+                tmp.undecoded.reserve(wave_mut.len());
+                for b in wave_mut.iter_mut() {
+                    let mut short = false;
+                    if !b.decode_parts.is_empty() {
+                        let cell_idx = b.decode_cell.unwrap_or(0);
+                        let slot_idx = (cell_idx as usize) / DECODE_CELLS_PER_SLOT;
+                        if !tmp.touched_decode_slots.contains(&slot_idx) {
+                            tmp.touched_decode_slots.push(slot_idx);
+                        }
+                        for dp in &b.decode_parts {
+                            let out_bytes = dp.part.out_bytes();
+                            if let Some((out_bda, dst_off)) = rings.alloc_decode(out_bytes) {
+                                if dp.is_positions {
+                                    b.geoms[dp.geom_index].vertex_bda = out_bda;
+                                } else {
+                                    b.geoms[dp.geom_index].index_bda = out_bda;
+                                }
+                                for item in dp.part.items(dp.src_off, dst_off, cell_idx) {
+                                    tmp.decode_items.push((dp.copy_id, dp.title_bda, item));
+                                }
                             } else {
-                                geoms[dp.geom_index].index_bda = out_bda;
+                                // (The geometry still holds the placeholder address the sizes
+                                // were asked with: a build would read from it.)
+                                short = true;
                             }
-                            for item in dp.part.items(dp.src_off, dst_off, cell_idx) {
-                                decode_items.push((dp.copy_id, dp.title_bda, item));
-                            }
-                        } else {
-                            // (The geometry still holds the placeholder address the sizes
-                            // were asked with: a build would read from it.)
-                            short = true;
                         }
                     }
+                    tmp.undecoded.push(short);
                 }
-                undecoded.push(short);
-                patched_geoms.push(geoms);
             }
-            for s in touched_decode_slots {
+            for &s in &tmp.touched_decode_slots {
                 if !tags.decode_slots.contains(&s) {
                     tags.decode_slots.push(s);
                 }
             }
 
             // Dispatch `rt_decode` for this sub-wave.
-            if !decode_items.is_empty() {
-                decode_items.sort_by_key(|(copy_id, _, _)| *copy_id);
-                let mut raw_words: Vec<u32> = Vec::with_capacity(decode_items.len() * DECODE_ITEM_WORDS);
-                let mut runs: Vec<(u64, u32, u32)> = Vec::new();
-                for (n, &(copy_id, title_bda, item)) in decode_items.iter().enumerate() {
-                    raw_words.extend_from_slice(&item);
-                    match runs.last_mut() {
-                        Some(r) if r.0 == title_bda && copy_id == decode_items[n - 1].0 => {
+            if !tmp.decode_items.is_empty() {
+                tmp.decode_items.sort_unstable_by_key(|(copy_id, _, _)| *copy_id);
+                tmp.raw_words.clear();
+                tmp.raw_words
+                    .reserve(tmp.decode_items.len() * DECODE_ITEM_WORDS);
+                tmp.runs.clear();
+                for (n, &(copy_id, title_bda, item)) in tmp.decode_items.iter().enumerate() {
+                    tmp.raw_words.extend_from_slice(&item);
+                    match tmp.runs.last_mut() {
+                        Some(r) if r.0 == title_bda && copy_id == tmp.decode_items[n - 1].0 => {
                             r.2 = (n + 1) as u32;
                         }
-                        _ => runs.push((title_bda, n as u32, (n + 1) as u32)),
+                        _ => tmp.runs.push((title_bda, n as u32, (n + 1) as u32)),
                     }
                 }
                 let raw_bytes = unsafe {
-                    std::slice::from_raw_parts(raw_words.as_ptr().cast::<u8>(), raw_words.len() * 4)
+                    std::slice::from_raw_parts(
+                        tmp.raw_words.as_ptr().cast::<u8>(),
+                        tmp.raw_words.len() * 4,
+                    )
                 };
-                if let Some(jobs_bda) = exec.write_host_staging(&rt.dev, raw_bytes, 16, false, tags)
+                if let Some(jobs_bda) =
+                    rings.write_host_staging(&rt.dev, raw_bytes, 16, false, tags)
                 {
-                    let decoded_bda = exec.decode_base_bda();
+                    let decoded_bda = rings.decode_base_bda();
                     mark(rec, "rt: decode", &String::new);
-                    for (title_bda, first, end) in runs {
+                    let mut wave_ran_decode = false;
+                    for &(title_bda, first, end) in &tmp.runs {
                         if rt.helpers.cmd_decode(
                             rec,
                             &DecodeParams {
@@ -4218,35 +4314,34 @@ pub(crate) fn execute_rt_batch(
                                 end,
                             },
                         ) {
+                            wave_ran_decode = true;
+                            ran_decode = true;
                             rt.helper_dispatches.fetch_add(1, Relaxed);
                             *recorded_gpu_work = true;
                         }
                     }
-                    VulkanRtHelpers::cmd_barrier_compute_to_as_build(rec);
+                    if wave_ran_decode {
+                        VulkanRtHelpers::cmd_barrier_compute_to_as_build(rec);
+                    }
                 }
             }
 
             // Build all BLASes in this sub-wave, batching independent triangle BLAS builds
             // into single `vkCmdBuildAccelerationStructuresKHR` calls (`cmd_build_blas_batch`)
             // and holding `rt.compaction` once for the entire wave instead of 2x per BLAS.
-            let mut compact_queries: Vec<(vk::AccelerationStructureKHR, u32)> = Vec::new();
+            let wave = &batch.bottoms[idx..wave_end];
+            tmp.compact_queries.clear();
             // The structures this sub-batch has written so far, by card address. The builds of
             // a batch have no barrier between them and the card may run them side by side: a
             // second build or update of a structure the batch already wrote (or an update that
             // reads one) flushes the batch first and waits behind an AS_BUILD -> AS_BUILD barrier.
-            let mut written: Vec<u64> = Vec::with_capacity(wave.len());
-            struct PendingBlas<'a> {
-                dst: vk::AccelerationStructureKHR,
-                src: Option<vk::AccelerationStructureKHR>,
-                geoms: &'a [TriangleGeometryDesc],
-                scratch_bda: u64,
-                flags: vk::BuildAccelerationStructureFlagsKHR,
-            }
-            let mut pending_batch: Vec<PendingBlas<'_>> = Vec::with_capacity(wave.len());
-            let mut batch_geoms: Vec<BlasGeometryInput> = Vec::new();
+            tmp.written.clear();
+            tmp.pending_batch.clear();
             let flush_blas_batch = |rec: &mut CommandRecorder<'_>,
-                                    pending: &mut Vec<PendingBlas<'_>>,
-                                    flat_geoms: &mut Vec<BlasGeometryInput>| {
+                                    wave: &[VkBottomJob],
+                                    pending: &mut Vec<PendingBlas>,
+                                    flat_geoms: &mut Vec<BlasGeometryInput>,
+                                    spans: &mut Vec<(usize, usize)>| {
                 if pending.is_empty() {
                     return;
                 }
@@ -4256,30 +4351,60 @@ pub(crate) fn execute_rt_batch(
                         rec,
                         p.dst,
                         p.src,
-                        p.geoms,
+                        wave[p.wave_idx].geoms.as_slice(),
                         p.scratch_bda,
                         p.flags,
                     );
                 } else {
                     flat_geoms.clear();
-                    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(pending.len());
+                    spans.clear();
                     for p in pending.iter() {
                         let s = flat_geoms.len();
-                        flat_geoms.extend(p.geoms.iter().copied().map(BlasGeometryInput::Triangles));
+                        flat_geoms.extend(
+                            wave[p.wave_idx]
+                                .geoms
+                                .iter()
+                                .copied()
+                                .map(BlasGeometryInput::Triangles),
+                        );
                         spans.push((s, flat_geoms.len()));
                     }
-                    let items: Vec<BlasBatchItem<'_>> = pending
-                        .iter()
-                        .zip(&spans)
-                        .map(|(p, &(s, e))| BlasBatchItem {
-                            geometries: &flat_geoms[s..e],
-                            flags: p.flags,
-                            dst: p.dst,
-                            src: p.src,
-                            scratch_bda: p.scratch_bda,
-                        })
-                        .collect();
-                    rt.engine.cmd_build_blas_batch(rec, &items);
+                    if pending.len() <= 64 {
+                        let mut stack_items = [BlasBatchItem {
+                            geometries: &[],
+                            flags: vk::BuildAccelerationStructureFlagsKHR::empty(),
+                            dst: vk::AccelerationStructureKHR::null(),
+                            src: None,
+                            scratch_bda: 0,
+                        }; 64];
+                        for (dst_item, (p, &(s, e))) in stack_items
+                            .iter_mut()
+                            .zip(pending.iter().zip(spans.iter()))
+                        {
+                            *dst_item = BlasBatchItem {
+                                geometries: &flat_geoms[s..e],
+                                flags: p.flags,
+                                dst: p.dst,
+                                src: p.src,
+                                scratch_bda: p.scratch_bda,
+                            };
+                        }
+                        rt.engine
+                            .cmd_build_blas_batch(rec, &stack_items[..pending.len()]);
+                    } else {
+                        let items: Vec<BlasBatchItem<'_>> = pending
+                            .iter()
+                            .zip(spans.iter())
+                            .map(|(p, &(s, e))| BlasBatchItem {
+                                geometries: &flat_geoms[s..e],
+                                flags: p.flags,
+                                dst: p.dst,
+                                src: p.src,
+                                scratch_bda: p.scratch_bda,
+                            })
+                            .collect();
+                        rt.engine.cmd_build_blas_batch(rec, &items);
+                    }
                 }
                 pending.clear();
             };
@@ -4287,8 +4412,8 @@ pub(crate) fn execute_rt_batch(
             let mut comp_guard = rt.compaction.lock().ok();
             let mut wave_builds = 0u64;
             let mut wave_updates = 0u64;
-            for ((b, geoms), &short) in wave.iter().zip(&patched_geoms).zip(&undecoded) {
-                if short {
+            for (wave_idx, b) in wave.iter().enumerate() {
+                if tmp.undecoded[wave_idx] {
                     continue;
                 }
                 // An update only of the very result the mirror chose to update, as the replay
@@ -4321,21 +4446,33 @@ pub(crate) fn execute_rt_batch(
                     }
                 };
                 let touched = [Some(b.dst_as.device_address), src_update_as.map(|a| a.device_address)];
-                if touched.iter().flatten().any(|at| written.contains(at)) {
-                    flush_blas_batch(rec, &mut pending_batch, &mut batch_geoms);
+                if touched.iter().flatten().any(|at| tmp.written.contains(at)) {
+                    flush_blas_batch(
+                        rec,
+                        wave,
+                        &mut tmp.pending_batch,
+                        &mut tmp.batch_geoms,
+                        &mut tmp.spans,
+                    );
                     VulkanRtEngine::cmd_barrier_as_build_to_as_build(rec);
-                    written.clear();
+                    tmp.written.clear();
                 }
-                written.push(b.dst_as.device_address);
-                let scratch_bda = match exec.alloc_scratch(scratch_size) {
+                tmp.written.push(b.dst_as.device_address);
+                let scratch_bda = match rings.alloc_scratch(scratch_size) {
                     Some(bda) => bda,
                     None => {
-                        flush_blas_batch(rec, &mut pending_batch, &mut batch_geoms);
+                        flush_blas_batch(
+                            rec,
+                            wave,
+                            &mut tmp.pending_batch,
+                            &mut tmp.batch_geoms,
+                            &mut tmp.spans,
+                        );
                         VulkanRtEngine::cmd_barrier_as_build_to_as_build(rec);
-                        exec.reset_scratch();
-                        written.clear();
-                        written.push(b.dst_as.device_address);
-                        match exec.alloc_scratch(scratch_size) {
+                        rings.reset_scratch();
+                        tmp.written.clear();
+                        tmp.written.push(b.dst_as.device_address);
+                        match rings.alloc_scratch(scratch_size) {
                             Some(bda) => bda,
                             None => continue,
                         }
@@ -4345,7 +4482,7 @@ pub(crate) fn execute_rt_batch(
                     let around = comp_guard
                         .as_ref()
                         .map_or(String::new(), |comp| comp.said_around(&b.dst_as));
-                    let first = geoms.first();
+                    let first = b.geoms.first();
                     format!(
                         "{} job={} expects={:?} dest={:#x} as={:#x}+{:#x} geoms={} prims={} v0={:#x} i0={:#x} scratch={scratch_bda:#x}+{scratch_size:#x} decoded_parts={} flags={:?} | {around}",
                         if src_update_as.is_some() { "update" } else { "build" },
@@ -4354,18 +4491,18 @@ pub(crate) fn execute_rt_batch(
                         b.dest_addr,
                         b.dst_as.device_address,
                         b.dst_as.size,
-                        geoms.len(),
-                        geoms.iter().map(|g| u64::from(g.primitive_count)).sum::<u64>(),
+                        b.geoms.len(),
+                        b.geoms.iter().map(|g| u64::from(g.primitive_count)).sum::<u64>(),
                         first.map_or(0, |g| g.vertex_bda),
                         first.map_or(0, |g| g.index_bda),
                         b.decode_parts.len(),
                         b.vk_flags,
                     )
                 });
-                pending_batch.push(PendingBlas {
+                tmp.pending_batch.push(PendingBlas {
+                    wave_idx,
                     dst: b.dst_as.handle,
                     src: src_update_as.map(|a| a.handle),
-                    geoms: geoms.as_slice(),
                     scratch_bda,
                     flags: b.vk_flags,
                 });
@@ -4388,12 +4525,18 @@ pub(crate) fn execute_rt_batch(
                         && let Some(q_idx) =
                             comp.alloc_slot(b.dest_addr, b.alloc, Arc::clone(&b.dst_as), last.serial, b.job)
                     {
-                        compact_queries.push((b.dst_as.handle, q_idx));
+                        tmp.compact_queries.push((b.dst_as.handle, q_idx));
                         tags.compaction_slots.push(q_idx);
                     }
                 }
             }
-            flush_blas_batch(rec, &mut pending_batch, &mut batch_geoms);
+            flush_blas_batch(
+                rec,
+                wave,
+                &mut tmp.pending_batch,
+                &mut tmp.batch_geoms,
+                &mut tmp.spans,
+            );
             if wave_builds > 0 {
                 rt.blas_builds.fetch_add(wave_builds, Relaxed);
             }
@@ -4401,16 +4544,45 @@ pub(crate) fn execute_rt_batch(
                 rt.blas_updates.fetch_add(wave_updates, Relaxed);
             }
 
-            // Barrier after BLAS builds before compaction queries or next wave / TLAS builds.
-            VulkanRtEngine::cmd_barrier_as_build_to_as_build(rec);
+            let wave_ran_blas = wave_builds > 0 || wave_updates > 0;
+            let is_last_wave = wave_end == batch.bottoms.len();
+            if wave_ran_blas {
+                if !tmp.compact_queries.is_empty() || !is_last_wave {
+                    // Barrier after BLAS builds before compaction queries or next wave.
+                    VulkanRtEngine::cmd_barrier_as_build_to_as_build(rec);
+                    rings.reset_scratch();
+                    blas_needs_as_barrier = false;
+                } else {
+                    // Last wave without compaction queries: omit standalone barrier so BLAS
+                    // builds overlap with `rt_leaves`/`rt_seal`/`rt_records` and either merge
+                    // into the pre-TLAS barrier or (for BLAS-only batches) rely on Step 6.
+                    blas_needs_as_barrier = true;
+                }
+            }
             mark(rec, "rt: wave done", &String::new);
 
-            if !compact_queries.is_empty()
+            if !tmp.compact_queries.is_empty()
                 && let Some(comp) = comp_guard.as_deref()
             {
-                for &(as_handle, q_idx) in &compact_queries {
-                    comp.pool.cmd_reset_range(rec, q_idx, 1);
-                    comp.pool.cmd_write_compacted_size(rec, as_handle, q_idx);
+                let queries = &tmp.compact_queries;
+                let mut run_start = 0usize;
+                while run_start < queries.len() {
+                    let first_q = queries[run_start].1;
+                    let mut run_end = run_start + 1;
+                    while run_end < queries.len()
+                        && first_q.checked_add((run_end - run_start) as u32)
+                            == Some(queries[run_end].1)
+                    {
+                        run_end += 1;
+                    }
+                    let run_len = (run_end - run_start) as u32;
+                    comp.pool.cmd_reset_range(rec, first_q, run_len);
+                    tmp.compact_handles.clear();
+                    tmp.compact_handles
+                        .extend(queries[run_start..run_end].iter().map(|&(h, _)| h));
+                    comp.pool
+                        .cmd_write_compacted_sizes(rec, &tmp.compact_handles, first_q);
+                    run_start = run_end;
                 }
             }
             drop(comp_guard);
@@ -4422,32 +4594,36 @@ pub(crate) fn execute_rt_batch(
     // -----------------------------------------------------------------------
     // 2. Leaves + Places Pass
     // -----------------------------------------------------------------------
-    mark(rec, "rt: leaves", &String::new);
-    let fills: Vec<&Fill> = batch
-        .bottoms
-        .iter()
-        .filter_map(|b| b.leaves.as_ref())
-        .collect();
-    let places: Vec<Places> = if batch.places_mode {
-        batch
-            .tops
-            .iter()
-            .filter_map(|t| match &t.kind {
-                VkTopJobKind::Card {
-                    slot, start, len, ..
-                } => Some(Places {
-                    slot: *slot,
-                    dest: *start,
-                    title_len: *len,
-                }),
-                _ => None,
-            })
-            .collect()
+    if crate::pipeline::vk_skip_sw_bvh() {
+        log_skip_sw_bvh_once();
     } else {
-        Vec::new()
-    };
-    if !fills.is_empty() || !places.is_empty() {
-        record_leaves_pass(rt, &mut exec, rec, &fills, &places, tags, recorded_gpu_work);
+        mark(rec, "rt: leaves", &String::new);
+        let fills: Vec<&Fill> = batch
+            .bottoms
+            .iter()
+            .filter_map(|b| b.leaves.as_ref())
+            .collect();
+        let places: Vec<Places> = if batch.places_mode {
+            batch
+                .tops
+                .iter()
+                .filter_map(|t| match &t.kind {
+                    VkTopJobKind::Card {
+                        slot, start, len, ..
+                    } => Some(Places {
+                        slot: *slot,
+                        dest: *start,
+                        title_len: *len,
+                    }),
+                    _ => None,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if !fills.is_empty() || !places.is_empty() {
+            record_leaves_pass(rt, &mut exec, rec, &fills, &places, tags, recorded_gpu_work);
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -4461,96 +4637,107 @@ pub(crate) fn execute_rt_batch(
         rows: u32,
         refused: u32,
     }
-    let mut vetoed = vec![false; batch.tops.len()];
     let mut card_prep: Vec<Option<PreparedCardTop>> = Vec::with_capacity(batch.tops.len());
     let mut allocated_card_inst = false;
-    for (n, top) in batch.tops.iter().enumerate() {
-        let VkTopJobKind::Card {
-            at,
-            count,
-            table,
-            table_frame,
-            table_gen,
-            verdict_cell,
-            slot,
-            ..
-        } = &top.kind
-        else {
-            if matches!(top.kind, VkTopJobKind::VetoClone) {
-                rt.records_veto_count.fetch_add(1, Relaxed);
-            }
-            card_prep.push(None);
-            continue;
-        };
-        let pages = vulkan_bridge::vk_card_pages_readonly(
-            *at,
-            u64::from(*count) * (INSTANCE_BYTES as u64),
-            RECORD_PAGES_MOST,
-        );
-        let Some(runs) = records::runs(*at, *count, crate::memory::PAGE, pages, |c| c.id)
-            .filter(|r| !r.is_empty() && (!batch.native_mode || *slot < seal::SLOTS))
-        else {
-            rt.records_verdicts
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .mark_unread(*verdict_cell, UNREAD_NO_COPY);
-            rt.leaves_unread_count.fetch_add(1, Relaxed);
-            rt.records_veto_count.fetch_add(1, Relaxed);
-            vetoed[n] = true;
-            card_prep.push(None);
-            continue;
-        };
-        let inst_bytes = u64::from(*count) * (INSTANCE_BYTES as u64);
-        let Some(dst_inst_bda) = exec.alloc_card_inst(inst_bytes) else {
-            rt.records_verdicts
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .mark_unread(*verdict_cell, UNREAD_NO_COPY);
-            rt.records_veto_count.fetch_add(1, Relaxed);
-            vetoed[n] = true;
-            card_prep.push(None);
-            continue;
-        };
-        allocated_card_inst = true;
-        // Upload or reuse cached `LookupTable` in host-visible staging ring.
-        let (lookup_bda, rows, refused) = match exec.cached_table {
-            Some((h, f, g, bda, r, rf))
-                if h == exec.half && f == *table_frame && g == *table_gen =>
-            {
-                (bda, r, rf)
-            }
-            _ => {
-                let bytes_len = table.bytes().max(INSTANCE_BYTES as u64) as usize;
-                let mut buf = vec![0u32; bytes_len.div_ceil(4)];
-                // SAFETY: `buf` has at least `table.bytes()` bytes.
-                unsafe { table.written(buf.as_mut_ptr()) };
-                let raw = unsafe {
-                    std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), buf.len() * 4)
-                };
-                let Some(bda) = exec.write_host_staging(&rt.dev, raw, 16, false, tags) else {
-                    rt.records_verdicts
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .mark_unread(*verdict_cell, UNREAD_NO_COPY);
+    let mut any_card_top_needs_records = false;
+    {
+        let ExecRings { rings, tmp } = &mut *exec;
+        tmp.vetoed.clear();
+        tmp.vetoed.resize(batch.tops.len(), false);
+        for (n, top) in batch.tops.iter().enumerate() {
+            let VkTopJobKind::Card {
+                at,
+                count,
+                table,
+                table_frame,
+                table_gen,
+                verdict_cell,
+                slot,
+                ..
+            } = &top.kind
+            else {
+                if matches!(top.kind, VkTopJobKind::VetoClone) {
                     rt.records_veto_count.fetch_add(1, Relaxed);
-                    vetoed[n] = true;
-                    card_prep.push(None);
-                    continue;
-                };
-                let rows = table.rows.len() as u32;
-                let refused = table.refused.len() as u32;
-                exec.cached_table =
-                    Some((exec.half, *table_frame, *table_gen, bda, rows, refused));
-                (bda, rows, refused)
-            }
-        };
-        card_prep.push(Some(PreparedCardTop {
-            runs,
-            dst_inst_bda,
-            lookup_bda,
-            rows,
-            refused,
-        }));
+                }
+                card_prep.push(None);
+                continue;
+            };
+            let pages = vulkan_bridge::vk_card_pages_readonly(
+                *at,
+                u64::from(*count) * (INSTANCE_BYTES as u64),
+                RECORD_PAGES_MOST,
+            );
+            let Some(runs) = records::runs(*at, *count, crate::memory::PAGE, pages, |c| c.id)
+                .filter(|r| !r.is_empty() && (!batch.native_mode || *slot < seal::SLOTS))
+            else {
+                rt.records_verdicts
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .mark_unread(*verdict_cell, UNREAD_NO_COPY);
+                rt.leaves_unread_count.fetch_add(1, Relaxed);
+                rt.records_veto_count.fetch_add(1, Relaxed);
+                tmp.vetoed[n] = true;
+                card_prep.push(None);
+                continue;
+            };
+            let inst_bytes = u64::from(*count) * (INSTANCE_BYTES as u64);
+            let Some(dst_inst_bda) = rings.alloc_card_inst(inst_bytes) else {
+                rt.records_verdicts
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .mark_unread(*verdict_cell, UNREAD_NO_COPY);
+                rt.records_veto_count.fetch_add(1, Relaxed);
+                tmp.vetoed[n] = true;
+                card_prep.push(None);
+                continue;
+            };
+            allocated_card_inst = true;
+            // Upload or reuse cached `LookupTable` in host-visible staging ring.
+            let (lookup_bda, rows, refused) = match rings.cached_table {
+                Some((h, f, g, bda, r, rf))
+                    if h == rings.half && f == *table_frame && g == *table_gen =>
+                {
+                    (bda, r, rf)
+                }
+                _ => {
+                    let bytes_len = table.bytes().max(INSTANCE_BYTES as u64) as usize;
+                    let word_len = bytes_len.div_ceil(4);
+                    tmp.table_words.clear();
+                    tmp.table_words.resize(word_len, 0);
+                    // SAFETY: `tmp.table_words` has at least `table.bytes()` bytes.
+                    unsafe { table.written(tmp.table_words.as_mut_ptr()) };
+                    let raw = unsafe {
+                        std::slice::from_raw_parts(
+                            tmp.table_words.as_ptr().cast::<u8>(),
+                            tmp.table_words.len() * 4,
+                        )
+                    };
+                    let Some(bda) = rings.write_host_staging(&rt.dev, raw, 16, false, tags) else {
+                        rt.records_verdicts
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .mark_unread(*verdict_cell, UNREAD_NO_COPY);
+                        rt.records_veto_count.fetch_add(1, Relaxed);
+                        tmp.vetoed[n] = true;
+                        card_prep.push(None);
+                        continue;
+                    };
+                    let rows = table.rows.len() as u32;
+                    let refused = table.refused.len() as u32;
+                    rings.cached_table =
+                        Some((rings.half, *table_frame, *table_gen, bda, rows, refused));
+                    (bda, rows, refused)
+                }
+            };
+            any_card_top_needs_records = true;
+            card_prep.push(Some(PreparedCardTop {
+                runs,
+                dst_inst_bda,
+                lookup_bda,
+                rows,
+                refused,
+            }));
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -4558,11 +4745,9 @@ pub(crate) fn execute_rt_batch(
     //    `rt_records`, because `rt_records(NATIVE=1)` reads bottom seals and
     //    clears `seals[slot]` on missing active instances!)
     // -----------------------------------------------------------------------
-    mark(rec, "rt: seal", &String::new);
+    let mut ran_seal = false;
     if batch.native_mode {
-        // Ensure `rt_decode` verdict writes are visible before `rt_seal` checks decode cells.
-        VulkanRtHelpers::cmd_barrier_compute_to_compute(rec);
-        let mut seal_items: Vec<seal::Item> = batch.queued_seals.clone();
+        let mut seal_items: Vec<seal::Item> = std::mem::take(&mut batch.queued_seals);
         seal_items.extend(batch.bottoms.iter().filter_map(|b| b.seal));
         for (n, top) in batch.tops.iter().enumerate() {
             match (&top.kind, top.seal) {
@@ -4574,7 +4759,7 @@ pub(crate) fn execute_rt_batch(
                 ) => {
                     seal_items.push(seal::Item::Row {
                         slot: *slot,
-                        whole: !vetoed[n],
+                        whole: !exec.tmp.vetoed[n],
                         start: *start,
                         frame: *frame,
                     });
@@ -4583,29 +4768,39 @@ pub(crate) fn execute_rt_batch(
                 (_, None) => {}
             }
         }
-        record_seal_pass(
-            rt,
-            &mut exec,
-            rec,
-            &seal_items,
-            verdicts_bda,
-            tags,
-            recorded_gpu_work,
-        );
+        if !seal_items.is_empty() {
+            mark(rec, "rt: seal", &String::new);
+            if ran_decode {
+                // Ensure `rt_decode` verdict writes are visible before `rt_seal` checks decode cells.
+                VulkanRtHelpers::cmd_barrier_compute_to_compute(rec);
+            }
+            ran_seal = record_seal_pass(
+                rt,
+                &mut exec,
+                rec,
+                &seal_items,
+                verdicts_bda,
+                tags,
+                recorded_gpu_work,
+            );
+        }
     }
 
     // -----------------------------------------------------------------------
-    // 5. Records Pass (for non-vetoed `Card` top levels) + Top-level builds
+    // 5. Records Pass (for non-vetoed `Card` top levels) + Batched Top-level builds
     // -----------------------------------------------------------------------
-    mark(rec, "rt: records", &String::new);
+    let mut ran_records = false;
     if !batch.tops.is_empty() {
+        mark(rec, "rt: records", &String::new);
+        if ran_seal && any_card_top_needs_records {
+            // Ensure `rt_seal` updates to `seals_bda` are visible before `rt_records(NATIVE=1)` reads them.
+            VulkanRtHelpers::cmd_barrier_compute_to_compute(rec);
+        }
         let seals_bda = rt
             .leaves_seal_buf
             .as_ref()
             .map_or(0, |b| b.device_address + LEAF_TABLE_BYTES);
         let veto_bottom_bda = rt.veto_blas.device_address;
-
-        let mut ran_records = false;
 
         for (n, top) in batch.tops.iter().enumerate() {
             let (
@@ -4673,19 +4868,66 @@ pub(crate) fn execute_rt_batch(
             }
         }
 
-        if ran_records {
+        let ExecRings { rings, tmp } = &mut *exec;
+        let any_tlas_build = batch.tops.iter().enumerate().any(|(n, top)| {
+            !tmp.vetoed[n] && !matches!(top.kind, VkTopJobKind::VetoClone)
+        });
+        if ran_records && blas_needs_as_barrier {
+            // Single merged barrier covering both deferred last-wave BLAS builds and `rt_records`.
+            rec.memory_barrier(
+                vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR
+                    | vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR
+                    | vk::AccessFlags2::SHADER_WRITE,
+                vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR,
+                vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR
+                    | vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR
+                    | vk::AccessFlags2::SHADER_READ,
+            );
+            rings.reset_scratch();
+            blas_needs_as_barrier = false;
+        } else if ran_records {
             VulkanRtHelpers::cmd_barrier_compute_to_as_build(rec);
+        } else if blas_needs_as_barrier && any_tlas_build {
+            VulkanRtEngine::cmd_barrier_as_build_to_as_build(rec);
+            rings.reset_scratch();
+            blas_needs_as_barrier = false;
         }
 
         let tlas_flags = vk_build_flags(TOP_FLAGS, false);
+        tmp.tlas_batch.clear();
+        tmp.tlas_written.clear();
+        let mut had_tlas_clone = false;
+
+        let flush_tlas_batch =
+            |rec: &mut CommandRecorder<'_>,
+             batch_items: &mut Vec<TlasBatchItem>,
+             mark: &mut dyn FnMut(&mut CommandRecorder<'_>, &'static str, &dyn Fn() -> String)| {
+                if batch_items.is_empty() {
+                    return;
+                }
+                mark(rec, "rt: top build", &String::new);
+                rt.engine.cmd_build_tlas_batch(rec, batch_items);
+                rt.tlas_builds.fetch_add(batch_items.len() as u64, Relaxed);
+                batch_items.clear();
+            };
+
         for (n, top) in batch.tops.iter().enumerate() {
-            if vetoed[n] || matches!(top.kind, VkTopJobKind::VetoClone) {
+            let dst_addr = top.dst_as.device_address;
+            if tmp.vetoed[n] || matches!(top.kind, VkTopJobKind::VetoClone) {
+                if tmp.tlas_written.contains(&dst_addr) {
+                    flush_tlas_batch(rec, &mut tmp.tlas_batch, mark);
+                    VulkanRtEngine::cmd_barrier_build_to_build(rec);
+                    tmp.tlas_written.clear();
+                }
                 rt.engine.cmd_copy_handle(
                     rec,
                     rt.veto_tlas.handle,
                     top.dst_as.handle,
                     vk::CopyAccelerationStructureModeKHR::CLONE,
                 );
+                tmp.tlas_written.push(dst_addr);
+                had_tlas_clone = true;
                 rt.tlas_builds.fetch_add(1, Relaxed);
                 *recorded_gpu_work = true;
                 continue;
@@ -4698,15 +4940,23 @@ pub(crate) fn execute_rt_batch(
                             records.len() * INSTANCE_BYTES,
                         )
                     };
-                    let Some(bda) = exec.write_host_staging(&rt.dev, raw, INSTANCE_ALIGN, true, tags)
+                    let Some(bda) =
+                        rings.write_host_staging(&rt.dev, raw, INSTANCE_ALIGN, true, tags)
                     else {
                         rt.records_veto_count.fetch_add(1, Relaxed);
+                        if tmp.tlas_written.contains(&dst_addr) {
+                            flush_tlas_batch(rec, &mut tmp.tlas_batch, mark);
+                            VulkanRtEngine::cmd_barrier_build_to_build(rec);
+                            tmp.tlas_written.clear();
+                        }
                         rt.engine.cmd_copy_handle(
                             rec,
                             rt.veto_tlas.handle,
                             top.dst_as.handle,
                             vk::CopyAccelerationStructureModeKHR::CLONE,
                         );
+                        tmp.tlas_written.push(dst_addr);
+                        had_tlas_clone = true;
                         *recorded_gpu_work = true;
                         continue;
                     };
@@ -4718,43 +4968,52 @@ pub(crate) fn execute_rt_batch(
                 ),
                 VkTopJobKind::VetoClone => unreachable!(),
             };
-            let scratch_bda = match exec.alloc_scratch(top.scratch_size) {
+            if tmp.tlas_written.contains(&dst_addr) {
+                flush_tlas_batch(rec, &mut tmp.tlas_batch, mark);
+                if had_tlas_clone {
+                    VulkanRtEngine::cmd_barrier_build_to_build(rec);
+                    had_tlas_clone = false;
+                } else {
+                    VulkanRtEngine::cmd_barrier_as_build_to_as_build(rec);
+                }
+                tmp.tlas_written.clear();
+            }
+            let scratch_bda = match rings.alloc_scratch(top.scratch_size) {
                 Some(bda) => bda,
                 None => {
-                    VulkanRtEngine::cmd_barrier_as_build_to_as_build(rec);
-                    exec.reset_scratch();
-                    match exec.alloc_scratch(top.scratch_size) {
+                    flush_tlas_batch(rec, &mut tmp.tlas_batch, mark);
+                    if had_tlas_clone {
+                        VulkanRtEngine::cmd_barrier_build_to_build(rec);
+                        had_tlas_clone = false;
+                    } else {
+                        VulkanRtEngine::cmd_barrier_as_build_to_as_build(rec);
+                    }
+                    rings.reset_scratch();
+                    tmp.tlas_written.clear();
+                    match rings.alloc_scratch(top.scratch_size) {
                         Some(bda) => bda,
                         None => continue,
                     }
                 }
             };
-            mark(rec, "rt: top build", &String::new);
-            rt.engine.cmd_build_tlas_handle(
-                rec,
-                top.dst_as.handle,
-                None,
+            tmp.tlas_batch.push(TlasBatchItem {
+                dst: top.dst_as.handle,
+                src: None,
                 instances_bda,
-                count,
+                instance_count: count,
                 scratch_bda,
-                tlas_flags,
-            );
-            rt.tlas_builds.fetch_add(1, Relaxed);
+                flags: tlas_flags,
+            });
+            tmp.tlas_written.push(dst_addr);
             *recorded_gpu_work = true;
             let _ = top.slot;
         }
+        flush_tlas_batch(rec, &mut tmp.tlas_batch, mark);
+
         // Reset card instance ring after TLAS builds in this batch consumed it.
+        // WAR synchronization (`AS_BUILD -> COMPUTE(SHADER_WRITE)`) is covered by Step 6 below.
         if ran_records || allocated_card_inst {
-            if ran_records {
-                rec.memory_barrier(
-                    vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR,
-                    vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR
-                        | vk::AccessFlags2::SHADER_READ,
-                    vk::PipelineStageFlags2::COMPUTE_SHADER,
-                    vk::AccessFlags2::SHADER_WRITE,
-                );
-            }
-            exec.reset_card_inst();
+            rings.reset_card_inst();
         }
     }
 
@@ -4770,18 +5029,22 @@ pub(crate) fn execute_rt_batch(
         if rec.device().caps.has_mesh_shader {
             dst_stage |= vk::PipelineStageFlags2::MESH_SHADER_EXT;
         }
+        let mut dst_access = vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR
+            | vk::AccessFlags2::SHADER_READ
+            | vk::AccessFlags2::HOST_READ;
+        if ran_records {
+            dst_access |= vk::AccessFlags2::SHADER_WRITE;
+        }
         rec.memory_barrier(
             vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR
                 | vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_COPY_KHR
                 | vk::PipelineStageFlags2::COMPUTE_SHADER,
             vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR | vk::AccessFlags2::SHADER_WRITE,
             dst_stage,
-            vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR
-                | vk::AccessFlags2::SHADER_READ
-                | vk::AccessFlags2::HOST_READ,
+            dst_access,
         );
     }
-    let _ = frame;
+    let _ = (frame, blas_needs_as_barrier);
 }
 
 pub(crate) fn execute_rt_copy_as(
@@ -4910,7 +5173,7 @@ pub(crate) fn on_batch_submitted(tags: VkRtBatchSubmitTags, submit_seq: u64) {
         && let Ok(mut exec) = rt.exec.lock()
     {
         for buf in tags.overflow_staging {
-            exec.in_flight_overflow.push((submit_seq, buf));
+            exec.rings.in_flight_overflow.push((submit_seq, buf));
         }
     }
 }
@@ -4924,9 +5187,11 @@ pub(crate) fn on_frame_advance(frame: u64, done_seq: u64, cur_submit_seq: u64, f
         return;
     };
     if let Ok(mut exec) = rt.exec.lock() {
-        exec.in_flight_overflow.retain(|(seq, _)| *seq > done_seq);
+        exec.rings
+            .in_flight_overflow
+            .retain(|(seq, _)| *seq > done_seq);
         if flip_rings {
-            exec.flip();
+            exec.rings.flip();
         }
     }
     if let Ok(mut bp) = rt.blas_pool.lock() {
@@ -5032,6 +5297,7 @@ pub(crate) fn on_frame_advance(frame: u64, done_seq: u64, cur_submit_seq: u64, f
             && let Ok(mut comp) = rt.compaction.lock()
         {
             comp.ready_copies.extend(prepared);
+            HAS_PENDING_COMPACTIONS.store(true, Release);
         }
     }
 }

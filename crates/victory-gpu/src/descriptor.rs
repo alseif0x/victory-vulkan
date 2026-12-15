@@ -1125,7 +1125,7 @@ pub(crate) fn sync_heaps() {
             }
         };
         const INLINE_SYNC_BYTES: usize = 32768;
-        const INLINE_SYNC_RECORDS: usize = 256;
+        const INLINE_SYNC_RECORDS: usize = 512;
         let num_chunks = caller.parts.len().div_ceil(pages_a_job);
         let total_bytes: usize = caller.parts.iter().map(|&(a, b)| b.saturating_sub(a)).sum();
         let total_records = total_bytes / (step as usize).max(1);
@@ -1450,7 +1450,7 @@ const SYNC_AT_A_TIME: usize = 256;
 #[cfg(windows)]
 const SYNC_PAGES_FINE: usize = 2;
 #[cfg(windows)]
-const SYNC_AT_A_TIME_FINE: usize = 64;
+const SYNC_AT_A_TIME_FINE: usize = 256;
 
 /// Pages and records [`sync_heaps`] gives a thread at a time
 /// (`VICTORY_SYNC_FINE=1`: [`SYNC_PAGES_FINE`] and [`SYNC_AT_A_TIME_FINE`];

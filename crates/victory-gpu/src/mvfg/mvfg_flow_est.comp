@@ -1,5 +1,5 @@
-// mvfg_flow_est.comp - Coarse-to-fine optical flow estimator + optional external
-// NVIDIA VK_NV_optical_flow (OFA) hardware flow input blend.
+// mvfg_flow_est.comp - Coarse-to-fine optical flow estimator + hardware NVIDIA
+// VK_NV_optical_flow (OFA) bidirectional S10.5 integer flow input & L0 direct refine.
 //
 // Estimates motion vector m(p) in current-level pixels such that:
 //   tgt_luma(p + m(p)) ~= ref_luma(p)
@@ -7,6 +7,11 @@
 //   so m points B -> A (matching mvfg.hlsl's A(p + m(p)) = B(p) convention).
 // - Forward pass  (is_forward == 1): ref = prev_luma (A), tgt = curr_luma (B),
 //   so m points A -> B (used for forward-backward occlusion/disocclusion confidence).
+//
+// Hardware OFA mode (`F_OFA_DIRECT`):
+//   Skips coarse software pyramid levels l=4..1 and refines Level 0 directly from
+//   hardware `VK_FORMAT_R16G16_S10_5_NV` (OpTypeInt `itexture2D` in `GENERAL` layout,
+//   sampled via `texelFetch`, scaled by `1/128` for 4x4 L0 grid).
 //
 // Compiled with:
 //   glslangValidator -V --target-env vulkan1.3 mvfg_flow_est.comp -o mvfg_flow_est.spv
@@ -19,9 +24,9 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 layout(push_constant) uniform FlowEstParams {
     uvec2 level_size;
     uvec2 coarse_size;
-    vec2 ofa_scale;    // converts external OFA flow sample to current level pixels
+    vec2 ofa_scale;    // converts raw S10.5 int16 OFA texels to current level pixels (1/128 at 4x4 L0)
     float ofa_blend;   // blend weight for verified external OFA flow (0.0..1.0)
-    uint flags;        // bit 0: has_coarse, bit 1: has_ofa_flow, bit 2: is_forward, bit 3: ofa_invert_sign
+    uint flags;        // bit 0: has_coarse, bit 1: has_ofa, bit 2: is_forward, bit 3: ofa_invert, bit 4: ofa_direct
     float max_flow;    // max flow vector component in level pixels
     uint _pad0;
     uint _pad1;
@@ -32,13 +37,15 @@ layout(push_constant) uniform FlowEstParams {
 #define F_HAS_OFA    2u
 #define F_IS_FORWARD 4u
 #define F_OFA_INVERT 8u
+#define F_OFA_DIRECT 16u
 
 layout(set = 0, binding = 0) uniform sampler sampLinearClamp;
 layout(set = 0, binding = 1) uniform texture2D ref_luma;
 layout(set = 0, binding = 2) uniform texture2D tgt_luma;
 layout(set = 0, binding = 3) uniform texture2D coarse_flow;
-layout(set = 0, binding = 4) uniform texture2D ofa_flow;
-layout(set = 0, binding = 5, rgba16f) writeonly uniform image2D dst_flow;
+layout(set = 0, binding = 4) uniform itexture2D ofa_bwd; // B -> A hardware OFA flow (GENERAL layout)
+layout(set = 0, binding = 5) uniform itexture2D ofa_fwd; // A -> B hardware OFA flow (GENERAL layout)
+layout(set = 0, binding = 6, rgba16f) writeonly uniform image2D dst_flow;
 
 vec2 sample_tgt(vec2 pos, vec2 inv_sz) {
     vec2 uv = clamp((pos + 0.5) * inv_sz, vec2(0.0), vec2(1.0));
@@ -58,6 +65,52 @@ float patch_cost(ivec2 p, vec2 mv, vec2 ref_patch[9], vec2 inv_sz) {
         }
     }
     return cost / 9.5;
+}
+
+// Integer texelFetch from VK_FORMAT_R16G16_S10_5_NV / R16G16_SINT in GENERAL layout.
+vec2 fetch_ofa_mv(ivec2 ofa_coord, ivec2 ofa_max) {
+    ivec2 c = clamp(ofa_coord, ivec2(0), ofa_max);
+    ivec2 raw = ((flags & F_IS_FORWARD) != 0u)
+        ? texelFetch(ofa_fwd, c, 0).xy
+        : texelFetch(ofa_bwd, c, 0).xy;
+    vec2 mv = vec2(raw) * ofa_scale;
+    if ((flags & F_OFA_INVERT) != 0u) {
+        mv = -mv;
+    }
+    return clamp(mv, vec2(-max_flow), vec2(max_flow));
+}
+
+// Branchless 3-element sort + exact component-wise median of 9 vec2 vectors.
+void sort3_vec2(inout vec2 a, inout vec2 b, inout vec2 c) {
+    vec2 t;
+    t = min(a, b); b = max(a, b); a = t;
+    t = min(b, c); c = max(b, c); b = t;
+    t = min(a, b); b = max(a, b); a = t;
+}
+
+vec2 med3_vec2(vec2 a, vec2 b, vec2 c) {
+    return max(min(a, b), min(max(a, b), c));
+}
+
+vec2 median9_vec2(vec2 v[9]) {
+    vec2 a0 = v[0], a1 = v[1], a2 = v[2];
+    vec2 b0 = v[3], b1 = v[4], b2 = v[5];
+    vec2 c0 = v[6], c1 = v[7], c2 = v[8];
+    sort3_vec2(a0, a1, a2);
+    sort3_vec2(b0, b1, b2);
+    sort3_vec2(c0, c1, c2);
+    vec2 max_of_mins = max(a0, max(b0, c0));
+    vec2 med_of_meds = med3_vec2(a1, b1, c1);
+    vec2 min_of_maxs = min(a2, min(b2, c2));
+    return med3_vec2(max_of_mins, med_of_meds, min_of_maxs);
+}
+
+// Smooth spatial deviation penalty relative to the 3x3 OFA median: rejects isolated
+// 4x4 dark-area outliers (tiny patch_cost delta) while allowing high-contrast thin
+// moving edges (large patch_cost drop) to remain crisp.
+float ofa_dev_penalty(vec2 mv, vec2 med) {
+    float dev = length(mv - med);
+    return min(0.0015 * dev + 0.006 * max(dev - 1.0, 0.0), 0.06);
 }
 
 void main() {
@@ -82,56 +135,149 @@ void main() {
     vec2 prior_mv = vec2(0.0);
     vec2 best_mv = vec2(0.0);
     float best_cost = patch_cost(p, vec2(0.0), ref_patch, inv_sz);
+    float best_photo_cost = best_cost;
 
-    if ((flags & F_HAS_COARSE) != 0u) {
-        // Test 5 coarse candidates (center + 4 cardinals) for spatial propagation across
-        // motion boundaries, plus (0, 0) already evaluated above.
-        ivec2 cp = min(p / 2, ivec2(coarse_size) - ivec2(1));
-        ivec2 max_c = ivec2(coarse_size) - ivec2(1);
-        const ivec2 OFF[5] = ivec2[5](
-            ivec2(0, 0), ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1)
-        );
-        for (int i = 0; i < 5; ++i) {
-            vec2 cmv = texelFetch(coarse_flow, clamp(cp + OFF[i], ivec2(0), max_c), 0).xy * 2.0;
-            cmv = clamp(cmv, vec2(-max_flow), vec2(max_flow));
-            if (i == 0) {
-                prior_mv = cmv;
-            }
-            float c = patch_cost(p, cmv, ref_patch, inv_sz) + 0.0008 * length(cmv - prior_mv);
-            if (c < best_cost) {
-                best_cost = c;
-                best_mv = cmv;
-            }
-        }
-    } else {
-        // Coarsest pyramid level: wide radius search (+/- 6 coarse cells in step 2).
-        for (int dy = -6; dy <= 6; dy += 2) {
-            for (int dx = -6; dx <= 6; dx += 2) {
-                if (dx == 0 && dy == 0) continue;
-                vec2 cand = vec2(float(dx), float(dy));
-                float c = patch_cost(p, cand, ref_patch, inv_sz) + 0.0015 * length(cand);
-                if (c < best_cost) {
-                    best_cost = c;
-                    best_mv = cand;
-                }
-            }
-        }
-        prior_mv = best_mv;
-    }
-
-    // Two-stage diamond/box refinement (step 2, then step 1).
+    const ivec2 OFF[5] = ivec2[5](
+        ivec2(0, 0), ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1)
+    );
     const ivec2 DIRS[8] = ivec2[8](
         ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1),
         ivec2(1, 1), ivec2(-1, 1), ivec2(1, -1), ivec2(-1, -1)
     );
-    for (int step = 2; step >= 1; --step) {
-        vec2 center = best_mv;
-        for (int i = 0; i < 8; ++i) {
-            vec2 cand = clamp(center + vec2(DIRS[i]) * float(step), vec2(-max_flow), vec2(max_flow));
-            float c = patch_cost(p, cand, ref_patch, inv_sz) + 0.0012 * length(cand - prior_mv);
+
+    bool ofa_direct = ((flags & F_OFA_DIRECT) != 0u) && ((flags & F_HAS_OFA) != 0u);
+    float ofa_conf_damp = 1.0;
+
+    if (ofa_direct) {
+        // Hardware OFA-direct L0 refine mode:
+        // 1. Fetch 3x3 raw hardware OFA neighborhood and compute exact component-wise median
+        //    to eliminate isolated 4x4 dark-area / specular block outliers.
+        // 2. Measure 3x3 vector spread + inlier ratio to dampen confidence on chaotic blocks.
+        // 3. Evaluate (0,0), median, raw center + 4 cardinal neighbors (with spatial penalty
+        //    vs median so valid thin moving edges stay crisp), then step-1 + sub-pixel refine.
+        ivec2 ofa_size = ((flags & F_IS_FORWARD) != 0u)
+            ? textureSize(ofa_fwd, 0)
+            : textureSize(ofa_bwd, 0);
+        ivec2 ofa_max = max(ofa_size - ivec2(1), ivec2(0));
+        ivec2 ofa_p = clamp((p * ofa_size) / max(ivec2(level_size), ivec2(1)), ivec2(0), ofa_max);
+
+        vec2 ofa_n[9];
+        int ni = 0;
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                ofa_n[ni++] = fetch_ofa_mv(ofa_p + ivec2(dx, dy), ofa_max);
+            }
+        }
+        vec2 ofa_med = median9_vec2(ofa_n);
+
+        float med_speed = length(ofa_med);
+        float tol = max(1.0, 0.25 * med_speed);
+        float dev_sum = 0.0;
+        float dev_max = 0.0;
+        float inlier_sum = 0.0;
+        for (int i = 0; i < 9; ++i) {
+            float d = length(ofa_n[i] - ofa_med);
+            dev_sum += d;
+            dev_max = max(dev_max, d);
+            inlier_sum += 1.0 - smoothstep(tol * 0.5, tol * 1.5, d);
+        }
+        float ofa_avg_dev = dev_sum / 9.0;
+        float ofa_inlier_frac = inlier_sum / 9.0;
+
+        float spread_norm = ofa_avg_dev / max(1.5, 0.35 * med_speed + 1.0);
+        float spread_chaos = smoothstep(1.15, 2.8, spread_norm) * smoothstep(2.5, 6.0, dev_max);
+        float inlier_chaos = (1.0 - smoothstep(0.22, 0.52, ofa_inlier_frac)) * smoothstep(1.5, 4.5, dev_max);
+        float ofa_chaos = max(spread_chaos, inlier_chaos);
+        ofa_conf_damp = 1.0 - 0.72 * ofa_chaos;
+
+        prior_mv = ofa_med;
+        {
+            float pc = patch_cost(p, ofa_med, ref_patch, inv_sz);
+            if (pc < best_cost) {
+                best_cost = pc;
+                best_photo_cost = pc;
+                best_mv = ofa_med;
+            }
+        }
+
+        // Test raw center (idx 4) and 4 cardinal neighbors (5, 3, 7, 1) with smoothness penalty
+        // relative to the 3x3 median so thin crisp edges win while 4x4 outliers are rejected.
+        const int CAND_IDX[5] = int[5](4, 5, 3, 7, 1);
+        for (int i = 0; i < 5; ++i) {
+            vec2 omv = ofa_n[CAND_IDX[i]];
+            if (length(omv - ofa_med) < 0.125) {
+                continue;
+            }
+            float pc = patch_cost(p, omv, ref_patch, inv_sz);
+            float c = pc + ofa_dev_penalty(omv, ofa_med);
             if (c < best_cost) {
                 best_cost = c;
+                best_photo_cost = pc;
+                best_mv = omv;
+            }
+        }
+
+        // Single-ring step-1 local refinement around the winning candidate.
+        vec2 center = best_mv;
+        for (int i = 0; i < 8; ++i) {
+            vec2 cand = clamp(center + vec2(DIRS[i]), vec2(-max_flow), vec2(max_flow));
+            float pc = patch_cost(p, cand, ref_patch, inv_sz);
+            float c = pc + ofa_dev_penalty(cand, ofa_med);
+            if (c < best_cost) {
+                best_cost = c;
+                best_photo_cost = pc;
                 best_mv = cand;
+            }
+        }
+    } else {
+        // Software coarse-to-fine pyramid fallback.
+        if ((flags & F_HAS_COARSE) != 0u) {
+            ivec2 cp = min(p / 2, ivec2(coarse_size) - ivec2(1));
+            ivec2 max_c = ivec2(coarse_size) - ivec2(1);
+            for (int i = 0; i < 5; ++i) {
+                vec2 cmv = texelFetch(coarse_flow, clamp(cp + OFF[i], ivec2(0), max_c), 0).xy * 2.0;
+                cmv = clamp(cmv, vec2(-max_flow), vec2(max_flow));
+                if (i == 0) {
+                    prior_mv = cmv;
+                }
+                float pc = patch_cost(p, cmv, ref_patch, inv_sz);
+                float c = pc + 0.0008 * length(cmv - prior_mv);
+                if (c < best_cost) {
+                    best_cost = c;
+                    best_photo_cost = pc;
+                    best_mv = cmv;
+                }
+            }
+        } else {
+            // Coarsest pyramid level: wide radius search (+/- 6 coarse cells in step 2).
+            for (int dy = -6; dy <= 6; dy += 2) {
+                for (int dx = -6; dx <= 6; dx += 2) {
+                    if (dx == 0 && dy == 0) continue;
+                    vec2 cand = vec2(float(dx), float(dy));
+                    float pc = patch_cost(p, cand, ref_patch, inv_sz);
+                    float c = pc + 0.0015 * length(cand);
+                    if (c < best_cost) {
+                        best_cost = c;
+                        best_photo_cost = pc;
+                        best_mv = cand;
+                    }
+                }
+            }
+            prior_mv = best_mv;
+        }
+
+        // Two-stage diamond/box refinement (step 2, then step 1).
+        for (int step = 2; step >= 1; --step) {
+            vec2 center = best_mv;
+            for (int i = 0; i < 8; ++i) {
+                vec2 cand = clamp(center + vec2(DIRS[i]) * float(step), vec2(-max_flow), vec2(max_flow));
+                float pc = patch_cost(p, cand, ref_patch, inv_sz);
+                float c = pc + 0.0012 * length(cand - prior_mv);
+                if (c < best_cost) {
+                    best_cost = c;
+                    best_photo_cost = pc;
+                    best_mv = cand;
+                }
             }
         }
     }
@@ -141,31 +287,26 @@ void main() {
     float cx_p = patch_cost(p, best_mv + vec2( 0.5, 0.0), ref_patch, inv_sz);
     float cy_m = patch_cost(p, best_mv + vec2(0.0, -0.5), ref_patch, inv_sz);
     float cy_p = patch_cost(p, best_mv + vec2(0.0,  0.5), ref_patch, inv_sz);
-    float dx_sub = 0.25 * (cx_m - cx_p) / max(cx_m + cx_p - 2.0 * best_cost, 1e-4);
-    float dy_sub = 0.25 * (cy_m - cy_p) / max(cy_m + cy_p - 2.0 * best_cost, 1e-4);
+    float dx_sub = 0.25 * (cx_m - cx_p) / max(cx_m + cx_p - 2.0 * best_photo_cost, 1e-4);
+    float dy_sub = 0.25 * (cy_m - cy_p) / max(cy_m + cy_p - 2.0 * best_photo_cost, 1e-4);
     best_mv += clamp(vec2(dx_sub, dy_sub), vec2(-0.5), vec2(0.5));
     best_mv = clamp(best_mv, vec2(-max_flow), vec2(max_flow));
 
-    // Optional external NVIDIA VK_NV_optical_flow (OFA) hardware motion-vector blend.
-    if ((flags & F_HAS_OFA) != 0u && ofa_blend > 0.0) {
-        vec2 uv = (vec2(gid) + 0.5) * inv_sz;
-        vec2 ofa_raw = textureLod(sampler2D(ofa_flow, sampLinearClamp), uv, 0.0).xy;
-        vec2 ofa_mv = ofa_raw * ofa_scale;
-        bool flip = ((flags & F_IS_FORWARD) != 0u) != ((flags & F_OFA_INVERT) != 0u);
-        if (flip) {
-            ofa_mv = -ofa_mv;
-        }
-        ofa_mv = mix(ofa_mv, best_mv, isnan(ofa_mv));
-        ofa_mv = mix(ofa_mv, best_mv, isinf(ofa_mv));
-        ofa_mv = clamp(ofa_mv, vec2(-max_flow), vec2(max_flow));
-
+    // Hybrid blend when OFA is supplied alongside a software pyramid (non-direct mode).
+    if (!ofa_direct && (flags & F_HAS_OFA) != 0u && ofa_blend > 0.0) {
+        ivec2 ofa_size = ((flags & F_IS_FORWARD) != 0u)
+            ? textureSize(ofa_fwd, 0)
+            : textureSize(ofa_bwd, 0);
+        ivec2 ofa_max = max(ofa_size - ivec2(1), ivec2(0));
+        ivec2 ofa_p = clamp((p * ofa_size) / max(ivec2(level_size), ivec2(1)), ivec2(0), ofa_max);
+        vec2 ofa_mv = fetch_ofa_mv(ofa_p, ofa_max);
         float ofa_cost = patch_cost(p, ofa_mv, ref_patch, inv_sz);
-        if (ofa_cost <= best_cost * 1.2 + 0.015) {
+        if (ofa_cost <= best_photo_cost * 1.2 + 0.015) {
             best_mv = mix(best_mv, ofa_mv, clamp(ofa_blend, 0.0, 1.0));
-            best_cost = min(best_cost, ofa_cost);
+            best_photo_cost = min(best_photo_cost, ofa_cost);
         }
     }
 
-    float conf = clamp(1.0 - best_cost * 4.5, 0.0, 1.0);
+    float conf = clamp(1.0 - best_photo_cost * 4.5, 0.0, 1.0) * ofa_conf_damp;
     imageStore(dst_flow, p, vec4(best_mv, conf, 1.0));
 }

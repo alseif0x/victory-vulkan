@@ -2483,22 +2483,19 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
     if let Some(list) = host_list(this)
         && dst != 0
         && src != 0
+        && len != 0
+        && dst.checked_add(len).is_some()
+        && src.checked_add(len).is_some()
+        && let Ok(len_usize) = usize::try_from(len)
+        && (dst as usize).checked_add(len_usize).is_some()
+        && (src as usize).checked_add(len_usize).is_some()
     {
         crate::vulkan_bridge::record_copy_buffer(list.vk_id(), src, dst, len);
-        let len = len as usize;
-        if list.place_copy(dst as usize, src as usize, len) {
+        if list.place_copy(dst as usize, src as usize, len_usize) {
             with_state(this, |_, state| state.copied());
             return;
         }
-        list.defer_copy_memory(dst as usize, len, move || {
-            if crate::texture::committed(src as *const u8, len)
-                && crate::texture::committed(dst as *const u8, len)
-            {
-                // SAFETY: both ranges are committed title memory.
-                unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len) };
-                crate::watch::wrote(dst as usize, len);
-            }
-        });
+        list.defer_copy_memory(dst, src, len_usize);
     }
     #[cfg(not(windows))]
     let _ = (this, dst, src, len);
