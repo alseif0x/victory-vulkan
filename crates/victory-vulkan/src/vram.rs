@@ -5,7 +5,7 @@
 //! blocks and recycling freed ranges immediately with zero extra driver allocations.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -141,9 +141,41 @@ struct PoolInner {
     next_block_id: u64,
     pools: HashMap<(u32, u8), Vec<VramBlock>>,
     oom_cooldown: HashMap<u32, Instant>,
+    /// Pool keys `(mem_type_index, pool_class)` that currently have a thread executing
+    /// `vkAllocateMemory` outside `inner` for a new pooled block.
+    growing_pools: Vec<(u32, u8)>,
     total_block_bytes: u64,
     used_bytes: u64,
     live_allocations: u64,
+}
+
+impl PoolInner {
+    fn try_alloc_existing(
+        &mut self,
+        pool_key: (u32, u8),
+        req_size: u64,
+        align: u64,
+    ) -> Option<VramAllocation> {
+        let blocks = self.pools.get_mut(&pool_key)?;
+        for blk in blocks.iter_mut() {
+            if !blk.dedicated
+                && let Some(offset) = blk.try_alloc(req_size, align)
+            {
+                let alloc = VramAllocation {
+                    block_id: blk.id,
+                    memory: blk.memory,
+                    offset,
+                    size: req_size,
+                    mem_type_index: pool_key.0,
+                    pool_class: pool_key.1,
+                };
+                self.used_bytes += req_size;
+                self.live_allocations += 1;
+                return Some(alloc);
+            }
+        }
+        None
+    }
 }
 
 /// Thread-safe `DEVICE_LOCAL` VRAM block sub-allocator.
@@ -151,6 +183,7 @@ pub struct VramAllocator {
     block_size: u64,
     granularity: u64,
     inner: Mutex<PoolInner>,
+    grow_cv: Condvar,
 }
 
 impl VramAllocator {
@@ -162,10 +195,12 @@ impl VramAllocator {
                 next_block_id: 1,
                 pools: HashMap::new(),
                 oom_cooldown: HashMap::new(),
+                growing_pools: Vec::new(),
                 total_block_bytes: 0,
                 used_bytes: 0,
                 live_allocations: 0,
             }),
+            grow_cv: Condvar::new(),
         }
     }
 
@@ -185,6 +220,10 @@ impl VramAllocator {
     /// `VkDeviceMemory` block of `(mem_type_index, pool_class)` (`0 = permanent / gpu_target / default`,
     /// `1 = transient non-RT streamed textures`), allocating a fresh block only when no
     /// existing block in that pool class has a fitting free range.
+    ///
+    /// Releases `self.inner` BEFORE calling `device.allocate_memory` so slow driver
+    /// allocations under VRAM pressure never block concurrent `free()`, `stats()`,
+    /// allocations fitting in existing blocks, or other memory types / dedicated pools.
     pub fn allocate_in_pool(
         &self,
         device: &ash::Device,
@@ -196,73 +235,21 @@ impl VramAllocator {
         let req_size = req_size.max(1);
         let align = align.max(self.granularity).max(4096);
         let pool_key = (mem_type_index, pool_class);
+        // No existing block had room: compute candidate sizes (dedicated if > block_size / 2,
+        // stepping down to 16 MiB or exact-fit >= 4 MiB under tight VRAM pressure).
+        let candidates = build_block_candidates(self.block_size, req_size, align);
+        let dedicated_only = candidates.len() == 1 && candidates[0].1;
 
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(blocks) = inner.pools.get_mut(&pool_key) {
-            for blk in blocks.iter_mut() {
-                if !blk.dedicated
-                    && let Some(offset) = blk.try_alloc(req_size, align)
-                {
-                    let alloc = VramAllocation {
-                        block_id: blk.id,
-                        memory: blk.memory,
-                        offset,
-                        size: req_size,
-                        mem_type_index,
-                        pool_class,
-                    };
-                    inner.used_bytes += req_size;
-                    inner.live_allocations += 1;
+        // Phase 1: check existing blocks, OOM cooldown, and claim single-writer growth per
+        // pooled `(mem_type_index, pool_class)` before releasing `self.inner`.
+        let claimed_grow = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(alloc) = inner.try_alloc_existing(pool_key, req_size, align) {
                     return Ok(alloc);
                 }
-            }
-        }
-
-        // Skip `vkAllocateMemory` retries while this memory type is in OOM cooldown;
-        // existing pooled free ranges were already checked in O(1) above.
-        if let Some(&until) = inner.oom_cooldown.get(&mem_type_index) {
-            if Instant::now() < until {
-                return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)
-                    .context("vkAllocateMemory(VramAllocator block) skipped during OOM cooldown");
-            }
-            inner.oom_cooldown.remove(&mem_type_index);
-        }
-
-        // No existing block had room: allocate a new block (dedicated if larger than block_size / 2).
-        // Under tight VRAM pressure, step down to 16 MiB or an exact-fit dedicated block (>= 4 MiB)
-        // before failing, never carving tiny (< 4 MiB) dedicated VkDeviceMemory fragments.
-        let candidates = build_block_candidates(self.block_size, req_size, align);
-        // Linux nvidia.ko can transiently return `ERROR_OUT_OF_HOST_MEMORY` to concurrent
-        // `vkAllocateMemory` calls while an unrelated `HOST_ALLOCATION_EXT` import fails on
-        // another thread; retry briefly (5 ms, 10 ms -> 15 ms max total, releasing `inner`
-        // while sleeping) before entering a 2 s per-memory-type OOM cooldown.
-        let mut allocated = None;
-        let mut last_err = None;
-        for attempt in 0..3 {
-            if attempt > 0 {
-                drop(inner);
-                let delay_ms = if attempt == 1 { 5 } else { 10 };
-                std::thread::sleep(Duration::from_millis(delay_ms));
-                inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(blocks) = inner.pools.get_mut(&pool_key) {
-                    for blk in blocks.iter_mut() {
-                        if !blk.dedicated
-                            && let Some(offset) = blk.try_alloc(req_size, align)
-                        {
-                            let alloc = VramAllocation {
-                                block_id: blk.id,
-                                memory: blk.memory,
-                                offset,
-                                size: req_size,
-                                mem_type_index,
-                                pool_class,
-                            };
-                            inner.used_bytes += req_size;
-                            inner.live_allocations += 1;
-                            return Ok(alloc);
-                        }
-                    }
-                }
+                // Skip `vkAllocateMemory` retries while this memory type is in OOM cooldown;
+                // existing pooled free ranges were already checked in O(1) above.
                 if let Some(&until) = inner.oom_cooldown.get(&mem_type_index) {
                     if Instant::now() < until {
                         return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY).context(
@@ -270,6 +257,81 @@ impl VramAllocator {
                         );
                     }
                     inner.oom_cooldown.remove(&mem_type_index);
+                }
+                if dedicated_only {
+                    break false;
+                }
+                if inner.growing_pools.contains(&pool_key) {
+                    // Another thread is already allocating a new pooled block for this pool key;
+                    // release `inner` while waiting so `free()` / existing-block allocations stay
+                    // unblocked, and avoid duplicate 64 MiB driver allocations under VRAM pressure.
+                    inner = self.grow_cv.wait(inner).unwrap_or_else(|e| e.into_inner());
+                    continue;
+                }
+                inner.growing_pools.push(pool_key);
+                break true;
+            }
+        };
+
+        // Panic-safe guard so `pool_key` is always removed from `growing_pools` and waiters
+        // are woken if an early return or unwind occurs while unlocked.
+        struct GrowGuard<'a> {
+            alloc: &'a VramAllocator,
+            pool_key: (u32, u8),
+            active: bool,
+        }
+        impl Drop for GrowGuard<'_> {
+            fn drop(&mut self) {
+                if self.active {
+                    {
+                        let mut inner = self.alloc.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(pos) =
+                            inner.growing_pools.iter().position(|&k| k == self.pool_key)
+                        {
+                            inner.growing_pools.swap_remove(pos);
+                        }
+                    }
+                    self.alloc.grow_cv.notify_all();
+                }
+            }
+        }
+        let mut grow_guard = GrowGuard {
+            alloc: self,
+            pool_key,
+            active: claimed_grow,
+        };
+
+        // Phase 2: execute `vkAllocateMemory` (with brief `ERROR_OUT_OF_HOST_MEMORY` retry)
+        // with ZERO locks held!
+        // Linux nvidia.ko can transiently return `ERROR_OUT_OF_HOST_MEMORY` to concurrent
+        // `vkAllocateMemory` calls while an unrelated `HOST_ALLOCATION_EXT` import fails on
+        // another thread; retry briefly (5 ms, 10 ms -> 15 ms max total) before entering a
+        // 2 s per-memory-type OOM cooldown.
+        let mut allocated = None;
+        let mut last_err = None;
+        for attempt in 0..3 {
+            if attempt > 0 {
+                let delay_ms = if attempt == 1 { 5 } else { 10 };
+                std::thread::sleep(Duration::from_millis(delay_ms));
+                let recheck: Option<Result<VramAllocation>> = {
+                    let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(alloc) = inner.try_alloc_existing(pool_key, req_size, align) {
+                        Some(Ok(alloc))
+                    } else if let Some(&until) = inner.oom_cooldown.get(&mem_type_index) {
+                        if Instant::now() < until {
+                            Some(Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY).context(
+                                "vkAllocateMemory(VramAllocator block) skipped during OOM cooldown",
+                            ))
+                        } else {
+                            inner.oom_cooldown.remove(&mem_type_index);
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some(res) = recheck {
+                    return res;
                 }
             }
             for &(try_size, is_ded) in &candidates {
@@ -295,86 +357,127 @@ impl VramAllocator {
                 break;
             }
         }
-        let (memory, alloc_size, dedicated) = match allocated {
-            Some(v) => {
-                inner.oom_cooldown.remove(&mem_type_index);
-                v
-            }
-            None => {
-                let err = last_err.unwrap_or(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
-                if matches!(
-                    err,
-                    vk::Result::ERROR_OUT_OF_HOST_MEMORY | vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
-                ) {
-                    inner
-                        .oom_cooldown
-                        .insert(mem_type_index, Instant::now() + OOM_COOLDOWN_DURATION);
+
+        // Phase 3: re-acquire `self.inner`, publish the new block (or release it if concurrent
+        // `free()` already opened a fitting hole), clear `growing_pools`, and wake waiters.
+        let mut extra_mem_to_free = None;
+        let res = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if grow_guard.active {
+                if let Some(pos) = inner.growing_pools.iter().position(|&k| k == pool_key) {
+                    inner.growing_pools.swap_remove(pos);
                 }
-                return Err(err).context("vkAllocateMemory(VramAllocator block) failed");
+                grow_guard.active = false;
+            }
+            match allocated {
+                Some((memory, alloc_size, dedicated)) => {
+                    inner.oom_cooldown.remove(&mem_type_index);
+                    if !dedicated
+                        && let Some(existing) = inner.try_alloc_existing(pool_key, req_size, align)
+                    {
+                        // Concurrent `free()` opened room while we were allocating: reuse the
+                        // existing block and release the redundant one outside the lock.
+                        extra_mem_to_free = Some(memory);
+                        Ok(existing)
+                    } else {
+                        let block_id = inner.next_block_id;
+                        inner.next_block_id += 1;
+
+                        let mut blk = VramBlock {
+                            id: block_id,
+                            memory,
+                            size: alloc_size,
+                            dedicated,
+                            free_ranges: vec![(0, alloc_size)],
+                            free_bytes: alloc_size,
+                            live_count: 0,
+                        };
+                        let offset = blk
+                            .try_alloc(req_size, align)
+                            .expect("fresh VRAM block must satisfy request");
+                        inner.total_block_bytes += alloc_size;
+                        inner.used_bytes += req_size;
+                        inner.live_allocations += 1;
+                        inner.pools.entry(pool_key).or_default().push(blk);
+
+                        Ok(VramAllocation {
+                            block_id,
+                            memory,
+                            offset,
+                            size: req_size,
+                            mem_type_index,
+                            pool_class,
+                        })
+                    }
+                }
+                None => {
+                    let err = last_err.unwrap_or(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
+                    if matches!(
+                        err,
+                        vk::Result::ERROR_OUT_OF_HOST_MEMORY
+                            | vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
+                    ) {
+                        inner
+                            .oom_cooldown
+                            .insert(mem_type_index, Instant::now() + OOM_COOLDOWN_DURATION);
+                    }
+                    Err(err).context("vkAllocateMemory(VramAllocator block) failed")
+                }
             }
         };
-        let block_id = inner.next_block_id;
-        inner.next_block_id += 1;
-
-        let mut blk = VramBlock {
-            id: block_id,
-            memory,
-            size: alloc_size,
-            dedicated,
-            free_ranges: vec![(0, alloc_size)],
-            free_bytes: alloc_size,
-            live_count: 0,
-        };
-        let offset = blk
-            .try_alloc(req_size, align)
-            .expect("fresh VRAM block must satisfy request");
-        inner.total_block_bytes += alloc_size;
-        inner.used_bytes += req_size;
-        inner.live_allocations += 1;
-        inner.pools.entry(pool_key).or_default().push(blk);
-
-        Ok(VramAllocation {
-            block_id,
-            memory,
-            offset,
-            size: req_size,
-            mem_type_index,
-            pool_class,
-        })
+        if claimed_grow {
+            self.grow_cv.notify_all();
+        }
+        if let Some(mem) = extra_mem_to_free {
+            unsafe { device.free_memory(mem, None) };
+        }
+        res
     }
 
     /// Returns a sub-allocated range to its owning block (coalescing free space and
     /// releasing empty dedicated blocks or excess empty pooled blocks back to Vulkan,
     /// keeping at most 1 spare empty pooled block per `(mem_type_index, pool_class)`).
     pub fn free(&self, device: &ash::Device, alloc: VramAllocation) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let mut found = false;
-        let mut freed_bytes = 0u64;
-        if let Some(blocks) = inner.pools.get_mut(&(alloc.mem_type_index, alloc.pool_class))
-            && let Some(pos) = blocks.iter().position(|b| b.id == alloc.block_id)
+        let mut freed_mem = None;
+        let mut notify_grow = false;
         {
-            blocks[pos].free(alloc.offset, alloc.size);
-            found = true;
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut found = false;
+            let mut freed_bytes = 0u64;
+            let pool_key = (alloc.mem_type_index, alloc.pool_class);
+            if let Some(blocks) = inner.pools.get_mut(&pool_key)
+                && let Some(pos) = blocks.iter().position(|b| b.id == alloc.block_id)
+            {
+                blocks[pos].free(alloc.offset, alloc.size);
+                found = true;
 
-            let empty_pooled_count = blocks
-                .iter()
-                .filter(|b| !b.dedicated && b.live_count == 0)
-                .count();
-            let should_release = blocks[pos].live_count == 0
-                && (blocks[pos].dedicated || empty_pooled_count > 1);
-            if should_release {
-                let removed = blocks.remove(pos);
-                freed_bytes = removed.size;
-                unsafe { device.free_memory(removed.memory, None) };
+                let empty_pooled_count = blocks
+                    .iter()
+                    .filter(|b| !b.dedicated && b.live_count == 0)
+                    .count();
+                let should_release = blocks[pos].live_count == 0
+                    && (blocks[pos].dedicated || empty_pooled_count > 1);
+                if should_release {
+                    let removed = blocks.remove(pos);
+                    freed_bytes = removed.size;
+                    freed_mem = Some(removed.memory);
+                }
+            }
+            if found {
+                inner.used_bytes = inner.used_bytes.saturating_sub(alloc.size);
+                inner.live_allocations = inner.live_allocations.saturating_sub(1);
+                notify_grow = inner.growing_pools.contains(&pool_key);
+            }
+            if freed_bytes > 0 {
+                inner.total_block_bytes = inner.total_block_bytes.saturating_sub(freed_bytes);
+                inner.oom_cooldown.remove(&alloc.mem_type_index);
             }
         }
-        if found {
-            inner.used_bytes = inner.used_bytes.saturating_sub(alloc.size);
-            inner.live_allocations = inner.live_allocations.saturating_sub(1);
+        if notify_grow {
+            self.grow_cv.notify_all();
         }
-        if freed_bytes > 0 {
-            inner.total_block_bytes = inner.total_block_bytes.saturating_sub(freed_bytes);
-            inner.oom_cooldown.remove(&alloc.mem_type_index);
+        if let Some(mem) = freed_mem {
+            unsafe { device.free_memory(mem, None) };
         }
     }
 
@@ -433,6 +536,7 @@ impl VramAllocator {
             }
         }
         inner.oom_cooldown.clear();
+        inner.growing_pools.clear();
         inner.total_block_bytes = 0;
         inner.used_bytes = 0;
         inner.live_allocations = 0;
@@ -785,5 +889,113 @@ mod tests {
         alloc.free(&dev.device, ded2);
         alloc.free(&dev.device, pooled_a);
         unsafe { alloc.destroy_all(&dev.device) };
+    }
+
+    #[test]
+    fn vram_allocator_concurrent_growth_and_free_disjoint_no_leaks() {
+        use std::sync::{Arc, Barrier};
+
+        let Ok(dev) = VulkanDevice::new() else {
+            return;
+        };
+        let Some(dev_mt) = dev.find_device_local_memory_type(u32::MAX) else {
+            return;
+        };
+
+        // 4 MiB blocks with 8 concurrent threads each allocating 4 x 512 KiB (= 16 MiB total
+        // across 4 blocks) simultaneously: verifies unlocked `vkAllocateMemory` + `growing_pools`
+        // coordination produces strictly disjoint ranges, zero deadlocks, and clean release!
+        let block_sz = 4u64 << 20;
+        let alloc = Arc::new(VramAllocator::new(block_sz, 4096));
+        let barrier = Arc::new(Barrier::new(8));
+
+        let all_held: Vec<VramAllocation> = std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for tid in 0..8usize {
+                let dev = Arc::clone(&dev);
+                let alloc = Arc::clone(&alloc);
+                let barrier = Arc::clone(&barrier);
+                handles.push(s.spawn(move || {
+                    barrier.wait();
+                    let mut mine = Vec::new();
+                    for round in 0..4usize {
+                        let sz = 512 << 10;
+                        let a = alloc
+                            .allocate_in_pool(&dev.device, sz, 4096, dev_mt, 0)
+                            .expect("concurrent pooled alloc");
+                        assert_eq!(a.size, sz);
+                        assert_eq!(a.offset % 4096, 0);
+                        // Interleave stats queries and a transient alloc/free to verify zero lock convoy.
+                        let _ = alloc.stats();
+                        if (tid + round) % 2 == 0 {
+                            let tmp = alloc
+                                .allocate_in_pool(&dev.device, 64 << 10, 4096, dev_mt, 0)
+                                .expect("transient concurrent alloc");
+                            alloc.free(&dev.device, tmp);
+                        }
+                        mine.push(a);
+                    }
+                    mine
+                }));
+            }
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().expect("worker thread completed"))
+                .collect()
+        });
+
+        assert_eq!(all_held.len(), 32);
+        let st = alloc.stats();
+        assert_eq!(st.live_allocations, 32);
+        assert_eq!(st.used_bytes, 32 * (512 << 10));
+        // 32 * 512 KiB = 16 MiB -> at most 5 x 4 MiB blocks (4 full + at most 1 spare from
+        // transient 64 KiB overlap), never 8 redundant blocks from uncoordinated concurrent growth!
+        assert!(
+            st.block_count <= 5,
+            "expected <= 5 blocks (coordinated growth), got {}",
+            st.block_count
+        );
+
+        // Verify every live allocation within each block_id is strictly disjoint!
+        let mut by_block: HashMap<u64, Vec<(u64, u64)>> = HashMap::new();
+        for a in &all_held {
+            by_block
+                .entry(a.block_id)
+                .or_default()
+                .push((a.offset, a.offset + a.size));
+        }
+        for (bid, mut ranges) in by_block {
+            ranges.sort_unstable();
+            for win in ranges.windows(2) {
+                assert!(
+                    win[0].1 <= win[1].0,
+                    "overlapping VRAM allocations in block {bid}: {:?} vs {:?}",
+                    win[0],
+                    win[1]
+                );
+            }
+        }
+
+        // Release all allocations concurrently across threads -> shrinks down to 1 spare block.
+        std::thread::scope(|s| {
+            for chunk in all_held.chunks(4) {
+                let dev = Arc::clone(&dev);
+                let alloc = Arc::clone(&alloc);
+                let items = chunk.to_vec();
+                s.spawn(move || {
+                    for a in items {
+                        alloc.free(&dev.device, a);
+                    }
+                });
+            }
+        });
+        let after = alloc.stats();
+        assert_eq!(after.live_allocations, 0);
+        assert_eq!(after.used_bytes, 0);
+        assert_eq!(after.block_count, 1, "must release excess empty blocks down to 1 spare");
+        assert!(alloc.inner.lock().unwrap().growing_pools.is_empty());
+
+        unsafe { alloc.destroy_all(&dev.device) };
+        assert_eq!(alloc.stats().block_count, 0);
     }
 }

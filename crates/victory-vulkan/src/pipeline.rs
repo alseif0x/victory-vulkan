@@ -274,18 +274,40 @@ impl From<&StaticSamplerDesc> for StaticSamplerKey {
     }
 }
 
+/// Returns the canonical push-constant (and Set 2 static-sampler) stage mask shared by
+/// every Victory ABI `VkPipelineLayout` created on `dev`.
+///
+/// Covering `ALL_GRAPHICS | COMPUTE` (plus `MESH_EXT` whenever `VK_EXT_mesh_shader` is
+/// enabled on `dev`) makes ALL Victory ABI pipeline layouts strictly Vulkan §14.2.2
+/// layout-compatible for Push Constants, Set 0 (`ResourceDescriptorHeap`), and Set 1
+/// (`SamplerDescriptorHeap`) across VS, VS+GS, VS+PS, MS, MS+PS, depth-only, color,
+/// and Compute pipelines — regardless of Set 2 static samplers.
+///
+/// `TASK_EXT` is intentionally omitted because `DeviceCapabilities` does not track
+/// `taskShader` separately from `meshShader` and `VulkanPipeline` never attaches a
+/// task-shader stage, guaranteeing validation/driver compliance on all GPUs.
+#[inline]
+pub(crate) fn canonical_victory_abi_pc_stages(dev: &VulkanDevice) -> vk::ShaderStageFlags {
+    let mut stages = vk::ShaderStageFlags::ALL_GRAPHICS | vk::ShaderStageFlags::COMPUTE;
+    if dev.caps.has_mesh_shader {
+        stages |= vk::ShaderStageFlags::MESH_EXT;
+    }
+    stages
+}
+
 /// Canonical deduplication key for shared `VkPipelineLayout` handles on a `VulkanDevice`.
 ///
-/// Keyed by exact `(res_set_layout, samp_set_layout, stage_flags, pc_bytes, static_samplers)`
-/// so identical pipeline ABIs share a single `VkPipelineLayout` (maximizing `CommandRecorder`
-/// descriptor-buffer offset & embedded-sampler cache hits) while preserving exact
-/// `VkPushConstantRange::size` hashes for `vk-pipeline-cache.bin` and NVIDIA `GLCache`.
+/// Keyed by `(res_set_layout, samp_set_layout, static_samplers)` with a single canonical
+/// push-constant range (`canonical_victory_abi_pc_stages(dev)`, `offset = 0`,
+/// `size = device.caps.max_push_constants_size.min(256) & !3`, i.e. 256 B on RTX 3070 Ti).
+/// All Victory ABI pipelines sharing identical Set 2 static samplers share a single
+/// `VkPipelineLayout` across VS, VS+GS, VS+PS, MS, MS+PS, depth-only, color, and Compute;
+/// even pipelines with distinct Set 2 static samplers remain strictly Vulkan §14.2.2
+/// layout-compatible for Push Constants, Set 0, and Set 1.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct PipelineLayoutKey {
     res_set_layout: u64,
     samp_set_layout: u64,
-    stage_flags: u32,
-    pc_bytes: u32,
     static_samplers: Vec<StaticSamplerKey>,
 }
 
@@ -335,15 +357,11 @@ fn get_or_create_shared_layout(
     dev: &Arc<VulkanDevice>,
     res_set_layout: vk::DescriptorSetLayout,
     samp_set_layout: vk::DescriptorSetLayout,
-    stage_flags: vk::ShaderStageFlags,
-    pc_bytes: u32,
     static_sampler_descs: &[StaticSamplerDesc],
 ) -> Result<Arc<SharedPipelineLayout>> {
     let key = PipelineLayoutKey {
         res_set_layout: res_set_layout.as_raw(),
         samp_set_layout: samp_set_layout.as_raw(),
-        stage_flags: stage_flags.as_raw(),
-        pc_bytes,
         static_samplers: static_sampler_descs
             .iter()
             .map(StaticSamplerKey::from)
@@ -360,8 +378,9 @@ fn get_or_create_shared_layout(
         }
     }
 
+    let canonical_stages = canonical_victory_abi_pc_stages(dev);
     let (static_layout, static_samplers) =
-        create_static_sampler_set(dev, static_sampler_descs, stage_flags)?;
+        create_static_sampler_set(dev, static_sampler_descs, canonical_stages)?;
 
     let mut set_layouts = Vec::with_capacity(2 + usize::from(static_layout.is_some()));
     set_layouts.push(res_set_layout);
@@ -369,11 +388,12 @@ fn get_or_create_shared_layout(
     if let Some(sl) = static_layout {
         set_layouts.push(sl);
     }
+    let canonical_pc_bytes = dev.caps.max_push_constants_size.min(256) & !3;
     let pc_range = vk::PushConstantRange::default()
-        .stage_flags(stage_flags)
+        .stage_flags(canonical_stages)
         .offset(0)
-        .size(pc_bytes);
-    let pc_ranges = if pc_bytes > 0 {
+        .size(canonical_pc_bytes);
+    let pc_ranges = if canonical_pc_bytes > 0 {
         std::slice::from_ref(&pc_range)
     } else {
         &[]
@@ -513,9 +533,25 @@ fn create_static_sampler_set(
 }
 
 impl VulkanPipeline {
+    /// Returns the canonical push-constant `VkShaderStageFlags` shared by every Victory ABI
+    /// pipeline layout created on `dev` (`ALL_GRAPHICS | COMPUTE`, plus `MESH_EXT` when
+    /// `VK_EXT_mesh_shader` is enabled).
+    #[inline]
+    pub fn victory_abi_pc_stages(dev: &VulkanDevice) -> vk::ShaderStageFlags {
+        canonical_victory_abi_pc_stages(dev)
+    }
+
     /// Returns `true` if this pipeline's layout includes Set 2 (`EMBEDDED_IMMUTABLE_SAMPLERS_EXT`).
+    #[inline]
     pub fn has_static_samplers(&self) -> bool {
         self.shared_layout.static_sampler_set_layout.is_some()
+    }
+
+    /// Returns the deduplicated Set 2 (`EMBEDDED_IMMUTABLE_SAMPLERS_EXT`) descriptor set layout
+    /// handle for this pipeline, or `None` if it has no static samplers.
+    #[inline]
+    pub fn static_sampler_set_layout(&self) -> Option<vk::DescriptorSetLayout> {
+        self.shared_layout.static_sampler_set_layout
     }
 
     /// Creates a native `VkComputePipeline` matching the `victory-shader` ABI
@@ -527,8 +563,9 @@ impl VulkanPipeline {
         samp_set_layout: vk::DescriptorSetLayout,
         create: &ComputePipelineCreate<'_>,
     ) -> Result<Self> {
-        let max_pc = dev.caps.max_push_constants_size;
+        let max_pc = dev.caps.max_push_constants_size.min(256) & !3;
         let pc_bytes = create.push_constant_bytes.min(max_pc);
+        let canonical_stages = canonical_victory_abi_pc_stages(&dev);
         let module = create_shader_module(&dev, create.spirv)?;
         let ep = CString::new(create.entry_point)?;
 
@@ -536,8 +573,6 @@ impl VulkanPipeline {
             &dev,
             res_set_layout,
             samp_set_layout,
-            vk::ShaderStageFlags::COMPUTE,
-            pc_bytes,
             create.static_samplers,
         ) {
             Ok(l) => l,
@@ -584,7 +619,7 @@ impl VulkanPipeline {
             is_compute: true,
             is_mesh: false,
             push_constant_bytes: pc_bytes,
-            push_constant_stages: vk::ShaderStageFlags::COMPUTE,
+            push_constant_stages: canonical_stages,
             has_dynamic_vertex_stride: false,
             shared_layout,
         })
@@ -623,7 +658,7 @@ impl VulkanPipeline {
             }
         };
 
-        let max_pc = dev.caps.max_push_constants_size;
+        let max_pc = dev.caps.max_push_constants_size.min(256) & !3;
         let pc_bytes = create.push_constant_bytes.min(max_pc);
         let geom_mod = create_shader_module(&dev, geom_spv)?;
         let gs_mod = match gs_info {
@@ -662,20 +697,12 @@ impl VulkanPipeline {
             None => None,
         };
 
-        let mut pc_stages = geom_stage;
-        if gs_mod.is_some() {
-            pc_stages |= vk::ShaderStageFlags::GEOMETRY;
-        }
-        if pixel_mod.is_some() {
-            pc_stages |= vk::ShaderStageFlags::FRAGMENT;
-        }
+        let canonical_stages = canonical_victory_abi_pc_stages(&dev);
 
         let shared_layout = match get_or_create_shared_layout(
             &dev,
             res_set_layout,
             samp_set_layout,
-            pc_stages,
-            pc_bytes,
             create.static_samplers,
         ) {
             Ok(l) => l,
@@ -839,7 +866,7 @@ impl VulkanPipeline {
             is_compute: false,
             is_mesh,
             push_constant_bytes: pc_bytes,
-            push_constant_stages: pc_stages,
+            push_constant_stages: canonical_stages,
             has_dynamic_vertex_stride: !is_mesh && st.dynamic_vertex_stride,
             shared_layout,
         })
@@ -858,13 +885,14 @@ impl Drop for VulkanPipeline {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use crate::cmd::CommandRing;
+    use crate::cmd::{ColorAttachment, CommandRing};
     use crate::descriptors::DescriptorBufferHeap;
+    use crate::texture::VulkanTexture;
 
     /// Minimal valid SPIR-V 1.3 compute shader (`layout(local_size_x=1) in; void main() {}`).
-    fn minimal_compute_spirv() -> Vec<u32> {
+    pub(crate) fn minimal_compute_spirv() -> Vec<u32> {
         vec![
             0x0723_0203,              // SPIR-V magic
             0x0001_0300,              // Version 1.3
@@ -884,6 +912,101 @@ mod tests {
         ]
     }
 
+    /// Validated SPIR-V 1.6 vertex shader: `in vec2 in_pos (loc 0); gl_Position = vec4(in_pos, 0, 1)`.
+    pub(crate) const MINIMAL_VERT_SPV: &[u32] = &[
+        0x07230203, 0x00010600, 0x0008000b, 0x0000001b, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
+        0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001,
+        0x0007000f, 0x00000000, 0x00000004, 0x6e69616d, 0x00000000, 0x0000000d, 0x00000012, 0x00030003,
+        0x00000002, 0x000001cc, 0x00040005, 0x00000004, 0x6e69616d, 0x00000000, 0x00060005, 0x0000000b,
+        0x505f6c67, 0x65567265, 0x78657472, 0x00000000, 0x00060006, 0x0000000b, 0x00000000, 0x505f6c67,
+        0x7469736f, 0x006e6f69, 0x00070006, 0x0000000b, 0x00000001, 0x505f6c67, 0x746e696f, 0x657a6953,
+        0x00000000, 0x00070006, 0x0000000b, 0x00000002, 0x435f6c67, 0x4470696c, 0x61747369, 0x0065636e,
+        0x00070006, 0x0000000b, 0x00000003, 0x435f6c67, 0x446c6c75, 0x61747369, 0x0065636e, 0x00030005,
+        0x0000000d, 0x00000000, 0x00040005, 0x00000012, 0x705f6e69, 0x0000736f, 0x00030047, 0x0000000b,
+        0x00000002, 0x00050048, 0x0000000b, 0x00000000, 0x0000000b, 0x00000000, 0x00050048, 0x0000000b,
+        0x00000001, 0x0000000b, 0x00000001, 0x00050048, 0x0000000b, 0x00000002, 0x0000000b, 0x00000003,
+        0x00050048, 0x0000000b, 0x00000003, 0x0000000b, 0x00000004, 0x00040047, 0x00000012, 0x0000001e,
+        0x00000000, 0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002, 0x00030016, 0x00000006,
+        0x00000020, 0x00040017, 0x00000007, 0x00000006, 0x00000004, 0x00040015, 0x00000008, 0x00000020,
+        0x00000000, 0x0004002b, 0x00000008, 0x00000009, 0x00000001, 0x0004001c, 0x0000000a, 0x00000006,
+        0x00000009, 0x0006001e, 0x0000000b, 0x00000007, 0x00000006, 0x0000000a, 0x0000000a, 0x00040020,
+        0x0000000c, 0x00000003, 0x0000000b, 0x0004003b, 0x0000000c, 0x0000000d, 0x00000003, 0x00040015,
+        0x0000000e, 0x00000020, 0x00000001, 0x0004002b, 0x0000000e, 0x0000000f, 0x00000000, 0x00040017,
+        0x00000010, 0x00000006, 0x00000002, 0x00040020, 0x00000011, 0x00000001, 0x00000010, 0x0004003b,
+        0x00000011, 0x00000012, 0x00000001, 0x0004002b, 0x00000006, 0x00000014, 0x00000000, 0x0004002b,
+        0x00000006, 0x00000015, 0x3f800000, 0x00040020, 0x00000019, 0x00000003, 0x00000007, 0x00050036,
+        0x00000002, 0x00000004, 0x00000000, 0x00000003, 0x000200f8, 0x00000005, 0x0004003d, 0x00000010,
+        0x00000013, 0x00000012, 0x00050051, 0x00000006, 0x00000016, 0x00000013, 0x00000000, 0x00050051,
+        0x00000006, 0x00000017, 0x00000013, 0x00000001, 0x00070050, 0x00000007, 0x00000018, 0x00000016,
+        0x00000017, 0x00000014, 0x00000015, 0x00050041, 0x00000019, 0x0000001a, 0x0000000d, 0x0000000f,
+        0x0003003e, 0x0000001a, 0x00000018, 0x000100fd, 0x00010038,
+    ];
+
+    /// Validated SPIR-V 1.6 fragment shader: reads `vec4 color` from push constants, writes `loc 0`.
+    pub(crate) const MINIMAL_FRAG_SPV: &[u32] = &[
+        0x07230203, 0x00010600, 0x0008000b, 0x00000012, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
+        0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001,
+        0x0007000f, 0x00000004, 0x00000004, 0x6e69616d, 0x00000000, 0x00000009, 0x0000000c, 0x00030010,
+        0x00000004, 0x00000007, 0x00030003, 0x00000002, 0x000001cc, 0x00040005, 0x00000004, 0x6e69616d,
+        0x00000000, 0x00050005, 0x00000009, 0x5f74756f, 0x6f6c6f63, 0x00000072, 0x00030005, 0x0000000a,
+        0x00004350, 0x00050006, 0x0000000a, 0x00000000, 0x6f6c6f63, 0x00000072, 0x00030005, 0x0000000c,
+        0x00006370, 0x00040047, 0x00000009, 0x0000001e, 0x00000000, 0x00030047, 0x0000000a, 0x00000002,
+        0x00050048, 0x0000000a, 0x00000000, 0x00000023, 0x00000000, 0x00020013, 0x00000002, 0x00030021,
+        0x00000003, 0x00000002, 0x00030016, 0x00000006, 0x00000020, 0x00040017, 0x00000007, 0x00000006,
+        0x00000004, 0x00040020, 0x00000008, 0x00000003, 0x00000007, 0x0004003b, 0x00000008, 0x00000009,
+        0x00000003, 0x0003001e, 0x0000000a, 0x00000007, 0x00040020, 0x0000000b, 0x00000009, 0x0000000a,
+        0x0004003b, 0x0000000b, 0x0000000c, 0x00000009, 0x00040015, 0x0000000d, 0x00000020, 0x00000001,
+        0x0004002b, 0x0000000d, 0x0000000e, 0x00000000, 0x00040020, 0x0000000f, 0x00000009, 0x00000007,
+        0x00050036, 0x00000002, 0x00000004, 0x00000000, 0x00000003, 0x000200f8, 0x00000005, 0x00050041,
+        0x0000000f, 0x00000010, 0x0000000c, 0x0000000e, 0x0004003d, 0x00000007, 0x00000011, 0x00000010,
+        0x0003003e, 0x00000009, 0x00000011, 0x000100fd, 0x00010038,
+    ];
+
+    /// Validated SPIR-V 1.6 `SPV_EXT_mesh_shader` fullscreen triangle mesh shader.
+    pub(crate) const MINIMAL_MESH_SPV: &[u32] = &[
+        0x07230203, 0x00010600, 0x0008000b, 0x00000029, 0x00000000, 0x00020011, 0x000014a3, 0x0006000a,
+        0x5f565053, 0x5f545845, 0x6873656d, 0x6168735f, 0x00726564, 0x0006000b, 0x00000001, 0x4c534c47,
+        0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001, 0x0007000f, 0x000014f5,
+        0x00000004, 0x6e69616d, 0x00000000, 0x0000000f, 0x00000022, 0x0006014b, 0x00000004, 0x00000026,
+        0x00000007, 0x00000007, 0x00000007, 0x00040010, 0x00000004, 0x0000001a, 0x00000003, 0x00040010,
+        0x00000004, 0x00001496, 0x00000001, 0x00030010, 0x00000004, 0x000014b2, 0x00030003, 0x00000002,
+        0x000001cc, 0x00060004, 0x455f4c47, 0x6d5f5458, 0x5f687365, 0x64616873, 0x00007265, 0x00040005,
+        0x00000004, 0x6e69616d, 0x00000000, 0x00070005, 0x0000000c, 0x4d5f6c67, 0x50687365, 0x65567265,
+        0x78657472, 0x00545845, 0x00060006, 0x0000000c, 0x00000000, 0x505f6c67, 0x7469736f, 0x006e6f69,
+        0x00070006, 0x0000000c, 0x00000001, 0x505f6c67, 0x746e696f, 0x657a6953, 0x00000000, 0x00070006,
+        0x0000000c, 0x00000002, 0x435f6c67, 0x4470696c, 0x61747369, 0x0065636e, 0x00070006, 0x0000000c,
+        0x00000003, 0x435f6c67, 0x446c6c75, 0x61747369, 0x0065636e, 0x00070005, 0x0000000f, 0x4d5f6c67,
+        0x56687365, 0x69747265, 0x45736563, 0x00005458, 0x000a0005, 0x00000022, 0x505f6c67, 0x696d6972,
+        0x65766974, 0x61697254, 0x656c676e, 0x69646e49, 0x45736563, 0x00005458, 0x00030047, 0x0000000c,
+        0x00000002, 0x00050048, 0x0000000c, 0x00000000, 0x0000000b, 0x00000000, 0x00050048, 0x0000000c,
+        0x00000001, 0x0000000b, 0x00000001, 0x00050048, 0x0000000c, 0x00000002, 0x0000000b, 0x00000003,
+        0x00050048, 0x0000000c, 0x00000003, 0x0000000b, 0x00000004, 0x00040047, 0x00000022, 0x0000000b,
+        0x000014b0, 0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002, 0x00040015, 0x00000006,
+        0x00000020, 0x00000000, 0x0004002b, 0x00000006, 0x00000007, 0x00000001, 0x0004002b, 0x00000006,
+        0x00000008, 0x00000003, 0x00030016, 0x00000009, 0x00000020, 0x00040017, 0x0000000a, 0x00000009,
+        0x00000004, 0x0004001c, 0x0000000b, 0x00000009, 0x00000007, 0x0006001e, 0x0000000c, 0x0000000a,
+        0x00000009, 0x0000000b, 0x0000000b, 0x0004001c, 0x0000000d, 0x0000000c, 0x00000008, 0x00040020,
+        0x0000000e, 0x00000003, 0x0000000d, 0x0004003b, 0x0000000e, 0x0000000f, 0x00000003, 0x00040015,
+        0x00000010, 0x00000020, 0x00000001, 0x0004002b, 0x00000010, 0x00000011, 0x00000000, 0x0004002b,
+        0x00000009, 0x00000012, 0xbf800000, 0x0004002b, 0x00000009, 0x00000013, 0x00000000, 0x0004002b,
+        0x00000009, 0x00000014, 0x3f800000, 0x0007002c, 0x0000000a, 0x00000015, 0x00000012, 0x00000012,
+        0x00000013, 0x00000014, 0x00040020, 0x00000016, 0x00000003, 0x0000000a, 0x0004002b, 0x00000010,
+        0x00000018, 0x00000001, 0x0004002b, 0x00000009, 0x00000019, 0x40400000, 0x0007002c, 0x0000000a,
+        0x0000001a, 0x00000019, 0x00000012, 0x00000013, 0x00000014, 0x0004002b, 0x00000010, 0x0000001c,
+        0x00000002, 0x0007002c, 0x0000000a, 0x0000001d, 0x00000012, 0x00000019, 0x00000013, 0x00000014,
+        0x00040017, 0x0000001f, 0x00000006, 0x00000003, 0x0004001c, 0x00000020, 0x0000001f, 0x00000007,
+        0x00040020, 0x00000021, 0x00000003, 0x00000020, 0x0004003b, 0x00000021, 0x00000022, 0x00000003,
+        0x0004002b, 0x00000006, 0x00000023, 0x00000000, 0x0004002b, 0x00000006, 0x00000024, 0x00000002,
+        0x0006002c, 0x0000001f, 0x00000025, 0x00000023, 0x00000007, 0x00000024, 0x00040020, 0x00000026,
+        0x00000003, 0x0000001f, 0x0006002c, 0x0000001f, 0x00000028, 0x00000007, 0x00000007, 0x00000007,
+        0x00050036, 0x00000002, 0x00000004, 0x00000000, 0x00000003, 0x000200f8, 0x00000005, 0x000314af,
+        0x00000008, 0x00000007, 0x00060041, 0x00000016, 0x00000017, 0x0000000f, 0x00000011, 0x00000011,
+        0x0003003e, 0x00000017, 0x00000015, 0x00060041, 0x00000016, 0x0000001b, 0x0000000f, 0x00000018,
+        0x00000011, 0x0003003e, 0x0000001b, 0x0000001a, 0x00060041, 0x00000016, 0x0000001e, 0x0000000f,
+        0x0000001c, 0x00000011, 0x0003003e, 0x0000001e, 0x0000001d, 0x00050041, 0x00000026, 0x00000027,
+        0x00000022, 0x00000011, 0x0003003e, 0x00000027, 0x00000025, 0x000100fd, 0x00010038,
+    ];
+
     #[test]
     fn canonical_pipeline_layout_dedup_cache_hits_and_safe_drop() {
         let Ok(dev) = VulkanDevice::new() else {
@@ -897,10 +1020,11 @@ mod tests {
         let samp_heap = DescriptorBufferHeap::new(dev.clone(), vk::DescriptorType::SAMPLER, 16)
             .expect("samp_heap");
         let spv = minimal_compute_spirv();
+        let expected_stages = VulkanPipeline::victory_abi_pc_stages(&dev);
 
-        // 1. Two compute PSOs with the same push constant size (64B) must share the exact
-        //    same canonical VkPipelineLayout; a distinct push constant size (16B) gets its
-        //    own layout so VkPushConstantRange::size matches driver pipeline caches exactly.
+        // 1. Compute PSOs with identical descriptor/sampler sets share a single canonical
+        //    VkPipelineLayout (fixed maxPushConstantsSize.min(256) push constant range),
+        //    regardless of per-shader push_constant_bytes (0B, 16B, 64B, 128B, ...).
         let pso1 = VulkanPipeline::new_compute(
             dev.clone(),
             None,
@@ -922,19 +1046,24 @@ mod tests {
             &ComputePipelineCreate {
                 spirv: &spv,
                 entry_point: "main",
-                push_constant_bytes: 64,
+                push_constant_bytes: 16,
                 static_samplers: &[],
             },
         )
         .expect("pso2");
-        assert_eq!(pso1.layout, pso2.layout, "same-PC compute PSOs must share 1 canonical layout");
+        assert_eq!(
+            pso1.layout, pso2.layout,
+            "compute PSOs with different PC sizes must share 1 canonical layout"
+        );
         assert_eq!(pso1.push_constant_bytes, 64);
-        assert_eq!(pso2.push_constant_bytes, 64);
-        assert_eq!(pso1.push_constant_stages, vk::ShaderStageFlags::COMPUTE);
+        assert_eq!(pso2.push_constant_bytes, 16);
+        assert_eq!(pso1.push_constant_stages, expected_stages);
+        assert_eq!(pso2.push_constant_stages, expected_stages);
         assert!(!pso1.has_static_samplers());
+        assert_eq!(pso1.static_sampler_set_layout(), None);
         assert_eq!(dev.cached_pipeline_layout_count(), 1);
 
-        // 2. Different PC size (0B / 16B) gets a distinct layout preserving cache hash parity.
+        // 2. Zero-PC PSO also shares the canonical layout while preserving push_constant_bytes == 0.
         let pso_zero_pc = VulkanPipeline::new_compute(
             dev.clone(),
             None,
@@ -948,10 +1077,12 @@ mod tests {
             },
         )
         .expect("pso_zero_pc");
-        assert_ne!(pso_zero_pc.layout, pso1.layout);
-        assert_eq!(dev.cached_pipeline_layout_count(), 2);
+        assert_eq!(pso_zero_pc.layout, pso1.layout);
+        assert_eq!(pso_zero_pc.push_constant_bytes, 0);
+        assert_eq!(dev.cached_pipeline_layout_count(), 1);
 
-        // 3. Static-sampler compute PSOs with identical sampler descs and PC size share 1 layout.
+        // 3. Static-sampler compute PSOs with identical sampler descs share 1 layout even with
+        //    different PC sizes (128B vs 32B).
         let samplers = [StaticSamplerDesc::default()];
         let pso_s1 = VulkanPipeline::new_compute(
             dev.clone(),
@@ -974,7 +1105,7 @@ mod tests {
             &ComputePipelineCreate {
                 spirv: &spv,
                 entry_point: "main",
-                push_constant_bytes: 128,
+                push_constant_bytes: 32,
                 static_samplers: &samplers,
             },
         )
@@ -983,13 +1114,22 @@ mod tests {
         assert_ne!(pso_s1.layout, pso1.layout);
         assert!(pso_s1.has_static_samplers());
         assert!(pso_s2.has_static_samplers());
-        assert_eq!(dev.cached_pipeline_layout_count(), 3);
+        assert_eq!(
+            pso_s1.static_sampler_set_layout(),
+            pso_s2.static_sampler_set_layout()
+        );
+        assert!(pso_s1.static_sampler_set_layout().is_some());
+        assert_eq!(pso_s1.push_constant_bytes, 128);
+        assert_eq!(pso_s2.push_constant_bytes, 32);
+        assert_eq!(dev.cached_pipeline_layout_count(), 2);
 
-        // 4. Verify CommandRecorder hits both descriptor-offset and embedded-sampler caches
-        //    across PSO switches sharing canonical layouts, and executes cleanly on GPU.
+        // 4. Verify CommandRecorder binds Sets 0 & 1 ONCE per CB across ALL Victory ABI layouts
+        //    (even when switching between Set-2-less pso1/pso2 and Set-2 pso_s1/pso_s2!) and
+        //    dedups Set 2 embedded samplers, executing cleanly on GPU.
         let mut ring = CommandRing::new(dev.clone()).expect("CommandRing::new");
         {
             let mut rec = ring.begin().expect("begin");
+            assert_eq!(rec.victory_abi_pc_stages(), expected_stages);
             rec.bind_compute_pipeline(&pso1);
             rec.bind_descriptor_heaps(
                 vk::PipelineBindPoint::COMPUTE,
@@ -1003,7 +1143,7 @@ mod tests {
                 .expect("push pso1");
             rec.dispatch(1, 1, 1);
 
-            // Switching to pso2 (same canonical layout): 0 extra vkCmdSetDescriptorBufferOffsetsEXT!
+            // Switching to pso2 (different shader PC size, same canonical layout): 0 extra emits!
             rec.bind_compute_pipeline(&pso2);
             rec.bind_descriptor_heaps(
                 vk::PipelineBindPoint::COMPUTE,
@@ -1017,7 +1157,8 @@ mod tests {
                 .expect("push pso2");
             rec.dispatch(1, 1, 1);
 
-            // Switch to static-sampler layout (pso_s1 -> pso_s2): 1 offset + 1 embedded bind total.
+            // Switch to static-sampler layout (pso_s1 -> pso_s2): 0 extra Set 0/1 offset emits
+            // (Vulkan §14.2.2 compatible!) + 1 embedded Set 2 bind total.
             rec.bind_compute_pipeline(&pso_s1);
             rec.bind_descriptor_heaps(
                 vk::PipelineBindPoint::COMPUTE,
@@ -1028,7 +1169,10 @@ mod tests {
             .expect("bind pso_s1 heaps");
             rec.bind_embedded_samplers(vk::PipelineBindPoint::COMPUTE, pso_s1.layout, 2)
                 .expect("bind pso_s1 embedded");
-            assert_eq!(rec.desc_offset_emits, 2);
+            assert_eq!(
+                rec.desc_offset_emits, 1,
+                "Set 0 & 1 offsets must persist across distinct Set 2 Victory ABI layouts"
+            );
             assert_eq!(rec.embedded_sampler_emits, 1);
             rec.dispatch(1, 1, 1);
 
@@ -1042,7 +1186,7 @@ mod tests {
             .expect("bind pso_s2 heaps");
             rec.bind_embedded_samplers(vk::PipelineBindPoint::COMPUTE, pso_s2.layout, 2)
                 .expect("bind pso_s2 embedded");
-            assert_eq!(rec.desc_offset_emits, 2, "pso_s2 must hit offset cache");
+            assert_eq!(rec.desc_offset_emits, 1, "pso_s2 must hit Sets 0 & 1 cache");
             assert_eq!(rec.embedded_sampler_emits, 1, "pso_s2 must hit embedded sampler cache");
             rec.dispatch(1, 1, 1);
 
@@ -1051,7 +1195,7 @@ mod tests {
 
         // 5. Safe drop: dropping pso1 MUST NOT destroy the shared VkPipelineLayout still used by pso2.
         drop(pso1);
-        assert_eq!(dev.cached_pipeline_layout_count(), 3);
+        assert_eq!(dev.cached_pipeline_layout_count(), 2);
         {
             let mut rec = ring.begin().expect("begin after pso1 drop");
             rec.bind_compute_pipeline(&pso2);
@@ -1062,7 +1206,7 @@ mod tests {
                 &samp_heap,
             )
             .expect("bind pso2 heaps after pso1 drop");
-            rec.push_victory_abi(pso2.layout, pso2.push_constant_stages, &[], &[9u32; 16])
+            rec.push_victory_abi(pso2.layout, pso2.push_constant_stages, &[], &[9u32; 4])
                 .expect("push pso2 after pso1 drop");
             rec.dispatch(1, 1, 1);
             rec.submit_and_wait().expect("submit after pso1 drop");
@@ -1072,9 +1216,417 @@ mod tests {
         drop(pso2);
         assert_eq!(dev.cached_pipeline_layout_count(), 2);
         drop(pso_zero_pc);
+        assert_eq!(dev.cached_pipeline_layout_count(), 1);
         drop(pso_s1);
         assert_eq!(dev.cached_pipeline_layout_count(), 1);
         drop(pso_s2);
         assert_eq!(dev.cached_pipeline_layout_count(), 0);
+    }
+
+    #[test]
+    fn unified_victory_abi_stages_sets01_once_and_set2_dedup() {
+        let Ok(dev) = VulkanDevice::new() else {
+            return;
+        };
+        if !dev.caps.has_descriptor_buffer {
+            return;
+        }
+        let res_heap = DescriptorBufferHeap::new(dev.clone(), vk::DescriptorType::MUTABLE_EXT, 64)
+            .expect("res_heap");
+        let samp_heap = DescriptorBufferHeap::new(dev.clone(), vk::DescriptorType::SAMPLER, 16)
+            .expect("samp_heap");
+        let cs_spv = minimal_compute_spirv();
+
+        let expected_stages = vk::ShaderStageFlags::ALL_GRAPHICS
+            | vk::ShaderStageFlags::COMPUTE
+            | if dev.caps.has_mesh_shader {
+                vk::ShaderStageFlags::MESH_EXT
+            } else {
+                vk::ShaderStageFlags::empty()
+            };
+        assert_eq!(VulkanPipeline::victory_abi_pc_stages(&dev), expected_stages);
+
+        let samp_a = [StaticSamplerDesc::default()];
+        let samp_b = [StaticSamplerDesc {
+            mag_filter: vk::Filter::NEAREST,
+            min_filter: vk::Filter::NEAREST,
+            ..Default::default()
+        }];
+
+        let vs_state = GraphicsPipelineState {
+            color_formats: vec![vk::Format::R8G8B8A8_UNORM],
+            vertex_bindings: vec![vk::VertexInputBindingDescription {
+                binding: 0,
+                stride: 8,
+                input_rate: vk::VertexInputRate::VERTEX,
+            }],
+            vertex_attributes: vec![vk::VertexInputAttributeDescription {
+                location: 0,
+                binding: 0,
+                format: vk::Format::R32G32_SFLOAT,
+                offset: 0,
+            }],
+            dynamic_vertex_stride: true,
+            ..Default::default()
+        };
+        let depth_only_state = GraphicsPipelineState {
+            color_formats: Vec::new(),
+            depth_format: vk::Format::D32_SFLOAT,
+            depth_test_enable: true,
+            depth_write_enable: true,
+            ..vs_state.clone()
+        };
+
+        // Create CS, VS+PS, VS depth-only, MS+PS, MS depth-only across empty / Set2 A / Set2 B.
+        let cs_none = VulkanPipeline::new_compute(
+            dev.clone(),
+            None,
+            res_heap.set_layout,
+            samp_heap.set_layout,
+            &ComputePipelineCreate {
+                spirv: &cs_spv,
+                entry_point: "main",
+                push_constant_bytes: 32,
+                static_samplers: &[],
+            },
+        )
+        .expect("cs_none");
+        let cs_a = VulkanPipeline::new_compute(
+            dev.clone(),
+            None,
+            res_heap.set_layout,
+            samp_heap.set_layout,
+            &ComputePipelineCreate {
+                spirv: &cs_spv,
+                entry_point: "main",
+                push_constant_bytes: 64,
+                static_samplers: &samp_a,
+            },
+        )
+        .expect("cs_a");
+        let cs_b = VulkanPipeline::new_compute(
+            dev.clone(),
+            None,
+            res_heap.set_layout,
+            samp_heap.set_layout,
+            &ComputePipelineCreate {
+                spirv: &cs_spv,
+                entry_point: "main",
+                push_constant_bytes: 16,
+                static_samplers: &samp_b,
+            },
+        )
+        .expect("cs_b");
+
+        let vs_ps_a = VulkanPipeline::new_graphics(
+            dev.clone(),
+            None,
+            res_heap.set_layout,
+            samp_heap.set_layout,
+            &GraphicsPipelineCreate {
+                geometry: GeometryStage::Vertex {
+                    spirv: MINIMAL_VERT_SPV,
+                    entry_point: "main",
+                },
+                pixel: Some((MINIMAL_FRAG_SPV, "main")),
+                push_constant_bytes: 16,
+                static_samplers: &samp_a,
+                state: &vs_state,
+            },
+        )
+        .expect("vs_ps_a");
+        let vs_ps_b = VulkanPipeline::new_graphics(
+            dev.clone(),
+            None,
+            res_heap.set_layout,
+            samp_heap.set_layout,
+            &GraphicsPipelineCreate {
+                geometry: GeometryStage::Vertex {
+                    spirv: MINIMAL_VERT_SPV,
+                    entry_point: "main",
+                },
+                pixel: Some((MINIMAL_FRAG_SPV, "main")),
+                push_constant_bytes: 16,
+                static_samplers: &samp_b,
+                state: &vs_state,
+            },
+        )
+        .expect("vs_ps_b");
+        let vs_depth_none = VulkanPipeline::new_graphics(
+            dev.clone(),
+            None,
+            res_heap.set_layout,
+            samp_heap.set_layout,
+            &GraphicsPipelineCreate {
+                geometry: GeometryStage::Vertex {
+                    spirv: MINIMAL_VERT_SPV,
+                    entry_point: "main",
+                },
+                pixel: None,
+                push_constant_bytes: 16,
+                static_samplers: &[],
+                state: &depth_only_state,
+            },
+        )
+        .expect("vs_depth_none");
+
+        // All stages share the EXACT canonical push-constant stage flags AND identical
+        // VkPipelineLayout whenever Set 2 static samplers match (even across CS / VS / depth-only!).
+        assert_eq!(cs_none.push_constant_stages, expected_stages);
+        assert_eq!(cs_a.push_constant_stages, expected_stages);
+        assert_eq!(cs_b.push_constant_stages, expected_stages);
+        assert_eq!(vs_ps_a.push_constant_stages, expected_stages);
+        assert_eq!(vs_ps_b.push_constant_stages, expected_stages);
+        assert_eq!(vs_depth_none.push_constant_stages, expected_stages);
+
+        assert_eq!(
+            cs_none.layout, vs_depth_none.layout,
+            "CS and VS depth-only with no static samplers must share ONE VkPipelineLayout"
+        );
+        assert_eq!(
+            cs_a.layout, vs_ps_a.layout,
+            "CS and VS+PS with identical static samplers must share ONE VkPipelineLayout"
+        );
+        assert_eq!(
+            cs_b.layout, vs_ps_b.layout,
+            "CS and VS+PS with Set 2 B must share ONE VkPipelineLayout"
+        );
+        assert_eq!(
+            cs_a.static_sampler_set_layout(),
+            vs_ps_a.static_sampler_set_layout()
+        );
+        assert_ne!(
+            vs_ps_a.static_sampler_set_layout(),
+            vs_ps_b.static_sampler_set_layout()
+        );
+
+        let ms_ps_a = if dev.caps.has_mesh_shader {
+            let ms_state = GraphicsPipelineState {
+                color_formats: vec![vk::Format::R8G8B8A8_UNORM],
+                ..Default::default()
+            };
+            let pso = VulkanPipeline::new_graphics(
+                dev.clone(),
+                None,
+                res_heap.set_layout,
+                samp_heap.set_layout,
+                &GraphicsPipelineCreate {
+                    geometry: GeometryStage::Mesh {
+                        spirv: MINIMAL_MESH_SPV,
+                        entry_point: "main",
+                    },
+                    pixel: Some((MINIMAL_FRAG_SPV, "main")),
+                    push_constant_bytes: 16,
+                    static_samplers: &samp_a,
+                    state: &ms_state,
+                },
+            )
+            .expect("ms_ps_a");
+            assert_eq!(pso.push_constant_stages, expected_stages);
+            assert_eq!(
+                pso.layout, vs_ps_a.layout,
+                "MS+PS and VS+PS sharing Set 2 A must share ONE VkPipelineLayout"
+            );
+            assert_eq!(
+                pso.static_sampler_set_layout(),
+                vs_ps_a.static_sampler_set_layout()
+            );
+            Some(pso)
+        } else {
+            None
+        };
+
+        let ms_depth_none = if dev.caps.has_mesh_shader {
+            let ms_depth_state = GraphicsPipelineState {
+                color_formats: Vec::new(),
+                depth_format: vk::Format::D32_SFLOAT,
+                depth_test_enable: true,
+                depth_write_enable: true,
+                ..Default::default()
+            };
+            let pso = VulkanPipeline::new_graphics(
+                dev.clone(),
+                None,
+                res_heap.set_layout,
+                samp_heap.set_layout,
+                &GraphicsPipelineCreate {
+                    geometry: GeometryStage::Mesh {
+                        spirv: MINIMAL_MESH_SPV,
+                        entry_point: "main",
+                    },
+                    pixel: None,
+                    push_constant_bytes: 16,
+                    static_samplers: &[],
+                    state: &ms_depth_state,
+                },
+            )
+            .expect("ms_depth_none");
+            assert_eq!(pso.push_constant_stages, expected_stages);
+            assert_eq!(pso.layout, cs_none.layout);
+            Some(pso)
+        } else {
+            None
+        };
+
+        // Only 3 cached VkPipelineLayouts total: (none, Set2 A, Set2 B)!
+        assert_eq!(dev.cached_pipeline_layout_count(), 3);
+
+        // Execute a real CB switching across CS (none -> A -> B -> A) AND Graphics
+        // (VS+PS A -> VS depth-only none -> MS+PS A -> MS depth-only none -> VS+PS B -> VS+PS A)
+        // verifying Sets 0 & 1 bind ONCE per bind point and Set 2 dedups across VS/MS/depth-only!
+        let rt = VulkanTexture::new_2d(
+            dev.clone(),
+            16,
+            16,
+            vk::Format::R8G8B8A8_UNORM,
+            vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
+        )
+        .expect("rt");
+        let sub = vk::ImageSubresourceRange::default()
+            .aspect_mask(vk::ImageAspectFlags::COLOR)
+            .level_count(1)
+            .layer_count(1);
+        let area = vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 0 },
+            extent: vk::Extent2D {
+                width: 16,
+                height: 16,
+            },
+        };
+        let vp = vk::Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 16.0,
+            height: 16.0,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        };
+        let green: [f32; 4] = [0.0, 1.0, 0.0, 1.0];
+        let green_bytes: [u8; 16] = unsafe { std::mem::transmute(green) };
+
+        let mut ring = CommandRing::new(dev.clone()).expect("ring");
+        {
+            let mut rec = ring.begin().expect("begin");
+            rec.bind_descriptor_buffers(&res_heap, &samp_heap)
+                .expect("prebind buffers");
+
+            // Compute: cs_none -> cs_a -> cs_b -> cs_a (Sets 0 & 1 emitted ONCE total!).
+            rec.bind_compute_pipeline(&cs_none);
+            rec.bind_pipeline_descriptors(&cs_none, &res_heap, &samp_heap)
+                .expect("cs_none desc");
+            rec.dispatch(1, 1, 1);
+            assert_eq!(rec.desc_offset_emits, 1);
+            assert_eq!(rec.embedded_sampler_emits, 0);
+
+            rec.bind_compute_pipeline(&cs_a);
+            rec.bind_pipeline_descriptors(&cs_a, &res_heap, &samp_heap)
+                .expect("cs_a desc");
+            rec.dispatch(1, 1, 1);
+            assert_eq!(rec.desc_offset_emits, 1, "CS Sets 0 & 1 bound once per CB");
+            assert_eq!(rec.embedded_sampler_emits, 1, "CS Set 2 A bound once");
+
+            rec.bind_compute_pipeline(&cs_b);
+            rec.bind_pipeline_descriptors(&cs_b, &res_heap, &samp_heap)
+                .expect("cs_b desc");
+            rec.dispatch(1, 1, 1);
+            assert_eq!(rec.desc_offset_emits, 1, "CS Sets 0 & 1 survive Set 2 A -> B");
+            assert_eq!(rec.embedded_sampler_emits, 2, "CS Set 2 B emitted on change");
+
+            rec.bind_compute_pipeline(&cs_none);
+            rec.bind_pipeline_descriptors(&cs_none, &res_heap, &samp_heap)
+                .expect("cs_none 2");
+            rec.dispatch(1, 1, 1);
+            assert_eq!(rec.desc_offset_emits, 1);
+            assert_eq!(rec.embedded_sampler_emits, 2);
+
+            // Returning to cs_b after Set-2-less cs_none must STILL hit Set 2 B cache!
+            rec.bind_compute_pipeline(&cs_b);
+            rec.bind_pipeline_descriptors(&cs_b, &res_heap, &samp_heap)
+                .expect("cs_b 2");
+            rec.dispatch(1, 1, 1);
+            assert_eq!(rec.desc_offset_emits, 1);
+            assert_eq!(
+                rec.embedded_sampler_emits, 2,
+                "CS Set 2 B must survive intervening Set-2-less dispatch"
+            );
+
+            // Graphics pass: VS+PS(A) -> VS depth-only(none) -> MS+PS(A) -> MS depth-only(none) -> VS+PS(B) -> MS+PS(A).
+            rec.image_barrier(
+                rt.image,
+                sub,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                vk::PipelineStageFlags2::TOP_OF_PIPE,
+                vk::AccessFlags2::NONE,
+                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+            );
+            rec.begin_rendering(area, &[ColorAttachment::clear(rt.view, [0.0; 4])], None);
+            rec.set_viewport(vp);
+            rec.set_scissor(area);
+
+            // 1. VS+PS (Set 2 A): emits 1 Graphics Sets 0&1 offset + 1 Graphics Set 2 A bind.
+            rec.bind_graphics_pipeline(&vs_ps_a);
+            rec.bind_pipeline_descriptors(&vs_ps_a, &res_heap, &samp_heap)
+                .expect("vs_ps_a desc");
+            rec.push_constants_victory_abi(&vs_ps_a, 0, &green_bytes);
+            assert_eq!(rec.desc_offset_emits, 2, "1st Graphics Sets 0 & 1 bind");
+            assert_eq!(rec.embedded_sampler_emits, 3, "1st Graphics Set 2 A bind");
+
+            // 2. Depth-only VS (no Set 2): 0 emits, preserves Graphics Set 2 A!
+            rec.bind_graphics_pipeline(&vs_depth_none);
+            rec.bind_pipeline_descriptors(&vs_depth_none, &res_heap, &samp_heap)
+                .expect("vs_depth_none desc");
+            assert_eq!(rec.desc_offset_emits, 2);
+            assert_eq!(rec.embedded_sampler_emits, 3);
+
+            // 3. MS+PS (Set 2 A) & MS depth-only (no Set 2): 0 extra emits!
+            if let Some(ref ms) = ms_ps_a {
+                rec.bind_graphics_pipeline(ms);
+                rec.bind_pipeline_descriptors(ms, &res_heap, &samp_heap)
+                    .expect("ms_ps_a desc");
+                rec.draw_mesh_tasks(1, 1, 1).expect("draw_mesh_tasks");
+                assert_eq!(rec.desc_offset_emits, 2, "MS+PS must hit Graphics Sets 0 & 1 cache");
+                assert_eq!(
+                    rec.embedded_sampler_emits, 3,
+                    "MS+PS sharing Set 2 A must hit Graphics Set 2 cache after depth-only switch"
+                );
+            }
+            if let Some(ref ms_d) = ms_depth_none {
+                rec.bind_graphics_pipeline(ms_d);
+                rec.bind_pipeline_descriptors(ms_d, &res_heap, &samp_heap)
+                    .expect("ms_depth_none desc");
+                assert_eq!(rec.desc_offset_emits, 2);
+                assert_eq!(rec.embedded_sampler_emits, 3);
+            }
+
+            // 4. VS+PS (Set 2 B): 0 Sets 0&1 emits, +1 Set 2 emit!
+            rec.bind_graphics_pipeline(&vs_ps_b);
+            rec.bind_pipeline_descriptors(&vs_ps_b, &res_heap, &samp_heap)
+                .expect("vs_ps_b desc");
+            assert_eq!(rec.desc_offset_emits, 2, "Set 2 B switch must NOT re-emit Sets 0 & 1");
+            assert_eq!(rec.embedded_sampler_emits, 4, "Set 2 B change must emit once");
+
+            // 5. Back to MS+PS (Set 2 A) via legacy bind_descriptor_heaps + bind_embedded_samplers:
+            //    0 Sets 0&1 emits, +1 Set 2 emit!
+            if let Some(ref ms) = ms_ps_a {
+                rec.bind_graphics_pipeline(ms);
+                rec.bind_descriptor_heaps(
+                    vk::PipelineBindPoint::GRAPHICS,
+                    ms.layout,
+                    &res_heap,
+                    &samp_heap,
+                )
+                .expect("legacy bind_descriptor_heaps");
+                rec.bind_embedded_samplers(vk::PipelineBindPoint::GRAPHICS, ms.layout, 2)
+                    .expect("legacy bind_embedded_samplers");
+                rec.draw_mesh_tasks(1, 1, 1).expect("draw_mesh_tasks 2");
+                assert_eq!(rec.desc_offset_emits, 2);
+                assert_eq!(rec.embedded_sampler_emits, 5);
+            }
+
+            rec.end_rendering();
+            rec.submit_and_wait().expect("submit unified batch");
+        }
     }
 }

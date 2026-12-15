@@ -432,16 +432,28 @@ impl IndirectClamper {
         rec.dispatch(max_count.div_ceil(WORKGROUP_SIZE_X), 1, 1);
     }
 
+    /// Returns the synchronization2 memory barrier making clamped indirect commands
+    /// written by [`Self::record_clamp`] visible to subsequent indirect draws and
+    /// dispatches (`COMPUTE_SHADER(SHADER_WRITE) -> DRAW_INDIRECT(INDIRECT_COMMAND_READ)`).
+    ///
+    /// Callers batching barriers into a shared `vk::MemoryBarrier2` list can fold this
+    /// directly into `CommandRecorder::pipeline_barriers` instead of issuing a standalone
+    /// [`Self::barrier_after_clamp`].
+    #[inline]
+    pub fn barrier_after_clamp_memory_barrier() -> vk::MemoryBarrier2<'static> {
+        vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+            .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::DRAW_INDIRECT)
+            .dst_access_mask(vk::AccessFlags2::INDIRECT_COMMAND_READ)
+    }
+
     /// Emits a synchronization2 memory barrier making clamped indirect commands
     /// written by [`Self::record_clamp`] visible to subsequent indirect draws
     /// and dispatches (`COMPUTE_SHADER(SHADER_WRITE) -> DRAW_INDIRECT(INDIRECT_COMMAND_READ)`).
     pub fn barrier_after_clamp(rec: &mut CommandRecorder<'_>) {
-        rec.memory_barrier(
-            vk::PipelineStageFlags2::COMPUTE_SHADER,
-            vk::AccessFlags2::SHADER_WRITE,
-            vk::PipelineStageFlags2::DRAW_INDIRECT,
-            vk::AccessFlags2::INDIRECT_COMMAND_READ,
-        );
+        let barrier = Self::barrier_after_clamp_memory_barrier();
+        rec.pipeline_barriers(std::slice::from_ref(&barrier), &[]);
     }
 }
 
@@ -520,5 +532,14 @@ mod tests {
     fn clamper_is_send_and_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<IndirectClamper>();
+    }
+
+    #[test]
+    fn barrier_after_clamp_memory_barrier_matches_spec() {
+        let b = IndirectClamper::barrier_after_clamp_memory_barrier();
+        assert_eq!(b.src_stage_mask, vk::PipelineStageFlags2::COMPUTE_SHADER);
+        assert_eq!(b.src_access_mask, vk::AccessFlags2::SHADER_WRITE);
+        assert_eq!(b.dst_stage_mask, vk::PipelineStageFlags2::DRAW_INDIRECT);
+        assert_eq!(b.dst_access_mask, vk::AccessFlags2::INDIRECT_COMMAND_READ);
     }
 }

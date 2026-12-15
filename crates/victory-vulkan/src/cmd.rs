@@ -259,10 +259,14 @@ impl CommandRing {
         let slot_idx = self.cursor % self.slots.len();
         self.cursor = self.cursor.wrapping_add(1);
         let prev_val = self.slots[slot_idx].last_timeline_value;
+        let mut completed_val = 0u64;
         if prev_val > 0 {
             let done = self.fence.current_value()?;
             if done < prev_val {
                 self.fence.wait_host(prev_val, u64::MAX)?;
+                completed_val = prev_val;
+            } else {
+                completed_val = done;
             }
         }
         let cmd = self.slots[slot_idx].cmd;
@@ -279,19 +283,34 @@ impl CommandRing {
             ring: self,
             slot_idx,
             cmd,
+            last_completed_value: completed_val,
             in_render_pass: false,
             submitted: false,
             bound_res_addr: 0,
             bound_samp_addr: 0,
+            bound_res_set_layout: vk::DescriptorSetLayout::null(),
+            bound_samp_set_layout: vk::DescriptorSetLayout::null(),
             last_compute_pso: vk::Pipeline::null(),
             last_graphics_pso: vk::Pipeline::null(),
+            last_compute_victory_layout: None,
+            last_graphics_victory_layout: None,
+            last_cmp_sets01_bound: false,
+            last_gfx_sets01_bound: false,
             last_compute_desc_layout: vk::PipelineLayout::null(),
             last_graphics_desc_layout: vk::PipelineLayout::null(),
+            last_cmp_embedded_set2: None,
+            last_gfx_embedded_set2: None,
             last_compute_embedded_layout: vk::PipelineLayout::null(),
             last_graphics_embedded_layout: vk::PipelineLayout::null(),
             bound_vbs: [None; MAX_TRACKED_VB_SLOTS],
             bound_vb_stride_mask: 0,
             bound_ib: None,
+            last_vp: None,
+            last_sc: None,
+            last_blend: None,
+            last_stencil: None,
+            last_db: None,
+            last_topo: None,
             #[cfg(test)]
             desc_offset_emits: 0,
             #[cfg(test)]
@@ -300,6 +319,8 @@ impl CommandRing {
             vb_bind_emits: 0,
             #[cfg(test)]
             ib_bind_emits: 0,
+            #[cfg(test)]
+            dyn_state_emits: 0,
         })
     }
 
@@ -482,19 +503,34 @@ pub struct CommandRecorder<'a> {
     ring: &'a mut CommandRing,
     slot_idx: usize,
     cmd: vk::CommandBuffer,
+    last_completed_value: u64,
     in_render_pass: bool,
     submitted: bool,
     bound_res_addr: u64,
     bound_samp_addr: u64,
+    bound_res_set_layout: vk::DescriptorSetLayout,
+    bound_samp_set_layout: vk::DescriptorSetLayout,
     last_compute_pso: vk::Pipeline,
     last_graphics_pso: vk::Pipeline,
+    last_compute_victory_layout: Option<(vk::PipelineLayout, Option<vk::DescriptorSetLayout>)>,
+    last_graphics_victory_layout: Option<(vk::PipelineLayout, Option<vk::DescriptorSetLayout>)>,
+    last_cmp_sets01_bound: bool,
+    last_gfx_sets01_bound: bool,
     last_compute_desc_layout: vk::PipelineLayout,
     last_graphics_desc_layout: vk::PipelineLayout,
+    last_cmp_embedded_set2: Option<vk::DescriptorSetLayout>,
+    last_gfx_embedded_set2: Option<vk::DescriptorSetLayout>,
     last_compute_embedded_layout: vk::PipelineLayout,
     last_graphics_embedded_layout: vk::PipelineLayout,
     bound_vbs: [Option<BoundVertexBuffer>; MAX_TRACKED_VB_SLOTS],
     bound_vb_stride_mask: u32,
     bound_ib: Option<(vk::Buffer, u64, vk::IndexType)>,
+    last_vp: Option<[u32; 6]>,
+    last_sc: Option<[i32; 4]>,
+    last_blend: Option<[u32; 4]>,
+    last_stencil: Option<u32>,
+    last_db: Option<[u32; 2]>,
+    last_topo: Option<vk::PrimitiveTopology>,
     #[cfg(test)]
     pub(crate) desc_offset_emits: u32,
     #[cfg(test)]
@@ -503,6 +539,8 @@ pub struct CommandRecorder<'a> {
     pub(crate) vb_bind_emits: u32,
     #[cfg(test)]
     pub(crate) ib_bind_emits: u32,
+    #[cfg(test)]
+    pub(crate) dyn_state_emits: u32,
 }
 
 impl<'a> CommandRecorder<'a> {
@@ -511,9 +549,24 @@ impl<'a> CommandRecorder<'a> {
         self.cmd
     }
 
+    /// Returns the timeline semaphore value already observed during `CommandRing::begin()`
+    /// (`0` if the slot had no prior submission yet), avoiding a redundant
+    /// `vkGetSemaphoreCounterValue` call before `begin()`.
+    #[inline]
+    pub fn last_completed_value(&self) -> u64 {
+        self.last_completed_value
+    }
+
     /// Returns the owning Vulkan device for inspecting device capabilities while recording.
     pub fn device(&self) -> &VulkanDevice {
         &self.ring.dev
+    }
+
+    /// Returns the canonical push-constant `VkShaderStageFlags` shared by all Victory ABI
+    /// pipelines on this recorder's device.
+    #[inline]
+    pub fn victory_abi_pc_stages(&self) -> vk::ShaderStageFlags {
+        VulkanPipeline::victory_abi_pc_stages(&self.ring.dev)
     }
 
     #[inline]
@@ -529,45 +582,80 @@ impl<'a> CommandRecorder<'a> {
         self.bound_vb_stride_mask = 0;
     }
 
-    /// Invalidates cached pipeline, descriptor-offset, and VB/IB state after an external
-    /// pass binds its own raw pipelines, vertex/index buffers, or legacy descriptor sets on `self.raw()`.
+    /// Invalidates cached pipeline, descriptor-offset, dynamic-state, and VB/IB state after an
+    /// external pass binds its own raw pipelines, vertex/index buffers, dynamic states, or legacy
+    /// descriptor sets on `self.raw()`.
     pub fn invalidate_external_bindings(&mut self) {
         self.bound_res_addr = 0;
         self.bound_samp_addr = 0;
+        self.bound_res_set_layout = vk::DescriptorSetLayout::null();
+        self.bound_samp_set_layout = vk::DescriptorSetLayout::null();
         self.last_compute_pso = vk::Pipeline::null();
         self.last_graphics_pso = vk::Pipeline::null();
+        self.last_compute_victory_layout = None;
+        self.last_graphics_victory_layout = None;
+        self.last_cmp_sets01_bound = false;
+        self.last_gfx_sets01_bound = false;
         self.last_compute_desc_layout = vk::PipelineLayout::null();
         self.last_graphics_desc_layout = vk::PipelineLayout::null();
+        self.last_cmp_embedded_set2 = None;
+        self.last_gfx_embedded_set2 = None;
         self.last_compute_embedded_layout = vk::PipelineLayout::null();
         self.last_graphics_embedded_layout = vk::PipelineLayout::null();
         self.bound_vbs = [None; MAX_TRACKED_VB_SLOTS];
         self.bound_vb_stride_mask = 0;
         self.bound_ib = None;
+        self.last_vp = None;
+        self.last_sc = None;
+        self.last_blend = None;
+        self.last_stencil = None;
+        self.last_db = None;
+        self.last_topo = None;
     }
 
-    /// Invalidates cached compute descriptor-buffer layout state after pushing
-    /// constants with an internal descriptor-free compute pipeline layout.
-    pub(crate) fn invalidate_compute_descriptor_layout(&mut self) {
+    /// Invalidates cached compute descriptor-buffer layout state (Sets 0 & 1 and Set 2)
+    /// after binding/pushing constants with a non-Victory-ABI compute pipeline layout
+    /// (e.g. `IndirectClamper`, RT helpers, or GPU detiler).
+    pub fn invalidate_compute_descriptor_layout(&mut self) {
+        self.last_cmp_sets01_bound = false;
+        self.last_cmp_embedded_set2 = None;
         self.last_compute_desc_layout = vk::PipelineLayout::null();
         self.last_compute_embedded_layout = vk::PipelineLayout::null();
+    }
+
+    /// Invalidates cached graphics descriptor-buffer layout state (Sets 0 & 1 and Set 2)
+    /// after binding/pushing constants with a non-Victory-ABI graphics pipeline layout.
+    pub fn invalidate_graphics_descriptor_layout(&mut self) {
+        self.last_gfx_sets01_bound = false;
+        self.last_gfx_embedded_set2 = None;
+        self.last_graphics_desc_layout = vk::PipelineLayout::null();
+        self.last_graphics_embedded_layout = vk::PipelineLayout::null();
     }
 
     pub fn bind_pipeline(&mut self, bind_point: vk::PipelineBindPoint, pipeline: vk::Pipeline) {
         match bind_point {
             vk::PipelineBindPoint::COMPUTE => {
+                self.last_compute_victory_layout = None;
                 if self.last_compute_pso == pipeline {
                     return;
                 }
                 self.last_compute_pso = pipeline;
             }
             vk::PipelineBindPoint::GRAPHICS => {
+                self.last_graphics_victory_layout = None;
                 if self.last_graphics_pso == pipeline {
                     return;
                 }
                 self.last_graphics_pso = pipeline;
-                // Raw graphics pipeline may not enable VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE;
-                // preserve buffer/offset cache but conservatively clear cached dynamic strides.
+                // Raw graphics pipeline may have static viewport/scissor/blend/stencil/depth-bounds/
+                // topology/vertex-stride state that disturbs dynamic state per Vulkan spec.
                 self.invalidate_vb_strides();
+                self.last_vp = None;
+                self.last_sc = None;
+                self.last_blend = None;
+                self.last_stencil = None;
+                self.last_db = None;
+                self.last_topo = None;
             }
             _ => {}
         }
@@ -580,17 +668,36 @@ impl<'a> CommandRecorder<'a> {
     }
 
     pub fn bind_compute_pipeline(&mut self, pso: &VulkanPipeline) {
-        self.bind_pipeline(vk::PipelineBindPoint::COMPUTE, pso.pipeline);
+        self.last_compute_victory_layout = Some((pso.layout, pso.static_sampler_set_layout()));
+        if self.last_compute_pso == pso.pipeline {
+            return;
+        }
+        self.last_compute_pso = pso.pipeline;
+        unsafe {
+            self.ring.dev.device.cmd_bind_pipeline(
+                self.cmd,
+                vk::PipelineBindPoint::COMPUTE,
+                pso.pipeline,
+            );
+        }
     }
 
     pub fn bind_graphics_pipeline(&mut self, pso: &VulkanPipeline) {
+        self.last_graphics_victory_layout = Some((pso.layout, pso.static_sampler_set_layout()));
         if self.last_graphics_pso == pso.pipeline {
             return;
         }
         self.last_graphics_pso = pso.pipeline;
-        if pso.is_mesh || !pso.has_dynamic_vertex_stride {
-            // Binding a graphics pipeline without VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE
-            // may disturb dynamic vertex stride state; keep buffer/offset intact and clear strides.
+        if !pso.is_mesh && !pso.has_dynamic_vertex_stride {
+            // Binding a vertex-input graphics pipeline without
+            // VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE sets static vertex binding
+            // strides and disturbs dynamic stride state; keep buffer/offset intact and
+            // clear cached strides.
+            //
+            // Per Vulkan 1.3+ spec (Dynamic State / Pipeline Binding), mesh-shader
+            // pipelines omit pVertexInputState and pInputAssemblyState (NULL / ignored),
+            // so binding a mesh pipeline does NOT disturb dynamic primitive topology or
+            // dynamic vertex input binding stride state.
             self.invalidate_vb_strides();
         }
         unsafe {
@@ -611,63 +718,28 @@ impl<'a> CommandRecorder<'a> {
     ) -> Result<()> {
         self.bound_res_addr = 0;
         self.bound_samp_addr = 0;
-        match bind_point {
-            vk::PipelineBindPoint::COMPUTE => {
-                self.last_compute_desc_layout = vk::PipelineLayout::null();
-                self.last_compute_embedded_layout = vk::PipelineLayout::null();
-            }
-            vk::PipelineBindPoint::GRAPHICS => {
-                self.last_graphics_desc_layout = vk::PipelineLayout::null();
-                self.last_graphics_embedded_layout = vk::PipelineLayout::null();
-            }
-            _ => {}
-        }
+        self.bound_res_set_layout = vk::DescriptorSetLayout::null();
+        self.bound_samp_set_layout = vk::DescriptorSetLayout::null();
+        self.last_cmp_sets01_bound = false;
+        self.last_gfx_sets01_bound = false;
+        self.last_cmp_embedded_set2 = None;
+        self.last_gfx_embedded_set2 = None;
+        self.last_compute_desc_layout = vk::PipelineLayout::null();
+        self.last_graphics_desc_layout = vk::PipelineLayout::null();
+        self.last_compute_embedded_layout = vk::PipelineLayout::null();
+        self.last_graphics_embedded_layout = vk::PipelineLayout::null();
         unsafe { res_heap.bind(self.cmd, bind_point, layout, 0) }
     }
 
-    /// Pre-binds BOTH Set 0 (`ResourceDescriptorHeap`) and Set 1 (`SamplerDescriptorHeap`)
-    /// descriptor buffers via `vkCmdBindDescriptorBuffersEXT` outside any render pass.
-    ///
-    /// Per `VUID-vkCmdBindDescriptorBuffersEXT-renderpass`, descriptor buffers must only be
-    /// bound outside a render pass; subsequent `bind_descriptor_heaps` calls inside a render
-    /// pass then only issue `vkCmdSetDescriptorBufferOffsetsEXT`.
-    pub fn bind_descriptor_buffers(
+    fn ensure_descriptor_buffers_bound(
         &mut self,
         res_heap: &DescriptorBufferHeap,
         samp_heap: &DescriptorBufferHeap,
-    ) -> Result<()> {
-        if self.in_render_pass {
-            bail!("vkCmdBindDescriptorBuffersEXT must be called outside a render pass");
-        }
+    ) -> Result<bool> {
         if self.bound_res_addr != res_heap.device_address
             || self.bound_samp_addr != samp_heap.device_address
-        {
-            unsafe {
-                DescriptorBufferHeap::bind_descriptor_buffers_pair(self.cmd, res_heap, samp_heap)?;
-            }
-            self.bound_res_addr = res_heap.device_address;
-            self.bound_samp_addr = samp_heap.device_address;
-            self.last_compute_desc_layout = vk::PipelineLayout::null();
-            self.last_graphics_desc_layout = vk::PipelineLayout::null();
-            self.last_compute_embedded_layout = vk::PipelineLayout::null();
-            self.last_graphics_embedded_layout = vk::PipelineLayout::null();
-        }
-        Ok(())
-    }
-
-    /// Binds BOTH Set 0 (`ResourceDescriptorHeap`) and Set 1 (`SamplerDescriptorHeap`)
-    /// via `VK_EXT_descriptor_buffer`, skipping redundant `vkCmdBindDescriptorBuffersEXT`
-    /// and `vkCmdSetDescriptorBufferOffsetsEXT` calls within the same command buffer.
-    pub fn bind_descriptor_heaps(
-        &mut self,
-        bind_point: vk::PipelineBindPoint,
-        layout: vk::PipelineLayout,
-        res_heap: &DescriptorBufferHeap,
-        samp_heap: &DescriptorBufferHeap,
-    ) -> Result<()> {
-        let mut rebound_bufs = false;
-        if self.bound_res_addr != res_heap.device_address
-            || self.bound_samp_addr != samp_heap.device_address
+            || self.bound_res_set_layout != res_heap.set_layout
+            || self.bound_samp_set_layout != samp_heap.set_layout
         {
             if self.in_render_pass {
                 bail!("bind_descriptor_buffers must be called before begin_rendering");
@@ -677,19 +749,202 @@ impl<'a> CommandRecorder<'a> {
             }
             self.bound_res_addr = res_heap.device_address;
             self.bound_samp_addr = samp_heap.device_address;
+            self.bound_res_set_layout = res_heap.set_layout;
+            self.bound_samp_set_layout = samp_heap.set_layout;
+            self.last_cmp_sets01_bound = false;
+            self.last_gfx_sets01_bound = false;
+            self.last_cmp_embedded_set2 = None;
+            self.last_gfx_embedded_set2 = None;
             self.last_compute_desc_layout = vk::PipelineLayout::null();
             self.last_graphics_desc_layout = vk::PipelineLayout::null();
             self.last_compute_embedded_layout = vk::PipelineLayout::null();
             self.last_graphics_embedded_layout = vk::PipelineLayout::null();
-            rebound_bufs = true;
+            return Ok(true);
         }
-        let (cached, embedded) = match bind_point {
+        Ok(false)
+    }
+
+    fn bind_victory_abi_sets01(
+        &mut self,
+        bind_point: vk::PipelineBindPoint,
+        layout: vk::PipelineLayout,
+        res_heap: &DescriptorBufferHeap,
+        samp_heap: &DescriptorBufferHeap,
+    ) -> Result<()> {
+        let rebound_bufs = self.ensure_descriptor_buffers_bound(res_heap, samp_heap)?;
+        let (sets01_bound, raw_desc, embedded_set2, raw_embedded) = match bind_point {
             vk::PipelineBindPoint::COMPUTE => (
+                &mut self.last_cmp_sets01_bound,
                 &mut self.last_compute_desc_layout,
+                &mut self.last_cmp_embedded_set2,
                 &mut self.last_compute_embedded_layout,
             ),
             vk::PipelineBindPoint::GRAPHICS => (
+                &mut self.last_gfx_sets01_bound,
                 &mut self.last_graphics_desc_layout,
+                &mut self.last_gfx_embedded_set2,
+                &mut self.last_graphics_embedded_layout,
+            ),
+            _ => {
+                return unsafe {
+                    DescriptorBufferHeap::set_descriptor_buffer_offsets_pair(
+                        self.cmd, bind_point, layout, res_heap,
+                    )
+                };
+            }
+        };
+        if rebound_bufs || !*sets01_bound {
+            unsafe {
+                DescriptorBufferHeap::set_descriptor_buffer_offsets_pair(
+                    self.cmd, bind_point, layout, res_heap,
+                )?;
+            }
+            *sets01_bound = true;
+            *raw_desc = vk::PipelineLayout::null();
+            *embedded_set2 = None;
+            *raw_embedded = vk::PipelineLayout::null();
+            #[cfg(test)]
+            {
+                self.desc_offset_emits += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn bind_victory_abi_embedded_set2(
+        &mut self,
+        bind_point: vk::PipelineBindPoint,
+        layout: vk::PipelineLayout,
+        set2_layout: vk::DescriptorSetLayout,
+    ) -> Result<()> {
+        let (embedded_set2, raw_embedded) = match bind_point {
+            vk::PipelineBindPoint::COMPUTE => (
+                &mut self.last_cmp_embedded_set2,
+                &mut self.last_compute_embedded_layout,
+            ),
+            vk::PipelineBindPoint::GRAPHICS => (
+                &mut self.last_gfx_embedded_set2,
+                &mut self.last_graphics_embedded_layout,
+            ),
+            _ => {
+                let Some(ext_db) = self.ring.dev.ext_descriptor_buffer.as_ref() else {
+                    bail!("Device does not support VK_EXT_descriptor_buffer");
+                };
+                unsafe {
+                    ext_db.cmd_bind_descriptor_buffer_embedded_samplers(
+                        self.cmd, bind_point, layout, 2,
+                    );
+                }
+                #[cfg(test)]
+                {
+                    self.embedded_sampler_emits += 1;
+                }
+                return Ok(());
+            }
+        };
+        if *embedded_set2 == Some(set2_layout) {
+            return Ok(());
+        }
+        let Some(ext_db) = self.ring.dev.ext_descriptor_buffer.as_ref() else {
+            bail!("Device does not support VK_EXT_descriptor_buffer");
+        };
+        unsafe {
+            ext_db.cmd_bind_descriptor_buffer_embedded_samplers(self.cmd, bind_point, layout, 2);
+        }
+        *embedded_set2 = Some(set2_layout);
+        *raw_embedded = vk::PipelineLayout::null();
+        #[cfg(test)]
+        {
+            self.embedded_sampler_emits += 1;
+        }
+        Ok(())
+    }
+
+    /// Pre-binds BOTH Set 0 (`ResourceDescriptorHeap`) and Set 1 (`SamplerDescriptorHeap`)
+    /// descriptor buffers via `vkCmdBindDescriptorBuffersEXT` outside any render pass.
+    ///
+    /// Per `VUID-vkCmdBindDescriptorBuffersEXT-renderpass`, descriptor buffers must only be
+    /// bound outside a render pass; subsequent descriptor-heap binds inside a render pass
+    /// then only issue `vkCmdSetDescriptorBufferOffsetsEXT` (once per CB per bind point for
+    /// Victory ABI pipelines).
+    pub fn bind_descriptor_buffers(
+        &mut self,
+        res_heap: &DescriptorBufferHeap,
+        samp_heap: &DescriptorBufferHeap,
+    ) -> Result<()> {
+        if self.in_render_pass {
+            bail!("vkCmdBindDescriptorBuffersEXT must be called outside a render pass");
+        }
+        let _ = self.ensure_descriptor_buffers_bound(res_heap, samp_heap)?;
+        Ok(())
+    }
+
+    /// Binds Sets 0 & 1 (`res_heap` + `samp_heap`) and any Set 2 embedded static samplers
+    /// for a Victory ABI [`VulkanPipeline`] (Compute or Graphics).
+    ///
+    /// Because all Victory ABI layouts share identical canonical push-constant ranges and
+    /// Sets 0 & 1 layouts (Vulkan §14.2.2), `vkCmdSetDescriptorBufferOffsetsEXT` for Sets 0 & 1
+    /// is emitted at most ONCE per command buffer per bind point (until invalidated), and
+    /// `vkCmdBindDescriptorBufferEmbeddedSamplersEXT` for Set 2 is emitted ONLY when
+    /// `pso.static_sampler_set_layout()` actually changes.
+    pub fn bind_pipeline_descriptors(
+        &mut self,
+        pso: &VulkanPipeline,
+        res_heap: &DescriptorBufferHeap,
+        samp_heap: &DescriptorBufferHeap,
+    ) -> Result<()> {
+        let bind_point = if pso.is_compute {
+            vk::PipelineBindPoint::COMPUTE
+        } else {
+            vk::PipelineBindPoint::GRAPHICS
+        };
+        self.bind_victory_abi_sets01(bind_point, pso.layout, res_heap, samp_heap)?;
+        if let Some(set2_dsl) = pso.static_sampler_set_layout() {
+            self.bind_victory_abi_embedded_set2(bind_point, pso.layout, set2_dsl)?;
+        }
+        Ok(())
+    }
+
+    /// Binds BOTH Set 0 (`ResourceDescriptorHeap`) and Set 1 (`SamplerDescriptorHeap`)
+    /// via `VK_EXT_descriptor_buffer`, skipping redundant `vkCmdBindDescriptorBuffersEXT`
+    /// and `vkCmdSetDescriptorBufferOffsetsEXT` calls within the same command buffer.
+    ///
+    /// When `layout` belongs to the currently bound Victory ABI [`VulkanPipeline`] (bound via
+    /// [`Self::bind_compute_pipeline`] or [`Self::bind_graphics_pipeline`]), Sets 0 & 1 offsets
+    /// are emitted at most once per command buffer per bind point across ALL Victory ABI layouts
+    /// (even across distinct Set 2 static-sampler sets) without disturbing Set 2.
+    pub fn bind_descriptor_heaps(
+        &mut self,
+        bind_point: vk::PipelineBindPoint,
+        layout: vk::PipelineLayout,
+        res_heap: &DescriptorBufferHeap,
+        samp_heap: &DescriptorBufferHeap,
+    ) -> Result<()> {
+        let is_victory_abi = match bind_point {
+            vk::PipelineBindPoint::COMPUTE => self
+                .last_compute_victory_layout
+                .is_some_and(|(l, _)| l == layout),
+            vk::PipelineBindPoint::GRAPHICS => self
+                .last_graphics_victory_layout
+                .is_some_and(|(l, _)| l == layout),
+            _ => false,
+        };
+        if is_victory_abi {
+            return self.bind_victory_abi_sets01(bind_point, layout, res_heap, samp_heap);
+        }
+
+        let rebound_bufs = self.ensure_descriptor_buffers_bound(res_heap, samp_heap)?;
+        let (sets01_bound, cached, embedded_set2, embedded) = match bind_point {
+            vk::PipelineBindPoint::COMPUTE => (
+                &mut self.last_cmp_sets01_bound,
+                &mut self.last_compute_desc_layout,
+                &mut self.last_cmp_embedded_set2,
+                &mut self.last_compute_embedded_layout,
+            ),
+            vk::PipelineBindPoint::GRAPHICS => (
+                &mut self.last_gfx_sets01_bound,
+                &mut self.last_graphics_desc_layout,
+                &mut self.last_gfx_embedded_set2,
                 &mut self.last_graphics_embedded_layout,
             ),
             _ => {
@@ -706,7 +961,9 @@ impl<'a> CommandRecorder<'a> {
                     self.cmd, bind_point, layout, res_heap,
                 )?;
             }
+            *sets01_bound = false;
             *cached = layout;
+            *embedded_set2 = None;
             *embedded = vk::PipelineLayout::null();
             #[cfg(test)]
             {
@@ -717,7 +974,8 @@ impl<'a> CommandRecorder<'a> {
     }
 
     /// Binds an `EMBEDDED_IMMUTABLE_SAMPLERS_EXT` descriptor set (e.g. Set 2 static samplers)
-    /// for a pipeline using `VK_EXT_descriptor_buffer`, skipping redundant binds for identical layouts.
+    /// for a pipeline using `VK_EXT_descriptor_buffer`, skipping redundant binds when Set 2
+    /// has not changed.
     pub fn bind_embedded_samplers(
         &mut self,
         bind_point: vk::PipelineBindPoint,
@@ -725,15 +983,37 @@ impl<'a> CommandRecorder<'a> {
         set: u32,
     ) -> Result<()> {
         if set == 2 {
-            let cached = match bind_point {
-                vk::PipelineBindPoint::COMPUTE => Some(&mut self.last_compute_embedded_layout),
-                vk::PipelineBindPoint::GRAPHICS => Some(&mut self.last_graphics_embedded_layout),
+            let victory_set2 = match bind_point {
+                vk::PipelineBindPoint::COMPUTE => self
+                    .last_compute_victory_layout
+                    .and_then(|(l, s2)| (l == layout).then_some(s2).flatten()),
+                vk::PipelineBindPoint::GRAPHICS => self
+                    .last_graphics_victory_layout
+                    .and_then(|(l, s2)| (l == layout).then_some(s2).flatten()),
                 _ => None,
             };
-            if let Some(slot) = cached {
+            if let Some(set2_dsl) = victory_set2 {
+                return self.bind_victory_abi_embedded_set2(bind_point, layout, set2_dsl);
+            }
+            let cached = match bind_point {
+                vk::PipelineBindPoint::COMPUTE => Some((
+                    &mut self.last_cmp_sets01_bound,
+                    &mut self.last_cmp_embedded_set2,
+                    &mut self.last_compute_embedded_layout,
+                )),
+                vk::PipelineBindPoint::GRAPHICS => Some((
+                    &mut self.last_gfx_sets01_bound,
+                    &mut self.last_gfx_embedded_set2,
+                    &mut self.last_graphics_embedded_layout,
+                )),
+                _ => None,
+            };
+            if let Some((sets01_bound, embedded_set2, slot)) = cached {
                 if *slot == layout {
                     return Ok(());
                 }
+                *sets01_bound = false;
+                *embedded_set2 = None;
                 *slot = layout;
             }
         }
@@ -767,6 +1047,18 @@ impl<'a> CommandRecorder<'a> {
                 .device
                 .cmd_push_constants(self.cmd, layout, stages, offset, data);
         }
+    }
+
+    /// Pushes raw constant bytes using `pso`'s canonical Victory ABI layout and canonical
+    /// push-constant stage flags ([`VulkanPipeline::victory_abi_pc_stages`]).
+    #[inline]
+    pub fn push_constants_victory_abi(
+        &mut self,
+        pso: &VulkanPipeline,
+        offset: u32,
+        data: &[u8],
+    ) {
+        self.push_constants(pso.layout, pso.push_constant_stages, offset, data);
     }
 
     /// Packs root descriptors (64-bit `VkDeviceAddress` at `[0 .. 8*N)`) followed by
@@ -927,52 +1219,118 @@ impl<'a> CommandRecorder<'a> {
     }
 
     pub fn set_viewport(&mut self, viewport: vk::Viewport) {
+        let key = [
+            viewport.x.to_bits(),
+            viewport.y.to_bits(),
+            viewport.width.to_bits(),
+            viewport.height.to_bits(),
+            viewport.min_depth.to_bits(),
+            viewport.max_depth.to_bits(),
+        ];
+        if self.last_vp == Some(key) {
+            return;
+        }
+        self.last_vp = Some(key);
         unsafe {
             self.ring
                 .dev
                 .device
                 .cmd_set_viewport(self.cmd, 0, &[viewport]);
         }
+        #[cfg(test)]
+        {
+            self.dyn_state_emits += 1;
+        }
     }
 
     pub fn set_viewports(&mut self, viewports: &[vk::Viewport]) {
+        if viewports.len() == 1 {
+            self.set_viewport(viewports[0]);
+            return;
+        }
         if !viewports.is_empty() {
+            self.last_vp = None;
             unsafe {
                 self.ring
                     .dev
                     .device
                     .cmd_set_viewport(self.cmd, 0, viewports);
             }
+            #[cfg(test)]
+            {
+                self.dyn_state_emits += 1;
+            }
         }
     }
 
     pub fn set_scissor(&mut self, scissor: vk::Rect2D) {
+        let key = [
+            scissor.offset.x,
+            scissor.offset.y,
+            scissor.extent.width as i32,
+            scissor.extent.height as i32,
+        ];
+        if self.last_sc == Some(key) {
+            return;
+        }
+        self.last_sc = Some(key);
         unsafe {
             self.ring
                 .dev
                 .device
                 .cmd_set_scissor(self.cmd, 0, &[scissor]);
         }
+        #[cfg(test)]
+        {
+            self.dyn_state_emits += 1;
+        }
     }
 
     pub fn set_scissors(&mut self, scissors: &[vk::Rect2D]) {
+        if scissors.len() == 1 {
+            self.set_scissor(scissors[0]);
+            return;
+        }
         if !scissors.is_empty() {
+            self.last_sc = None;
             unsafe {
                 self.ring.dev.device.cmd_set_scissor(self.cmd, 0, scissors);
+            }
+            #[cfg(test)]
+            {
+                self.dyn_state_emits += 1;
             }
         }
     }
 
     pub fn set_blend_constants(&mut self, constants: [f32; 4]) {
+        let key = [
+            constants[0].to_bits(),
+            constants[1].to_bits(),
+            constants[2].to_bits(),
+            constants[3].to_bits(),
+        ];
+        if self.last_blend == Some(key) {
+            return;
+        }
+        self.last_blend = Some(key);
         unsafe {
             self.ring
                 .dev
                 .device
                 .cmd_set_blend_constants(self.cmd, &constants);
         }
+        #[cfg(test)]
+        {
+            self.dyn_state_emits += 1;
+        }
     }
 
     pub fn set_stencil_reference(&mut self, reference: u32) {
+        if self.last_stencil == Some(reference) {
+            return;
+        }
+        self.last_stencil = Some(reference);
         unsafe {
             self.ring.dev.device.cmd_set_stencil_reference(
                 self.cmd,
@@ -980,23 +1338,44 @@ impl<'a> CommandRecorder<'a> {
                 reference,
             );
         }
+        #[cfg(test)]
+        {
+            self.dyn_state_emits += 1;
+        }
     }
 
     pub fn set_depth_bounds(&mut self, min_depth_bounds: f32, max_depth_bounds: f32) {
+        let key = [min_depth_bounds.to_bits(), max_depth_bounds.to_bits()];
+        if self.last_db == Some(key) {
+            return;
+        }
+        self.last_db = Some(key);
         unsafe {
             self.ring
                 .dev
                 .device
                 .cmd_set_depth_bounds(self.cmd, min_depth_bounds, max_depth_bounds);
         }
+        #[cfg(test)]
+        {
+            self.dyn_state_emits += 1;
+        }
     }
 
     pub fn set_primitive_topology(&mut self, topology: vk::PrimitiveTopology) {
+        if self.last_topo == Some(topology) {
+            return;
+        }
+        self.last_topo = Some(topology);
         unsafe {
             self.ring
                 .dev
                 .device
                 .cmd_set_primitive_topology(self.cmd, topology);
+        }
+        #[cfg(test)]
+        {
+            self.dyn_state_emits += 1;
         }
     }
 
@@ -2541,24 +2920,77 @@ mod tests {
             rec.bind_index_buffer(b1, 0, vk::IndexType::UINT32);
             assert_eq!(rec.ib_bind_emits, 2, "index_type change must re-emit once");
 
-            // invalidate_external_bindings must reset both VB and IB dedup state.
+            // Dynamic state dedup within a pass.
+            let vp = vk::Viewport {
+                x: 0.0,
+                y: 0.0,
+                width: 32.0,
+                height: 32.0,
+                min_depth: 0.0,
+                max_depth: 1.0,
+            };
+            rec.set_viewport(vp);
+            rec.set_viewport(vp);
+            rec.set_scissor(area);
+            rec.set_scissor(area);
+            rec.set_blend_constants([0.25, 0.5, 0.75, 1.0]);
+            rec.set_blend_constants([0.25, 0.5, 0.75, 1.0]);
+            rec.set_stencil_reference(7);
+            rec.set_stencil_reference(7);
+            rec.set_depth_bounds(0.1, 0.9);
+            rec.set_depth_bounds(0.1, 0.9);
+            rec.set_primitive_topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+            rec.set_primitive_topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+            assert_eq!(rec.dyn_state_emits, 6, "identical dynamic state must dedup");
+
+            // Dynamic state persists across end_rendering() -> begin_rendering() per Vulkan 1.3 spec.
+            rec.end_rendering();
+            rec.begin_rendering(
+                area,
+                &[
+                    ColorAttachment::load(rt0.view),
+                    ColorAttachment::load(rt1.view),
+                ],
+                None,
+            );
+            rec.set_viewport(vp);
+            rec.set_scissor(area);
+            rec.set_blend_constants([0.25, 0.5, 0.75, 1.0]);
+            rec.set_stencil_reference(7);
+            rec.set_depth_bounds(0.1, 0.9);
+            rec.set_primitive_topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+            assert_eq!(
+                rec.dyn_state_emits, 6,
+                "dynamic state must persist across end_rendering()/begin_rendering()"
+            );
+
+            // invalidate_external_bindings must reset VB, IB, and all dynamic state caches.
             rec.invalidate_external_bindings();
             rec.bind_vertex_buffers_with_strides(0, &[b1], &[0], &[64]);
             rec.bind_index_buffer(b1, 0, vk::IndexType::UINT32);
+            rec.set_viewport(vp);
+            rec.set_scissor(area);
+            rec.set_blend_constants([0.25, 0.5, 0.75, 1.0]);
+            rec.set_stencil_reference(7);
+            rec.set_depth_bounds(0.1, 0.9);
+            rec.set_primitive_topology(vk::PrimitiveTopology::TRIANGLE_LIST);
             assert_eq!(rec.vb_bind_emits, 4);
             assert_eq!(rec.ib_bind_emits, 3);
+            assert_eq!(rec.dyn_state_emits, 12);
 
             rec.end_rendering();
             rec.submit_and_wait().expect("submit 1");
         }
 
-        // Fresh CommandRing::begin() must also start with clean VB/IB dedup state.
+        // Fresh CommandRing::begin() must also start with clean VB/IB/dynamic-state dedup state.
         {
             let mut rec = ring.begin().expect("begin 2");
             rec.bind_vertex_buffers_with_strides(0, &[b1], &[0], &[64]);
             rec.bind_index_buffer(b1, 0, vk::IndexType::UINT32);
+            rec.set_stencil_reference(7);
             assert_eq!(rec.vb_bind_emits, 1);
             assert_eq!(rec.ib_bind_emits, 1);
+            assert_eq!(rec.dyn_state_emits, 1);
             rec.submit_and_wait().expect("submit 2");
         }
 
@@ -2569,6 +3001,464 @@ mod tests {
             dev.device.free_memory(m1, None);
             dev.device.destroy_buffer(b2, None);
             dev.device.free_memory(m2, None);
+        }
+    }
+
+    #[test]
+    fn descriptor_layout_invalidation_and_indirect_clamper_isolation() {
+        use crate::indirect_clamp::{IndirectClamper, IndirectKind};
+        use crate::pipeline::tests::{MINIMAL_FRAG_SPV, MINIMAL_VERT_SPV, minimal_compute_spirv};
+        use crate::pipeline::{
+            ComputePipelineCreate, GeometryStage, GraphicsPipelineCreate, GraphicsPipelineState,
+            StaticSamplerDesc,
+        };
+
+        let Ok(dev) = VulkanDevice::new() else {
+            return;
+        };
+        if !dev.caps.has_descriptor_buffer {
+            return;
+        }
+        let res_heap = DescriptorBufferHeap::new(dev.clone(), vk::DescriptorType::MUTABLE_EXT, 64)
+            .expect("res_heap");
+        let samp_heap = DescriptorBufferHeap::new(dev.clone(), vk::DescriptorType::SAMPLER, 16)
+            .expect("samp_heap");
+        let cs_spv = minimal_compute_spirv();
+        let samplers = [StaticSamplerDesc::default()];
+
+        let cs_pso = VulkanPipeline::new_compute(
+            dev.clone(),
+            None,
+            res_heap.set_layout,
+            samp_heap.set_layout,
+            &ComputePipelineCreate {
+                spirv: &cs_spv,
+                entry_point: "main",
+                push_constant_bytes: 16,
+                static_samplers: &samplers,
+            },
+        )
+        .expect("cs_pso");
+        let gfx_state = GraphicsPipelineState {
+            color_formats: vec![vk::Format::R8G8B8A8_UNORM],
+            ..Default::default()
+        };
+        let gfx_pso = VulkanPipeline::new_graphics(
+            dev.clone(),
+            None,
+            res_heap.set_layout,
+            samp_heap.set_layout,
+            &GraphicsPipelineCreate {
+                geometry: GeometryStage::Vertex {
+                    spirv: MINIMAL_VERT_SPV,
+                    entry_point: "main",
+                },
+                pixel: Some((MINIMAL_FRAG_SPV, "main")),
+                push_constant_bytes: 16,
+                static_samplers: &samplers,
+                state: &gfx_state,
+            },
+        )
+        .expect("gfx_pso");
+
+        // Allocate a tiny BDA buffer for IndirectClamper::record_clamp.
+        let bda_buf_info = vk::BufferCreateInfo::default()
+            .size(256)
+            .usage(
+                vk::BufferUsageFlags::STORAGE_BUFFER
+                    | vk::BufferUsageFlags::INDIRECT_BUFFER
+                    | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+            )
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        let bda_buf = unsafe { dev.device.create_buffer(&bda_buf_info, None).unwrap() };
+        let req = unsafe { dev.device.get_buffer_memory_requirements(bda_buf) };
+        let mem_type = dev
+            .find_host_visible_coherent_memory_type(req.memory_type_bits)
+            .unwrap();
+        let mut alloc_flags = vk::MemoryAllocateFlagsInfo::default()
+            .flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let alloc = vk::MemoryAllocateInfo::default()
+            .allocation_size(req.size)
+            .memory_type_index(mem_type)
+            .push_next(&mut alloc_flags);
+        let bda_mem = unsafe { dev.device.allocate_memory(&alloc, None).unwrap() };
+        unsafe { dev.device.bind_buffer_memory(bda_buf, bda_mem, 0).unwrap() };
+        let ptr = unsafe {
+            dev.device
+                .map_memory(bda_mem, 0, 256, vk::MemoryMapFlags::empty())
+                .unwrap() as *mut u8
+        };
+        unsafe { std::ptr::write_bytes(ptr, 0, 256) };
+        let base_bda = unsafe {
+            dev.device
+                .get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(bda_buf))
+        };
+
+        let clamper = IndirectClamper::new(dev.clone()).expect("IndirectClamper");
+        let mut ring = CommandRing::new(dev.clone()).expect("ring");
+        {
+            let mut rec = ring.begin().expect("begin");
+            rec.bind_descriptor_buffers(&res_heap, &samp_heap)
+                .expect("prebind buffers");
+
+            // Bind Compute Sets 0&1 + Set 2.
+            rec.bind_compute_pipeline(&cs_pso);
+            rec.bind_pipeline_descriptors(&cs_pso, &res_heap, &samp_heap)
+                .expect("cs bind 1");
+            rec.dispatch(1, 1, 1);
+            assert_eq!(rec.desc_offset_emits, 1);
+            assert_eq!(rec.embedded_sampler_emits, 1);
+
+            // Bind Graphics Sets 0&1 + Set 2.
+            rec.bind_graphics_pipeline(&gfx_pso);
+            rec.bind_pipeline_descriptors(&gfx_pso, &res_heap, &samp_heap)
+                .expect("gfx bind 1");
+            assert_eq!(rec.desc_offset_emits, 2);
+            assert_eq!(rec.embedded_sampler_emits, 2);
+
+            // Direct invalidate_compute_descriptor_layout() must force rebind of Compute
+            // Sets 0&1 + Set 2 while keeping Graphics cached.
+            rec.invalidate_compute_descriptor_layout();
+            rec.bind_graphics_pipeline(&gfx_pso);
+            rec.bind_pipeline_descriptors(&gfx_pso, &res_heap, &samp_heap)
+                .expect("gfx bind after cmp invalidate");
+            assert_eq!(rec.desc_offset_emits, 2, "Graphics Sets 0&1 must survive cmp invalidate");
+            assert_eq!(rec.embedded_sampler_emits, 2, "Graphics Set 2 must survive cmp invalidate");
+
+            rec.bind_compute_pipeline(&cs_pso);
+            rec.bind_pipeline_descriptors(&cs_pso, &res_heap, &samp_heap)
+                .expect("cs bind after cmp invalidate");
+            rec.dispatch(1, 1, 1);
+            assert_eq!(rec.desc_offset_emits, 3, "Compute Sets 0&1 must rebind");
+            assert_eq!(rec.embedded_sampler_emits, 3, "Compute Set 2 must rebind");
+
+            // IndirectClamper::record_clamp invalidates Compute descriptors (leaving Graphics intact).
+            clamper.record_clamp(
+                &mut rec,
+                base_bda,
+                base_bda + 64,
+                0,
+                IndirectKind::Dispatch,
+                12,
+                12,
+                1,
+            );
+            let clamp_bar = IndirectClamper::barrier_after_clamp_memory_barrier();
+            rec.pipeline_barriers(std::slice::from_ref(&clamp_bar), &[]);
+
+            rec.bind_graphics_pipeline(&gfx_pso);
+            rec.bind_pipeline_descriptors(&gfx_pso, &res_heap, &samp_heap)
+                .expect("gfx bind after clamp");
+            assert_eq!(rec.desc_offset_emits, 3, "Graphics Sets 0&1 must survive IndirectClamper");
+            assert_eq!(rec.embedded_sampler_emits, 3, "Graphics Set 2 must survive IndirectClamper");
+
+            rec.bind_compute_pipeline(&cs_pso);
+            rec.bind_pipeline_descriptors(&cs_pso, &res_heap, &samp_heap)
+                .expect("cs bind after clamp");
+            rec.dispatch(1, 1, 1);
+            assert_eq!(rec.desc_offset_emits, 4, "Compute Sets 0&1 must rebind after clamp");
+            assert_eq!(rec.embedded_sampler_emits, 4, "Compute Set 2 must rebind after clamp");
+
+            // invalidate_graphics_descriptor_layout() must force rebind of Graphics while keeping Compute.
+            rec.invalidate_graphics_descriptor_layout();
+            rec.bind_compute_pipeline(&cs_pso);
+            rec.bind_pipeline_descriptors(&cs_pso, &res_heap, &samp_heap)
+                .expect("cs bind after gfx invalidate");
+            assert_eq!(rec.desc_offset_emits, 4, "Compute Sets 0&1 must survive gfx invalidate");
+            assert_eq!(rec.embedded_sampler_emits, 4, "Compute Set 2 must survive gfx invalidate");
+
+            rec.bind_graphics_pipeline(&gfx_pso);
+            rec.bind_pipeline_descriptors(&gfx_pso, &res_heap, &samp_heap)
+                .expect("gfx bind after gfx invalidate");
+            assert_eq!(rec.desc_offset_emits, 5, "Graphics Sets 0&1 must rebind");
+            assert_eq!(rec.embedded_sampler_emits, 5, "Graphics Set 2 must rebind");
+
+            rec.submit_and_wait().expect("submit invalidation test");
+        }
+
+        drop(clamper);
+        unsafe {
+            dev.device.unmap_memory(bda_mem);
+            dev.device.destroy_buffer(bda_buf, None);
+            dev.device.free_memory(bda_mem, None);
+        }
+    }
+
+    #[test]
+    fn mesh_pipeline_preserves_dynamic_topology_and_vertex_stride_on_live_gpu() {
+        use crate::pipeline::tests::{MINIMAL_FRAG_SPV, MINIMAL_MESH_SPV, MINIMAL_VERT_SPV};
+        use crate::pipeline::{GeometryStage, GraphicsPipelineCreate, GraphicsPipelineState};
+
+        let Ok(dev) = VulkanDevice::new() else {
+            return;
+        };
+        if !dev.caps.has_descriptor_buffer || !dev.caps.has_mesh_shader {
+            return;
+        }
+        let res_heap = DescriptorBufferHeap::new(dev.clone(), vk::DescriptorType::MUTABLE_EXT, 64)
+            .expect("res_heap");
+        let samp_heap = DescriptorBufferHeap::new(dev.clone(), vk::DescriptorType::SAMPLER, 16)
+            .expect("samp_heap");
+
+        // Static stride in pipeline state is 8 B, while runtime dynamic stride is 16 B!
+        // If binding `ms_pso` disturbed dynamic vertex stride back to 8 B (or disturbed
+        // TRIANGLE_LIST topology), the second VS draw would read corrupted coordinates.
+        let vs_state = GraphicsPipelineState {
+            color_formats: vec![vk::Format::R8G8B8A8_UNORM],
+            vertex_bindings: vec![vk::VertexInputBindingDescription {
+                binding: 0,
+                stride: 8,
+                input_rate: vk::VertexInputRate::VERTEX,
+            }],
+            vertex_attributes: vec![vk::VertexInputAttributeDescription {
+                location: 0,
+                binding: 0,
+                format: vk::Format::R32G32_SFLOAT,
+                offset: 0,
+            }],
+            dynamic_vertex_stride: true,
+            ..Default::default()
+        };
+        let vs_pso = VulkanPipeline::new_graphics(
+            dev.clone(),
+            None,
+            res_heap.set_layout,
+            samp_heap.set_layout,
+            &GraphicsPipelineCreate {
+                geometry: GeometryStage::Vertex {
+                    spirv: MINIMAL_VERT_SPV,
+                    entry_point: "main",
+                },
+                pixel: Some((MINIMAL_FRAG_SPV, "main")),
+                push_constant_bytes: 16,
+                static_samplers: &[],
+                state: &vs_state,
+            },
+        )
+        .expect("vs_pso");
+
+        let ms_state = GraphicsPipelineState {
+            color_formats: vec![vk::Format::R8G8B8A8_UNORM],
+            ..Default::default()
+        };
+        let ms_pso = VulkanPipeline::new_graphics(
+            dev.clone(),
+            None,
+            res_heap.set_layout,
+            samp_heap.set_layout,
+            &GraphicsPipelineCreate {
+                geometry: GeometryStage::Mesh {
+                    spirv: MINIMAL_MESH_SPV,
+                    entry_point: "main",
+                },
+                pixel: Some((MINIMAL_FRAG_SPV, "main")),
+                push_constant_bytes: 16,
+                static_samplers: &[],
+                state: &ms_state,
+            },
+        )
+        .expect("ms_pso");
+
+        // 3 fullscreen-covering triangle vertices with 16-byte stride: [x, y, pad0, pad1].
+        let verts: [[f32; 4]; 3] = [
+            [-1.0, -1.0, 99.0, 99.0],
+            [3.0, -1.0, 99.0, 99.0],
+            [-1.0, 3.0, 99.0, 99.0],
+        ];
+        let vb_bytes = std::mem::size_of_val(&verts) as u64;
+        let rb_bytes = (16 * 16 * 4) as u64;
+
+        let make_host_buf = |size: u64, usage: vk::BufferUsageFlags| -> (vk::Buffer, vk::DeviceMemory, *mut u8) {
+            let info = vk::BufferCreateInfo::default()
+                .size(size)
+                .usage(usage)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE);
+            let buf = unsafe { dev.device.create_buffer(&info, None).unwrap() };
+            let req = unsafe { dev.device.get_buffer_memory_requirements(buf) };
+            let mem_type = dev
+                .find_host_visible_coherent_memory_type(req.memory_type_bits)
+                .unwrap();
+            let alloc = vk::MemoryAllocateInfo::default()
+                .allocation_size(req.size)
+                .memory_type_index(mem_type);
+            let mem = unsafe { dev.device.allocate_memory(&alloc, None).unwrap() };
+            unsafe { dev.device.bind_buffer_memory(buf, mem, 0).unwrap() };
+            let ptr = unsafe {
+                dev.device
+                    .map_memory(mem, 0, size, vk::MemoryMapFlags::empty())
+                    .unwrap() as *mut u8
+            };
+            (buf, mem, ptr)
+        };
+        let (vb, vb_mem, vb_ptr) = make_host_buf(vb_bytes, vk::BufferUsageFlags::VERTEX_BUFFER);
+        let (rb, rb_mem, rb_ptr) = make_host_buf(rb_bytes, vk::BufferUsageFlags::TRANSFER_DST);
+        unsafe {
+            std::ptr::copy_nonoverlapping(verts.as_ptr().cast::<u8>(), vb_ptr, vb_bytes as usize);
+            std::ptr::write_bytes(rb_ptr, 0, rb_bytes as usize);
+        }
+
+        let rt = VulkanTexture::new_2d(
+            dev.clone(),
+            16,
+            16,
+            vk::Format::R8G8B8A8_UNORM,
+            vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
+        )
+        .expect("rt");
+        let sub = vk::ImageSubresourceRange::default()
+            .aspect_mask(vk::ImageAspectFlags::COLOR)
+            .level_count(1)
+            .layer_count(1);
+        let full = vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 0 },
+            extent: vk::Extent2D {
+                width: 16,
+                height: 16,
+            },
+        };
+        let left_sc = vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 0 },
+            extent: vk::Extent2D {
+                width: 8,
+                height: 16,
+            },
+        };
+        let right_sc = vk::Rect2D {
+            offset: vk::Offset2D { x: 8, y: 0 },
+            extent: vk::Extent2D {
+                width: 8,
+                height: 16,
+            },
+        };
+        let bot_left_sc = vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 8 },
+            extent: vk::Extent2D {
+                width: 8,
+                height: 8,
+            },
+        };
+        let vp = vk::Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 16.0,
+            height: 16.0,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        };
+        let red: [u8; 16] = unsafe { std::mem::transmute([1.0f32, 0.0, 0.0, 1.0]) };
+        let green: [u8; 16] = unsafe { std::mem::transmute([0.0f32, 1.0, 0.0, 1.0]) };
+        let blue: [u8; 16] = unsafe { std::mem::transmute([0.0f32, 0.0, 1.0, 1.0]) };
+
+        let mut ring = CommandRing::new(dev.clone()).expect("ring");
+        {
+            let mut rec = ring.begin().expect("begin");
+            rec.bind_descriptor_buffers(&res_heap, &samp_heap)
+                .expect("prebind");
+            rec.image_barrier(
+                rt.image,
+                sub,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                vk::PipelineStageFlags2::TOP_OF_PIPE,
+                vk::AccessFlags2::NONE,
+                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+            );
+            rec.begin_rendering(full, &[ColorAttachment::clear(rt.view, [0.0; 4])], None);
+            rec.set_viewport(vp);
+
+            // Draw 1: VS (left half RED) with dynamic topology TRIANGLE_LIST and dynamic stride 16.
+            rec.set_scissor(left_sc);
+            rec.bind_graphics_pipeline(&vs_pso);
+            rec.bind_pipeline_descriptors(&vs_pso, &res_heap, &samp_heap)
+                .expect("vs desc");
+            rec.set_primitive_topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+            rec.bind_vertex_buffers_with_strides(0, &[vb], &[0], &[16]);
+            rec.push_constants_victory_abi(&vs_pso, 0, &red);
+            rec.draw(3, 1, 0, 0);
+            assert_eq!(rec.vb_bind_emits, 1);
+            let dyn_after_draw1 = rec.dyn_state_emits;
+
+            // Draw 2: MS (right half GREEN). Must NOT disturb last_topo or vb_strides!
+            rec.set_scissor(right_sc);
+            rec.bind_graphics_pipeline(&ms_pso);
+            rec.bind_pipeline_descriptors(&ms_pso, &res_heap, &samp_heap)
+                .expect("ms desc");
+            rec.push_constants_victory_abi(&ms_pso, 0, &green);
+            rec.draw_mesh_tasks(1, 1, 1).expect("draw_mesh_tasks");
+            assert_eq!(rec.desc_offset_emits, 1, "MS must reuse Graphics Sets 0 & 1");
+
+            // Draw 3: VS again (bottom-left BLUE). Both topology AND VB stride 16 MUST dedup!
+            rec.set_scissor(bot_left_sc);
+            let dyn_before_topo = rec.dyn_state_emits;
+            rec.bind_graphics_pipeline(&vs_pso);
+            rec.bind_pipeline_descriptors(&vs_pso, &res_heap, &samp_heap)
+                .expect("vs desc 2");
+            rec.set_primitive_topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+            rec.bind_vertex_buffers_with_strides(0, &[vb], &[0], &[16]);
+            assert_eq!(
+                rec.dyn_state_emits, dyn_before_topo,
+                "MS pipeline bind must NOT disturb dynamic PRIMITIVE_TOPOLOGY"
+            );
+            assert_eq!(
+                rec.vb_bind_emits, 1,
+                "MS pipeline bind must NOT disturb dynamic VERTEX_INPUT_BINDING_STRIDE"
+            );
+            assert_eq!(dyn_before_topo, dyn_after_draw1 + 2);
+            rec.push_constants_victory_abi(&vs_pso, 0, &blue);
+            rec.draw(3, 1, 0, 0);
+
+            rec.end_rendering();
+            rec.image_barrier(
+                rt.image,
+                sub,
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                vk::PipelineStageFlags2::TRANSFER,
+                vk::AccessFlags2::TRANSFER_READ,
+            );
+            let copy = vk::BufferImageCopy::default()
+                .image_subresource(
+                    vk::ImageSubresourceLayers::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .layer_count(1),
+                )
+                .image_extent(vk::Extent3D {
+                    width: 16,
+                    height: 16,
+                    depth: 1,
+                });
+            rec.copy_image_to_buffer(rt.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, rb, &[copy]);
+            rec.host_readback_barrier(
+                vk::PipelineStageFlags2::TRANSFER,
+                vk::AccessFlags2::TRANSFER_WRITE,
+            );
+            rec.submit_and_wait().expect("submit render test");
+        }
+
+        let pixels = unsafe { std::slice::from_raw_parts(rb_ptr, rb_bytes as usize) };
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let off = (y * 16 + x) * 4;
+            [pixels[off], pixels[off + 1], pixels[off + 2], pixels[off + 3]]
+        };
+        assert_eq!(px(2, 2), [255, 0, 0, 255], "top-left must be RED from VS draw 1");
+        assert_eq!(px(12, 2), [0, 255, 0, 255], "top-right must be GREEN from MS draw 2");
+        assert_eq!(
+            px(2, 12),
+            [0, 0, 255, 255],
+            "bottom-left must be BLUE from VS draw 3 (proving topology + stride 16 survived MS bind)"
+        );
+
+        drop(rt);
+        unsafe {
+            dev.device.unmap_memory(vb_mem);
+            dev.device.destroy_buffer(vb, None);
+            dev.device.free_memory(vb_mem, None);
+            dev.device.unmap_memory(rb_mem);
+            dev.device.destroy_buffer(rb, None);
+            dev.device.free_memory(rb_mem, None);
         }
     }
 }
