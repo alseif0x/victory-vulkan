@@ -1269,7 +1269,11 @@ pub(crate) fn left_out_reason(
 /// offline Vulkan pre-warming (`crate::vk_warm`).
 #[cfg_attr(not(feature = "vulkan"), allow(dead_code))]
 pub(crate) fn use_dirs_read_only(pipelines_dir: PathBuf, shaders_dir: PathBuf) {
-    super::library::use_read_only(pipelines_dir);
+    // Do NOT call `super::library::use_read_only` here: `library` calls
+    // `vulkan_bridge::bypass_d3d12()`, which would initialize the full live
+    // `VulkanBackend` (threads, 2M descriptor heap, RT pool, 2 GiB cache)
+    // inside headless `victory vk-warm`.
+    super::samplers::use_folder(pipelines_dir);
     crate::shader_cache::use_shader_cache(shaders_dir);
 }
 
