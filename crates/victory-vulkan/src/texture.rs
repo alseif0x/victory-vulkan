@@ -228,7 +228,8 @@ impl VulkanTexture {
         } else {
             vk::ImageAspectFlags::COLOR
         };
-        let view_info = vk::ImageViewCreateInfo::default()
+        let mut default_usage_override = view_usage_override_for(&dev, desc.usage, desc.format);
+        let mut view_info = vk::ImageViewCreateInfo::default()
             .image(image)
             .view_type(view_type)
             .format(desc.format)
@@ -239,6 +240,9 @@ impl VulkanTexture {
                 base_array_layer: 0,
                 layer_count: array_layers,
             });
+        if let Some(ref mut u) = default_usage_override {
+            view_info = view_info.push_next(u);
+        }
         let view = match unsafe { dev.device.create_image_view(&view_info, None) } {
             Ok(v) => v,
             Err(e) => {
@@ -335,35 +339,7 @@ impl VulkanTexture {
         &self,
         format: vk::Format,
     ) -> Option<vk::ImageViewUsageCreateInfo<'static>> {
-        if format == self.format {
-            return None;
-        }
-        let feat = self.dev.format_optimal_tiling_features(format);
-        let mut allowed = vk::ImageUsageFlags::empty();
-        if feat.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE) {
-            allowed |= vk::ImageUsageFlags::SAMPLED;
-        }
-        if feat.contains(vk::FormatFeatureFlags::STORAGE_IMAGE) {
-            allowed |= vk::ImageUsageFlags::STORAGE;
-        }
-        if feat.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT) {
-            allowed |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
-        }
-        if feat.contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT) {
-            allowed |= vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
-        }
-        if feat.contains(vk::FormatFeatureFlags::TRANSFER_SRC) {
-            allowed |= vk::ImageUsageFlags::TRANSFER_SRC;
-        }
-        if feat.contains(vk::FormatFeatureFlags::TRANSFER_DST) {
-            allowed |= vk::ImageUsageFlags::TRANSFER_DST;
-        }
-        let masked = self.usage & allowed;
-        if !masked.is_empty() && masked != self.usage {
-            Some(vk::ImageViewUsageCreateInfo::default().usage(masked))
-        } else {
-            None
-        }
+        view_usage_override_for(&self.dev, self.usage, format)
     }
 
     pub fn create_subresource_view_swizzled(
@@ -943,5 +919,82 @@ mod tests {
         drop(dsv);
         drop(rt);
         assert_eq!(dev.vram.stats().live_allocations, 0);
+    }
+
+    #[test]
+    fn srgb_mutable_storage_image_and_unorm_uav_view() {
+        let Ok(dev) = VulkanDevice::new() else {
+            return;
+        };
+        let desc = TextureDesc {
+            kind: TextureKind::Tex2D,
+            width: 64,
+            height: 64,
+            depth: 1,
+            mip_levels: 1,
+            array_layers: 1,
+            format: vk::Format::R8G8B8A8_SRGB,
+            usage: vk::ImageUsageFlags::COLOR_ATTACHMENT
+                | vk::ImageUsageFlags::STORAGE
+                | vk::ImageUsageFlags::SAMPLED
+                | vk::ImageUsageFlags::TRANSFER_SRC
+                | vk::ImageUsageFlags::TRANSFER_DST,
+            samples: vk::SampleCountFlags::TYPE_1,
+            mutable_format: true,
+        };
+        let tex = VulkanTexture::new(dev.clone(), &desc)
+            .expect("R8G8B8A8_SRGB image with MUTABLE_FORMAT|EXTENDED_USAGE + STORAGE must succeed");
+        let uav_view = tex
+            .create_subresource_view(
+                vk::ImageViewType::TYPE_2D,
+                vk::Format::R8G8B8A8_UNORM,
+                vk::ImageAspectFlags::COLOR,
+                vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                },
+            )
+            .expect("R8G8B8A8_UNORM UAV view on R8G8B8A8_SRGB image must succeed");
+        unsafe { dev.device.destroy_image_view(uav_view, None) };
+        drop(tex);
+    }
+}
+
+fn view_usage_override_for(
+    dev: &VulkanDevice,
+    image_usage: vk::ImageUsageFlags,
+    view_format: vk::Format,
+) -> Option<vk::ImageViewUsageCreateInfo<'static>> {
+    let feat = dev.format_optimal_tiling_features(view_format);
+    let mut allowed = vk::ImageUsageFlags::empty();
+    if feat.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE) {
+        allowed |= vk::ImageUsageFlags::SAMPLED;
+    }
+    if feat.contains(vk::FormatFeatureFlags::STORAGE_IMAGE) {
+        allowed |= vk::ImageUsageFlags::STORAGE;
+    }
+    if feat.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT) {
+        allowed |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
+    }
+    if feat.contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT) {
+        allowed |= vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
+    }
+    if feat.contains(vk::FormatFeatureFlags::TRANSFER_SRC) {
+        allowed |= vk::ImageUsageFlags::TRANSFER_SRC;
+    }
+    if feat.contains(vk::FormatFeatureFlags::TRANSFER_DST) {
+        allowed |= vk::ImageUsageFlags::TRANSFER_DST;
+    }
+    if image_usage.contains(vk::ImageUsageFlags::HOST_TRANSFER_EXT) {
+        allowed |= vk::ImageUsageFlags::HOST_TRANSFER_EXT;
+    }
+    let masked = image_usage & allowed;
+    if !masked.is_empty() && masked != image_usage {
+        Some(vk::ImageViewUsageCreateInfo::default().usage(masked))
+    } else {
+        None
     }
 }

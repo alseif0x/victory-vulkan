@@ -187,6 +187,7 @@ pub struct DeviceCapabilities {
     pub has_timeline_semaphore: bool,
     pub has_mesh_shader: bool,
     pub has_fragment_shader_barycentric: bool,
+    pub has_shader_image_atomic_int64: bool,
     pub has_acceleration_structure: bool,
     pub has_ray_query: bool,
     pub has_ray_traversal_primitive_culling: bool,
@@ -433,6 +434,7 @@ impl VulkanDevice {
         let has_mutable_descriptor_type = has_ext(ash::ext::mutable_descriptor_type::NAME);
         let has_mesh_shader = has_ext(ash::ext::mesh_shader::NAME);
         let has_fragment_shader_barycentric = has_ext(ash::khr::fragment_shader_barycentric::NAME);
+        let has_shader_image_atomic_int64 = has_ext(ash::ext::shader_image_atomic_int64::NAME);
         let has_robustness2 = has_ext(ash::ext::robustness2::NAME);
         let has_deferred_host_ops = has_ext(ash::khr::deferred_host_operations::NAME);
         let has_accel_struct = has_ext(ash::khr::acceleration_structure::NAME);
@@ -553,6 +555,8 @@ impl VulkanDevice {
         let mut feat13 = vk::PhysicalDeviceVulkan13Features::default();
         let mut feat_mesh = vk::PhysicalDeviceMeshShaderFeaturesEXT::default();
         let mut feat_bary = vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR::default();
+        let mut feat_img_atomic_i64 =
+            vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT::default();
         let mut feat_robust2 = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
         let mut feat_accel = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();
         let mut feat_ray_query = vk::PhysicalDeviceRayQueryFeaturesKHR::default();
@@ -579,6 +583,9 @@ impl VulkanDevice {
             }
             if has_fragment_shader_barycentric {
                 feat2 = feat2.push_next(&mut feat_bary);
+            }
+            if has_shader_image_atomic_int64 {
+                feat2 = feat2.push_next(&mut feat_img_atomic_i64);
             }
             if has_robustness2 {
                 feat2 = feat2.push_next(&mut feat_robust2);
@@ -636,6 +643,8 @@ impl VulkanDevice {
         let enable_device_fault = has_device_fault_ext && feat_fault.device_fault == vk::TRUE;
         let enable_barycentric =
             has_fragment_shader_barycentric && feat_bary.fragment_shader_barycentric == vk::TRUE;
+        let enable_shader_image_atomic_int64 = has_shader_image_atomic_int64
+            && feat_img_atomic_i64.shader_image_int64_atomics == vk::TRUE;
         let enable_robustness2 = has_robustness2
             && (feat_robust2.robust_buffer_access2 == vk::TRUE
                 || feat_robust2.robust_image_access2 == vk::TRUE
@@ -755,6 +764,9 @@ impl VulkanDevice {
         if enable_barycentric {
             enabled_exts.push(ash::khr::fragment_shader_barycentric::NAME.as_ptr());
         }
+        if enable_shader_image_atomic_int64 {
+            enabled_exts.push(ash::ext::shader_image_atomic_int64::NAME.as_ptr());
+        }
         if enable_robustness2 {
             enabled_exts.push(ash::ext::robustness2::NAME.as_ptr());
         }
@@ -872,6 +884,12 @@ impl VulkanDevice {
             .task_shader(feat_mesh.task_shader == vk::TRUE);
         let mut enable_bary = vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR::default()
             .fragment_shader_barycentric(true);
+        let mut enable_img_atomic_i64 =
+            vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT::default()
+                .shader_image_int64_atomics(true)
+                .sparse_image_int64_atomics(
+                    feat_img_atomic_i64.sparse_image_int64_atomics == vk::TRUE,
+                );
         let mut enable_robust2 = vk::PhysicalDeviceRobustness2FeaturesEXT::default()
             .robust_buffer_access2(feat_robust2.robust_buffer_access2 == vk::TRUE)
             .robust_image_access2(feat_robust2.robust_image_access2 == vk::TRUE)
@@ -976,6 +994,9 @@ impl VulkanDevice {
         }
         if enable_barycentric {
             dev_info = dev_info.push_next(&mut enable_bary);
+        }
+        if enable_shader_image_atomic_int64 {
+            dev_info = dev_info.push_next(&mut enable_img_atomic_i64);
         }
         if enable_robustness2 {
             dev_info = dev_info.push_next(&mut enable_robust2);
@@ -1137,6 +1158,7 @@ impl VulkanDevice {
             has_timeline_semaphore: true,
             has_mesh_shader: enable_mesh_shader,
             has_fragment_shader_barycentric: enable_barycentric,
+            has_shader_image_atomic_int64: enable_shader_image_atomic_int64,
             has_acceleration_structure: enable_accel_struct,
             has_ray_query: enable_ray_query,
             has_ray_traversal_primitive_culling: enable_ray_traversal_primitive_culling,
