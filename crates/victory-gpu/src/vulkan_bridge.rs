@@ -46200,6 +46200,586 @@ mod imp {
             mvfg,
         })
     }
+
+    /// Outcome of compiling a single pipeline inside [`VkWarmDevice`].
+    pub(crate) enum VkWarmOutcome {
+        Ok { spv_hits: usize, spv_new: usize },
+        Skipped(#[allow(dead_code)] String),
+        Err(String),
+    }
+
+    /// Lightweight headless Vulkan device + descriptor layouts + master `VkPipelineCache`
+    /// dedicated to offline `victory vk-warm` pre-warming (0 swapchain, 0 CommandRing,
+    /// 0 OFA, 0 RT pools, 0 D3D12). Uses the exact same SPIR-V cache key, stage-IO
+    /// linkage, ABI layout, and `VulkanPipeline::new_*` calls as live gameplay.
+    pub(crate) struct VkWarmDevice {
+        dev: Arc<victory_vulkan::VulkanDevice>,
+        res_heap: DescriptorBufferHeap,
+        samp_heap: DescriptorBufferHeap,
+        use_raw_twins: bool,
+        spv_cache_enabled: bool,
+        vk_cache_dir: PathBuf,
+        master_cache: RwLock<Option<PipelineCache>>,
+        gpu_name: String,
+        vendor_id: u32,
+        device_id: u32,
+        driver_version: u32,
+        pipeline_cache_uuid: [u8; 16],
+        dxil_spirv_version: (u32, u32, u32),
+        had_delta_merged: AtomicBool,
+    }
+
+    impl VkWarmDevice {
+        pub(crate) fn new(vk_cache_dir: PathBuf) -> anyhow::Result<Self> {
+            let _ = std::fs::create_dir_all(&vk_cache_dir);
+            let dev = victory_vulkan::VulkanDevice::new()?;
+            let c = &dev.caps;
+            if !c.has_descriptor_buffer {
+                anyhow::bail!("Vulkan device lacks VK_EXT_descriptor_buffer");
+            }
+            let ty = if c.has_mutable_descriptor_type {
+                vk::DescriptorType::MUTABLE_EXT
+            } else {
+                vk::DescriptorType::STORAGE_BUFFER
+            };
+            let mut res_heap = None;
+            let mut last_err = None;
+            for slots in [2_097_152u32, 1_048_576, 524_288, 262_144, 65_536] {
+                match DescriptorBufferHeap::new(dev.clone(), ty, slots) {
+                    Ok(h) => {
+                        res_heap = Some(h);
+                        break;
+                    }
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            let res_heap = res_heap.ok_or_else(|| {
+                last_err.unwrap_or_else(|| anyhow::anyhow!("Resource DescriptorBufferHeap init failed"))
+            })?;
+            let samp_heap = DescriptorBufferHeap::new(dev.clone(), vk::DescriptorType::SAMPLER, 2048)?;
+            let use_raw_twins = res_heap.slot_count >= 2 * VK_RAW_TWIN_BASE;
+            let spv_cache_enabled =
+                std::env::var_os("VICTORY_VK_SPV_CACHE").is_none_or(|v| v != "0");
+
+            // SAFETY: valid physical device owned by `dev.instance`.
+            let props = unsafe { dev.instance.get_physical_device_properties(dev.physical_device) };
+            let gpu_name = unsafe { std::ffi::CStr::from_ptr(props.device_name.as_ptr()) }
+                .to_string_lossy()
+                .into_owned();
+            let dxil_spirv_version = DxilConverter::api_version();
+
+            // Defer loading the potentially multi-GiB `vk-pipeline-cache.bin` until
+            // `ensure_pipeline_cache_loaded()` so `--check` and already-warm fast-paths
+            // exit in milliseconds without reading gigabytes from disk.
+            Ok(Self {
+                dev,
+                res_heap,
+                samp_heap,
+                use_raw_twins,
+                spv_cache_enabled,
+                vk_cache_dir,
+                master_cache: RwLock::new(None),
+                gpu_name,
+                vendor_id: props.vendor_id,
+                device_id: props.device_id,
+                driver_version: props.driver_version,
+                pipeline_cache_uuid: props.pipeline_cache_uuid,
+                dxil_spirv_version,
+                had_delta_merged: AtomicBool::new(false),
+            })
+        }
+
+        pub(crate) fn has_delta_file(&self) -> bool {
+            std::fs::metadata(self.vk_cache_dir.join("vk-pipeline-cache-delta.bin"))
+                .is_ok_and(|m| m.len() > 0)
+        }
+
+        pub(crate) fn ensure_pipeline_cache_loaded(&self) -> anyhow::Result<u64> {
+            {
+                let g = self.master_cache.read().unwrap_or_else(|e| e.into_inner());
+                if let Some(c) = g.as_ref() {
+                    return Ok(c.data_size().unwrap_or(0) as u64);
+                }
+            }
+            let mut g = self.master_cache.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(c) = g.as_ref() {
+                return Ok(c.data_size().unwrap_or(0) as u64);
+            }
+            let base_bytes = std::fs::read(self.vk_cache_dir.join("vk-pipeline-cache.bin")).ok();
+            let had_base = base_bytes.as_deref().is_some_and(|b| !b.is_empty());
+            let delta_bytes = std::fs::read(self.vk_cache_dir.join("vk-pipeline-cache-delta.bin")).ok();
+            let master = PipelineCache::new(self.dev.clone(), base_bytes.as_deref())
+                .or_else(|_| PipelineCache::new(self.dev.clone(), None))?;
+            let mut merged_delta = false;
+            if let Some(delta) = delta_bytes.as_deref()
+                && !delta.is_empty()
+                && let Ok(tmp_delta) = PipelineCache::new(self.dev.clone(), Some(delta))
+            {
+                // SAFETY: both caches belong to `self.dev.device` and we hold the exclusive write lock.
+                if unsafe {
+                    self.dev
+                        .device
+                        .merge_pipeline_caches(master.handle, &[tmp_delta.handle])
+                }
+                .is_ok()
+                {
+                    merged_delta = true;
+                }
+            }
+            let init_bytes = if had_base {
+                master.data_size().unwrap_or(0) as u64
+            } else {
+                0
+            };
+            self.had_delta_merged.store(merged_delta, Ordering::Release);
+            *g = Some(master);
+            Ok(init_bytes)
+        }
+
+        pub(crate) fn gpu_name(&self) -> &str {
+            &self.gpu_name
+        }
+
+        pub(crate) fn had_delta_merged(&self) -> bool {
+            self.had_delta_merged.load(Ordering::Acquire)
+        }
+
+        pub(crate) fn cache_data_size(&self) -> Option<u64> {
+            let g = self.master_cache.read().unwrap_or_else(|e| e.into_inner());
+            g.as_ref()?.data_size().ok().map(|n| n as u64)
+        }
+
+        pub(crate) fn has_mesh_shaders(&self) -> bool {
+            self.dev.caps.has_mesh_shader
+        }
+
+        pub(crate) fn fingerprint(&self, samplers_order: &[u8]) -> String {
+            let mut h = blake3::Hasher::new();
+            h.update(b"vk-warm-v1\n");
+            h.update(&self.vendor_id.to_le_bytes());
+            h.update(&self.device_id.to_le_bytes());
+            h.update(&self.driver_version.to_le_bytes());
+            h.update(&self.pipeline_cache_uuid);
+            h.update(&self.dxil_spirv_version.0.to_le_bytes());
+            h.update(&self.dxil_spirv_version.1.to_le_bytes());
+            h.update(&self.dxil_spirv_version.2.to_le_bytes());
+            h.update(&crate::shader_cache::translation());
+            h.update(samplers_order);
+            h.update(&[u8::from(self.use_raw_twins), u8::from(self.spv_cache_enabled)]);
+            h.update(&self.dev.caps.max_push_constants_size.to_le_bytes());
+            for name in [
+                "VICTORY_BVH_NO_HIT",
+                "VICTORY_VK_ALLOW_RAW_MEM",
+                "VICTORY_SHADER_REPLACE",
+                "VICTORY_PIPELINE_SAMPLER_TABLE",
+                "VICTORY_RT_NATIVE",
+                "VICTORY_RT_HW",
+            ] {
+                h.update(name.as_bytes());
+                h.update(b"=");
+                if let Some(v) = std::env::var_os(name) {
+                    h.update(v.as_encoded_bytes());
+                }
+                h.update(b"\n");
+            }
+            h.finalize().to_hex()[..16].to_owned()
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn load_or_compile_spv(
+            &self,
+            stage_tag: &str,
+            dxil: &[u8],
+            spec: &VictoryAbiSpec,
+            samplers: &[StaticSamplerDesc],
+            vertex_inputs: Option<&[(String, u32)]>,
+            stage_inputs: Option<&HashMap<(String, u32), StageIoSlot>>,
+            mut stage_outputs_out: Option<&mut HashMap<(String, u32), StageIoSlot>>,
+        ) -> anyhow::Result<(Vec<u32>, String, bool)> {
+            if crate::shader_replace::is_spirv_bytes(dxil) {
+                let words: Vec<u32> = dxil
+                    .chunks_exact(4)
+                    .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                let entry_point = extract_spirv_entry_point(&words);
+                return Ok((words, entry_point, true));
+            }
+            let cache_paths = if self.spv_cache_enabled {
+                let hex = pso_spv_cache_key(
+                    stage_tag,
+                    dxil,
+                    spec,
+                    samplers,
+                    self.use_raw_twins,
+                    vertex_inputs,
+                    stage_inputs,
+                );
+                let spv_path = self.vk_cache_dir.join(format!("{hex}.spv"));
+                let io_path = stage_outputs_out
+                    .is_some()
+                    .then(|| self.vk_cache_dir.join(format!("{hex}.io")));
+                if let Ok(bytes) = std::fs::read(&spv_path)
+                    && bytes.len() >= 20
+                    && bytes.len() % 4 == 0
+                {
+                    let magic = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                    if magic == 0x0723_0203 {
+                        let io_ok = match (&mut stage_outputs_out, &io_path) {
+                            (Some(out_map), Some(iop)) => std::fs::read(iop)
+                                .ok()
+                                .and_then(|b| decode_stage_io(&b))
+                                .map(|decoded| {
+                                    **out_map = decoded;
+                                    true
+                                })
+                                .unwrap_or(false),
+                            _ => true,
+                        };
+                        if io_ok {
+                            let words: Vec<u32> = bytes
+                                .chunks_exact(4)
+                                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                                .collect();
+                            let entry_point = extract_spirv_entry_point(&words);
+                            return Ok((words, entry_point, true));
+                        }
+                    }
+                }
+                Some((spv_path, io_path))
+            } else {
+                None
+            };
+
+            let mut compiled = if vertex_inputs.is_some()
+                || stage_inputs.is_some()
+                || stage_outputs_out.is_some()
+            {
+                DxilConverter::compile_victory_shader_with_io(
+                    dxil,
+                    spec,
+                    Some(StageIoLinkage {
+                        vertex_inputs,
+                        stage_inputs,
+                        stage_outputs_out: stage_outputs_out.as_deref_mut(),
+                    }),
+                )?
+            } else {
+                DxilConverter::compile_victory_shader(dxil, spec)?
+            };
+            if self.use_raw_twins {
+                rewrite_ssbo_descriptor_indices(&mut compiled.words, VK_RAW_TWIN_BASE);
+            }
+            if let Some((spv_path, io_path)) = cache_paths {
+                if let (Some(iop), Some(out_map)) = (io_path, stage_outputs_out.as_deref()) {
+                    write_file_atomic(&iop, &encode_stage_io(out_map));
+                }
+                let raw: Vec<u8> = compiled
+                    .words
+                    .iter()
+                    .flat_map(|w| w.to_le_bytes())
+                    .collect();
+                write_file_atomic(&spv_path, &raw);
+            }
+            Ok((compiled.words, compiled.entry_point, false))
+        }
+
+        pub(crate) fn compile_prepared(
+            &self,
+            prep: &crate::pipeline::host::VkPreparedPipeline,
+        ) -> VkWarmOutcome {
+            use crate::pipeline::host::VkPreparedPipeline;
+            let max_pc = self.dev.caps.max_push_constants_size;
+            match prep {
+                VkPreparedPipeline::Compute { cs, .. } => {
+                    let rds = collect_root_descriptors(&[cs]);
+                    let min_words = if cs.root_srvs.contains(&crate::shader_replace::SLOT_TABLES)
+                        || cs.root_srvs.contains(&crate::shader_replace::SLOT_SHIFTS)
+                    {
+                        12
+                    } else {
+                        1
+                    };
+                    let cs_words = (cs.user_data_dwords().max(min_words).div_ceil(4) * 4).min(60);
+                    let spec = VictoryAbiSpec {
+                        user_data_word_offset: 0,
+                        total_root_constant_words: cs_words,
+                        root_descriptors: rds,
+                        reserved_root_descriptors: 0,
+                        auto_assign_root_descriptors: false,
+                        static_sampler_binding_base: 0,
+                    };
+                    let samplers: Vec<StaticSamplerDesc> =
+                        cs.static_samplers.iter().map(convert_static_sampler).collect();
+                    let pc_bytes = spec.push_constant_bytes();
+                    if pc_bytes > max_pc {
+                        return VkWarmOutcome::Skipped(format!(
+                            "push constants {pc_bytes} > {max_pc}"
+                        ));
+                    }
+                    let (words, entry, hit) = match self.load_or_compile_spv(
+                        "cs", &cs.dxil, &spec, &samplers, None, None, None,
+                    ) {
+                        Ok(r) => r,
+                        Err(e) => return VkWarmOutcome::Err(format!("cs dxil-spirv: {e:#}")),
+                    };
+                    let create_info = ComputePipelineCreate {
+                        spirv: &words,
+                        entry_point: &entry,
+                        push_constant_bytes: pc_bytes,
+                        static_samplers: &samplers,
+                    };
+                    let cache_guard = self.master_cache.read().unwrap_or_else(|e| e.into_inner());
+                    match VulkanPipeline::new_compute(
+                        self.dev.clone(),
+                        cache_guard.as_ref(),
+                        self.res_heap.set_layout,
+                        self.samp_heap.set_layout,
+                        &create_info,
+                    ) {
+                        Ok(pso) => {
+                            drop(pso);
+                            VkWarmOutcome::Ok {
+                                spv_hits: usize::from(hit),
+                                spv_new: usize::from(!hit),
+                            }
+                        }
+                        Err(e) => VkWarmOutcome::Err(format!("vkCreateComputePipelines: {e:#}")),
+                    }
+                }
+                VkPreparedPipeline::Mesh { ms, ms_dxil, ps, g, .. } => {
+                    if !self.has_mesh_shaders() {
+                        return VkWarmOutcome::Skipped("device lacks mesh shaders".to_owned());
+                    }
+                    self.compile_graphics_like(
+                        true,
+                        ms,
+                        ms_dxil,
+                        None,
+                        ps.as_ref().map(|(h, b)| (h, b.as_slice())),
+                        g,
+                    )
+                }
+                VkPreparedPipeline::Graphics { vs, vs_dxil, gs_dxil, ps, g, .. } => {
+                    self.compile_graphics_like(
+                        false,
+                        vs,
+                        vs_dxil,
+                        gs_dxil.as_deref(),
+                        ps.as_ref().map(|(h, b)| (h, b.as_slice())),
+                        g,
+                    )
+                }
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn compile_graphics_like(
+            &self,
+            is_mesh: bool,
+            first: &HostShader,
+            first_dxil: &[u8],
+            gs_dxil: Option<&[u8]>,
+            ps: Option<(&HostShader, &[u8])>,
+            g: &GraphicsState,
+        ) -> VkWarmOutcome {
+            let max_pc = self.dev.caps.max_push_constants_size;
+            let mut stage_refs = vec![first];
+            if let Some((ps_host, _)) = ps {
+                stage_refs.push(ps_host);
+            }
+            let rds = collect_root_descriptors(&stage_refs);
+            let first_words = first.user_data_dwords().max(1);
+            let ps_words = ps.map_or(0, |(p, _)| p.user_data_dwords().max(1));
+            let raw_total = first_words + ps_words;
+            let last_words = if ps_words > 0 { ps_words } else { first_words };
+            let padded_total = raw_total + ((4 - (last_words % 4)) % 4);
+            let max_pc_words = (max_pc as usize).saturating_sub(rds.len() * 8) / 4;
+            let total_words = if padded_total as usize <= max_pc_words {
+                padded_total
+            } else {
+                raw_total
+            };
+            let first_spec = VictoryAbiSpec {
+                user_data_word_offset: 0,
+                total_root_constant_words: total_words,
+                root_descriptors: rds.clone(),
+                reserved_root_descriptors: 0,
+                auto_assign_root_descriptors: false,
+                static_sampler_binding_base: 0,
+            };
+            let mut samplers: Vec<StaticSamplerDesc> = first
+                .static_samplers
+                .iter()
+                .map(convert_static_sampler)
+                .collect();
+            let ps_spec_and_dxil = if let Some((ps_host, ps_bytes)) = ps
+                && !ps_bytes.is_empty()
+            {
+                let ps_spec = VictoryAbiSpec {
+                    user_data_word_offset: first_words,
+                    total_root_constant_words: total_words,
+                    root_descriptors: rds,
+                    reserved_root_descriptors: 0,
+                    auto_assign_root_descriptors: false,
+                    static_sampler_binding_base: samplers.len() as u32,
+                };
+                samplers.extend(ps_host.static_samplers.iter().map(convert_static_sampler));
+                Some((ps_bytes, ps_spec))
+            } else {
+                None
+            };
+            let pc_bytes = first_spec.push_constant_bytes();
+            if pc_bytes > max_pc {
+                return VkWarmOutcome::Skipped(format!("push constants {pc_bytes} > {max_pc}"));
+            }
+            let vertex_inputs: Vec<(String, u32)> = if !is_mesh && !g.inputs.is_empty() {
+                g.inputs
+                    .iter()
+                    .map(|e| {
+                        let name = if e.SemanticName.0.is_null() {
+                            String::new()
+                        } else {
+                            // SAFETY: `GraphicsState::get` owns null-terminated `CString`s in `g.names`.
+                            unsafe { std::ffi::CStr::from_ptr(e.SemanticName.0.cast()) }
+                                .to_string_lossy()
+                                .to_ascii_uppercase()
+                        };
+                        (name, e.SemanticIndex)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let prefix = if is_mesh { "ms" } else { "vs" };
+            let mut spv_hits = 0usize;
+            let mut spv_new = 0usize;
+            let mut first_out_io: HashMap<(String, u32), StageIoSlot> = HashMap::new();
+            let (first_spv, first_entry, hit) = match self.load_or_compile_spv(
+                prefix,
+                first_dxil,
+                &first_spec,
+                &samplers,
+                (!is_mesh && !vertex_inputs.is_empty()).then_some(vertex_inputs.as_slice()),
+                None,
+                Some(&mut first_out_io),
+            ) {
+                Ok(r) => r,
+                Err(e) => return VkWarmOutcome::Err(format!("{prefix} dxil-spirv: {e:#}")),
+            };
+            if hit { spv_hits += 1; } else { spv_new += 1; }
+
+            let mut gs_out_io: HashMap<(String, u32), StageIoSlot> = HashMap::new();
+            let gs_spv = if let Some(gs_bytes) = gs_dxil {
+                match self.load_or_compile_spv(
+                    "gs",
+                    gs_bytes,
+                    &VictoryAbiSpec::default(),
+                    &[],
+                    None,
+                    Some(&first_out_io),
+                    Some(&mut gs_out_io),
+                ) {
+                    Ok((w, ep, gh)) => {
+                        if gh { spv_hits += 1; } else { spv_new += 1; }
+                        Some((w, ep))
+                    }
+                    Err(e) => return VkWarmOutcome::Err(format!("gs dxil-spirv: {e:#}")),
+                }
+            } else {
+                None
+            };
+            let ps_in_io = if gs_spv.is_some() { &gs_out_io } else { &first_out_io };
+            let ps_spv = if let Some((ps_bytes, ps_spec)) = ps_spec_and_dxil {
+                match self.load_or_compile_spv(
+                    "ps",
+                    ps_bytes,
+                    &ps_spec,
+                    &samplers,
+                    None,
+                    Some(ps_in_io),
+                    None,
+                ) {
+                    Ok((w, ep, ph)) => {
+                        if ph { spv_hits += 1; } else { spv_new += 1; }
+                        Some((w, ep))
+                    }
+                    Err(e) => return VkWarmOutcome::Err(format!("ps dxil-spirv: {e:#}")),
+                }
+            } else {
+                None
+            };
+
+            let state = convert_graphics_state(g, !is_mesh);
+            let geometry = if is_mesh {
+                GeometryStage::Mesh {
+                    spirv: &first_spv,
+                    entry_point: &first_entry,
+                }
+            } else if let Some((ref gs_words, ref gs_entry)) = gs_spv {
+                GeometryStage::VertexGeometry {
+                    vs_spirv: &first_spv,
+                    vs_entry: &first_entry,
+                    gs_spirv: gs_words,
+                    gs_entry,
+                }
+            } else {
+                GeometryStage::Vertex {
+                    spirv: &first_spv,
+                    entry_point: &first_entry,
+                }
+            };
+            let pixel = ps_spv
+                .as_ref()
+                .map(|(words, entry)| (words.as_slice(), entry.as_str()));
+            let cache_guard = self.master_cache.read().unwrap_or_else(|e| e.into_inner());
+            match VulkanPipeline::new_graphics(
+                self.dev.clone(),
+                cache_guard.as_ref(),
+                self.res_heap.set_layout,
+                self.samp_heap.set_layout,
+                &GraphicsPipelineCreate {
+                    geometry,
+                    pixel,
+                    push_constant_bytes: pc_bytes,
+                    static_samplers: &samplers,
+                    state: &state,
+                },
+            ) {
+                Ok(pso) => {
+                    drop(pso);
+                    VkWarmOutcome::Ok { spv_hits, spv_new }
+                }
+                Err(e) => VkWarmOutcome::Err(format!("vkCreateGraphicsPipelines: {e:#}")),
+            }
+        }
+
+        pub(crate) fn save_cache_if_grown(&self, last_saved_bytes: u64) -> anyhow::Result<(u64, bool)> {
+            let path = self.vk_cache_dir.join("vk-pipeline-cache.bin");
+            let delta = self.had_delta_merged.load(Ordering::Acquire);
+            {
+                let cache_guard = self.master_cache.read().unwrap_or_else(|e| e.into_inner());
+                let Some(cache) = cache_guard.as_ref() else {
+                    return Ok((last_saved_bytes, false));
+                };
+                if let Ok(cur) = cache.data_size() {
+                    let cur = cur as u64;
+                    if cur == last_saved_bytes && !delta && path.exists() {
+                        return Ok((cur, false));
+                    }
+                }
+            }
+            let cache_guard = self.master_cache.write().unwrap_or_else(|e| e.into_inner());
+            let Some(cache) = cache_guard.as_ref() else {
+                return Ok((last_saved_bytes, false));
+            };
+            let bytes = cache.save_to_file(&path)?;
+            if bytes > 0 {
+                let _ = std::fs::remove_file(self.vk_cache_dir.join("vk-pipeline-cache-delta.bin"));
+                self.had_delta_merged.store(false, Ordering::Release);
+            }
+            Ok((bytes as u64, true))
+        }
+    }
 }
 
 #[cfg(not(feature = "vulkan"))]
@@ -46801,8 +47381,8 @@ pub(crate) use imp::{
 };
 #[cfg(feature = "vulkan")]
 pub(crate) use imp::{
-    VkCopyRef, record_rt_batch, record_rt_copy_as, record_rt_leaves, record_rt_seal,
-    record_upscale,
+    VkCopyRef, VkWarmDevice, VkWarmOutcome, record_rt_batch, record_rt_copy_as, record_rt_leaves,
+    record_rt_seal, record_upscale,
     vk_card_pages_readonly, vk_completed_seq, vk_desc_heap_write_leaf_view,
     vk_desc_heap_write_tlas, vk_device, vk_find_copy, vk_mark_gpu_written,
     vk_pipeline_cache, vk_submit_init_cmd, vk_write_rt_table,

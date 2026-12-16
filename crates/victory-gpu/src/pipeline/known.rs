@@ -1152,6 +1152,133 @@ impl GraphicsState {
     }
 }
 
+/// Compact, read-only offset index into `known-pipelines.bin` and `known-shaders.bin`
+/// used by offline Vulkan pre-warming (`crate::vk_warm`) without keeping the full
+/// 54 MiB pipeline book or 190 MiB shader blob in RAM.
+#[cfg_attr(not(feature = "vulkan"), allow(dead_code))]
+pub(crate) struct KnownIndex {
+    pub(crate) pipelines_path: PathBuf,
+    pub(crate) shaders_path: PathBuf,
+    shader_places: HashMap<[u8; 32], (u64, u32)>,
+    pub(crate) entries: Vec<(String, u64, u32)>,
+    pub(crate) by_key: HashMap<String, usize>,
+}
+
+#[cfg_attr(not(feature = "vulkan"), allow(dead_code))]
+impl KnownIndex {
+    /// Scans `known-shaders.bin` and `known-pipelines.bin` in `dir` to build an offset index.
+    pub(crate) fn load(dir: &Path) -> Self {
+        let shaders_path = dir.join(SHADERS);
+        let pipelines_path = dir.join(PIPELINES);
+        let mut shader_places = HashMap::new();
+        walk_shaders(dir, |_, hash, at, len| {
+            shader_places.insert(hash, (at, len));
+        });
+        let mut entries = Vec::new();
+        let mut by_key = HashMap::new();
+        if let Ok(file) = std::fs::File::open(&pipelines_path)
+            && let Ok(meta) = file.metadata()
+        {
+            let file_len = meta.len();
+            let mut reader = BufReader::with_capacity(64 << 10, file.take(file_len));
+            let mut at = 0u64;
+            let mut head = [0u8; 4];
+            let mut key_buf = [0u8; 16];
+            while file_len.saturating_sub(at) >= 4 {
+                if reader.read_exact(&mut head).is_err() {
+                    break;
+                }
+                let size = u32::from_le_bytes(head);
+                let data_at = at + 4;
+                if u64::from(size) > file_len.saturating_sub(data_at) {
+                    break;
+                }
+                if size >= 16 {
+                    if reader.read_exact(&mut key_buf).is_err() {
+                        break;
+                    }
+                    let rem = (size as i64) - 16;
+                    if rem > 0 && reader.seek_relative(rem).is_err() {
+                        break;
+                    }
+                    let key: String = key_buf.iter().map(|b| format!("{b:02x}")).collect();
+                    let idx = entries.len();
+                    by_key.entry(key.clone()).or_insert(idx);
+                    entries.push((key, data_at, size));
+                } else if reader.seek_relative(i64::from(size)).is_err() {
+                    break;
+                }
+                at = data_at + u64::from(size);
+            }
+        }
+        Self {
+            pipelines_path,
+            shaders_path,
+            shader_places,
+            entries,
+            by_key,
+        }
+    }
+
+    /// Reads and parses pipeline entry `idx` using caller-owned read-only file handles
+    /// (zero cross-thread lock contention).
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn parse_entry(
+        &self,
+        idx: usize,
+        pipelines_file: &std::fs::File,
+        shaders_file: &std::fs::File,
+    ) -> Option<(Vec<Arc<Shader>>, Option<Box<GraphicsState>>)> {
+        use std::os::windows::fs::FileExt;
+        let &(_, at, len) = self.entries.get(idx)?;
+        let mut entry = vec![0u8; len as usize];
+        let mut got = 0;
+        while got < entry.len() {
+            match pipelines_file.seek_read(&mut entry[got..], at + got as u64) {
+                Ok(0) | Err(_) => return None,
+                Ok(n) => got += n,
+            }
+        }
+        let mut read = |hash: &[u8; 32]| {
+            let &(s_at, s_len) = self.shader_places.get(hash)?;
+            let mut bytes = vec![0u8; s_len as usize];
+            let mut s_got = 0;
+            while s_got < bytes.len() {
+                match shaders_file.seek_read(&mut bytes[s_got..], s_at + s_got as u64) {
+                    Ok(0) | Err(_) => return None,
+                    Ok(n) => s_got += n,
+                }
+            }
+            Some(bytes)
+        };
+        parse(&entry, &mut read)
+    }
+}
+
+/// Returns the live-run `Pending::left_out()` reason for `(shaders, graphics)` so offline
+/// Vulkan pre-warming skips the exact same left-out pipelines as live gameplay.
+#[cfg_attr(not(feature = "vulkan"), allow(dead_code))]
+pub(crate) fn left_out_reason(
+    shaders: &[Arc<Shader>],
+    graphics: &Option<Box<GraphicsState>>,
+) -> Option<&'static str> {
+    as_a_run(shaders, graphics)
+}
+
+/// Points the pipeline library (read-only) and DXIL shader cache at explicit folders for
+/// offline Vulkan pre-warming (`crate::vk_warm`).
+#[cfg_attr(not(feature = "vulkan"), allow(dead_code))]
+pub(crate) fn use_dirs_read_only(pipelines_dir: PathBuf, shaders_dir: PathBuf) {
+    super::library::use_read_only(pipelines_dir);
+    crate::shader_cache::use_shader_cache(shaders_dir);
+}
+
+/// Returns the static-sampler ordering bytes included in pipeline fingerprints.
+#[cfg_attr(not(feature = "vulkan"), allow(dead_code))]
+pub(crate) fn samplers_order_bytes() -> Vec<u8> {
+    super::samplers::order()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

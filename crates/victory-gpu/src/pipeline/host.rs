@@ -1866,6 +1866,120 @@ fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
     unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }.to_vec()
 }
 
+/// Fully translated, linked, D3D12-free Vulkan pipeline inputs ready for offline
+/// `vk_warm` compilation (100% identical to `HostPipeline::new`'s `vk_bypass` path).
+#[cfg_attr(not(feature = "vulkan"), allow(dead_code))]
+pub(crate) enum VkPreparedPipeline {
+    Compute {
+        cs: victory_shader::emit::HostShader,
+    },
+    Mesh {
+        ms: victory_shader::emit::HostShader,
+        ms_dxil: Vec<u8>,
+        ps: Option<(victory_shader::emit::HostShader, Vec<u8>)>,
+        g: Box<GraphicsState>,
+    },
+    Graphics {
+        vs: victory_shader::emit::HostShader,
+        vs_dxil: Vec<u8>,
+        gs_dxil: Option<Vec<u8>>,
+        ps: Option<(victory_shader::emit::HostShader, Vec<u8>)>,
+        g: Box<GraphicsState>,
+    },
+}
+
+/// Translates and links `(shaders, g)` into a [`VkPreparedPipeline`] without initializing
+/// a D3D12 `Host` device. Mirrors `HostPipeline::new`'s `vk_bypass` branch bit-for-bit.
+#[cfg_attr(not(feature = "vulkan"), allow(dead_code))]
+pub(crate) fn prepare_vk_pipeline(
+    shaders: &[Arc<Shader>],
+    g: Option<Box<GraphicsState>>,
+) -> Result<VkPreparedPipeline, String> {
+    let find = |stage| shaders.iter().find(|s| s.stage == stage);
+    let compute = match shaders {
+        [cs] if cs.stage == "compute" => Some(cs),
+        _ => None,
+    };
+    if compute.is_none()
+        && shaders
+            .iter()
+            .any(|s| !matches!(s.stage, "vertex" | "pixel" | "mesh"))
+    {
+        return Err("unsupported shader stage".to_owned());
+    }
+    if let Some(cs) = compute {
+        let cs_t = cs
+            .translated()
+            .ok_or_else(|| cs.refusal().unwrap_or("compute translation failed").to_owned())?;
+        return Ok(VkPreparedPipeline::Compute {
+            cs: cs_t.host.clone(),
+        });
+    }
+    let g = g.ok_or_else(|| "missing graphics state".to_owned())?;
+    let mesh = find("mesh");
+    let first = match (mesh, find("vertex")) {
+        (Some(ms), _) => ms,
+        (None, Some(vs)) => vs,
+        (None, None) => return Err("no vertex or mesh shader".to_owned()),
+    };
+    let pixel = find("pixel");
+    let first_t = first
+        .translated()
+        .ok_or_else(|| first.refusal().unwrap_or("geometry translation failed").to_owned())?;
+    let pixel_t = match pixel {
+        Some(ps) => Some(
+            ps.translated()
+                .ok_or_else(|| ps.refusal().unwrap_or("pixel translation failed").to_owned())?,
+        ),
+        None => None,
+    };
+    if mesh.is_some() {
+        let mut ms_dxil = first_t.host.dxil.clone();
+        let mut ps_dxil = pixel_t.map(|t| t.host.dxil.clone());
+        if first_t.mesh_requires_link {
+            use crate::shader_cache::{MeshLink, linked_shader};
+            let linked_ps = pixel
+                .map(|p| linked_shader(&p.container, MeshLink::Pixel { masked: p.masked }))
+                .transpose()
+                .map_err(|e| format!("pixel signature link failed: {e}"))?;
+            let linked_ms = linked_shader(
+                &first.container,
+                MeshLink::Mesh(linked_ps.as_ref().map(|p| p.dxil.as_slice())),
+            )
+            .map_err(|e| format!("mesh signature link failed: {e}"))?;
+            ms_dxil = linked_ms.dxil;
+            if let Some(lps) = linked_ps {
+                ps_dxil = Some(lps.dxil);
+            }
+        }
+        let ps_pair = pixel_t
+            .zip(ps_dxil)
+            .map(|(t, bytes)| (t.host.clone(), bytes));
+        return Ok(VkPreparedPipeline::Mesh {
+            ms: first_t.host.clone(),
+            ms_dxil,
+            ps: ps_pair,
+            g,
+        });
+    }
+    let mut rect_gs = None;
+    if g.topology.0 == RECTANGLES {
+        let ps_bytes = pixel_t.map(|t| t.host.dxil.as_slice());
+        match victory_shader::emit::rect_list_gs(&first_t.host.dxil, ps_bytes) {
+            Ok(gs) => rect_gs = Some(gs),
+            Err(e) => return Err(format!("rect_list_gs failed: {e}")),
+        }
+    }
+    let ps_pair = pixel_t.map(|t| (t.host.clone(), t.host.dxil.clone()));
+    Ok(VkPreparedPipeline::Graphics {
+        vs: first_t.host.clone(),
+        vs_dxil: first_t.host.dxil.clone(),
+        gs_dxil: rect_gs,
+        ps: ps_pair,
+        g,
+    })
+}
+
 /// Whether host pipelines with identical root-signature descriptions on the
 /// same device share one `ID3D12RootSignature` and serialized blob
 /// (`VICTORY_ROOT_CACHE=0`: serialize and create a fresh root signature per

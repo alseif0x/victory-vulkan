@@ -459,6 +459,28 @@ enum Command {
         #[arg(long, hide = true)]
         these: Option<String>,
     },
+    /// Pre-compile Native Vulkan SPIR-V shaders and driver `VkPipeline`s ahead
+    /// of a run from `known-pipelines.bin` + `early-pipelines.txt` into
+    /// `vk-spv-cache/` and `vk-pipeline-cache.bin` (headless, zero D3D12,
+    /// automatic GPU/driver/flag fingerprint invalidation, `< 50 ms` when warm).
+    #[cfg(windows)]
+    VkWarm {
+        /// Parallel Vulkan compiler worker threads (default: auto 2..=8).
+        #[arg(long)]
+        jobs: Option<usize>,
+        /// Warm every pipeline in `known-pipelines.bin` instead of `early-pipelines.txt`.
+        #[arg(long)]
+        all: bool,
+        /// Ignore `vk-warm-done-<fp>.txt` and `vk-warm-bad-<fp>.txt` and re-warm.
+        #[arg(long)]
+        again: bool,
+        /// At most this many pipelines in one invocation.
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Check-only mode: exit 0 if warm, exit 10 if pipelines remain.
+        #[arg(long)]
+        check: bool,
+    },
     /// Preload: `shaders` and then `warm` over the title's folder, and the
     /// pipelines a run makes while it loads stored in the pipeline library
     /// the runs start with; what they say is shown as they go (the F1 menu's "PRELOAD SHADERS" has the
@@ -776,6 +798,35 @@ fn main() -> Result<()> {
         Command::Warm { jobs, limit, again, used, these } => {
             let which = if used { warm::Which::Used } else { warm::Which::Every };
             warm::run(jobs, limit, again, which, these, &std::collections::HashSet::new()).map(drop)
+        }
+        #[cfg(windows)]
+        Command::VkWarm { jobs, all, again, limit, check } => {
+            let cfg = victory_core::Config::load()?;
+            let shaders_dir = cfg.cache_subdir("shaders")?;
+            let pipelines_dir = shaders_dir.with_file_name("pipelines");
+            let vk_cache_dir = std::env::var_os("VICTORY_VK_CACHE_DIR")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    std::env::var_os("VICTORY_HOME")
+                        .filter(|v| !v.is_empty())
+                        .map(|h| PathBuf::from(h).join("vk-spv-cache"))
+                        .unwrap_or_else(|| pipelines_dir.with_file_name("vk-spv-cache"))
+                });
+            let report = victory_hle::vk_warm::run(victory_hle::vk_warm::VkWarmOptions {
+                pipelines_dir,
+                shaders_dir,
+                vk_cache_dir,
+                jobs: jobs.unwrap_or(0),
+                all,
+                again,
+                limit,
+                check_only: check,
+            })?;
+            if check && report.remaining > 0 {
+                std::process::exit(10);
+            }
+            Ok(())
         }
         #[cfg(windows)]
         Command::Preload { .. } => unreachable!("handled above"),

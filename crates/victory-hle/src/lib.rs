@@ -67,6 +67,7 @@ pub use victory_gpu::replay;
 
 #[cfg(windows)]
 pub use victory_gpu::pipeline::known as known_pipelines;
+pub use victory_gpu::vk_warm;
 #[cfg(windows)]
 pub use victory_gpu::heap_hooks;
 pub use victory_gpu::vk_vram_residency;
