@@ -25033,6 +25033,10 @@ mod imp {
         };
 
         let dynamic_vertex_stride = !vertex_bindings.is_empty();
+        let depth_bias_const = g.rasterizer.DepthBias as f32;
+        let depth_bias_clamp = g.rasterizer.DepthBiasClamp;
+        let depth_bias_slope = g.rasterizer.SlopeScaledDepthBias;
+        let depth_bias_enable = g.rasterizer.DepthBias != 0 || depth_bias_slope != 0.0;
         GraphicsPipelineState {
             color_formats,
             depth_format: depth_vk,
@@ -25042,6 +25046,10 @@ mod imp {
             cull_mode,
             front_face,
             depth_clamp_enable: !g.rasterizer.DepthClipEnable.as_bool(),
+            depth_bias_enable,
+            depth_bias_constant_factor: depth_bias_const,
+            depth_bias_clamp,
+            depth_bias_slope_factor: depth_bias_slope,
             depth_test_enable: g.depth.DepthEnable.as_bool(),
             depth_write_enable: g.depth.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL,
             depth_compare_op: map_compare_op(g.depth.DepthFunc.0 as u32),
@@ -25055,6 +25063,105 @@ mod imp {
             dynamic_vertex_stride,
             sample_count,
         }
+    }
+
+    #[inline]
+    fn is_src1_blend(f: vk::BlendFactor) -> bool {
+        matches!(
+            f,
+            vk::BlendFactor::SRC1_COLOR
+                | vk::BlendFactor::ONE_MINUS_SRC1_COLOR
+                | vk::BlendFactor::SRC1_ALPHA
+                | vk::BlendFactor::ONE_MINUS_SRC1_ALPHA
+        )
+    }
+
+    pub(super) fn uses_dual_source_blend(state: &GraphicsPipelineState) -> bool {
+        state.blend_attachments.first().is_some_and(|rt0| {
+            rt0.blend_enable == vk::TRUE
+                && (is_src1_blend(rt0.src_color_blend_factor)
+                    || is_src1_blend(rt0.dst_color_blend_factor)
+                    || is_src1_blend(rt0.src_alpha_blend_factor)
+                    || is_src1_blend(rt0.dst_alpha_blend_factor))
+        })
+    }
+
+    /// Patches a pixel shader's SPIR-V words in memory for Vulkan dual-source blending:
+    /// `dxil-spirv` compiles D3D12 `SV_Target0`/`SV_Target1` as `Location 0`/`Location 1`
+    /// without `Index 1`, which makes `SRC1_COLOR`/`SRC1_ALPHA` transmittance blends (e.g.
+    /// hair strand compositing, glass, volumetrics) read undefined `SRC1` instead of
+    /// `SV_Target1`. Rewrites Output `Location 1` -> `Location 0, Index 1` (and adds
+    /// `Index 0` on Output `Location 0`), leaving Input `Location 1` untouched.
+    pub(super) fn patch_spv_dual_source_blend(words: &[u32]) -> Option<Vec<u32>> {
+        const SPV_MAGIC: u32 = 0x0723_0203;
+        const OP_VARIABLE: u32 = 59;
+        const OP_DECORATE: u32 = 71;
+        const STORAGE_CLASS_OUTPUT: u32 = 3;
+        const DEC_LOCATION: u32 = 30;
+        const DEC_INDEX: u32 = 32;
+
+        if words.len() < 5 || words[0] != SPV_MAGIC {
+            return None;
+        }
+        let mut output_ids = HashSet::new();
+        let mut loc_decs: Vec<(u32, u32)> = Vec::new();
+        let mut idx_decs = HashSet::new();
+        let mut i = 5usize;
+        while i < words.len() {
+            let wc = (words[i] >> 16) as usize;
+            let op = words[i] & 0xFFFF;
+            if wc == 0 || i + wc > words.len() {
+                return None;
+            }
+            if op == OP_VARIABLE && wc >= 4 && words[i + 3] == STORAGE_CLASS_OUTPUT {
+                output_ids.insert(words[i + 2]);
+            } else if op == OP_DECORATE && wc == 4 {
+                let target = words[i + 1];
+                let dec = words[i + 2];
+                let val = words[i + 3];
+                if dec == DEC_LOCATION && (val == 0 || val == 1) {
+                    loc_decs.push((target, val));
+                } else if dec == DEC_INDEX {
+                    idx_decs.insert(target);
+                }
+            }
+            i += wc;
+        }
+        let out_loc0 = loc_decs
+            .iter()
+            .find_map(|&(id, loc)| (loc == 0 && output_ids.contains(&id)).then_some(id));
+        let out_loc1 = loc_decs
+            .iter()
+            .find_map(|&(id, loc)| (loc == 1 && output_ids.contains(&id)).then_some(id))?;
+        if idx_decs.contains(&out_loc1) {
+            return None;
+        }
+        let mut out = Vec::with_capacity(words.len() + 8);
+        out.extend_from_slice(&words[..5]);
+        i = 5;
+        while i < words.len() {
+            let wc = (words[i] >> 16) as usize;
+            let op = words[i] & 0xFFFF;
+            if op == OP_DECORATE && wc == 4 && words[i + 2] == DEC_LOCATION {
+                let target = words[i + 1];
+                let val = words[i + 3];
+                if target == out_loc1 && val == 1 {
+                    out.extend_from_slice(&[words[i], out_loc1, DEC_LOCATION, 0]);
+                    out.extend_from_slice(&[(4 << 16) | OP_DECORATE, out_loc1, DEC_INDEX, 1]);
+                    i += wc;
+                    continue;
+                }
+                if Some(target) == out_loc0 && val == 0 && !idx_decs.contains(&target) {
+                    out.extend_from_slice(&words[i..i + wc]);
+                    out.extend_from_slice(&[(4 << 16) | OP_DECORATE, target, DEC_INDEX, 0]);
+                    i += wc;
+                    continue;
+                }
+            }
+            out.extend_from_slice(&words[i..i + wc]);
+            i += wc;
+        }
+        Some(out)
     }
 
     /// Compiles a live translated DXIL shader to SPIR-V 1.6 via `dxil-spirv` and
@@ -27854,9 +27961,19 @@ mod imp {
                         entry_point: &first_entry,
                     }
                 };
-                let pixel = ps_spv
-                    .as_ref()
-                    .map(|(words, entry)| (words.as_slice(), entry.as_str()));
+                let ps_patched = if uses_dual_source_blend(&state) {
+                    ps_spv
+                        .as_ref()
+                        .and_then(|(words, _)| patch_spv_dual_source_blend(words))
+                } else {
+                    None
+                };
+                let pixel = ps_spv.as_ref().map(|(words, entry)| {
+                    (
+                        ps_patched.as_deref().unwrap_or(words.as_slice()),
+                        entry.as_str(),
+                    )
+                });
                 let all_spv_warm = first_warm_hit && gs_warm_hit && ps_warm_hit;
                 let use_delta = !all_spv_warm && st.delta_pipeline_cache.is_some();
                 let target_cache = if use_delta {
@@ -46728,9 +46845,19 @@ mod imp {
                     entry_point: &first_entry,
                 }
             };
-            let pixel = ps_spv
-                .as_ref()
-                .map(|(words, entry)| (words.as_slice(), entry.as_str()));
+            let ps_patched = if uses_dual_source_blend(&state) {
+                ps_spv
+                    .as_ref()
+                    .and_then(|(words, _)| patch_spv_dual_source_blend(words))
+            } else {
+                None
+            };
+            let pixel = ps_spv.as_ref().map(|(words, entry)| {
+                (
+                    ps_patched.as_deref().unwrap_or(words.as_slice()),
+                    entry.as_str(),
+                )
+            });
             let cache_guard = self.master_cache.read().unwrap_or_else(|e| e.into_inner());
             match VulkanPipeline::new_graphics(
                 self.dev.clone(),
@@ -47961,5 +48088,53 @@ mod changed_runs_tests {
         );
         let f16f = unsafe { f16v.float32 };
         assert_eq!(f16f, [0.0, 1.0, -2.0, 0.5]);
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn dual_source_blend_spv_patcher_rewrites_only_output_location_1() {
+        use victory_vulkan::vk;
+        use victory_vulkan::GraphicsPipelineState;
+
+        let mut st = GraphicsPipelineState::default();
+        st.blend_attachments = vec![
+            vk::PipelineColorBlendAttachmentState::default()
+                .blend_enable(true)
+                .src_color_blend_factor(vk::BlendFactor::ONE)
+                .dst_color_blend_factor(vk::BlendFactor::SRC1_COLOR)
+                .src_alpha_blend_factor(vk::BlendFactor::ONE)
+                .dst_alpha_blend_factor(vk::BlendFactor::SRC1_ALPHA),
+        ];
+        assert!(super::imp::uses_dual_source_blend(&st));
+
+        st.blend_attachments[0].dst_color_blend_factor = vk::BlendFactor::ONE_MINUS_SRC_ALPHA;
+        st.blend_attachments[0].dst_alpha_blend_factor = vk::BlendFactor::ONE_MINUS_SRC_ALPHA;
+        assert!(!super::imp::uses_dual_source_blend(&st));
+
+        // Synthetic SPIR-V with Input %10 at Location 1, Output %20 at Location 0, Output %21 at Location 1.
+        let spv: Vec<u32> = vec![
+            0x0723_0203, 0x0001_0600, 0, 30, 0,
+            (4 << 16) | 71, 10, 30, 1, // OpDecorate %10 Location 1 (Input - MUST stay Location 1)
+            (4 << 16) | 71, 20, 30, 0, // OpDecorate %20 Location 0 (Output SV_Target0)
+            (4 << 16) | 71, 21, 30, 1, // OpDecorate %21 Location 1 (Output SV_Target1 -> Loc 0, Idx 1)
+            (4 << 16) | 59, 1, 10, 1,  // OpVariable %1 %10 Input
+            (4 << 16) | 59, 2, 20, 3,  // OpVariable %2 %20 Output
+            (4 << 16) | 59, 2, 21, 3,  // OpVariable %2 %21 Output
+        ];
+        let patched = super::imp::patch_spv_dual_source_blend(&spv).expect("should patch");
+        let expected: Vec<u32> = vec![
+            0x0723_0203, 0x0001_0600, 0, 30, 0,
+            (4 << 16) | 71, 10, 30, 1, // Input untouched!
+            (4 << 16) | 71, 20, 30, 0, // SV_Target0 Location 0
+            (4 << 16) | 71, 20, 32, 0, // SV_Target0 Index 0
+            (4 << 16) | 71, 21, 30, 0, // SV_Target1 Location 0
+            (4 << 16) | 71, 21, 32, 1, // SV_Target1 Index 1
+            (4 << 16) | 59, 1, 10, 1,
+            (4 << 16) | 59, 2, 20, 3,
+            (4 << 16) | 59, 2, 21, 3,
+        ];
+        assert_eq!(patched, expected);
+        // Idempotent: already-patched SPIR-V returns None.
+        assert!(super::imp::patch_spv_dual_source_blend(&patched).is_none());
     }
 }
