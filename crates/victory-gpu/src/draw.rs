@@ -1411,17 +1411,56 @@ const PAST_VISIBLE_PASS_BUDGET: u64 = 64 << 20;
 /// Returns `(non_rt_floor, trim_target, trim_trigger, ahead_non_rt_cap)` in bytes
 /// for Vulkan non-RT texture residency management, scaled from local VRAM `budget`.
 ///
-/// - `>= 6000 MiB` (clean 8 GiB or 12+ GiB cards): `(1280 / 1344 / 1536 / 1664 MiB)`
+/// - `>= 8800 MiB` (12+ GiB cards, e.g. RTX 4070 Ti): `(2560 / 2816 / 3200 / 3584 MiB)`
+/// - `>= 6000 MiB` (clean 8 GiB cards, e.g. RTX 3070 Ti): `(1344 / 1472 / 1664 / 1792 MiB)`
 /// - `5100..6000 MiB` (8 GiB cards sharing VRAM with desktop apps): `(1088 / 1152 / 1280 / 1408 MiB)`
 /// - `< 5100 MiB` (6 GiB or tightly constrained cards): `(864 / 896 / 1024 / 1184 MiB)`
 fn vk_non_rt_caps(budget: u64) -> (u64, u64, u64, u64) {
     const MIB: u64 = 1 << 20;
-    if budget >= 6000 * MIB {
-        (1280 * MIB, 1344 * MIB, 1536 * MIB, 1664 * MIB)
+    if budget >= 8800 * MIB {
+        (2560 * MIB, 2816 * MIB, 3200 * MIB, 3584 * MIB)
+    } else if budget >= 6000 * MIB {
+        (1344 * MIB, 1472 * MIB, 1664 * MIB, 1792 * MIB)
     } else if budget >= 5100 * MIB {
         (1088 * MIB, 1152 * MIB, 1280 * MIB, 1408 * MIB)
     } else {
         (864 * MIB, 896 * MIB, 1024 * MIB, 1184 * MIB)
+    }
+}
+
+/// Computes speculative pre-upload room (`ahead_room`) for unsampled incoming textures
+/// under Native Vulkan.
+///
+/// - Under the normal ceiling (`used < budget + over + (512 MiB - over) / 2`), admits up
+///   to `in_blocks.max(under_budget)` bounded by `ahead_non_rt_cap - non_rt`.
+/// - Under soft over-budget (`used < budget + 1024 MiB`), still admits **zero-new-VRAM**
+///   speculative pre-uploads strictly inside already-allocated `DEVICE_LOCAL` block
+///   headroom (`free - reserve.max(192 MiB)`), so 3D cutscene camera cuts do not drop into
+///   neutral/grey surfaces while hundreds of MiB of existing blocks sit free.
+fn vk_ahead_room(
+    used: u64,
+    budget: u64,
+    over: u64,
+    reserve: u64,
+    free_opt: Option<u64>,
+    non_rt: u64,
+    ahead_non_rt_cap: u64,
+) -> u64 {
+    if non_rt >= ahead_non_rt_cap {
+        return 0;
+    }
+    let cap_left = ahead_non_rt_cap.saturating_sub(non_rt);
+    let in_blocks = free_opt.map_or(0, |free| free.saturating_sub(reserve.max(192 << 20)));
+    let normal_ceiling = budget
+        .saturating_add(over)
+        .saturating_add((512u64 << 20).saturating_sub(over) / 2);
+    if used < normal_ceiling {
+        let under_budget = budget.saturating_sub(used);
+        in_blocks.max(under_budget).min(cap_left)
+    } else if used < budget.saturating_add(1024 << 20) {
+        in_blocks.min(cap_left)
+    } else {
+        0
     }
 }
 
@@ -4815,7 +4854,17 @@ impl State {
                 } else {
                     0
                 };
-                let need_over_budget = if used > budget.saturating_add(128 << 20) && non_rt > non_rt_floor {
+                // Avoid thrash-evicting recent cutscene textures every 16 frames when
+                // existing DEVICE_LOCAL blocks already have >= 384 MiB of free headroom
+                // and total VRAM is within soft over-budget (`<= budget + 768 MiB`).
+                let need_over_budget = if used > budget.saturating_add(768 << 20)
+                    && non_rt > non_rt_floor
+                {
+                    non_rt.saturating_sub(non_rt_floor).min(64 << 20)
+                } else if used > budget.saturating_add(128 << 20)
+                    && free < (384 << 20)
+                    && non_rt > non_rt_floor
+                {
                     non_rt.saturating_sub(non_rt_floor).min(64 << 20)
                 } else {
                     0
@@ -4827,32 +4876,32 @@ impl State {
                 };
                 let need = need_non_rt.max(need_over_budget).max(need_low_free).min(256 << 20);
                 if need > 0 {
-                    let eff_idle = if used > budget { idle.min(80) } else { idle };
+                    let eff_idle = if used > budget.saturating_add(768 << 20) || free < (288 << 20) {
+                        idle.min(80)
+                    } else {
+                        idle
+                    };
                     crate::vulkan_bridge::trim_unshown_textures(need, eff_idle);
                 }
             }
         }
-        // The room for speculative first uploads of slots no pixel shader has sampled yet
-        // (crucial for compute/RT-sampled wall, GI, and facial textures under `VICTORY_SAMPLED_MARKS=ps`!):
-        // preserves Wave-1's `budget + over + (512 MiB - over) / 2` ceiling and caps `non_rt`
-        // at `ahead_non_rt_cap` (strictly ABOVE `trim_trigger` so there is ZERO
-        // dead-zone where `ahead_room == 0` while trimming cannot fire).
+        // Speculative first-upload room for slots no pixel shader has sampled yet
+        // (crucial for 3D cutscene camera cuts and compute/RT-sampled textures under
+        // `VICTORY_SAMPLED_MARKS=ps`). Includes zero-new-VRAM sub-allocation inside
+        // already-allocated `DEVICE_LOCAL` blocks under soft over-budget (`vk_ahead_room`).
         let mut ahead_room = match (crate::vulkan_bridge::bypass_d3d12(), vk_ahead(), memory) {
-            (true, Some((reserve, over)), Some([budget, used, ..]))
-                if used < budget.saturating_add(over).saturating_add((512u64 << 20).saturating_sub(over) / 2) =>
-            {
+            (true, Some((reserve, over)), Some([budget, used, ..])) => {
                 let (_, _, _, ahead_non_rt_cap) = vk_non_rt_caps(budget);
                 let non_rt = crate::vulkan_bridge::non_rt_tex_bytes_live();
-                if non_rt < ahead_non_rt_cap {
-                    let in_blocks = crate::vulkan_bridge::vram_blocks_free()
-                        .map_or(0, |free| free.saturating_sub(reserve.max(192 << 20)));
-                    let under_budget = budget.saturating_sub(used);
-                    in_blocks
-                        .max(under_budget)
-                        .min(ahead_non_rt_cap.saturating_sub(non_rt))
-                } else {
-                    0
-                }
+                vk_ahead_room(
+                    used,
+                    budget,
+                    over,
+                    reserve,
+                    crate::vulkan_bridge::vram_blocks_free(),
+                    non_rt,
+                    ahead_non_rt_cap,
+                )
             }
             _ => 0,
         };
@@ -5092,13 +5141,19 @@ impl State {
         let span = std::time::Duration::from_millis(*SPAN_MS.get_or_init(|| {
             std::env::var("VICTORY_TEXTURE_STAGE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(250)
         }));
-        // A backlog (a scene's first minutes: 22,000 slots due, 2-3 minutes of black
-        // surfaces at 192 MB a frame) gets three times the bytes and the time until it
-        // drains; `VICTORY_TEXTURE_CATCHUP=0` keeps the plain budget. Keep catchup
-        // alive whenever `room` is true and commit/physical RAM are not in hard
-        // exhaustion (`!hard_commit_pressure()`).
+        // A heavy backlog (`>= 1024` due: world load) gets 3x bytes/time; a medium
+        // transition burst (`128..1023` due: 3D cutscene camera cut / interior transition)
+        // gets 2x bytes/time so surfaces sharpen in 2–4 frames instead of 1–2 seconds.
         let catchup_active = catchup && on_time >= 1024 && room && !hard_commit;
-        let (per_frame, span) = if catchup_active { (per_frame * 3, span * 3) } else { (per_frame, span) };
+        let transition_burst = catchup && on_time >= 128 && !catchup_active && room && !hard_commit;
+        let burst_active = catchup_active || transition_burst;
+        let (per_frame, span) = if catchup_active {
+            (per_frame * 3, span * 3)
+        } else if transition_burst {
+            (per_frame * 2, span * 2)
+        } else {
+            (per_frame, span)
+        };
         // A run made early (`State::early_textures`) has a budget of its
         // own: its bytes on top of what the frame has spent so far.
         // (Not `most`: that is the longest wait between looks, used below.)
@@ -5115,7 +5170,7 @@ impl State {
         } else {
             crate::residency::prefetch_limit(
                 bytes_at_most,
-                pressured && !catchup_active,
+                pressured && !burst_active,
                 crate::residency::critical_commit(),
                 crate::residency::limited_host_ram(),
                 crate::texture::live_staging_bytes(),
@@ -5130,13 +5185,29 @@ impl State {
                 if PASS_FRAME.swap(frame, Ordering::Relaxed) != frame {
                     PASS_FRAME_NANOS.store(0, Ordering::Relaxed);
                 }
-                let cap = texspk_cap_ms(cap, vram_budget, room, pressured && !catchup_active, catchup_active);
+                let cap = if catchup_active {
+                    texspk_cap_ms(cap, vram_budget, room, pressured && !burst_active, true)
+                } else if transition_burst {
+                    texspk_cap_ms(cap, vram_budget, room, pressured && !burst_active, false)
+                        .saturating_mul(2)
+                        .min(1000)
+                } else {
+                    texspk_cap_ms(cap, vram_budget, room, pressured, false)
+                };
                 pass_span_left(span, cap, PASS_FRAME_NANOS.load(Ordering::Relaxed))
             }
             _ => span,
         };
         let ahead_total = if paced { due.len() - first_ahead } else { 0 };
-        let ahead_span = if paced { crate::stream_pace::ahead_span(span, crate::stream_pace::share()) } else { span };
+        // During a cutscene/transition burst or heavy catchup, keep ahead mip-upgrade
+        // share at >= 7/8 so coarse-to-sharp upgrades drain in a couple frames instead of
+        // dragging for 1–2 seconds across cuts.
+        let eff_share = if burst_active {
+            crate::stream_pace::share().max(7)
+        } else {
+            crate::stream_pace::share()
+        };
+        let ahead_span = if paced { crate::stream_pace::ahead_span(span, eff_share) } else { span };
         let lifted = paced && crate::stream_pace::lifted(frame, host.pace.streak_from());
         let began = std::time::Instant::now();
         HEAP_TEXTURE_REST[7].fetch_add(began.duration_since(entered).as_nanos() as u64, Ordering::Relaxed);
@@ -5469,7 +5540,16 @@ impl State {
                 let unsampled = used > budget / 100 * 85 && !visible;
                 if past || unsampled {
                     let takes = there.unwrap_or(placed_len);
-                    let ahead = !past && takes <= AHEAD_MOST && takes <= ahead_room;
+                    // Allow speculative `ahead` under soft `past` (`used < budget + 1024 MiB`)
+                    // strictly when `ahead_room` was carved from existing `DEVICE_LOCAL` block
+                    // headroom (`vk_ahead_room`), costing zero new VRAM allocations.
+                    let soft_past_in_blocks = past
+                        && used < budget.saturating_add(1024 << 20)
+                        && crate::vulkan_bridge::vram_blocks_free()
+                            .is_some_and(|free| free >= takes.saturating_add(192 << 20));
+                    let ahead = (!past || soft_past_in_blocks)
+                        && takes <= AHEAD_MOST
+                        && takes <= ahead_room;
                     let made =
                         rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle)));
                     if !made {
@@ -11228,14 +11308,52 @@ mod tests {
         );
         assert_eq!(
             super::vk_non_rt_caps(6000 * MIB),
-            (1280 * MIB, 1344 * MIB, 1536 * MIB, 1664 * MIB)
+            (1344 * MIB, 1472 * MIB, 1664 * MIB, 1792 * MIB)
         );
         assert_eq!(
             super::vk_non_rt_caps(6500 * MIB),
-            (1280 * MIB, 1344 * MIB, 1536 * MIB, 1664 * MIB)
+            (1344 * MIB, 1472 * MIB, 1664 * MIB, 1792 * MIB)
         );
-        let (floor, target, trigger, ahead_cap) = super::vk_non_rt_caps(8192 * MIB);
-        assert!(floor <= target && target < trigger && trigger < ahead_cap);
+        // 12+ GiB tier (e.g. RTX 4070 Ti with budget >= 8800 MiB) unlocks full residency headroom.
+        assert_eq!(
+            super::vk_non_rt_caps(9600 * MIB),
+            (2560 * MIB, 2816 * MIB, 3200 * MIB, 3584 * MIB)
+        );
+        for b in [4800, 5600, 6400, 8192, 9600, 12288] {
+            let (floor, target, trigger, ahead_cap) = super::vk_non_rt_caps(b * MIB);
+            assert!(floor <= target && target < trigger && trigger < ahead_cap);
+        }
+    }
+
+    #[test]
+    fn vk_ahead_room_admits_zero_new_vram_under_soft_past() {
+        const MIB: u64 = 1 << 20;
+        let budget = 6400 * MIB;
+        let (_, _, _, ahead_cap) = super::vk_non_rt_caps(budget);
+        let non_rt = 1280 * MIB;
+        let cap_left = ahead_cap - non_rt; // 512 MiB
+
+        // Soft over-budget (used = budget + 600 MiB, inside budget + 1024 MiB) with 680 MiB free
+        // inside already-allocated DEVICE_LOCAL blocks -> admits zero-new-VRAM headroom (680 - 192 = 488 MiB).
+        assert_eq!(
+            super::vk_ahead_room(budget + 600 * MIB, budget, 64 * MIB, 64 * MIB, Some(680 * MIB), non_rt, ahead_cap),
+            488 * MIB
+        );
+        // Same soft over-budget with low block headroom (150 MiB < 192 MiB reserve) -> 0 (no new VRAM alloc).
+        assert_eq!(
+            super::vk_ahead_room(budget + 600 * MIB, budget, 64 * MIB, 64 * MIB, Some(150 * MIB), non_rt, ahead_cap),
+            0
+        );
+        // Hard over-budget (used >= budget + 1024 MiB) -> 0 even if blocks have free room.
+        assert_eq!(
+            super::vk_ahead_room(budget + 1024 * MIB, budget, 64 * MIB, 64 * MIB, Some(680 * MIB), non_rt, ahead_cap),
+            0
+        );
+        // Normal under-budget path still capped by ahead_cap - non_rt.
+        assert_eq!(
+            super::vk_ahead_room(budget - 1000 * MIB, budget, 64 * MIB, 64 * MIB, Some(100 * MIB), non_rt, ahead_cap),
+            cap_left
+        );
     }
 
     #[test]

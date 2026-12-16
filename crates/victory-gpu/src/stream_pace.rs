@@ -42,13 +42,13 @@ pub(crate) fn on() -> bool {
 }
 
 /// Frames ahead slots may be left waiting before the pass serves one in every frame.
-pub(crate) const BOUND_FRAMES: u64 = 8;
+pub(crate) const BOUND_FRAMES: u64 = 4;
 /// What a pass lifted by [`BOUND_FRAMES`] may run past its span for the ahead slots.
 pub(crate) const RESERVE: Duration = Duration::from_millis(2);
-/// Minimum ahead share of the pass's span, in eighths (4/8 = 50 %, e.g. 20 ms
-/// of a 40 ms pass so coarse-to-sharp mip upgrades finish in 1-3 frames instead
-/// of multi-second pop-in during 3D cutscenes and scene transitions).
-const MIN_SHARE: u64 = 4;
+/// Minimum ahead share of the pass's span, in eighths (5/8 = 62.5 %, boosted to 7/8
+/// during cutscene/transition bursts so coarse-to-sharp mip upgrades finish in 2–4 frames
+/// instead of 1–2s pop-in during 3D cutscenes and scene transitions).
+const MIN_SHARE: u64 = 5;
 /// The frame, in percent of the usual one, at and under which the frame term of the share is
 /// 8 eighths, and at and over which it is [`MIN_SHARE`].
 const FRAME_FULL_PCT: u64 = 110;
@@ -335,21 +335,21 @@ mod tests {
     fn the_frame_term_falls_between_110_and_150_percent() {
         assert_eq!(share_eighths(33000, 33000, 0), 8);
         assert_eq!(share_eighths(36300, 33000, 0), 8);
-        assert_eq!(share_eighths(42900, 33000, 0), 6);
-        assert_eq!(share_eighths(49500, 33000, 0), 4);
-        // a frame far over stays at the 4/8 floor
-        assert_eq!(share_eighths(500_000, 33000, 0), 4);
+        assert_eq!(share_eighths(42900, 33000, 0), 7);
+        assert_eq!(share_eighths(49500, 33000, 0), 5);
+        // a frame far over stays at the 5/8 floor
+        assert_eq!(share_eighths(500_000, 33000, 0), 5);
     }
 
     #[test]
     fn the_storage_term_falls_between_256_kib_and_2_mib() {
-        assert_eq!(share_eighths(33000, 33000, 2 << 20), 4);
-        assert_eq!(share_eighths(33000, 33000, 1179648), 6);
+        assert_eq!(share_eighths(33000, 33000, 2 << 20), 5);
+        assert_eq!(share_eighths(33000, 33000, 1179648), 7);
         assert_eq!(share_eighths(33000, 33000, 256 << 10), 8);
         // no usual frame yet: the frame term is 8
         assert_eq!(share_eighths(40000, 0, 0), 8);
         // the lower term wins
-        assert_eq!(share_eighths(42900, 33000, 2 << 20), 4);
+        assert_eq!(share_eighths(42900, 33000, 2 << 20), 5);
     }
 
     #[test]
@@ -382,8 +382,8 @@ mod tests {
     #[test]
     fn a_streak_is_lifted_after_the_bound() {
         assert!(!lifted(100, u64::MAX));
-        assert!(!lifted(107, 100));
-        assert!(lifted(108, 100));
+        assert!(!lifted(103, 100));
+        assert!(lifted(104, 100));
         // a frame number before the streak's start is no streak's age
         assert!(!lifted(3, 100));
     }
