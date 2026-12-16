@@ -1510,6 +1510,17 @@ fn vk_admit_under_past(
     PastVisibleAdmit::Refuse
 }
 
+/// Classifies a due texture slot as `ahead` (low-priority update behind urgent
+/// slots) vs `urgent` for `stream_pace::split`. A slot already showing its
+/// texture is normally `ahead`, EXCEPT when it is actively sampled on screen
+/// right now (`visible_now`) and has a real mip/remap upload pending
+/// (`knew_is_none`, not a periodic whole-upload fingerprint recheck): keeping
+/// on-screen coarse-mip ("Minecraft square") upgrades in `urgent` lets them
+/// sharpen on the very next frame ahead of off-screen textures.
+fn is_ahead_slot(shows: bool, knew_is_none: bool, visible_now: bool) -> bool {
+    shows && !(visible_now && knew_is_none)
+}
+
 /// No more than this many wanted slots are kept between two passes.
 const WANTED_AT_MOST: usize = 32_768;
 
@@ -5038,8 +5049,19 @@ impl State {
             }
             let wanted = std::mem::take(&mut *WANTED_SLOTS.lock().unwrap_or_else(|e| e.into_inner()));
             if !wanted.is_empty() {
+                // Fast lock-free index of slots already due this frame for a real mip/remap upload
+                // (`knew.is_none()`, not a periodic whole-upload fingerprint recheck), so visible
+                // on-screen coarse-mip ("Minecraft square") slots upgrade right behind truly
+                // missing visible slots and ahead of all off-screen textures.
+                let due_upgrade: std::collections::HashMap<u32, u64> = due
+                    .iter()
+                    .zip(&known)
+                    .filter_map(|(&(idx, write), knew)| knew.is_none().then_some((idx, write)))
+                    .collect();
+                let snapshot_capped = due.len() >= 4096;
                 let mut first: Vec<(u32, u64)> = Vec::new();
                 let mut first_known = Vec::new();
+                let mut first_upgrade: Vec<(u32, u64)> = Vec::new();
                 let mut seen = std::collections::HashSet::with_capacity(wanted.len());
                 for index in wanted {
                     if !seen.insert(index) {
@@ -5047,12 +5069,25 @@ impl State {
                     }
                     let Some(handle) = heap.handle(index) else { continue };
                     if host.texture_slot_shows(index, handle) {
+                        if let Some(&write) = due_upgrade.get(&index) {
+                            first_upgrade.push((index, write));
+                        } else if snapshot_capped
+                            && let Some(write) = host.texture_slot_write(index).filter(|&w| w != 0)
+                            && host.texture_slot_checked(index).is_none()
+                            && host.texture_slot_mapped(index) > 0
+                        {
+                            first_upgrade.push((index, write));
+                        }
                         continue;
                     }
                     if let Some(write) = host.texture_slot_write(index).filter(|&w| w != 0) {
                         first.push((index, write));
                         first_known.push(host.texture_slot_checked(index));
                     }
+                }
+                if !first_upgrade.is_empty() {
+                    first_known.resize(first.len() + first_upgrade.len(), None);
+                    first.extend(first_upgrade);
                 }
                 if !first.is_empty() {
                     let ahead: std::collections::HashSet<u32> = first.iter().map(|f| f.0).collect();
@@ -5068,10 +5103,11 @@ impl State {
             }
         }
         // Urgent and ahead, when paced. A slot that shows nothing of its texture yet is urgent: a
-        // draw that picks it by index shows the neutral texture until it is served. One that
-        // already shows this very texture (`texture_slot_shows`, the test for "late" below
-        // without its locks) only has an update due, and is ahead. Urgent slots go first in the
-        // order they had, and the loop gives the ahead ones a share of the span. Copies: none;
+        // draw that picks it by index shows the neutral texture until it is served. A slot that
+        // already shows a coarse mip AND is actively sampled on screen right now with a real
+        // mip/remap upload pending (`knew.is_none()`) is also urgent so visible surfaces sharpen
+        // immediately on scene/cutscene transitions instead of starving behind off-screen uploads.
+        // Off-screen updates and periodic whole-upload rechecks remain ahead. Copies: none;
         // the split reads 12 bytes of the title's descriptor slot and two atomics per due slot,
         // and it is timed apart and before `began`, so that the urgent slots keep the whole of
         // the span (its time is added to the pass's own for the frame's ceiling below). It runs
@@ -5081,8 +5117,11 @@ impl State {
         if paced {
             let sorted = std::time::Instant::now();
             let pairs: Vec<_> = std::mem::take(&mut due).into_iter().zip(std::mem::take(&mut known)).collect();
-            let (pairs, at) = crate::stream_pace::split(pairs, |&((index, _), _)| {
-                heap.handle(index).is_some_and(|handle| host.texture_slot_shows(index, handle))
+            let (pairs, at) = crate::stream_pace::split(pairs, |&((index, _), knew)| {
+                let shows = heap.handle(index).is_some_and(|handle| host.texture_slot_shows(index, handle));
+                let visible_now = asked_first.contains(&index)
+                    || (shows && knew.is_none() && crate::sampled::sampled_lately(index, 4) == Some(true));
+                is_ahead_slot(shows, knew.is_none(), visible_now)
             });
             (due, known) = pairs.into_iter().unzip();
             first_ahead = at;
@@ -11420,6 +11459,25 @@ mod tests {
             super::vk_admit_under_past(false, false, 1 * MIB, Some(512 * MIB), 512 * MIB, ahead_cap, used_past, budget, pass_room),
             PastVisibleAdmit::Refuse
         );
+    }
+
+    #[test]
+    fn visible_coarse_mip_upgrades_stay_urgent() {
+        // Missing textures (`shows == false`) are always urgent.
+        assert!(!super::is_ahead_slot(false, true, false));
+        assert!(!super::is_ahead_slot(false, false, false));
+        assert!(!super::is_ahead_slot(false, true, true));
+
+        // On-screen coarse-mip upgrade (`shows == true`, `visible_now == true`, real upload `knew_is_none == true`)
+        // stays urgent so it sharpens immediately on scene/cutscene transitions.
+        assert!(!super::is_ahead_slot(true, true, true));
+
+        // Periodic whole-upload fingerprint recheck (`knew_is_none == false`) stays ahead even when visible.
+        assert!(super::is_ahead_slot(true, false, true));
+
+        // Off-screen updates (`visible_now == false`) stay ahead.
+        assert!(super::is_ahead_slot(true, true, false));
+        assert!(super::is_ahead_slot(true, false, false));
     }
 
     /// The bake's decoration records: the range at byte 0x78 of its
