@@ -29213,6 +29213,29 @@ mod imp {
         if mips > 1 { base + (base / 3) } else { base }
     }
 
+    /// Maps Vulkan formats that cannot carry `VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT` directly
+    /// (such as `_SRGB` G-buffer albedo targets or packed shared-exponent/16-bit targets) to
+    /// their same-bit-width storage-compatible mutable alias format.
+    ///
+    /// Xbox Scarlett titles routinely create `GBuffer0` (`DXGI_FORMAT_R8G8B8A8_UNORM_SRGB`) with
+    /// `ALLOW_RENDER_TARGET | ALLOW_UNORDERED_ACCESS` and bind an `R8G8B8A8_UNORM` UAV for
+    /// compute visibility-buffer resolves (e.g. `CS_ResolveToGBufferTiled` for hair strands).
+    /// Because `VulkanTexture` enables `MUTABLE_FORMAT | EXTENDED_USAGE` and strips `STORAGE`
+    /// from `_SRGB` views via `VkImageViewUsageCreateInfo`, mapping to the alias here lets both
+    /// `materialize_texture` and `view_for_uav` serve valid storage descriptors.
+    #[inline]
+    pub(super) fn storage_alias_vk_format(fmt: vk::Format) -> vk::Format {
+        match fmt {
+            vk::Format::R8G8B8A8_SRGB => vk::Format::R8G8B8A8_UNORM,
+            vk::Format::B8G8R8A8_SRGB => vk::Format::B8G8R8A8_UNORM,
+            vk::Format::E5B9G9R9_UFLOAT_PACK32 => vk::Format::R32_UINT,
+            vk::Format::B5G6R5_UNORM_PACK16
+            | vk::Format::B5G5R5A1_UNORM_PACK16
+            | vk::Format::B4G4R4A4_UNORM_PACK16 => vk::Format::R16_UINT,
+            other => other,
+        }
+    }
+
     fn format_compat_class(f: vk::Format) -> u8 {
         match f {
             vk::Format::R8_UNORM
@@ -29690,13 +29713,14 @@ mod imp {
         fn view_for_uav(&self, desc: Option<&[u32; 10]>) -> vk::ImageView {
             let max_mips = self.tex.mip_levels.max(1);
             let max_layers = self.tex.array_layers.max(1);
+            let fallback_fmt = storage_alias_vk_format(self.tex.format);
             let (fmt, view_type, base_mip, base_layer, layer_count) = if let Some(d) = desc {
                 let raw_fmt = crate::resource::pc_format(d[0]);
-                let fmt = if raw_fmt != 0 {
+                let fmt = storage_alias_vk_format(if raw_fmt != 0 {
                     dxgi_to_vk_format(raw_fmt).unwrap_or(self.tex.format)
                 } else {
                     self.tex.format
-                };
+                });
                 let is_1d = matches!(self.tex.kind, TextureKind::Tex1D | TextureKind::Tex1DArray);
                 match d[1] {
                     // D3D12_UAV_DIMENSION_TEXTURE1D (2)
@@ -29756,7 +29780,7 @@ mod imp {
                     _ => (fmt, self.default_view_type(), 0, 0, max_layers),
                 }
             } else {
-                (self.tex.format, self.default_view_type(), 0, 0, max_layers)
+                (fallback_fmt, self.default_view_type(), 0, 0, max_layers)
             };
             let key = ViewKey {
                 view_type,
@@ -29771,7 +29795,7 @@ mod imp {
             self.get_or_create_view(key)
                 .or_else(|| {
                     self.get_or_create_view(ViewKey {
-                        format: self.tex.format,
+                        format: fallback_fmt,
                         ..key
                     })
                 })
@@ -30218,6 +30242,18 @@ mod imp {
 
         // Cached physical-device optimal-tiling format features (zero driver FFI per texture!).
         let feat = st.backend.device.format_optimal_tiling_features(vk_fmt);
+        let mutable_format = !is_depth_format(vk_fmt) && format_compat_class(vk_fmt) != 0;
+        let storage_feat = if mutable_format && !feat.contains(vk::FormatFeatureFlags::STORAGE_IMAGE)
+        {
+            let alias = storage_alias_vk_format(vk_fmt);
+            if alias != vk_fmt {
+                st.backend.device.format_optimal_tiling_features(alias)
+            } else {
+                feat
+            }
+        } else {
+            feat
+        };
         let mut usage = vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
         let mut can_sample = false;
         let mut can_storage = false;
@@ -30238,7 +30274,9 @@ mod imp {
                 usage |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
                 can_rt = true;
             }
-            if (meta.flags & 0x4) != 0 && feat.contains(vk::FormatFeatureFlags::STORAGE_IMAGE) {
+            if (meta.flags & 0x4) != 0
+                && storage_feat.contains(vk::FormatFeatureFlags::STORAGE_IMAGE)
+            {
                 usage |= vk::ImageUsageFlags::STORAGE;
                 can_storage = true;
             }
@@ -30256,7 +30294,6 @@ mod imp {
             8 => vk::SampleCountFlags::TYPE_8,
             _ => vk::SampleCountFlags::TYPE_1,
         };
-        let mutable_format = !is_depth_format(vk_fmt) && format_compat_class(vk_fmt) != 0;
         let mut desc = TextureDesc {
             kind,
             width: alloc_w,
@@ -48136,5 +48173,32 @@ mod changed_runs_tests {
         assert_eq!(patched, expected);
         // Idempotent: already-patched SPIR-V returns None.
         assert!(super::imp::patch_spv_dual_source_blend(&patched).is_none());
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn storage_alias_maps_srgb_and_packed_targets_to_storage_compatible_formats() {
+        use victory_vulkan::vk;
+
+        assert_eq!(
+            super::imp::storage_alias_vk_format(vk::Format::R8G8B8A8_SRGB),
+            vk::Format::R8G8B8A8_UNORM
+        );
+        assert_eq!(
+            super::imp::storage_alias_vk_format(vk::Format::B8G8R8A8_SRGB),
+            vk::Format::B8G8R8A8_UNORM
+        );
+        assert_eq!(
+            super::imp::storage_alias_vk_format(vk::Format::E5B9G9R9_UFLOAT_PACK32),
+            vk::Format::R32_UINT
+        );
+        assert_eq!(
+            super::imp::storage_alias_vk_format(vk::Format::R8G8B8A8_UNORM),
+            vk::Format::R8G8B8A8_UNORM
+        );
+        assert_eq!(
+            super::imp::storage_alias_vk_format(vk::Format::R16G16B16A16_SFLOAT),
+            vk::Format::R16G16B16A16_SFLOAT
+        );
     }
 }
