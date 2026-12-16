@@ -149,6 +149,10 @@ pub struct GraphicsPipelineState {
     pub cull_mode: vk::CullModeFlags,
     pub front_face: vk::FrontFace,
     pub depth_clamp_enable: bool,
+    pub depth_bias_enable: bool,
+    pub depth_bias_constant_factor: f32,
+    pub depth_bias_clamp: f32,
+    pub depth_bias_slope_factor: f32,
     pub depth_test_enable: bool,
     pub depth_write_enable: bool,
     pub depth_compare_op: vk::CompareOp,
@@ -181,6 +185,10 @@ impl Default for GraphicsPipelineState {
             cull_mode: vk::CullModeFlags::NONE,
             front_face: vk::FrontFace::CLOCKWISE,
             depth_clamp_enable: false,
+            depth_bias_enable: false,
+            depth_bias_constant_factor: 0.0,
+            depth_bias_clamp: 0.0,
+            depth_bias_slope_factor: 0.0,
             depth_test_enable: false,
             depth_write_enable: false,
             depth_compare_op: vk::CompareOp::LESS,
@@ -759,6 +767,10 @@ impl VulkanPipeline {
             .polygon_mode(st.polygon_mode)
             .cull_mode(st.cull_mode)
             .front_face(st.front_face)
+            .depth_bias_enable(st.depth_bias_enable)
+            .depth_bias_constant_factor(st.depth_bias_constant_factor)
+            .depth_bias_clamp(st.depth_bias_clamp)
+            .depth_bias_slope_factor(st.depth_bias_slope_factor)
             .line_width(1.0);
         let multisample =
             vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(st.sample_count);
