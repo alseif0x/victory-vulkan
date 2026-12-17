@@ -1,6 +1,6 @@
 [package]
 name = "victory-vulkan"
-description = "Native Linux Vulkan 1.3/1.4 backend for VIctory (zero-copy VK_EXT_external_memory_host + BDA + dxil-spirv)"
+description = "Native Vulkan 1.3/1.4 rendering backend for Broadside-RT (zero-copy BDA, descriptor buffers, hardware RT, VK_NV_optical_flow MVFG, dxil-spirv)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
