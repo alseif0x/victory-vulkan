@@ -1817,20 +1817,26 @@ pub(crate) fn writes_since_views_batch(
             let (first, last) = (start / PAGE, end.div_ceil(PAGE));
             if since > 0 && published(start, end) {
                 let mut pages = Vec::new();
-                j.written.range_since_into(first, last, since, &mut pages);
+                if since < u64::MAX - 1 {
+                    j.written.range_since_into(first, last, since, &mut pages);
+                }
                 let asking = if pages.is_empty() { since } else { next_asking() };
                 results[idx] = Some((asking, pages, false));
                 continue;
             }
             if ahead_holds(&j.ahead, first, last) {
                 let mut pages = Vec::new();
-                j.written.range_since_into(first, last, since, &mut pages);
+                if since < u64::MAX - 1 {
+                    j.written.range_since_into(first, last, since, &mut pages);
+                }
                 results[idx] = Some((j.ahead_asked, pages, !published(start, end)));
                 continue;
             }
             if owned(first, last) || published(start, end) {
                 let mut pages = Vec::new();
-                j.written.range_since_into(first, last, since, &mut pages);
+                if since < u64::MAX - 1 {
+                    j.written.range_since_into(first, last, since, &mut pages);
+                }
                 results[idx] = Some((next_asking(), pages, !published(start, end)));
                 continue;
             }
@@ -1862,7 +1868,9 @@ pub(crate) fn writes_since_views_batch(
             let (first, last) = (start / PAGE, end.div_ceil(PAGE));
             if ahead_holds(&j.ahead, first, last) {
                 let mut pages = Vec::new();
-                j.written.range_since_into(first, last, since, &mut pages);
+                if since < u64::MAX - 1 {
+                    j.written.range_since_into(first, last, since, &mut pages);
+                }
                 results[idx] = Some((j.ahead_asked, pages, !published(start, end)));
             } else {
                 to_guard.push(idx);
@@ -1884,22 +1892,21 @@ pub(crate) fn writes_since_views_batch(
     );
     let mut ok_mask: Vec<bool> = Vec::with_capacity(to_guard.len());
     let mut was_guarded: Vec<bool> = Vec::with_capacity(to_guard.len());
-    let mut per_region_pages: Vec<Vec<(usize, u16)>> = Vec::with_capacity(to_guard.len());
+    let mut flat_written: Vec<(usize, u16)> = Vec::new();
     let mut guarded_ranges: Vec<(usize, usize)> = Vec::with_capacity(to_guard.len());
-    let mut any_written = false;
+    let mut need_range_read = false;
     let mut kw_us = 0u64;
     let mut kw_regs = 0u64;
     for (&idx, g_res) in to_guard.iter().zip(guarded) {
-        let (start, end, _) = regions[idx];
+        let (start, end, since) = regions[idx];
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
         match g_res {
             Some(written) => {
                 guarded_ranges.push((first, last));
-                let pairs: Vec<(usize, u16)> = written.into_iter().map(|p| (p, WHOLE)).collect();
-                any_written |= !pairs.is_empty();
-                per_region_pages.push(pairs);
+                flat_written.extend(written.into_iter().map(|p| (p, WHOLE)));
                 ok_mask.push(true);
                 was_guarded.push(true);
+                need_range_read |= since < u64::MAX - 1;
             }
             None => {
                 let kw_t0 = std::time::Instant::now();
@@ -1908,13 +1915,12 @@ pub(crate) fn writes_since_views_batch(
                 match kw {
                     Some(pairs) => {
                         kw_regs += 1;
-                        any_written |= !pairs.is_empty();
-                        per_region_pages.push(pairs);
+                        flat_written.extend(pairs);
                         ok_mask.push(true);
                         was_guarded.push(false);
+                        need_range_read |= since < u64::MAX - 1;
                     }
                     None => {
-                        per_region_pages.push(Vec::new());
                         ok_mask.push(false);
                         was_guarded.push(false);
                     }
@@ -1928,35 +1934,51 @@ pub(crate) fn writes_since_views_batch(
     if kw_regs > 0 {
         VK_BATCH_STATS[4].fetch_add(kw_regs, std::sync::atomic::Ordering::Relaxed);
     }
-    if any_written {
+    if !flat_written.is_empty() {
         let mut j = journal_mut();
         let now = next_asking();
-        for (pos, pairs) in per_region_pages.iter().enumerate() {
-            if ok_mask[pos] {
-                for &(page, parts) in pairs {
-                    j.note(page, parts, now);
+        for &(page, parts) in &flat_written {
+            j.note(page, parts, now);
+        }
+        if need_range_read {
+            for (pos, &idx) in to_guard.iter().enumerate() {
+                if ok_mask[pos] {
+                    let (start, end, since) = regions[idx];
+                    let mut pages = Vec::new();
+                    if since < now {
+                        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+                        j.written.range_since_into(first, last, since, &mut pages);
+                    }
+                    results[idx] = Some((now, pages, true));
+                }
+            }
+        } else {
+            for (pos, &idx) in to_guard.iter().enumerate() {
+                if ok_mask[pos] {
+                    results[idx] = Some((now, Vec::new(), true));
                 }
             }
         }
-        for (pos, &idx) in to_guard.iter().enumerate() {
-            if ok_mask[pos] {
-                let (start, end, since) = regions[idx];
-                let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-                let mut pages = Vec::new();
-                j.written.range_since_into(first, last, since, &mut pages);
-                results[idx] = Some((now, pages, true));
-            }
-        }
     } else {
-        let j = journal();
         let now = next_asking();
-        for (pos, &idx) in to_guard.iter().enumerate() {
-            if ok_mask[pos] {
-                let (start, end, since) = regions[idx];
-                let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-                let mut pages = Vec::new();
-                j.written.range_since_into(first, last, since, &mut pages);
-                results[idx] = Some((now, pages, true));
+        if need_range_read {
+            let j = journal();
+            for (pos, &idx) in to_guard.iter().enumerate() {
+                if ok_mask[pos] {
+                    let (start, end, since) = regions[idx];
+                    let mut pages = Vec::new();
+                    if since < now {
+                        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+                        j.written.range_since_into(first, last, since, &mut pages);
+                    }
+                    results[idx] = Some((now, pages, true));
+                }
+            }
+        } else {
+            for (pos, &idx) in to_guard.iter().enumerate() {
+                if ok_mask[pos] {
+                    results[idx] = Some((now, Vec::new(), true));
+                }
             }
         }
     }
@@ -3699,31 +3721,66 @@ pub(crate) fn retain_retry_open_blocks(blocks: &mut Vec<usize>) {
     let grace = std::time::Duration::from_millis(5);
     let later = guard_later();
     let mut keep_blocks: Vec<usize> = Vec::with_capacity(blocks.len());
+    let mut need_lock: Vec<usize> = Vec::new();
     let mut probe_blocks: Vec<usize> = Vec::new();
-    {
-        let g = guards();
-        for &b in blocks.iter() {
-            if is_light && PUBLISHED.any(b, b + 1) && !BESIDE.any(b, b + 1) {
-                continue;
+    // Lock-free fast pass: classify already-published, absent, unsettled, beside,
+    // pending-guard, and protected-unclean blocks without ever contending on `GUARDS`.
+    for &b in blocks.iter() {
+        if is_light && PUBLISHED.any(b, b + 1) && !BESIDE.any(b, b + 1) {
+            continue;
+        }
+        if ABSENT.any(b, b + 1) {
+            continue;
+        }
+        if unsettled(b, b + 1)
+            || BESIDE.any(b, b + 1)
+            || (later && PENDING_GUARD.any(b, b + 1))
+            || (PROTECTED.any(b, b + 1) && !CLEAN_BITS.any(b, b + 1))
+        {
+            keep_blocks.push(b);
+        } else {
+            need_lock.push(b);
+        }
+    }
+    if !need_lock.is_empty() {
+        // Non-blocking `GUARDS.try_lock()`: if `"victory-guard"` currently holds `GUARDS`
+        // for `VirtualProtect`, conservatively keep `need_lock` until the next uncontended
+        // submit instead of stalling the frame thread for 4–6 ms.
+        match GUARDS.try_lock() {
+            Ok(mut g) => {
+                settle(&mut g);
+                for &b in &need_lock {
+                    if is_light && PUBLISHED.any(b, b + 1) && !BESIDE.any(b, b + 1) {
+                        continue;
+                    }
+                    if g.absent.contains(b) || g.foreign.contains(&b) {
+                        continue;
+                    }
+                    let recently_opened = g
+                        .opened
+                        .get(&b)
+                        .is_some_and(|&(at, hot)| at.elapsed() < rest_dur.max(hot) + grace);
+                    let is_protected = g.protected.contains(b);
+                    if unsettled(b, b + 1)
+                        || BESIDE.any(b, b + 1)
+                        || recently_opened
+                        || g.left_alone(b)
+                        || (is_protected && !g.clean.contains(b))
+                        || (later && PENDING_GUARD.any(b, b + 1))
+                    {
+                        keep_blocks.push(b);
+                    } else {
+                        probe_blocks.push(b);
+                    }
+                }
             }
-            if g.absent.contains(b) || g.foreign.contains(&b) {
-                continue;
+            Err(std::sync::TryLockError::Poisoned(e)) => {
+                let mut g = e.into_inner();
+                settle(&mut g);
+                keep_blocks.extend_from_slice(&need_lock);
             }
-            let recently_opened = g
-                .opened
-                .get(&b)
-                .is_some_and(|&(at, hot)| at.elapsed() < rest_dur.max(hot) + grace);
-            let is_protected = g.protected.contains(b);
-            if unsettled(b, b + 1)
-                || BESIDE.any(b, b + 1)
-                || recently_opened
-                || g.left_alone(b)
-                || (is_protected && !g.clean.contains(b))
-                || (later && PENDING_GUARD.any(b, b + 1))
-            {
-                keep_blocks.push(b);
-            } else {
-                probe_blocks.push(b);
+            Err(std::sync::TryLockError::WouldBlock) => {
+                keep_blocks.extend_from_slice(&need_lock);
             }
         }
     }
@@ -10814,5 +10871,33 @@ mod blocks_all_tests {
         PUBLISHED.clear_all(b0, b0 + 5);
         BESIDE.clear_all(b0, b0 + 5);
         OPENING.clear_all(b0, b0 + 5);
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn retain_retry_open_blocks_never_blocks_on_guards_contention() {
+        use super::{ABSENT, BESIDE, PENDING_GUARD, PUBLISHED, guards, retain_retry_open_blocks};
+
+        let b0 = 0x10_0300usize;
+        ABSENT.clear_all(b0, b0 + 4);
+        PUBLISHED.clear_all(b0, b0 + 4);
+        BESIDE.clear_all(b0, b0 + 4);
+        PENDING_GUARD.clear_all(b0, b0 + 4);
+
+        // b0: published (must drop), b0+1: absent (must drop), b0+2: BESIDE (must keep), b0+3: resting/other (must conservatively keep when GUARDS contended)
+        PUBLISHED.set(b0);
+        ABSENT.set(b0 + 1);
+        BESIDE.set(b0 + 2);
+
+        // Hold `GUARDS` on THIS thread: proves `retain_retry_open_blocks` never blocks/deadlocks!
+        let _guard_lock = guards();
+        let mut blocks = vec![b0, b0 + 1, b0 + 2, b0 + 3];
+        retain_retry_open_blocks(&mut blocks);
+        assert_eq!(blocks, vec![b0 + 2, b0 + 3]);
+
+        ABSENT.clear_all(b0, b0 + 4);
+        PUBLISHED.clear_all(b0, b0 + 4);
+        BESIDE.clear_all(b0, b0 + 4);
+        PENDING_GUARD.clear_all(b0, b0 + 4);
     }
 }

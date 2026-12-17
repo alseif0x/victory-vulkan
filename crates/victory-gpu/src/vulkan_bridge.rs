@@ -40035,19 +40035,23 @@ mod imp {
                         continue;
                     }
                     if uses_raw_memory {
-                        static RAW_MEM_OK: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-                        let set = RAW_MEM_OK.get_or_init(|| Mutex::new(HashSet::new()));
-                        if let Ok(mut g) = set.lock()
-                            && g.len() < 16
-                        {
-                            let key_name = if cached.key.is_empty() { pso_key } else { cached.key.as_str() };
-                            let full_key = format!("cs:{key_name}");
-                            if g.insert(full_key.clone()) {
-                                tracing::info!(
-                                    pso = %full_key,
-                                    ?groups,
-                                    "[victory-vulkan] non-RT raw_memory compute dispatch enabled"
-                                );
+                        static RAW_MEM_OK_CNT: AtomicUsize = AtomicUsize::new(0);
+                        if RAW_MEM_OK_CNT.load(Ordering::Relaxed) < 16 {
+                            static RAW_MEM_OK: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+                            let set = RAW_MEM_OK.get_or_init(|| Mutex::new(HashSet::new()));
+                            if let Ok(mut g) = set.lock()
+                                && g.len() < 16
+                            {
+                                let key_name = if cached.key.is_empty() { pso_key } else { cached.key.as_str() };
+                                let full_key = format!("cs:{key_name}");
+                                if g.insert(full_key.clone()) {
+                                    RAW_MEM_OK_CNT.store(g.len(), Ordering::Relaxed);
+                                    tracing::info!(
+                                        pso = %full_key,
+                                        ?groups,
+                                        "[victory-vulkan] non-RT raw_memory compute dispatch enabled"
+                                    );
+                                }
                             }
                         }
                     }
@@ -40518,18 +40522,22 @@ mod imp {
                         continue;
                     }
                     if uses_raw_memory {
-                        static RAW_MEM_IND_OK: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-                        let set = RAW_MEM_IND_OK.get_or_init(|| Mutex::new(HashSet::new()));
-                        if let Ok(mut g) = set.lock()
-                            && g.len() < 16
-                        {
-                            let key_name = if cached.key.is_empty() { pso_key } else { cached.key.as_str() };
-                            let full_key = format!("cs:{key_name}");
-                            if g.insert(format!("ind:{full_key}")) {
-                                tracing::info!(
-                                    pso = %full_key,
-                                    "[victory-vulkan] non-RT raw_memory indirect compute dispatch enabled"
-                                );
+                        static RAW_MEM_IND_OK_CNT: AtomicUsize = AtomicUsize::new(0);
+                        if RAW_MEM_IND_OK_CNT.load(Ordering::Relaxed) < 16 {
+                            static RAW_MEM_IND_OK: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+                            let set = RAW_MEM_IND_OK.get_or_init(|| Mutex::new(HashSet::new()));
+                            if let Ok(mut g) = set.lock()
+                                && g.len() < 16
+                            {
+                                let key_name = if cached.key.is_empty() { pso_key } else { cached.key.as_str() };
+                                let full_key = format!("cs:{key_name}");
+                                if g.insert(format!("ind:{full_key}")) {
+                                    RAW_MEM_IND_OK_CNT.store(g.len(), Ordering::Relaxed);
+                                    tracing::info!(
+                                        pso = %full_key,
+                                        "[victory-vulkan] non-RT raw_memory indirect compute dispatch enabled"
+                                    );
+                                }
                             }
                         }
                     }
