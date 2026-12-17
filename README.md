@@ -93,11 +93,15 @@ CPU cores/threads, RAM, Proton runtime, and existing `vk-spv-cache/`** (never wi
 # 1. Interactive mode (TUI in terminal, Zenity GUI when launched from desktop)
 ./victory-launcher.sh --base-dir /path/to/title-dir
 
-# 2. Check hardware detection, Vulkan/Proton readiness, and caches without launching
+# 2. Check hardware detection, Vulkan/Proton readiness, and missing dependencies
 ./victory-launcher.sh --base-dir /path/to/title-dir --doctor
-./victory-launcher.sh --base-dir /path/to/title-dir --dry-run
+./victory-launcher.sh --base-dir /path/to/title-dir --check-deps
+./victory-launcher.sh --base-dir /path/to/title-dir --install-deps --dry-run
 
-# 3. Instant launch with auto-detected profile or an explicit preset
+# 3. Auto-install missing runtime deps (apt/pacman/dnf/zypper, GE-Proton, dxil-spirv DLL)
+./victory-launcher.sh --base-dir /path/to/title-dir --install-deps
+
+# 4. Instant launch with auto-detected profile or an explicit preset
 ./victory-launcher.sh --base-dir /path/to/title-dir --quick
 ./victory-launcher.sh --base-dir /path/to/title-dir --preset ultra --save
 ```

@@ -19,15 +19,19 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
+import tempfile
 import termios
 import time
 import tty
+import urllib.error
+import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 
-LAUNCHER_VERSION = "1.0.0"
+LAUNCHER_VERSION = "1.1.0"
 
 PRESET_ORDER = ("auto", "ultra", "balanced", "native", "performance")
 
@@ -1378,7 +1382,626 @@ def format_summary_lines(hw: HardwareInfo, paths: LaunchPaths, prof: ResolvedPro
     return lines
 
 
-def run_doctor(hw: HardwareInfo, paths: LaunchPaths, prof: ResolvedProfile, as_json: bool = False) -> int:
+@dataclass
+class DepStatus:
+    name: str
+    category: str  # required | recommended | build
+    present: bool
+    detail: str
+    packages: Dict[str, List[str]] = field(default_factory=dict)
+    auto_action: Optional[str] = None  # pkg | ge-proton | copy-dxil-spirv | rustup-gnu | manual
+
+
+@dataclass
+class DependencyReport:
+    distro: str
+    pkg_manager: str  # apt | pacman | dnf | zypper | unknown
+    items: List[DepStatus] = field(default_factory=list)
+    dxil_spirv_source: Optional[str] = None
+
+    def missing(self, categories: Sequence[str] = ("required",)) -> List[DepStatus]:
+        return [d for d in self.items if not d.present and d.category in categories]
+
+    def missing_packages(self, categories: Sequence[str] = ("required", "recommended")) -> List[str]:
+        pkgs: List[str] = []
+        for d in self.missing(categories):
+            if d.auto_action != "pkg":
+                continue
+            for p in d.packages.get(self.pkg_manager, []):
+                if p not in pkgs:
+                    pkgs.append(p)
+        return pkgs
+
+
+SYSTEM_DEP_CATALOG: Tuple[Dict[str, Any], ...] = (
+    {
+        "name": "libvulkan",
+        "category": "required",
+        "packages": {
+            "apt": ["libvulkan1"],
+            "pacman": ["vulkan-icd-loader"],
+            "dnf": ["vulkan-loader"],
+            "zypper": ["libvulkan1"],
+        },
+        "desc": "Loader Vulkan del sistema (libvulkan.so.1)",
+    },
+    {
+        "name": "flock",
+        "category": "required",
+        "binary": "flock",
+        "packages": {
+            "apt": ["util-linux"],
+            "pacman": ["util-linux"],
+            "dnf": ["util-linux"],
+            "zypper": ["util-linux"],
+        },
+        "desc": "Bloqueo de instancia unica (util-linux)",
+    },
+    {
+        "name": "lspci",
+        "category": "required",
+        "binary": "lspci",
+        "packages": {
+            "apt": ["pciutils"],
+            "pacman": ["pciutils"],
+            "dnf": ["pciutils"],
+            "zypper": ["pciutils"],
+        },
+        "desc": "Deteccion PCI de GPU (pciutils)",
+    },
+    {
+        "name": "vulkaninfo",
+        "category": "recommended",
+        "binary": "vulkaninfo",
+        "packages": {
+            "apt": ["vulkan-tools"],
+            "pacman": ["vulkan-tools"],
+            "dnf": ["vulkan-tools"],
+            "zypper": ["vulkan-tools"],
+        },
+        "desc": "Inspeccion de API y extensiones Vulkan (vulkan-tools)",
+    },
+    {
+        "name": "zenity",
+        "category": "recommended",
+        "binary": "zenity",
+        "packages": {
+            "apt": ["zenity"],
+            "pacman": ["zenity"],
+            "dnf": ["zenity"],
+            "zypper": ["zenity"],
+        },
+        "desc": "Interfaz grafica de escritorio (zenity)",
+    },
+    {
+        "name": "gamemode",
+        "category": "recommended",
+        "binary": "gamemoderun",
+        "packages": {
+            "apt": ["gamemode"],
+            "pacman": ["gamemode"],
+            "dnf": ["gamemode"],
+            "zypper": ["gamemoded"],
+        },
+        "desc": "Optimizador de gobernador CPU / I/O (gamemoderun)",
+    },
+    {
+        "name": "xrandr",
+        "category": "recommended",
+        "binary": "xrandr",
+        "packages": {
+            "apt": ["x11-xserver-utils"],
+            "pacman": ["xorg-xrandr"],
+            "dnf": ["xrandr"],
+            "zypper": ["xrandr"],
+        },
+        "desc": "Deteccion de resolucion de pantalla",
+    },
+    # Build dependencies (for compiling victory.exe & dxil-spirv from source)
+    {
+        "name": "cmake",
+        "category": "build",
+        "binary": "cmake",
+        "packages": {
+            "apt": ["cmake"],
+            "pacman": ["cmake"],
+            "dnf": ["cmake"],
+            "zypper": ["cmake"],
+        },
+        "desc": "Compilacion de dxil-spirv (cmake)",
+    },
+    {
+        "name": "ninja",
+        "category": "build",
+        "binary": "ninja",
+        "packages": {
+            "apt": ["ninja-build"],
+            "pacman": ["ninja"],
+            "dnf": ["ninja-build"],
+            "zypper": ["ninja"],
+        },
+        "desc": "Generador rapido de compilacion (ninja)",
+    },
+    {
+        "name": "git",
+        "category": "build",
+        "binary": "git",
+        "packages": {
+            "apt": ["git"],
+            "pacman": ["git"],
+            "dnf": ["git"],
+            "zypper": ["git"],
+        },
+        "desc": "Control de versiones (git)",
+    },
+    {
+        "name": "mingw-w64",
+        "category": "build",
+        "binary": "x86_64-w64-mingw32-gcc",
+        "packages": {
+            "apt": ["mingw-w64"],
+            "pacman": ["mingw-w64-gcc"],
+            "dnf": ["mingw64-gcc-c++"],
+            "zypper": ["mingw64-cross-gcc-c++"],
+        },
+        "desc": "Toolchain cruzada Windows x64 (MinGW-w64)",
+    },
+)
+
+
+def detect_distro(os_release_text: Optional[str] = None) -> Tuple[str, str]:
+    """Return (pretty_distro_name, pkg_manager)."""
+    pretty = platform.system()
+    if os_release_text is None:
+        try:
+            os_release_text = Path("/etc/os-release").read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            os_release_text = ""
+    for line in os_release_text.splitlines():
+        if line.startswith("PRETTY_NAME="):
+            pretty = line.split("=", 1)[1].strip().strip('"')
+            break
+
+    for pm, binary in (("apt", "apt-get"), ("pacman", "pacman"), ("dnf", "dnf"), ("zypper", "zypper")):
+        if shutil.which(binary):
+            return pretty, pm
+    return pretty, "unknown"
+
+
+def _has_libvulkan() -> bool:
+    for pattern in (
+        "/usr/lib/x86_64-linux-gnu/libvulkan.so.1*",
+        "/usr/lib64/libvulkan.so.1*",
+        "/usr/lib/libvulkan.so.1*",
+    ):
+        if glob.glob(pattern):
+            return True
+    if shutil.which("ldconfig"):
+        rc, out = _run_capture(["ldconfig", "-p"], timeout=2.0)
+        if rc == 0 and "libvulkan.so.1" in out:
+            return True
+    return False
+
+
+def _find_hw_vulkan_icds() -> List[str]:
+    found: List[str] = []
+    for d in ("/usr/share/vulkan/icd.d", "/etc/vulkan/icd.d"):
+        p = Path(d)
+        if not p.is_dir():
+            continue
+        for f in sorted(p.glob("*.json")):
+            low = f.name.lower()
+            if "lvp" in low or "virtio" in low or "gfxstream" in low:
+                continue
+            if f.name not in found:
+                found.append(f.name)
+    return found
+
+
+def _find_dxil_spirv_dll_source(repo_root: Optional[Path]) -> Optional[Path]:
+    candidates: List[Path] = []
+    if os.environ.get("DXIL_SPIRV_BUILD_DIR"):
+        candidates.append(Path(os.environ["DXIL_SPIRV_BUILD_DIR"]) / "dxil-spirv-c-shared.dll")
+    if repo_root:
+        candidates.extend(
+            [
+                repo_root / "third_party/dxil-spirv/build-win64/dxil-spirv-c-shared.dll",
+                repo_root.parent / "victory-vulkan/third_party/dxil-spirv/build-win64/dxil-spirv-c-shared.dll",
+            ]
+        )
+    for c in candidates:
+        if c.is_file():
+            return c.resolve()
+    return None
+
+
+def build_pkg_install_command(
+    pkg_manager: str,
+    packages: Sequence[str],
+    non_interactive: bool = False,
+    use_pkexec: bool = False,
+) -> Optional[List[str]]:
+    if not packages or pkg_manager == "unknown":
+        return None
+    elev = ["pkexec"] if (use_pkexec and shutil.which("pkexec")) else (["sudo"] if os.geteuid() != 0 else [])
+    if pkg_manager == "apt":
+        cmd = ["apt-get", "install", "-y", *packages] if non_interactive else ["apt-get", "install", *packages]
+        return [*elev, *cmd]
+    if pkg_manager == "pacman":
+        flags = ["-S", "--needed", "--noconfirm"] if non_interactive else ["-S", "--needed"]
+        return [*elev, "pacman", *flags, *packages]
+    if pkg_manager == "dnf":
+        flags = ["install", "-y"] if non_interactive else ["install"]
+        return [*elev, "dnf", *flags, *packages]
+    if pkg_manager == "zypper":
+        flags = ["--non-interactive", "install"] if non_interactive else ["install"]
+        return [*elev, "zypper", *flags, *packages]
+    return None
+
+
+def check_dependencies(
+    hw: HardwareInfo,
+    paths: LaunchPaths,
+    repo_root: Optional[Path] = None,
+    include_build: bool = False,
+) -> DependencyReport:
+    distro, pkg_mgr = detect_distro()
+    items: List[DepStatus] = []
+
+    for spec in SYSTEM_DEP_CATALOG:
+        cat = str(spec["category"])
+        if cat == "build" and not include_build:
+            continue
+        name = str(spec["name"])
+        if name == "libvulkan":
+            present = _has_libvulkan()
+            detail = "libvulkan.so.1 disponible" if present else f"FALTA ({spec['desc']})"
+        else:
+            binary = str(spec["binary"])
+            found = shutil.which(binary)
+            present = found is not None
+            detail = found if found else f"FALTA ({spec['desc']})"
+        items.append(
+            DepStatus(
+                name=name,
+                category=cat,
+                present=present,
+                detail=detail,
+                packages=dict(spec["packages"]),
+                auto_action="pkg" if not present else None,
+            )
+        )
+
+    # Hardware Vulkan ICD check
+    icds = _find_hw_vulkan_icds()
+    items.append(
+        DepStatus(
+            name="vulkan_icd",
+            category="required",
+            present=len(icds) > 0,
+            detail=", ".join(icds[:4]) if icds else "No hay ICD Vulkan hardware (instala drivers NVIDIA/Mesa Vulkan)",
+            auto_action="manual" if not icds else None,
+        )
+    )
+
+    # Proton / GE-Proton runtime check (auto-installable!)
+    items.append(
+        DepStatus(
+            name="proton",
+            category="required",
+            present=paths.proton_dir is not None,
+            detail=str(paths.proton_dir) if paths.proton_dir else "No encontrado (auto-instalable: descarga GE-Proton)",
+            auto_action="ge-proton" if paths.proton_dir is None else None,
+        )
+    )
+
+    # dxil-spirv-c-shared.dll alongside victory.exe
+    dxil_src = _find_dxil_spirv_dll_source(repo_root)
+    if paths.victory_exe is not None:
+        dll_path = paths.victory_exe.parent / "dxil-spirv-c-shared.dll"
+        dll_ok = dll_path.is_file()
+        if dll_ok:
+            dll_detail = str(dll_path)
+            dll_action = None
+        elif dxil_src is not None:
+            dll_detail = f"Falta junto a victory.exe (se puede copiar desde {dxil_src})"
+            dll_action = "copy-dxil-spirv"
+        else:
+            dll_detail = "Falta dxil-spirv-c-shared.dll junto a victory.exe (compila third_party/dxil-spirv)"
+            dll_action = "manual"
+        items.append(
+            DepStatus(
+                name="dxil_spirv_dll",
+                category="required",
+                present=dll_ok,
+                detail=dll_detail,
+                auto_action=dll_action,
+            )
+        )
+
+        # DXC runtime DLLs alongside victory.exe
+        dxc_ok = (paths.victory_exe.parent / "dxcompiler.dll").is_file() and (
+            paths.victory_exe.parent / "dxil.dll"
+        ).is_file()
+        items.append(
+            DepStatus(
+                name="dxc_dlls",
+                category="recommended",
+                present=dxc_ok,
+                detail="dxcompiler.dll + dxil.dll presentes"
+                if dxc_ok
+                else "Faltan dxcompiler.dll / dxil.dll junto a victory.exe (ver scripts/get-dxc.ps1)",
+                auto_action="manual" if not dxc_ok else None,
+            )
+        )
+
+    if include_build:
+        has_cargo = shutil.which("cargo") is not None
+        items.append(
+            DepStatus(
+                name="rust_cargo",
+                category="build",
+                present=has_cargo,
+                detail=shutil.which("cargo") or "Falta toolchain Rust (instala via https://rustup.rs)",
+                auto_action="manual" if not has_cargo else None,
+            )
+        )
+        has_gnu_target = False
+        if shutil.which("rustup"):
+            rc, out = _run_capture(["rustup", "target", "list", "--installed"], timeout=3.0)
+            has_gnu_target = rc == 0 and "x86_64-pc-windows-gnu" in out.splitlines()
+        items.append(
+            DepStatus(
+                name="rust_win_gnu",
+                category="build",
+                present=has_gnu_target,
+                detail="target x86_64-pc-windows-gnu instalado"
+                if has_gnu_target
+                else "Falta target Rust x86_64-pc-windows-gnu",
+                auto_action="rustup-gnu" if (not has_gnu_target and shutil.which("rustup")) else "manual",
+            )
+        )
+
+    return DependencyReport(
+        distro=distro,
+        pkg_manager=pkg_mgr,
+        items=items,
+        dxil_spirv_source=str(dxil_src) if dxil_src else None,
+    )
+
+
+def _safe_extract_tar(archive: tarfile.TarFile, dest: Path) -> None:
+    dest_resolved = dest.resolve()
+    for member in archive.getmembers():
+        member_path = (dest_resolved / member.name).resolve()
+        if not str(member_path).startswith(str(dest_resolved)):
+            raise ValueError(f"Unsafe tar member path: {member.name}")
+    archive.extractall(dest_resolved)
+
+
+def install_ge_proton(target_dir: Optional[Path] = None, dry_run: bool = False) -> Tuple[bool, str]:
+    """Download and extract the latest GE-Proton release into Steam compatibilitytools.d."""
+    if target_dir is None:
+        home = Path.home()
+        if (home / ".steam/root").is_dir():
+            target_dir = home / ".steam/root/compatibilitytools.d"
+        else:
+            target_dir = home / ".local/share/Steam/compatibilitytools.d"
+
+    api_url = "https://api.github.com/repos/GloriousEggroll/proton-ge-custom/releases/latest"
+    if dry_run:
+        return True, f"[dry-run] Descargaria ultimo GE-Proton desde {api_url} en {target_dir}"
+
+    try:
+        req = urllib.request.Request(api_url, headers={"User-Agent": f"victory-launcher/{LAUNCHER_VERSION}"})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            release = json.loads(resp.read().decode("utf-8"))
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+        return False, f"No se pudo consultar GitHub Releases de GE-Proton: {exc}"
+
+    tar_url: Optional[str] = None
+    tar_name = ""
+    for asset in release.get("assets", []):
+        name = str(asset.get("name", ""))
+        if name.endswith(".tar.gz") and "GE-Proton" in name:
+            tar_url = str(asset.get("browser_download_url", ""))
+            tar_name = name
+            break
+    if not tar_url:
+        return False, "No se encontro asset .tar.gz en el ultimo release de GE-Proton."
+
+    target_dir.mkdir(parents=True, exist_ok=True)
+    print(f"[deps] Descargando {tar_name} -> {target_dir} ...")
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            archive_path = Path(tmp) / tar_name
+            req = urllib.request.Request(tar_url, headers={"User-Agent": f"victory-launcher/{LAUNCHER_VERSION}"})
+            with urllib.request.urlopen(req, timeout=120) as resp, open(archive_path, "wb") as out_fp:
+                shutil.copyfileobj(resp, out_fp)
+            print(f"[deps] Extrayendo {tar_name} ...")
+            with tarfile.open(archive_path, "r:gz") as tf:
+                _safe_extract_tar(tf, target_dir)
+    except (OSError, tarfile.TarError, urllib.error.URLError, ValueError) as exc:
+        return False, f"Fallo al descargar/extraer GE-Proton: {exc}"
+
+    return True, f"GE-Proton instalado en {target_dir} ({tar_name})"
+
+
+def print_dependency_report(report: DependencyReport, as_json: bool = False) -> int:
+    missing_req = report.missing(("required",))
+    missing_rec = report.missing(("recommended",))
+    missing_bld = report.missing(("build",))
+    all_pkgs = report.missing_packages(("required", "recommended", "build"))
+    pkg_cmd = build_pkg_install_command(report.pkg_manager, all_pkgs, non_interactive=True)
+
+    if as_json:
+        print(
+            json.dumps(
+                {
+                    "distro": report.distro,
+                    "pkg_manager": report.pkg_manager,
+                    "all_required_ok": len(missing_req) == 0,
+                    "missing_required": [d.name for d in missing_req],
+                    "missing_recommended": [d.name for d in missing_rec],
+                    "missing_build": [d.name for d in missing_bld],
+                    "suggested_pkg_cmd": pkg_cmd,
+                    "items": [dataclasses.asdict(d) for d in report.items],
+                },
+                indent=2,
+            )
+        )
+        return 0 if not missing_req else 1
+
+    print(f"Sistema: {report.distro} (gestor: {report.pkg_manager})")
+    for item in report.items:
+        if item.present:
+            tag = _color("OK  ", "32;1")
+        elif item.category == "required":
+            tag = _color("FAIL", "31;1")
+        else:
+            tag = _color("WARN", "33;1")
+        print(f"  [{tag}] {item.name:<16} ({item.category:<11}) {item.detail}")
+
+    if missing_req or missing_rec or missing_bld:
+        print("\nAcciones disponibles (--install-deps):")
+        if pkg_cmd:
+            print(f"  Paquetes: {' '.join(pkg_cmd)}")
+        if any(d.auto_action == "ge-proton" for d in missing_req):
+            print("  Proton  : Descargar e instalar ultimo GE-Proton automaticamente (sin sudo)")
+        if any(d.auto_action == "copy-dxil-spirv" for d in missing_req) and report.dxil_spirv_source:
+            print(f"  Vulkan  : Copiar {report.dxil_spirv_source} junto a victory.exe")
+        if any(d.auto_action == "rustup-gnu" for d in missing_bld):
+            print("  Rust    : rustup target add x86_64-pc-windows-gnu")
+    else:
+        print(_color("\nTodas las dependencias comprobadas estan instaladas.", "32;1"))
+    return 0 if not missing_req else 1
+
+
+def install_dependencies(
+    report: DependencyReport,
+    paths: LaunchPaths,
+    include_recommended: bool = True,
+    include_build: bool = False,
+    dry_run: bool = False,
+    assume_yes: bool = False,
+    use_gui: bool = False,
+) -> int:
+    """Install missing system packages, GE-Proton, dxil-spirv DLL, and optional Rust target."""
+    cats: List[str] = ["required"]
+    if include_recommended:
+        cats.append("recommended")
+    if include_build:
+        cats.append("build")
+
+    missing_items = report.missing(cats)
+    if not missing_items:
+        print("No faltan dependencias para las categorias seleccionadas.")
+        return 0
+
+    pkgs = report.missing_packages(cats)
+    pkg_cmd = build_pkg_install_command(
+        report.pkg_manager, pkgs, non_interactive=True, use_pkexec=use_gui
+    )
+    need_proton = any(d.auto_action == "ge-proton" for d in missing_items)
+    need_dxil_copy = (
+        any(d.auto_action == "copy-dxil-spirv" for d in missing_items)
+        and report.dxil_spirv_source is not None
+        and paths.victory_exe is not None
+    )
+    need_rustup_gnu = any(d.auto_action == "rustup-gnu" for d in missing_items)
+    manual_items = [d for d in missing_items if d.auto_action == "manual"]
+
+    plan: List[str] = []
+    if pkg_cmd:
+        plan.append(f"Instalar paquetes del sistema ({report.pkg_manager}): {' '.join(pkg_cmd)}")
+    if need_proton:
+        plan.append("Descargar e instalar ultimo GE-Proton en Steam compatibilitytools.d")
+    if need_dxil_copy and paths.victory_exe is not None:
+        plan.append(f"Copiar {report.dxil_spirv_source} -> {paths.victory_exe.parent / 'dxil-spirv-c-shared.dll'}")
+    if need_rustup_gnu:
+        plan.append("Ejecutar: rustup target add x86_64-pc-windows-gnu")
+
+    if not plan:
+        print("Las dependencias faltantes requieren intervencion manual:")
+        for d in manual_items:
+            print(f"  - {d.name}: {d.detail}")
+        return 1
+
+    if dry_run:
+        print("[dry-run] Plan de instalacion de dependencias:")
+        for step in plan:
+            print(f"  * {step}")
+        for d in manual_items:
+            print(f"  ! [manual] {d.name}: {d.detail}")
+        return 0
+
+    if not assume_yes:
+        summary = "\n".join(f"• {s}" for s in plan)
+        if use_gui and shutil.which("zenity"):
+            proc = subprocess.run(
+                [
+                    "zenity",
+                    "--question",
+                    "--width=620",
+                    "--title=Instalar dependencias faltantes",
+                    f"--text=Se ejecutaran las siguientes acciones:\n\n{summary}\n\n¿Continuar?",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            if proc.returncode != 0:
+                return 0
+        else:
+            print("Plan de instalacion de dependencias:")
+            for step in plan:
+                print(f"  * {step}")
+            ans = input("¿Proceder con la instalacion? [s/N]: ").strip().lower()
+            if ans not in ("s", "si", "y", "yes"):
+                print("Instalacion cancelada por el usuario.")
+                return 0
+
+    overall_rc = 0
+    if pkg_cmd:
+        if report.pkg_manager == "apt":
+            elev = ["pkexec"] if (use_gui and shutil.which("pkexec")) else (["sudo"] if os.geteuid() != 0 else [])
+            subprocess.run([*elev, "apt-get", "update"], check=False)
+        print(f"[deps] Ejecutando: {' '.join(pkg_cmd)}")
+        rc = subprocess.run(pkg_cmd, check=False).returncode
+        if rc != 0:
+            print(f"[deps] ERROR: fallo la instalacion de paquetes (codigo {rc}).", file=sys.stderr)
+            overall_rc = rc
+
+    if need_dxil_copy and report.dxil_spirv_source and paths.victory_exe is not None:
+        dst = paths.victory_exe.parent / "dxil-spirv-c-shared.dll"
+        shutil.copy2(report.dxil_spirv_source, dst)
+        print(f"[deps] Copiado {dst}")
+
+    if need_proton:
+        ok, msg = install_ge_proton(dry_run=False)
+        print(f"[deps] {msg}")
+        if not ok:
+            overall_rc = 1
+
+    if need_rustup_gnu:
+        rc = subprocess.run(["rustup", "target", "add", "x86_64-pc-windows-gnu"], check=False).returncode
+        if rc != 0:
+            overall_rc = rc
+
+    for d in manual_items:
+        print(f"[deps] Pendiente manual -> {d.name}: {d.detail}")
+
+    return overall_rc
+
+
+def run_doctor(
+    hw: HardwareInfo,
+    paths: LaunchPaths,
+    prof: ResolvedProfile,
+    as_json: bool = False,
+    repo_root: Optional[Path] = None,
+) -> int:
+    deps = check_dependencies(hw, paths, repo_root=repo_root, include_build=False)
     checks: List[Dict[str, Any]] = []
 
     def add(name: str, ok: bool, detail: str, fatal: bool = False) -> None:
@@ -1386,7 +2009,6 @@ def run_doctor(hw: HardwareInfo, paths: LaunchPaths, prof: ResolvedProfile, as_j
 
     add("gpu", hw.gpu_vendor != "unknown", f"{hw.gpu_name} ({hw.vram_mib} MiB, tier {hw.vram_tier})")
     add("ofa_mvfg", hw.supports_ofa_mvfg, "NVIDIA Optical Flow disponible" if hw.supports_ofa_mvfg else "No NVIDIA OFA (solo 1x nativo)")
-    add("proton", paths.proton_dir is not None, str(paths.proton_dir or "No encontrado"), fatal=True)
     add("victory_exe", paths.victory_exe is not None, str(paths.victory_exe or "No encontrado"), fatal=True)
     add("title_exe", paths.title_exe is not None, str(paths.title_exe or "No encontrado"), fatal=True)
     add(
@@ -1394,27 +2016,33 @@ def run_doctor(hw: HardwareInfo, paths: LaunchPaths, prof: ResolvedProfile, as_j
         paths.spv_cache_files > 0,
         f"{paths.spv_cache_files} ficheros ({paths.spv_cache_mb:.1f} MiB) en {paths.vk_cache_dir}",
     )
-    add("zenity_gui", hw.has_zenity, "disponible" if hw.has_zenity else "no instalado (solo TUI/CLI)")
-    add("gamemode", hw.has_gamemode, "disponible" if hw.has_gamemode else "no instalado")
     add("systemd_run", hw.has_systemd_run, "disponible" if hw.has_systemd_run else "no instalado")
+    for dep in deps.items:
+        add(dep.name, dep.present, dep.detail, fatal=(dep.category == "required"))
 
     healthy = all(c["ok"] or not c["fatal"] for c in checks)
     if as_json:
         payload = {
             "healthy": healthy,
+            "distro": deps.distro,
+            "pkg_manager": deps.pkg_manager,
             "hardware": dataclasses.asdict(hw),
             "profile": dataclasses.asdict(prof),
             "checks": checks,
+            "missing_required_deps": [d.name for d in deps.missing(("required",))],
+            "missing_recommended_deps": [d.name for d in deps.missing(("recommended",))],
         }
         print(json.dumps(payload, indent=2))
         return 0 if healthy else 1
 
     for line in format_summary_lines(hw, paths, prof):
         print(line)
-    print("\nDiagnostico (--doctor):")
+    print(f"\nDiagnostico (--doctor) | {deps.distro} ({deps.pkg_manager}):")
     for c in checks:
         tag = _color("OK  ", "32;1") if c["ok"] else (_color("FAIL", "31;1") if c["fatal"] else _color("WARN", "33;1"))
-        print(f"  [{tag}] {c['check']:<14} {c['detail']}")
+        print(f"  [{tag}] {c['check']:<16} {c['detail']}")
+    if deps.missing(("required", "recommended")):
+        print(_color("\nTip: ejecuta con '--install-deps' (o '--install-deps --dry-run') para instalar lo que falta.", "36"))
     return 0 if healthy else 1
 
 
@@ -1445,11 +2073,15 @@ def run_tui(
     paths: LaunchPaths,
     cfg: UserConfig,
     menu_settings: Dict[str, str],
+    repo_root: Optional[Path] = None,
 ) -> Tuple[bool, UserConfig]:
     """Interactive terminal menu. Returns (should_launch, updated_cfg)."""
     status_msg = ""
     while True:
         prof = resolve_profile(hw, cfg, menu_settings, os.environ)
+        dep_report = check_dependencies(hw, paths, repo_root=repo_root, include_build=False)
+        miss_req = dep_report.missing(("required",))
+        miss_rec = dep_report.missing(("recommended",))
         sys.stdout.write("\033[2J\033[H")
         print(_color(f" Broadside Native Vulkan Smart Launcher v{LAUNCHER_VERSION} ", "1;36"))
         print(
@@ -1460,6 +2092,12 @@ def run_tui(
             f" Proton: {paths.proton_dir.name if paths.proton_dir else _color('NO ENCONTRADO', '31;1')} "
             f"[{paths.runner}] | SPV Cache: {paths.spv_cache_files} ficheros ({paths.spv_cache_mb:.1f} MiB)"
         )
+        if miss_req:
+            names = ", ".join(d.name for d in miss_req)
+            print(_color(f" [!] FALTAN dependencias obligatorias: {names} -> pulsa [i] para instalar", "31;1"))
+        elif miss_rec:
+            names = ", ".join(d.name for d in miss_rec)
+            print(_color(f" [i] Dependencias recomendadas ausentes: {names} (pulsa [i] para instalar)", "33"))
         print("-" * 74)
         print(_color(" Presets (teclas 1-5):", "1;33"))
         for idx, pid in enumerate(PRESET_ORDER, start=1):
@@ -1499,10 +2137,11 @@ def run_tui(
             status_msg = ""
         print("-" * 74)
         print(
-            f" {_color('[Enter]', '1;32')} Lanzar   "
-            f"{_color('[s]', '1;36')} Guardar por defecto   "
-            f"{_color('[x]', '1')} Reset overrides   "
-            f"{_color('[d]', '1')} Doctor   "
+            f" {_color('[Enter]', '1;32')} Lanzar  "
+            f"{_color('[s]', '1;36')} Guardar  "
+            f"{_color('[i]', '1;33')} Dependencias  "
+            f"{_color('[x]', '1')} Reset  "
+            f"{_color('[d]', '1')} Doctor  "
             f"{_color('[q]', '1;31')} Salir"
         )
         sys.stdout.flush()
@@ -1552,9 +2191,20 @@ def run_tui(
         elif key in ("s", "S"):
             save_user_config(paths.launcher_config_file, cfg)
             status_msg = f"Configuracion guardada en {paths.launcher_config_file.name}."
+        elif key in ("i", "I"):
+            sys.stdout.write("\033[2J\033[H")
+            print_dependency_report(dep_report, as_json=False)
+            if dep_report.missing(("required", "recommended")):
+                print()
+                install_dependencies(dep_report, paths, include_recommended=True, assume_yes=False, use_gui=False)
+                hw = detect_hardware()
+                paths = discover_paths(paths.base_dir, repo_root=repo_root, cfg=cfg)
+            print("\nPulsa cualquier tecla para volver al menu...")
+            _read_key()
+            status_msg = "Comprobacion de dependencias actualizada."
         elif key in ("d", "D"):
             sys.stdout.write("\033[2J\033[H")
-            run_doctor(hw, paths, prof, as_json=False)
+            run_doctor(hw, paths, prof, as_json=False, repo_root=repo_root)
             print("\nPulsa cualquier tecla para volver al menu...")
             _read_key()
 
@@ -1564,6 +2214,7 @@ def run_zenity_gui(
     paths: LaunchPaths,
     cfg: UserConfig,
     menu_settings: Dict[str, str],
+    repo_root: Optional[Path] = None,
 ) -> Tuple[bool, UserConfig]:
     """Desktop GUI selector via zenity. Returns (should_launch, updated_cfg)."""
     if not hw.has_zenity:
@@ -1572,26 +2223,34 @@ def run_zenity_gui(
 
     while True:
         prof = resolve_profile(hw, cfg, menu_settings, os.environ)
+        dep_report = check_dependencies(hw, paths, repo_root=repo_root, include_build=False)
+        miss_req = dep_report.missing(("required",))
+        dep_line = (
+            f"\n[!] Faltan dependencias obligatorias: {', '.join(d.name for d in miss_req)}"
+            if miss_req
+            else ""
+        )
         header = (
             f"Hardware: {hw.gpu_name} ({hw.vram_mib} MiB -> {hw.vram_tier}) | "
             f"{hw.cpu_cores}C/{hw.cpu_threads}T | {hw.ram_gib} GiB RAM\n"
             f"Proton: {paths.proton_dir.name if paths.proton_dir else 'NO ENCONTRADO'} | "
             f"Cache SPV: {paths.spv_cache_files} ficheros ({paths.spv_cache_mb:.1f} MiB)\n"
             f"Actual: {prof.resolution}, MVFG {prof.mvfg}x, RT {'ON' if prof.rt_enabled else 'OFF'}, "
-            f"{'Fullscreen' if prof.fullscreen else 'Ventana'}"
+            f"{'Fullscreen' if prof.fullscreen else 'Ventana'}{dep_line}"
         )
 
         cmd = [
             "zenity",
             "--list",
             "--radiolist",
-            "--width=780",
-            "--height=460",
+            "--width=820",
+            "--height=480",
             f"--title=Broadside Native Vulkan Launcher v{LAUNCHER_VERSION}",
             f"--text={header}",
             "--ok-label=Lanzar",
             "--cancel-label=Salir",
             "--extra-button=Personalizar...",
+            "--extra-button=Dependencias...",
             "--extra-button=Guardar defecto",
             "--column=Sel",
             "--column=ID",
@@ -1609,6 +2268,25 @@ def run_zenity_gui(
 
         if out == "Personalizar...":
             cfg = _zenity_customize(hw, cfg, menu_settings)
+            continue
+        if out == "Dependencias...":
+            if dep_report.missing(("required", "recommended")):
+                install_dependencies(dep_report, paths, include_recommended=True, assume_yes=False, use_gui=True)
+                hw = detect_hardware()
+                paths = discover_paths(paths.base_dir, repo_root=repo_root, cfg=cfg)
+            else:
+                subprocess.run(
+                    [
+                        "zenity",
+                        "--info",
+                        "--width=440",
+                        "--title=Dependencias OK",
+                        f"--text=Todas las dependencias estan instaladas ({dep_report.distro}).",
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
             continue
         if out == "Guardar defecto":
             save_user_config(paths.launcher_config_file, cfg)
@@ -1633,6 +2311,8 @@ def run_zenity_gui(
                 cfg.mvfg = None
                 cfg.resolution = None
                 cfg.rt_enabled = None
+            if miss_req:
+                install_dependencies(dep_report, paths, include_recommended=False, assume_yes=False, use_gui=True)
             return True, cfg
         return False, cfg
 
@@ -1772,8 +2452,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--gui", action="store_true", help="Forzar selector grafico con zenity.")
     p.add_argument("--tui", action="store_true", help="Forzar menu interactivo en terminal.")
     p.add_argument("--dry-run", action="store_true", help="Mostrar hardware, preset, entorno y comandos sin lanzar.")
-    p.add_argument("--doctor", action="store_true", help="Ejecutar diagnostico completo de hardware y rutas.")
-    p.add_argument("--json", action="store_true", help="Salida estructurada en JSON (con --dry-run o --doctor).")
+    p.add_argument("--doctor", action="store_true", help="Ejecutar diagnostico completo de hardware, rutas y dependencias.")
+    p.add_argument("--check-deps", action="store_true", help="Comprobar dependencias del sistema, Vulkan, Proton y DLLs.")
+    p.add_argument("--install-deps", action="store_true", help="Instalar dependencias faltantes (paquetes, GE-Proton, dxil-spirv DLL).")
+    p.add_argument("--install-build-deps", action="store_true", help="Instalar tambien herramientas de compilacion (cmake, mingw-w64, target Rust).")
+    p.add_argument("--yes", "-y", action="store_true", help="Confirmar automaticamente al ejecutar --install-deps.")
+    p.add_argument("--json", action="store_true", help="Salida estructurada en JSON (con --dry-run, --doctor o --check-deps).")
     p.add_argument("--list-presets", action="store_true", help="Listar presets disponibles y salir.")
     p.add_argument("--save", action="store_true", help="Guardar las opciones elegidas como configuracion por defecto.")
 
@@ -1871,8 +2555,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     prof = resolve_profile(hw, cfg, menu_settings, os.environ)
 
+    if args.check_deps:
+        dep_report = check_dependencies(hw, paths, repo_root=repo_root, include_build=args.install_build_deps)
+        return print_dependency_report(dep_report, as_json=args.json)
+
+    if args.install_deps or args.install_build_deps:
+        dep_report = check_dependencies(hw, paths, repo_root=repo_root, include_build=args.install_build_deps)
+        return install_dependencies(
+            dep_report,
+            paths,
+            include_recommended=True,
+            include_build=args.install_build_deps,
+            dry_run=args.dry_run,
+            assume_yes=args.yes,
+            use_gui=args.gui,
+        )
+
     if args.doctor:
-        return run_doctor(hw, paths, prof, as_json=args.json)
+        return run_doctor(hw, paths, prof, as_json=args.json, repo_root=repo_root)
 
     if args.dry_run:
         env = build_launch_env(hw, paths, prof)
@@ -1939,9 +2639,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             and hw.has_zenity
         )
         if use_gui:
-            should_launch, cfg = run_zenity_gui(hw, paths, cfg, menu_settings)
+            should_launch, cfg = run_zenity_gui(hw, paths, cfg, menu_settings, repo_root=repo_root)
         elif sys.stdin.isatty():
-            should_launch, cfg = run_tui(hw, paths, cfg, menu_settings)
+            should_launch, cfg = run_tui(hw, paths, cfg, menu_settings, repo_root=repo_root)
         else:
             should_launch = True
         if not should_launch:

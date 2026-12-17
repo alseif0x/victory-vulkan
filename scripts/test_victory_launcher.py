@@ -179,6 +179,72 @@ class VictoryLauncherTests(unittest.TestCase):
         self.assertEqual(payload["victory_env"]["VICTORY_BACKEND"], "vulkan")
         self.assertEqual(payload["victory_env"]["VICTORY_VK_BYPASS_D3D12"], "1")
 
+        p_deps = subprocess.run(
+            [sys.executable, str(script), "--check-deps", "--json"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        dep_payload = json.loads(p_deps.stdout)
+        self.assertIn("distro", dep_payload)
+        self.assertIn("pkg_manager", dep_payload)
+        self.assertIn("items", dep_payload)
+
+    def test_build_pkg_install_command_all_distros(self) -> None:
+        self.assertIn("apt-get", vl.build_pkg_install_command("apt", ["vulkan-tools", "zenity"], True))
+        self.assertIn("pacman", vl.build_pkg_install_command("pacman", ["vulkan-tools"], True))
+        self.assertIn("dnf", vl.build_pkg_install_command("dnf", ["vulkan-tools"], True))
+        self.assertIn("zypper", vl.build_pkg_install_command("zypper", ["vulkan-tools"], True))
+        self.assertIsNone(vl.build_pkg_install_command("unknown", ["vulkan-tools"], True))
+        self.assertIsNone(vl.build_pkg_install_command("apt", [], True))
+
+    def test_dependency_report_and_dry_run_install_plan(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            victory = bin_dir / "victory.exe"
+            victory.write_bytes(b"MZ")
+            src_dll = root / "dxil-spirv-c-shared.dll"
+            src_dll.write_bytes(b"DLL")
+
+            paths = vl.LaunchPaths(
+                base_dir=root,
+                profile_dir=root,
+                work_dir=root,
+                cache_dir=root / "cache",
+                vk_cache_dir=root / "vk-spv-cache",
+                data_dir=root / "data",
+                prefix_dir=root / "pfx",
+                log_file=root / "run.log",
+                menu_settings_file=root / "menu.txt",
+                launcher_config_file=root / "launcher.json",
+                victory_exe=victory,
+                proton_dir=None,
+            )
+            report = vl.DependencyReport(
+                distro="Ubuntu 26.04 LTS",
+                pkg_manager="apt",
+                dxil_spirv_source=str(src_dll),
+                items=[
+                    vl.DepStatus("vulkaninfo", "recommended", False, "missing", {"apt": ["vulkan-tools"]}, "pkg"),
+                    vl.DepStatus("proton", "required", False, "missing", {}, "ge-proton"),
+                    vl.DepStatus("dxil_spirv_dll", "required", False, "missing", {}, "copy-dxil-spirv"),
+                ],
+            )
+            self.assertEqual(report.missing_packages(("required", "recommended")), ["vulkan-tools"])
+            self.assertEqual(
+                vl.install_dependencies(report, paths, include_recommended=True, dry_run=True),
+                0,
+            )
+            # Dry-run must never copy files.
+            self.assertFalse((bin_dir / "dxil-spirv-c-shared.dll").exists())
+
+            ok, msg = vl.install_ge_proton(target_dir=root / "compat", dry_run=True)
+            self.assertTrue(ok)
+            self.assertIn("[dry-run]", msg)
+
 
 if __name__ == "__main__":
     unittest.main()
