@@ -10,7 +10,7 @@
 # Build output
 /target/
 /tests/fixtures/*/target/
-/third_party/
+/third_party
 *.profraw
 *.profdata
 *.log

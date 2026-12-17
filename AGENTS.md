@@ -184,3 +184,24 @@ file. That is a rule, not a preference, and it has no exceptions.
   `asked_for!` (on only with `1`) in `crates/victory-gpu/src/switch.rs`,
   cached once per run.
 - `*.ps1` and `*.cmd` are CRLF, everything else LF (`.gitattributes`).
+
+## Native Vulkan backend (monorepo workflow)
+
+- **Single-branch monorepo layout**: `crates/victory-vulkan` lives directly inside this Cargo workspace alongside
+  `crates/victory-gpu` (which bridges into it behind `--features vulkan`). Push ONLY to the personal `alseif` remote
+  `main` branch (`git push alseif main`); NEVER push to upstream `origin`.
+- **Protected invariants**:
+  - Do not break `VictoryAbiSpec`, `VkPipelineLayout`, or `crates/victory-shader/` unless the task explicitly scopes
+    changes to them.
+  - Never delete `vk-spv-cache/*.spv` on disk; cache keys are content-addressed so existing entries stay reusable.
+  - Keep pure LF line endings (`CR=0`) on Rust, shell, and Markdown files, and strict CRLF on `*.cmd` and `*.ps1`.
+- **Required build and test gates**:
+  - Asset policy: `cargo xtask policy --staged` (must pass before every commit).
+  - Dual-feature compile check: both `cargo check -p victory-gpu --no-default-features` and
+    `cargo check -p victory-gpu --features vulkan` must pass so D3D12-only and Vulkan builds stay green.
+  - Native Linux GPU unit tests: `cargo test -p victory-vulkan --lib`.
+  - Wine unit tests: run `victory-gpu` tests built with `--features vulkan` under Wine/Proton when touching bridge or
+    watch logic.
+  - Automated E2E visual QA: run with `VICTORY_AUTOPILOT=1`, set `VICTORY_VK_SNAPSHOT_DIR` (write the `snap` trigger
+    file to capture PNG frames) and `VICTORY_VK_DIAG_DIR` (write the `diag` trigger file for one-frame draw/dispatch
+    dumps), and visually inspect every captured image before claiming PASS.
