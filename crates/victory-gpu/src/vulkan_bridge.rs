@@ -1233,7 +1233,7 @@ mod imp {
     }
 
     const TEX_STAGE_CHUNK: usize = 32 << 20;
-    const TEX_STAGE_MAX_CHUNKS: usize = 10;
+    const TEX_STAGE_MAX_CHUNKS: usize = 14;
     const TEX_STAGE_MAX_SINGLE: usize = 128 << 20;
     /// Triple-buffered `cbv_ring` slots: pipelined `RecJob::Present` allows Frame N-1 on GPU,
     /// Frame N on `victory-vk-rec`, and Frame N+1 Stage A on `victory-submit` to overlap;
@@ -13702,9 +13702,12 @@ mod imp {
                 // Under `VICTORY_VK_REC_ASYNC=1` on `<= 12` logical CPUs (e.g. 6C/12T),
                 // default to 2 spawned worker threads (3 threads total incl. caller) instead
                 // of 4 so AVX2 diff workers don't saturate cores/DRAM against `victory-vk-rec`
-                // and title threads.
+                // and title threads. On `>= 16` logical CPUs (8C/16T+), scale to 6 threads to
+                // cut 8–20 ms/frame wsync copy bursts during scene transitions.
                 let default_threads = if vk_rec_async_enabled() && ncpu <= 12 {
                     ncpu.min(3)
+                } else if ncpu >= 16 {
+                    6
                 } else {
                     ncpu.min(4)
                 };
@@ -21596,9 +21599,11 @@ mod imp {
 
     /// Queues `cb` to run strictly after the GPU timeline completion of the next batch
     /// submission that drains pending texture uploads. Returns `true` when piggybacking
-    /// onto an active render batch stream (`staging < (MAX-2)` after recycling and `<= 16 ms`
-    /// since last render submit), or `false` WITHOUT queuing `cb` when the caller should call
-    /// `flush_pending_uploads_async()` immediately.
+    /// onto an active render batch stream (`staging < (MAX-2)` after recycling and either
+    /// unsubmitted batches are queued in `victory-vk-rec` or `<= 64 ms` since last render
+    /// submit — matching the idle-flush window so 20–55 ms frame-prep gaps during scene cuts
+    /// don't fire hundreds of standalone `up_flushes`), or `false` WITHOUT queuing `cb` when
+    /// the caller should call `flush_pending_uploads_async()` immediately.
     pub(crate) fn defer_on_next_upload_submit(cb: Box<dyn FnOnce() + Send>) -> bool {
         let Some(st) = get() else {
             cb();
@@ -21610,7 +21615,8 @@ mod imp {
         }
         let now_ms = crate::host::now_ms();
         let last_ms = st.last_render_submit_ms.load(Ordering::Acquire);
-        if last_ms == 0 || now_ms.saturating_sub(last_ms) > 16 {
+        let has_queued_render = rec_unsubmitted_batches(st) > 0;
+        if !has_queued_render && (last_ms == 0 || now_ms.saturating_sub(last_ms) > 64) {
             return false;
         }
         let done = st

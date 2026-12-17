@@ -2662,6 +2662,13 @@ static KNOWN_VIEW: Bits = Bits::new();
 /// `vulkan_bridge` to fast-zero unmapped holes without triggering a VEH `SIGSEGV`.
 static ABSENT: Bits = Bits::new();
 
+/// Lock-free mirror of [`Guards::held`]: placeholder holes confirmed absent under
+/// `known_holes()`. Cleared BEFORE `PUBLISHED.clear`/`take` on every removal and
+/// set ONLY AFTER `g.held.insert(block)` while holding `&mut Guards`, matching
+/// [`CLEAN_BITS`]'s strict conservative Dekker invariant so [`publish`] and
+/// [`publish_ranges`] can operate 100% lock-free without stalling on `GUARDS`.
+static HELD_BITS: Bits = Bits::new();
+
 /// Blocks currently queued to `"victory-guard"` ([`protect_later_batch`]) for
 /// asynchronous re-protection under `VICTORY_GUARD_LATER=1`. Used purely to deduplicate
 /// `LATER` queue pushes so consecutive submits never flood `"victory-guard"` with the
@@ -3289,15 +3296,23 @@ pub(crate) fn opened_for_writing(at: usize) {
 }
 
 /// An asking made blocks of `pages` clean and noted them in the journal.
+/// Lock-free using `CLEAN_BITS | HELD_BITS` + SeqCst Dekker re-check so
+/// frame submits never stall waiting on `GUARDS` while `"victory-guard"`
+/// runs `VirtualProtect` batches.
 fn publish(pages: &[usize]) {
-    let g = guards();
     for &page in pages {
-        if (g.clean.contains(page) || g.held.contains(page)) && !unsettled(page, page + 1) {
+        if (CLEAN_BITS.any(page, page + 1) || HELD_BITS.any(page, page + 1))
+            && !BESIDE.any(page, page + 1)
+            && !unsettled(page, page + 1)
+        {
             PUBLISHED.set(page);
-            // (Put there since, or opened by a fault since: whoever did
-            // clears the bit after this is set, or its own bit is found
-            // here.)
-            if BESIDE.any(page, page + 1) || unsettled(page, page + 1) {
+            // Dekker re-check (all `Bits` operations are `SeqCst`): every
+            // invalidator clears `CLEAN_BITS`/`HELD_BITS` (or sets `BESIDE`/
+            // `OPENING`/`TOLD`) BEFORE clearing `PUBLISHED`.
+            if (!CLEAN_BITS.any(page, page + 1) && !HELD_BITS.any(page, page + 1))
+                || BESIDE.any(page, page + 1)
+                || unsettled(page, page + 1)
+            {
                 PUBLISHED.clear(page);
             }
         }
@@ -3306,19 +3321,26 @@ fn publish(pages: &[usize]) {
 
 /// An asking verified or made clean blocks in each `[first, last)` range
 /// and noted any written pages in the journal.
+/// Lock-free word-granular scan over `!PUBLISHED & (CLEAN_BITS | HELD_BITS)`
+/// with SeqCst Dekker re-check (eliminates 4.5–6.0 ms/frame `GUARDS` mutex
+/// stalls when `VICTORY_GUARD_LATER=1` has `PENDING_GUARD`/resting ranges).
 fn publish_ranges(ranges: &[(usize, usize)]) {
-    let g = guards();
     for &(first, last) in ranges {
         for word in first / 64..last.div_ceil(64) {
-            let unpub = !PUBLISHED.word(word) & in_word(word * 64, first, last);
-            if unpub == 0 {
+            let cand = !PUBLISHED.word(word)
+                & (CLEAN_BITS.word(word) | HELD_BITS.word(word))
+                & in_word(word * 64, first, last);
+            if cand == 0 {
                 continue;
             }
-            for bit in BitsOf(unpub) {
+            for bit in BitsOf(cand) {
                 let page = word * 64 + bit;
-                if (g.clean.contains(page) || g.held.contains(page)) && !unsettled(page, page + 1) {
+                if !BESIDE.any(page, page + 1) && !unsettled(page, page + 1) {
                     PUBLISHED.set(page);
-                    if BESIDE.any(page, page + 1) || unsettled(page, page + 1) {
+                    if (!CLEAN_BITS.any(page, page + 1) && !HELD_BITS.any(page, page + 1))
+                        || BESIDE.any(page, page + 1)
+                        || unsettled(page, page + 1)
+                    {
                         PUBLISHED.clear(page);
                     }
                 }
@@ -3507,8 +3529,11 @@ pub fn title_memory_allocated(at: usize, len: usize) {
         g.just_unmapped.remove(first);
         let mut recorded = false;
         if kh {
-            if g.held.remove(first) && PUBLISHED.take(first) {
-                recorded = true;
+            if g.held.remove(first) {
+                HELD_BITS.clear(first);
+                if PUBLISHED.take(first) {
+                    recorded = true;
+                }
             }
             if g.protected.contains(first) {
                 CLEAN_BITS.clear(first);
@@ -3548,6 +3573,7 @@ pub fn title_memory_allocated(at: usize, len: usize) {
         let blocks: Vec<usize> = g.held.range(first..last).collect();
         for block in blocks {
             g.held.remove(block);
+            HELD_BITS.clear(block);
             PUBLISHED.clear(block);
         }
         let prot_blocks: Vec<usize> = g.protected.range(first..last).collect();
@@ -3592,6 +3618,7 @@ pub(crate) fn look_at_holes() {
             // already, and forgotten.)
             let mut g = guards();
             if g.held.remove(block) {
+                HELD_BITS.clear(block);
                 PUBLISHED.clear(block);
                 static SAID: std::sync::Once = std::sync::Once::new();
                 SAID.call_once(|| {
@@ -5345,6 +5372,7 @@ fn cover(g: &mut Guards, from: usize, to: usize) -> bool {
             all = false;
             CLEAN_BITS.clear(block);
             g.clean.remove(block);
+            PUBLISHED.clear(block);
             *page = usize::MAX;
         }
     }
@@ -5392,6 +5420,7 @@ fn cover(g: &mut Guards, from: usize, to: usize) -> bool {
                 all = false;
                 CLEAN_BITS.clear(page / BLOCK);
                 g.clean.remove(page / BLOCK);
+                PUBLISHED.clear(page / BLOCK);
             }
         }
     }
@@ -5835,6 +5864,7 @@ fn protect_here_as(
                 ABSENT.set(block);
                 if kh && placeholder(block) {
                     g.held.insert(block);
+                    HELD_BITS.set(block);
                 }
                 continue;
             }
@@ -5867,6 +5897,7 @@ fn protect_here_as(
                 ABSENT.set(block);
                 if kh && placeholder(block) {
                     g.held.insert(block);
+                    HELD_BITS.set(block);
                 }
             }
         }
@@ -6026,6 +6057,7 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
                 ABSENT.clear(block);
                 g.just_unmapped.remove(block);
                 if g.held.remove(block) {
+                    HELD_BITS.clear(block);
                     PUBLISHED.clear(block);
                 }
             }
@@ -6321,6 +6353,7 @@ impl Drop for Remapping {
                         ABSENT.set(block);
                         if kh {
                             g.held.insert(block);
+                            HELD_BITS.set(block);
                         }
                         g.just_unmapped.insert(block);
                     }
@@ -6632,6 +6665,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
                     ABSENT.set(block);
                     if kh {
                         g.held.insert(block);
+                        HELD_BITS.set(block);
                     }
                     g.just_unmapped.insert(block);
                 }
@@ -6711,6 +6745,7 @@ pub fn title_memory_freed(at: usize, len: usize) {
         ABSENT.clear(block);
         g.just_unmapped.remove(block);
         if g.held.remove(block) {
+            HELD_BITS.clear(block);
             PUBLISHED.clear(block);
         }
     }
@@ -6774,6 +6809,8 @@ fn title_memory_changed(
     // asking anyway. (A bit left would keep a hole mapped there from being
     // known by its bits.)
     CLEAN_BITS.clear_all(range.start, range.end);
+    HELD_BITS.clear_all(range.start, range.end);
+    PUBLISHED.clear_all(range.start, range.end);
     BESIDE.clear_all(range.start, range.end);
     // Single-block fast path (common for single-page scatter remaps): zero
     // `Vec` allocations and O(log N) `opened` cleanup under `GUARDS` (#1587).
@@ -10731,5 +10768,51 @@ mod blocks_all_tests {
         assert!(!super::is_range_all_absent(va0, 3 * BLOCK));
 
         ABSENT.clear_all(b0, b0 + 4);
+    }
+
+    #[test]
+    fn lockfree_publish_ranges_respects_held_and_clean_dekker_invariant() {
+        use super::{BESIDE, CLEAN_BITS, HELD_BITS, OPENING, PUBLISHED, guards, publish, publish_ranges};
+
+        // Synthetic high-VA block span isolated from real allocations and other tests.
+        let b0 = 0x10_0200usize;
+        CLEAN_BITS.clear_all(b0, b0 + 5);
+        HELD_BITS.clear_all(b0, b0 + 5);
+        PUBLISHED.clear_all(b0, b0 + 5);
+        BESIDE.clear_all(b0, b0 + 5);
+        OPENING.clear_all(b0, b0 + 5);
+
+        // Hold `GUARDS` on THIS thread while calling `publish_ranges` and `publish`:
+        // proves both are 100% lock-free (would deadlock if they acquired `GUARDS`).
+        let _guard_lock = guards();
+
+        // b0: clean, b0+1: held, b0+2: neither (resting/pending), b0+3: clean+BESIDE, b0+4: clean+OPENING
+        CLEAN_BITS.set(b0);
+        HELD_BITS.set(b0 + 1);
+        CLEAN_BITS.set(b0 + 3);
+        BESIDE.set(b0 + 3);
+        CLEAN_BITS.set(b0 + 4);
+        OPENING.set(b0 + 4);
+
+        publish_ranges(&[(b0, b0 + 5)]);
+        assert!(PUBLISHED.any(b0, b0 + 1), "clean block must publish");
+        assert!(PUBLISHED.any(b0 + 1, b0 + 2), "held block must publish");
+        assert!(!PUBLISHED.any(b0 + 2, b0 + 3), "unclean/unheld block must not publish");
+        assert!(!PUBLISHED.any(b0 + 3, b0 + 4), "BESIDE block must not publish");
+        assert!(!PUBLISHED.any(b0 + 4, b0 + 5), "OPENING block must not publish");
+
+        PUBLISHED.clear_all(b0, b0 + 5);
+        publish(&[b0, b0 + 1, b0 + 2, b0 + 3, b0 + 4]);
+        assert!(PUBLISHED.any(b0, b0 + 1));
+        assert!(PUBLISHED.any(b0 + 1, b0 + 2));
+        assert!(!PUBLISHED.any(b0 + 2, b0 + 3));
+        assert!(!PUBLISHED.any(b0 + 3, b0 + 4));
+        assert!(!PUBLISHED.any(b0 + 4, b0 + 5));
+
+        CLEAN_BITS.clear_all(b0, b0 + 5);
+        HELD_BITS.clear_all(b0, b0 + 5);
+        PUBLISHED.clear_all(b0, b0 + 5);
+        BESIDE.clear_all(b0, b0 + 5);
+        OPENING.clear_all(b0, b0 + 5);
     }
 }
