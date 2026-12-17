@@ -1,0 +1,33 @@
+#version 460
+#extension GL_EXT_nonuniform_qualifier : require
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// Mirrors Xbox SM 6.6 ResourceDescriptorHeap (Set 0, MUTABLE_EXT) + SamplerDescriptorHeap (Set 1, SAMPLER).
+layout(set = 0, binding = 0) uniform texture2D tex_heap[];
+layout(set = 0, binding = 0, std430) writeonly buffer OutHeap {
+    vec4 pixels[];
+} out_heap[];
+layout(set = 1, binding = 0) uniform sampler samp_heap[];
+
+layout(push_constant) uniform PushArgs {
+    uint tex_slot;
+    uint samp_slot;
+    uint out_slot;
+    uint width;
+    uint height;
+} pc;
+
+void main() {
+    uint x = gl_GlobalInvocationID.x;
+    uint y = gl_GlobalInvocationID.y;
+    if (x >= pc.width || y >= pc.height) {
+        return;
+    }
+    vec2 uv = (vec2(x, y) + 0.5) / vec2(pc.width, pc.height);
+    vec4 c = texture(
+        nonuniformEXT(sampler2D(tex_heap[pc.tex_slot], samp_heap[pc.samp_slot])),
+        uv
+    );
+    out_heap[nonuniformEXT(pc.out_slot)].pixels[y * pc.width + x] = c;
+}

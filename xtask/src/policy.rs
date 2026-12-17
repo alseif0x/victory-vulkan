@@ -17,8 +17,8 @@ const MAX_FILE_SIZE: usize = 1024 * 1024;
 const MAX_ENCODED_RUN: usize = 512;
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
-    "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "bat",
-    "sh", "py",
+    "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "glsl", "comp",
+    "vert", "frag", "mesh", "ps1", "cmd", "bat", "sh", "py",
 ];
 const ALLOWED_NAMES: &[&str] = &[
     ".gitignore",
@@ -40,6 +40,30 @@ const EXCEPTIONS: &[(&str, &str)] = &[
     (
         "crates/victory-loader/src/heap_sites/frame_users.rs",
         "upstream's generated heap-hook sites: its long hex run is the test list of window offsets into the image (TESTED), not bytes; the windows themselves are named by BLAKE3 tags and read from the mapped image (upstream merge, 2026-11-29)",
+    ),
+    (
+        "crates/victory-vulkan/src/ambient_spv.rs",
+        "clean-room Vulkan ambient fill compute shader SPIR-V words authored for victory-vulkan (monorepo merge)",
+    ),
+    (
+        "crates/victory-vulkan/src/compose.rs",
+        "clean-room Vulkan swapchain blit/sharpen shader SPIR-V words authored for victory-vulkan (monorepo merge)",
+    ),
+    (
+        "crates/victory-vulkan/src/indirect_clamp_spv.rs",
+        "clean-room Vulkan indirect-argument clamp compute shader SPIR-V words authored for victory-vulkan (monorepo merge)",
+    ),
+    (
+        "crates/victory-vulkan/src/pipeline.rs",
+        "clean-room fallback null shader SPIR-V words authored for victory-vulkan (monorepo merge)",
+    ),
+    (
+        "crates/victory-vulkan/src/rt_helpers.rs",
+        "clean-room Vulkan RT leaves/scatter helper compute shader SPIR-V words authored for victory-vulkan (monorepo merge)",
+    ),
+    (
+        "crates/victory-vulkan/examples/winevulkan_probe.rs",
+        "clean-room minimal compute shader SPIR-V words for the winevulkan hardware probe example (monorepo merge)",
     ),
 ];
 

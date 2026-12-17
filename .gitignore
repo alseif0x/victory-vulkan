@@ -10,6 +10,10 @@
 # Build output
 /target/
 /tests/fixtures/*/target/
+/third_party/
+*.profraw
+*.profdata
+*.log
 
 # Local configuration (contains paths to YOUR files)
 /victory.toml

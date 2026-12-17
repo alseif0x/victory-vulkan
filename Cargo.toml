@@ -22,9 +22,11 @@ victory-shader = { path = "crates/victory-shader" }
 victory-formats = { path = "crates/victory-formats" }
 victory-pipeline = { path = "crates/victory-pipeline" }
 victory-game = { path = "crates/victory-game" }
-victory-vulkan = { path = "../victory-vulkan/crates/victory-vulkan" }
+victory-vulkan = { path = "crates/victory-vulkan" }
 
 # External crates
+ash = "0.38"
+libc = "0.2"
 anyhow = "1.0.104"
 thiserror = "2.0.21"
 clap = { version = "4.6.9", features = ["derive"] }
