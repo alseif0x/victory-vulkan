@@ -83,6 +83,9 @@
 *.swp
 Thumbs.db
 .DS_Store
+__pycache__/
+*.pyc
+/victory-launcher.json
 
 # NVIDIA's own files (Get-NVIDIA-DLSS.cmd fetches them from NVIDIA; never part of this repository)
 /nvidia-sdk/

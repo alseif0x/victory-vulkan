@@ -101,7 +101,31 @@ cargo test -p victory-vulkan --lib
 victory.exe vk-warm
 ```
 
-### 3. Key `VICTORY_*` environment switches
+### 3. Smart hardware launcher (Linux / Proton)
+
+For Linux/Proton setups, [`victory-launcher.sh`](victory-launcher.sh) (backed by [`scripts/victory_launcher.py`](scripts/victory_launcher.py), pure Python stdlib) auto-detects GPU vendor/model/VRAM tier (`6 / 8 / 12 / 16 / 24+ GiB`), Vulkan API, `VK_NV_optical_flow` MVFG & hardware RT support, CPU cores/threads, RAM, Proton runtime, and existing `vk-spv-cache/` without wiping caches.
+
+- **Interactive TUI** in terminal, **desktop GUI via `zenity`** when launched without a TTY (or `--gui`), and **non-interactive CLI** for shortcuts/automation.
+- **Presets**: `auto` (hardware-tuned default), `ultra` (RT + MVFG 3x), `balanced` (RT + MVFG 2x), `native` (RT without framegen), and `performance` (RT off, conservative 8 GiB budgets, 900p).
+- **Persistence**: saves preferences to `victory-launcher.json` while keeping `CLI env > launcher overrides > F1 victory-vk-settings.txt > preset defaults` precedence.
+
+```bash
+# Interactive launcher (TUI in terminal, zenity GUI from desktop)
+./victory-launcher.sh --base-dir /path/to/title-dir
+
+# Instant launch with auto-detected hardware profile or an explicit preset
+./victory-launcher.sh --quick
+./victory-launcher.sh --preset ultra --save
+
+# Inspect hardware detection, resolved budgets, and paths without launching
+./victory-launcher.sh --dry-run
+./victory-launcher.sh --doctor
+
+# Launcher unit tests
+python3 scripts/test_victory_launcher.py -v
+```
+
+### 4. Key `VICTORY_*` environment switches
 
 | Switch | Values / default | Effect |
 | --- | --- | --- |
