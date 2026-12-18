@@ -988,16 +988,14 @@ def discover_paths(
     title_exe = find_title_exe(base, cfg.title_exe)
 
     # Choose runner automatically:
-    # - Use steam-runtime when Proton-VIctory + SteamLinuxRuntime_4 are present (local PC parity)
-    # - Use direct Proton wine otherwise (server-vash0 GE-Proton parity)
+    # - Prefer direct Proton wine (`files/bin/wine`) for instant boot, zero container locale lag,
+    #   and clean VK_NV_optical_flow + gamemode pass-through.
+    # - Fall back to steam-runtime only if explicitly requested or if `files/bin/wine` is absent.
     if cfg.runner in ("wine", "steam-runtime"):
         runner = cfg.runner
-    elif (
-        proton_dir is not None
-        and proton_dir.name == "Proton-VIctory"
-        and steam_runtime is not None
-        and (proton_dir / "proton").is_file()
-    ):
+    elif proton_dir is not None and (proton_dir / "files/bin/wine").is_file():
+        runner = "wine"
+    elif proton_dir is not None and steam_runtime is not None and (proton_dir / "proton").is_file():
         runner = "steam-runtime"
     else:
         runner = "wine"
@@ -1314,7 +1312,7 @@ def build_commands(
         *extra_args,
     ]
 
-    if prof.gamemode and hw.has_gamemode:
+    if prof.gamemode and hw.has_gamemode and paths.runner != "steam-runtime":
         run_cmd = ["gamemoderun", *run_cmd]
 
     if shutil.which("flock"):
@@ -2431,15 +2429,27 @@ def _execute_launch(
         log_fp.write(msg)
         log_fp.flush()
 
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             run_cmd,
             cwd=cwd,
             env=env,
             stdout=log_fp,
             stderr=subprocess.STDOUT,
-            check=False,
         )
-        return proc.returncode
+        try:
+            return proc.wait()
+        except KeyboardInterrupt:
+            stop_msg = "\n[launcher] Interrumpido por el usuario; deteniendo sesion...\n"
+            sys.stdout.write(stop_msg)
+            log_fp.write(stop_msg)
+            log_fp.flush()
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            return 130
 
 
 def build_arg_parser() -> argparse.ArgumentParser:

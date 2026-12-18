@@ -6,6 +6,7 @@
 
 *Zero `vkd3d-proton` translation overhead · Hardware Ray Tracing · `VK_NV_optical_flow` 2x/3x Frame Generation · Offline Shader Prewarming · Smart Hardware Launcher*
 
+[![CI](https://github.com/alseif0x/victory-vulkan/actions/workflows/ci.yml/badge.svg)](https://github.com/alseif0x/victory-vulkan/actions/workflows/ci.yml)
 [![Vulkan 1.3 / 1.4](https://img.shields.io/badge/Vulkan-1.3%20%2F%201.4-AC162C?logo=vulkan&logoColor=white)](https://www.vulkan.org/)
 [![Rust](https://img.shields.io/badge/Rust-2024%20Workspace-DEA584?logo=rust&logoColor=black)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/Platform-Linux%20%2F%20Proton%20%26%20Windows-1793D1?logo=linux&logoColor=white)](docs/linux-proton.md)

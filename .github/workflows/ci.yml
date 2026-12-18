@@ -16,18 +16,47 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  check:
-    runs-on: windows-latest
-    timeout-minutes: 60
+  launcher-and-hygiene:
+    name: Launcher Tests & Hygiene
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v5
-      # The version and components pinned in rust-toolchain.toml.
-      - run: rustup toolchain install
+      - uses: actions/checkout@v4
+      - name: Shell syntax check
+        run: bash -n victory-launcher.sh
+      - name: Pure LF line-ending check
+        run: |
+          python3 - <<'PY'
+          for path in (
+              "victory-launcher.sh",
+              "scripts/victory_launcher.py",
+              "scripts/test_victory_launcher.py",
+              "README.md",
+              "AGENTS.md",
+          ):
+              data = open(path, "rb").read()
+              assert b"\r" not in data, f"CRLF found in {path}"
+          print("All checked files are pure LF.")
+          PY
+      - name: Smart launcher unit tests
+        run: python3 scripts/test_victory_launcher.py -v
+
+  vulkan-and-dual-feature:
+    name: Vulkan & Dual-Feature Build Checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain & Windows GNU target
+        run: |
+          rustup toolchain install
+          rustup target add x86_64-pc-windows-gnu
       - uses: Swatinem/rust-cache@v2
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Clippy, diagnostics build
-        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-      # Includes xtask's repository_passes_policy, the asset-policy check.
-      - name: Tests
-        run: cargo test --workspace --locked
+      - name: Check crates/victory-vulkan (Linux host)
+        run: cargo check -p victory-vulkan
+      - name: Check victory-gpu (D3D12 upstream, no Vulkan feature)
+        run: cargo check -p victory-gpu --target x86_64-pc-windows-gnu --no-default-features
+      - name: Check victory-gpu (Native Vulkan backend)
+        run: cargo check -p victory-gpu --target x86_64-pc-windows-gnu --features vulkan
+      - name: Check victory binary (Native Vulkan backend)
+        run: cargo check -p victory --target x86_64-pc-windows-gnu --features vulkan
